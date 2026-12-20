@@ -3,7 +3,7 @@
 //!   snc init [dir]
 //!   snc check [file_or_dir] [--no-cache]
 //!   snc verify <file> [--strict] [--emit-mir <out.snmir>] [--emit-assumptions <out.json>]
-//!   snc build [file] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost]
+//!   snc build [file] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost] [--no-cache]
 //!   snc run [file] [--strict] [--selfhost]
 //!   snc test [path] [--strict]
 //!   snc bootstrap [--keep-stages]
@@ -14,6 +14,7 @@ mod loader;
 mod manifest;
 mod project;
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,7 +72,7 @@ fn print_help() {
          \tsnc init [dir]\n\
          \tsnc check [path] [--no-cache]\n\
          \tsnc verify <file.sn> [--strict] [--emit-mir <out.snmir>] [--emit-assumptions <out.json>]\n\
-         \tsnc build [file.sn] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost]\n\
+         \tsnc build [file.sn] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost] [--no-cache]\n\
          \tsnc bindgen <file.sn> --tauri [--dll <name.dll>] [-o <out_dir>] [--strict]\n\
          \tsnc run [file.sn] [--strict] [--selfhost]\n\
          \tsnc test [path] [--strict]\n\
@@ -356,6 +357,52 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     }
 }
 
+fn build_artifact_cache_path(cache_root: &Path) -> PathBuf {
+    cache_root.join(".synapse-cache").join("build_artifacts.v1")
+}
+
+fn load_artifact_entries(cache_root: &Path) -> BTreeMap<String, (String, u64)> {
+    let mut map = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(build_artifact_cache_path(cache_root)) else {
+        return map;
+    };
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            if let Some((fp, sz_s)) = v.split_once(':') {
+                if let Ok(sz) = sz_s.parse::<u64>() {
+                    map.insert(k.to_string(), (fp.to_string(), sz));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn save_artifact_entry(cache_root: &Path, key: &str, body_fp: &str, size: u64) {
+    let mut map = load_artifact_entries(cache_root);
+    map.insert(key.to_string(), (body_fp.to_string(), size));
+    let p = build_artifact_cache_path(cache_root);
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut out = String::new();
+    for (k, (fp, sz)) in map {
+        out.push_str(&format!("{k}={fp}:{sz}\n"));
+    }
+    let _ = fs::write(p, out);
+}
+
+fn compute_build_body_fingerprint(inputs: &[ModuleInput]) -> String {
+    let mut buf = String::new();
+    for m in inputs {
+        buf.push_str(&m.name);
+        buf.push(':');
+        buf.push_str(&sha256_hex(m.source.as_bytes()));
+        buf.push('\n');
+    }
+    sha256_hex(buf.as_bytes())
+}
+
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut file_s: Option<String> = None;
     let mut target: Option<String> = None;
@@ -363,6 +410,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut strict = false;
     let mut tcb = false;
     let mut selfhost_flag = false;
+    let mut no_cache = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -386,6 +434,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
             "--strict" => strict = true,
             "--tcb" => tcb = true,
             "--selfhost" => selfhost_flag = true,
+            "--no-cache" => no_cache = true,
             p if !p.starts_with('-') && file_s.is_none() => file_s = Some(p.to_string()),
             other => {
                 eprintln!("오류: 알 수 없는 인자 '{other}'입니다.");
@@ -456,6 +505,41 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let cache_root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(&cwd);
+    let mut cache = if no_cache {
+        OpaqueIncrementalCache::default()
+    } else {
+        OpaqueIncrementalCache::load(cache_root)
+    };
+    let plan = plan_incremental_check(&loaded.module_inputs, &cache);
+    let art_key = sha256_hex(format!("{out_s}|{tgt}|{strict}|{tcb}|{use_selfhost}").as_bytes());
+    let body_fp = compute_build_body_fingerprint(&loaded.module_inputs);
+    if !no_cache && plan.recheck.is_empty() {
+        if let Ok(meta) = fs::metadata(&out_s) {
+            if let Some((saved_fp, saved_sz)) = load_artifact_entries(cache_root).get(&art_key) {
+                if saved_fp == &body_fp && *saved_sz == meta.len() {
+                    println!(
+                        "[snc build][cache] 변경 없음 — 캐시 적중 | {} ({} bytes) | modules={} (적중 {} · Opaque 격리 {})",
+                        out_s,
+                        meta.len(),
+                        loaded.module_inputs.len(),
+                        plan.cached_hits.len(),
+                        plan.opaque_contained.len()
+                    );
+                    return ExitCode::SUCCESS;
+                }
+            }
+        }
+    }
+    let cache_summary = format!(
+        "cache(적중 {} · Opaque 격리 {} · 재검사 {})",
+        plan.cached_hits.len(),
+        plan.opaque_contained.len(),
+        plan.recheck.len()
+    );
     let module = match check_and_lower(&loaded.module_name, &loaded.combined_source, &loaded.program) {
         Ok(m) => m,
         Err(errs) => {
@@ -500,12 +584,22 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
         let sz = fs::metadata(&out_s).map(|m| m.len()).unwrap_or(0);
+        if !no_cache {
+            for m in &loaded.module_inputs {
+                if plan.recheck.contains(&m.name) {
+                    cache.update_from(m, true);
+                }
+            }
+            let _ = cache.save(cache_root);
+            save_artifact_entry(cache_root, &art_key, &body_fp, sz);
+        }
         let _ = write_lockfile(&cwd, mf.as_ref(), &module, &loaded.loaded_modules, "selfhost");
         println!(
-            "[snc build][selfhost] 순수 .sn 컴파일 완료 | {} ({} bytes) | modules=[{}]",
+            "[snc build][selfhost] 순수 .sn 컴파일 완료 | {} ({} bytes) | modules=[{}] | {}",
             out_s,
             sz,
-            loaded.loaded_modules.join(", ")
+            loaded.loaded_modules.join(", "),
+            cache_summary
         );
         return ExitCode::SUCCESS;
     }
@@ -601,8 +695,21 @@ fn cmd_build(args: &[String]) -> ExitCode {
             ExitCode::from(2)
         }
     };
-    if rc == ExitCode::SUCCESS && mf.is_some() {
-        let _ = write_lockfile(&cwd, mf.as_ref(), &module, &loaded.loaded_modules, "snc-native");
+    if rc == ExitCode::SUCCESS {
+        if !no_cache {
+            for m in &loaded.module_inputs {
+                if plan.recheck.contains(&m.name) {
+                    cache.update_from(m, true);
+                }
+            }
+            let _ = cache.save(cache_root);
+            let sz = fs::metadata(&out_s).map(|m| m.len()).unwrap_or(0);
+            save_artifact_entry(cache_root, &art_key, &body_fp, sz);
+            println!("[snc build][cache] 갱신 | {cache_summary}");
+        }
+        if mf.is_some() {
+            let _ = write_lockfile(&cwd, mf.as_ref(), &module, &loaded.loaded_modules, "snc-native");
+        }
     }
     rc
 }

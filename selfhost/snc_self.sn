@@ -3576,65 +3576,91 @@ fn is_mod_loaded(seen: i64, seen_cnt: i64, rel: i64, rlen: i64) -> i64 effects {
   return 0;
 }
 
-fn load_uses(c: i64) -> i64 effects { io, fs_read } {
+fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read } {
   let s = cget(c, 0);
-  let seen = mem_alloc(4096);
+  let seen = mem_alloc(16384);
   let mut seen_cnt = 0;
   let root = mem_alloc(1024);
   let root_len = resolve_lang_root(root);
+  let mut dir_len = 0;
+  let mut ip = 0;
+  while mem_get_u8(in_p, ip) != 0 {
+    let ich = mem_get_u8(in_p, ip);
+    if ich == '/' || ich == '\\' {
+      dir_len = ip + 1;
+    }
+    ip = ip + 1;
+  }
   let mut i = 0;
-  while i + 6 < cget(c, 1) {
+  while i + 5 < cget(c, 1) {
     if ch_at(s, i) == 'u' && ch_at(s, i + 1) == 's' && ch_at(s, i + 2) == 'e' && is_ws(ch_at(s, i + 3)) {
       let mut j = i + 3;
       while j < cget(c, 1) && is_ws(ch_at(s, j)) { j = j + 1; }
       let s1_start = j;
       while j < cget(c, 1) && is_alnum(ch_at(s, j)) { j = j + 1; }
       let s1_len = j - s1_start;
+      let pt = cget(c, 42);
+      let mut pp = 0;
+      let mut is_std = 0;
       if s1_len > 0 && j < cget(c, 1) && ch_at(s, j) == '.' {
         let s2_start = j + 1;
         let mut s2_end = s2_start;
         while s2_end < cget(c, 1) && is_alnum(ch_at(s, s2_end)) { s2_end = s2_end + 1; }
         let s2_len = s2_end - s2_start;
         if s2_len > 0 {
-          let pt = cget(c, 42);
-          let mut pp = 0;
           pp = b_append_slice(pt, pp, s, s1_start, s1_len);
           pp = b_ch(pt, pp, '/');
           pp = b_append_slice(pt, pp, s, s2_start, s2_len);
           pp = b_ch(pt, pp, '.'); pp = b_ch(pt, pp, 's'); pp = b_ch(pt, pp, 'n');
           mem_set_u8(pt, pp, 0);
-          if pp < 120 && seen_cnt < 32 && is_mod_loaded(seen, seen_cnt, pt, pp) == 0 {
-            let tmp = cget(c, 40);
-            let mut nread = fs_read_bytes(pt, tmp, 1040000);
-            if nread <= 0 && root_len > 0 && eq3(s, s1_start, s1_len, 's', 't', 'd') {
-              let alt = mem_alloc(1024);
-              let mut ap = 0;
-              ap = b_append_slice(alt, ap, root, 0, root_len);
-              ap = b_append_slice(alt, ap, pt, 0, pp);
-              mem_set_u8(alt, ap, 0);
-              nread = fs_read_bytes(alt, tmp, 1040000);
-            }
-            if nread > 0 {
-              let base = seen_cnt * 128;
-              let mut si = 0;
-              while si < pp {
-                mem_set_u8(seen, base + si, mem_get_u8(pt, si));
-                si = si + 1;
-              }
-              mem_set_u8(seen, base + pp, 0);
-              seen_cnt = seen_cnt + 1;
-              let mut cur_len = cget(c, 1);
-              mem_set_u8(s, cur_len, '\n');
-              cur_len = cur_len + 1;
-              let mut cp = 0;
-              while cp < nread && cur_len < 1040000 {
-                mem_set_u8(s, cur_len, mem_get_u8(tmp, cp));
-                cur_len = cur_len + 1;
-                cp = cp + 1;
-              }
-              cset(c, 1, cur_len);
-            }
+          if eq3(s, s1_start, s1_len, 's', 't', 'd') { is_std = 1; }
+        }
+      } else if s1_len > 0 && j < cget(c, 1) && ch_at(s, j) == ';' {
+        pp = b_append_slice(pt, pp, s, s1_start, s1_len);
+        pp = b_ch(pt, pp, '.'); pp = b_ch(pt, pp, 's'); pp = b_ch(pt, pp, 'n');
+        mem_set_u8(pt, pp, 0);
+      }
+      if pp > 0 && pp < 120 && seen_cnt < 128 && is_mod_loaded(seen, seen_cnt, pt, pp) == 0 {
+        let tmp = cget(c, 40);
+        let mut nread = 0;
+        if dir_len > 0 && dir_len + pp < 1000 {
+          let alt = mem_alloc(1024);
+          let mut ap = 0;
+          ap = b_append_slice(alt, ap, in_p, 0, dir_len);
+          ap = b_append_slice(alt, ap, pt, 0, pp);
+          mem_set_u8(alt, ap, 0);
+          nread = fs_read_bytes(alt, tmp, 1040000);
+        }
+        if nread <= 0 {
+          nread = fs_read_bytes(pt, tmp, 1040000);
+        }
+        if nread <= 0 && is_std != 0 && root_len > 0 && root_len + pp < 1000 {
+          let alt2 = mem_alloc(1024);
+          let mut ap2 = 0;
+          ap2 = b_append_slice(alt2, ap2, root, 0, root_len);
+          ap2 = b_append_slice(alt2, ap2, pt, 0, pp);
+          mem_set_u8(alt2, ap2, 0);
+          nread = fs_read_bytes(alt2, tmp, 1040000);
+        }
+        if nread > 0 {
+          let base = seen_cnt * 128;
+          let mut si = 0;
+          while si < pp {
+            mem_set_u8(seen, base + si, mem_get_u8(pt, si));
+            si = si + 1;
           }
+          mem_set_u8(seen, base + pp, 0);
+          seen_cnt = seen_cnt + 1;
+          let mut cur_len = cget(c, 1);
+          mem_set_u8(s, cur_len, '\n');
+          cur_len = cur_len + 1;
+          let mut cp = 0;
+          while cp < nread && cur_len < 1040000 {
+            mem_set_u8(s, cur_len, mem_get_u8(tmp, cp));
+            cur_len = cur_len + 1;
+            cp = cp + 1;
+          }
+          cset(c, 1, cur_len);
         }
       }
     }
@@ -3652,7 +3678,7 @@ fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 ef
   let n = fs_read_bytes(in_p, cget(c, 0), 1040000);
   if n <= 0 { return 4; }
   cset(c, 1, n);
-  load_uses(c);
+  load_uses(c, in_p);
 
   if tokenize(c) != 0 { return 5; }
 

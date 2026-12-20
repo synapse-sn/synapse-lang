@@ -6,12 +6,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sn_syntax::{parse_source, Program};
+use sn_typeck::ModuleInput;
 
 pub struct LoadedProgram {
     pub module_name: String,
     pub combined_source: String,
     pub program: Program,
     pub loaded_modules: Vec<String>,
+    pub module_inputs: Vec<ModuleInput>,
 }
 
 fn find_std_dir(entry_path: &Path) -> Option<PathBuf> {
@@ -131,6 +133,7 @@ fn load_recursive(
     merged: &mut Program,
     combined_source: &mut String,
     loaded_modules: &mut Vec<String>,
+    module_inputs: &mut Vec<ModuleInput>,
 ) -> Result<(), String> {
     let canonical = fs::canonicalize(path)
         .map_err(|e| format!("모듈 경로 정규화 실패 ({}): {e}", path.display()))?;
@@ -163,22 +166,27 @@ fn load_recursive(
             merged,
             combined_source,
             loaded_modules,
+            module_inputs,
         )?;
     }
 
+    let mod_name = canonical
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mod")
+        .to_string();
+    module_inputs.push(ModuleInput {
+        name: mod_name.clone(),
+        source: src.clone(),
+        program: prog.clone(),
+    });
     if is_entry {
         merged.uses = prog.uses.clone();
     }
     merge_dependency(merged, prog, is_entry);
     combined_source.push_str(&src);
     combined_source.push('\n');
-    loaded_modules.push(
-        canonical
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("mod")
-            .to_string(),
-    );
+    loaded_modules.push(mod_name);
 
     visiting.remove(&canonical);
     visited.insert(canonical);
@@ -200,6 +208,7 @@ pub fn load_with_deps(entry_path: &Path) -> Result<LoadedProgram, String> {
     };
     let mut combined_source = String::new();
     let mut loaded_modules = Vec::new();
+    let mut module_inputs = Vec::new();
 
     load_recursive(
         entry_path,
@@ -210,6 +219,7 @@ pub fn load_with_deps(entry_path: &Path) -> Result<LoadedProgram, String> {
         &mut merged,
         &mut combined_source,
         &mut loaded_modules,
+        &mut module_inputs,
     )?;
 
     let module_name = entry_path
@@ -223,5 +233,6 @@ pub fn load_with_deps(entry_path: &Path) -> Result<LoadedProgram, String> {
         combined_source,
         program: merged,
         loaded_modules,
+        module_inputs,
     })
 }
