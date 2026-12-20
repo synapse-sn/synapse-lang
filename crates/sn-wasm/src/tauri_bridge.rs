@@ -53,9 +53,13 @@ pub fn emit_tauri_rust_bridge(module: &MirModule, dll_name: &str) -> String {
          // 외부 크레이트 0개: std::sync::OnceLock + OS 동적 로더만 사용\n\n\
          use std::ffi::{{c_void, CString}};\n\
          use std::sync::OnceLock;\n\n\
+         #[allow(dead_code)]\n\
          pub const SN_MODULE_NAME: &str = \"{}\";\n\
+         #[allow(dead_code)]\n\
          pub const SN_DLL_NAME: &str = \"{}\";\n\
+         #[allow(dead_code)]\n\
          pub const SN_MODULE_SHA256: &str = \"{}\";\n\
+         #[allow(dead_code)]\n\
          pub const SN_INTERFACE_SHA256: &str = \"{}\";\n\n",
         module.name,
         escape_json(&module.name),

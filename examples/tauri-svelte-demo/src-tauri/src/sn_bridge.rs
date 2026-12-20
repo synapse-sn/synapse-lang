@@ -4,9 +4,13 @@
 use std::ffi::{c_void, CString};
 use std::sync::OnceLock;
 
+#[allow(dead_code)]
 pub const SN_MODULE_NAME: &str = "tauri_core_demo";
+#[allow(dead_code)]
 pub const SN_DLL_NAME: &str = "tauri_core_demo.dll";
+#[allow(dead_code)]
 pub const SN_MODULE_SHA256: &str = "cb007e3a1e6caca96d4b69df009e9117efe19d05617905849e83e2371ea7f058";
+#[allow(dead_code)]
 pub const SN_INTERFACE_SHA256: &str = "7f5fbe5b3ba82e41cd0ce6987f021d5393a526a0243decbdba2ad8c5ac85b32a";
 
 #[cfg(target_os = "windows")]

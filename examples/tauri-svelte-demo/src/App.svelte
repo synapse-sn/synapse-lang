@@ -75,7 +75,7 @@
   </button>
 
   {#if errorMessage}
-    <p class="break-all rounded-lg border border-red-800 bg-red-950/60 p-3 text-sm text-red-300">
+    <p class="break-words [overflow-wrap:anywhere] rounded-lg border border-red-800 bg-red-950/60 p-3 text-sm text-red-300">
       {errorMessage}
     </p>
   {/if}
