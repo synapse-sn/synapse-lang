@@ -76,6 +76,7 @@ fn ctx_new() -> i64 effects { pure } {
   mem_set_i64(c, 66, -1);                 // 66: cur_fn_lbl
   mem_set_i64(c, 67, -1);                 // 67: magic_bound_reg (CGO 0 <= idx <= bound)
   mem_set_i64(c, 68, 0);                  // 68: scratch_depth (r10/r11 사용 깊이)
+  mem_set_i64(c, 69, 0);                  // 69: unroll_r11_busy (1이면 r11을 언롤 상한으로 예약)
   return c;
 }
 
@@ -1915,7 +1916,7 @@ fn parse_add(c: i64) -> i64 effects { pure } {
     }
     if fast_done == 0 {
       let sd = cget(c, 68);
-      if sd < 2 && term_has_call(c, cget(c, 7)) == 0 {
+      if sd < 2 - cget(c, 69) && term_has_call(c, cget(c, 7)) == 0 {
         let sreg = 10 + sd; // r10 / r11 스크래치 레지스터
         e_mov_rr(c, sreg, 0);
         cset(c, 68, sd + 1);
@@ -2151,6 +2152,137 @@ fn term_has_call(c: i64, start_ti: i64) -> i64 effects { pure } {
   return 0;
 }
 
+// 연쇄 가감 직접 누적(`x = x +/- t1 +/- t2 ...;`) 안전 여부 검증
+fn can_direct_accum_chain(c: i64, start_ti: i64, var_p: i64, var_l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let mut scan = start_ti;
+  let mut pd = 0;
+  let op_eq = '=' * 256 + '=';
+  let op_ne = '!' * 256 + '=';
+  let op_le = '<' * 256 + '=';
+  let op_ge = '>' * 256 + '=';
+  let op_and = '&' * 256 + '&';
+  let op_or = '|' * 256 + '|';
+  while tk_kind(c, scan) != 5 {
+    let sk = tk_kind(c, scan);
+    let sv = tk_val(c, scan);
+    if sk == 4 && sv == ';' && pd == 0 { return 1; }
+    if sk == 4 && sv == '(' { pd = pd + 1; }
+    else if sk == 4 && sv == ')' {
+      if pd == 0 { return 0; }
+      pd = pd - 1;
+    } else if sk == 4 && pd == 0 {
+      if sv == op_eq || sv == op_ne || sv == '<' || sv == op_le || sv == '>' || sv == op_ge || sv == op_and || sv == op_or {
+        return 0;
+      }
+    } else if sk == 2 && eq_slice(s, tk_pos(c, scan), tk_len(c, scan), var_p, var_l) {
+      return 0;
+    }
+    scan = scan + 1;
+  }
+  return 0;
+}
+
+// 단순 직선 `while r_idx < r_bound { ... idx = idx + 1; }` 4× 언롤링 가능 여부 검증
+fn can_unroll_4x_loop(c: i64, body_start: i64, idx_p: i64, idx_l: i64, bnd_p: i64, bnd_l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  if tk_kind(c, body_start) != 4 || tk_val(c, body_start) != '{' { return 0; }
+  let mut j = body_start + 1;
+  let mut inc_cnt = 0;
+  while tk_kind(c, j) != 5 {
+    let k = tk_kind(c, j);
+    let v = tk_val(c, j);
+    if k == 4 && v == '}' {
+      if inc_cnt == 1 { return 1; }
+      return 0;
+    }
+    if k == 4 && v == '{' { return 0; }
+    if k == 2 {
+      let jp = tk_pos(c, j);
+      let jl = tk_len(c, j);
+      if eq2(s, jp, jl, 'i', 'f') || eq5(s, jp, jl, 'w', 'h', 'i', 'l', 'e') || eq6(s, jp, jl, 'r', 'e', 't', 'u', 'r', 'n') {
+        return 0;
+      }
+      if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '(' {
+        let bid = match_builtin(s, jp, jl);
+        if !(bid == 1 || bid == 4 || bid == 5 || bid == 6 || bid == 7 || bid == 8 || bid == 9) {
+          return 0;
+        }
+      }
+      if eq_slice(s, jp, jl, bnd_p, bnd_l) {
+        let pk = tk_kind(c, j - 1);
+        let pp = tk_pos(c, j - 1);
+        let pl = tk_len(c, j - 1);
+        if pk == 2 && (eq3(s, pp, pl, 'l', 'e', 't') || eq3(s, pp, pl, 'm', 'u', 't')) {
+          return 0;
+        }
+        if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '=' {
+          return 0;
+        }
+      }
+      if eq_slice(s, jp, jl, idx_p, idx_l) {
+        let pk = tk_kind(c, j - 1);
+        let pp = tk_pos(c, j - 1);
+        let pl = tk_len(c, j - 1);
+        if pk == 2 && (eq3(s, pp, pl, 'l', 'e', 't') || eq3(s, pp, pl, 'm', 'u', 't')) {
+          return 0;
+        }
+        if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '=' {
+          if !(tk_kind(c, j + 2) == 2
+            && eq_slice(s, tk_pos(c, j + 2), tk_len(c, j + 2), idx_p, idx_l)
+            && tk_kind(c, j + 3) == 4 && tk_val(c, j + 3) == '+'
+            && tk_kind(c, j + 4) == 1 && tk_val(c, j + 4) == 1
+            && tk_kind(c, j + 5) == 4 && tk_val(c, j + 5) == ';')
+          {
+            return 0;
+          }
+          inc_cnt = inc_cnt + 1;
+        }
+      }
+    }
+    j = j + 1;
+  }
+  return 0;
+}
+
+// 4× 언롤링 + 꼬리(0..3회) 하단 검사 루프 방출 (`r11 = r_bound - 3` 예약)
+fn emit_unrolled_4x_while(c: i64, body_tok: i64, r_idx: i64, r_bound: i64) -> i64 effects { pure } {
+  let saved_loc_cnt = cget(c, 27);
+  let lunroll = new_lbl(c);
+  let ltail_cond = new_lbl(c);
+  let ltail_body = new_lbl(c);
+  e_cmp_ri(c, r_bound, 4);
+  e_jcc(c, 0xC, ltail_cond);
+  e_mov_rr(c, 11, r_bound);
+  e_sub_ri32(c, 11, 3);
+  e_cmp_rr(c, r_idx, 11);
+  e_jcc(c, 0xD, ltail_cond);
+
+  cset(c, 69, 1);
+  bind_lbl(c, lunroll);
+  let mut u = 0;
+  while u < 4 {
+    cset(c, 27, saved_loc_cnt);
+    cset(c, 7, body_tok);
+    parse_block(c);
+    u = u + 1;
+  }
+  e_cmp_rr(c, r_idx, 11);
+  e_jcc(c, 0xC, lunroll);
+  cset(c, 69, 0);
+
+  e_jmp(c, ltail_cond);
+  bind_lbl(c, ltail_body);
+  cset(c, 27, saved_loc_cnt);
+  cset(c, 7, body_tok);
+  parse_block(c);
+  let after_tok = cget(c, 7);
+  bind_lbl(c, ltail_cond);
+  e_cmp_rr(c, r_idx, r_bound);
+  e_jcc(c, 0xC, ltail_body);
+  return after_tok;
+}
+
 fn has_top_level_low_op(c: i64, start_ti: i64) -> i64 effects { pure } {
   let mut scan = start_ti;
   let mut pd = 0;
@@ -2260,13 +2392,20 @@ fn parse_stmt(c: i64) -> i64 effects { pure } {
           cset(c, 62, r_idx);
           cset(c, 63, r_d);
           if is_mono != 0 { cset(c, 67, r_bound); }
-          e_jmp(c, lfast_cond);
-          bind_lbl(c, lfast_body);
-          cset(c, 7, body_tok);
-          parse_block(c);
-          bind_lbl(c, lfast_cond);
-          e_cmp_rr(c, r_idx, r_bound);
-          e_jcc(c, cc, lfast_body);
+          if tk_val(c, cond_tok + 1) == '<'
+            && cget(c, 69) == 0
+            && can_unroll_4x_loop(c, body_tok, tk_pos(c, cond_tok), tk_len(c, cond_tok), tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2)) != 0
+          {
+            emit_unrolled_4x_while(c, body_tok, r_idx, r_bound);
+          } else {
+            e_jmp(c, lfast_cond);
+            bind_lbl(c, lfast_body);
+            cset(c, 7, body_tok);
+            parse_block(c);
+            bind_lbl(c, lfast_cond);
+            e_cmp_rr(c, r_idx, r_bound);
+            e_jcc(c, cc, lfast_body);
+          }
           e_jmp(c, lexit);
           cset(c, 62, -1);
           cset(c, 63, -1);
@@ -2285,6 +2424,24 @@ fn parse_stmt(c: i64) -> i64 effects { pure } {
           bind_lbl(c, lexit);
           return 0;
         }
+      }
+    }
+
+    // 일반 4× 언롤링 루프: while r_idx < r_bound { ... idx = idx + 1; }
+    if cget(c, 69) == 0
+      && tk_kind(c, cond_tok) == 2
+      && tk_kind(c, cond_tok + 1) == 4 && tk_val(c, cond_tok + 1) == '<'
+      && tk_kind(c, cond_tok + 2) == 2
+      && cond_tok + 3 == body_tok
+    {
+      let u_idx = loc_reg_at(c, tk_pos(c, cond_tok), tk_len(c, cond_tok));
+      let u_bnd = loc_reg_at(c, tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2));
+      if u_idx >= 0 && u_bnd >= 0
+        && can_unroll_4x_loop(c, body_tok, tk_pos(c, cond_tok), tk_len(c, cond_tok), tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2)) != 0
+      {
+        let u_after = emit_unrolled_4x_while(c, body_tok, u_idx, u_bnd);
+        cset(c, 7, u_after);
+        return 0;
       }
     }
 
@@ -2360,6 +2517,51 @@ fn parse_stmt(c: i64) -> i64 effects { pure } {
       expect_sym(c, ';');
       if aop == '+' { return e_add_rr(c, lreg, 0); }
       return e_sub_rr(c, lreg, 0);
+    }
+    // x = x +/- t1 +/- t2 ...; (레지스터 변수 연쇄 직접 누적, rax/r10 왕복 제거)
+    if lreg >= 0
+       && tk_kind(c, ti + 2) == 2
+       && eq_slice(cget(c, 0), np, nl, tk_pos(c, ti + 2), tk_len(c, ti + 2))
+       && tk_kind(c, ti + 3) == 4
+       && (tk_val(c, ti + 3) == '+' || tk_val(c, ti + 3) == '-')
+       && can_direct_accum_chain(c, ti + 4, np, nl) != 0
+    {
+      cset(c, 7, ti + 3);
+      while is_sym(c, '+') || is_sym(c, '-') {
+        let aop = cur_v(c);
+        adv(c);
+        let mut ddone = 0;
+        if cur_k(c) == 2 {
+          let nx_k = tk_kind(c, cget(c, 7) + 1);
+          let nx_v = tk_val(c, cget(c, 7) + 1);
+          let is_post = nx_k == 4 && (nx_v == '*' || nx_v == '/' || nx_v == '%' || nx_v == '(');
+          if !is_post {
+            let rr = loc_reg_at(c, cur_p(c), cur_l(c));
+            if rr >= 0 {
+              adv(c);
+              if aop == '+' { e_add_rr(c, lreg, rr); } else { e_sub_rr(c, lreg, rr); }
+              ddone = 1;
+            }
+          }
+        }
+        if ddone == 0 && cur_k(c) == 1 {
+          let kv = cur_v(c);
+          let nx_k = tk_kind(c, cget(c, 7) + 1);
+          let nx_v = tk_val(c, cget(c, 7) + 1);
+          let is_mul_op = nx_k == 4 && (nx_v == '*' || nx_v == '/' || nx_v == '%');
+          if !is_mul_op && kv >= -2147483648 && kv <= 2147483647 {
+            adv(c);
+            if aop == '+' { e_add_ri32(c, lreg, kv); } else { e_sub_ri32(c, lreg, kv); }
+            ddone = 1;
+          }
+        }
+        if ddone == 0 {
+          parse_mul(c);
+          if aop == '+' { e_add_rr(c, lreg, 0); } else { e_sub_rr(c, lreg, 0); }
+        }
+      }
+      expect_sym(c, ';');
+      return 0;
     }
     adv(c); adv(c);
     parse_expr(c);
@@ -2558,6 +2760,7 @@ fn compile_all_functions(c: i64) -> i64 effects { pure } {
       cset(c, 63, -1);
       cset(c, 67, -1);
       cset(c, 68, 0);
+      cset(c, 69, 0);
       cset(c, 64, fp);
       cset(c, 65, fl);
       cset(c, 66, flbl);
