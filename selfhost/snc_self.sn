@@ -1,0 +1,4114 @@
+// Synapse Lang (.sn v2.0) 셀프호스팅 네이티브 x86-64 컴파일러 & 독립 CLI (`selfhost/snc_self.sn`)
+// - 오직 Synapse Lang 자신만으로 작성됨 (Rust/Cargo/LLVM/MSVC 의존성 0%)
+// - CLI: init / build / run / test / bootstrap / clean (+ 하위 호환: <input.sn> <output.exe>)
+// - 출력: Windows PE32+ x86-64 실행 파일 (.exe, KERNEL32.dll 18개 심볼 최소 임포트)
+
+// ===================== 컨텍스트 & 버퍼 관리 =====================
+
+fn ctx_new() -> i64 effects { pure } {
+  let c = mem_alloc(1024);
+  mem_set_i64(c, 0, mem_alloc(1048576));  // 0: src (1MB)
+  mem_set_i64(c, 1, 0);                   // 1: src_len
+  mem_set_i64(c, 2, mem_alloc(524288));   // 2: tok_kind (65536 * 8)
+  mem_set_i64(c, 3, mem_alloc(524288));   // 3: tok_val
+  mem_set_i64(c, 4, mem_alloc(524288));   // 4: tok_pos
+  mem_set_i64(c, 5, mem_alloc(524288));   // 5: tok_len
+  mem_set_i64(c, 6, 0);                   // 6: tok_count
+  mem_set_i64(c, 7, 0);                   // 7: tok_i
+  mem_set_i64(c, 8, mem_alloc(524288));   // 8: code (512KB)
+  mem_set_i64(c, 9, 0);                   // 9: code_len
+  mem_set_i64(c, 10, mem_alloc(131072));  // 10: lbl_off (16384 * 8)
+  mem_set_i64(c, 11, 0);                  // 11: lbl_count
+  mem_set_i64(c, 12, mem_alloc(131072));  // 12: fix_pos
+  mem_set_i64(c, 13, mem_alloc(131072));  // 13: fix_next
+  mem_set_i64(c, 14, mem_alloc(131072));  // 14: fix_lbl
+  mem_set_i64(c, 15, 0);                  // 15: fix_count
+  mem_set_i64(c, 16, mem_alloc(16384));   // 16: iat_pos (2048 * 8)
+  mem_set_i64(c, 17, mem_alloc(16384));   // 17: iat_next
+  mem_set_i64(c, 18, mem_alloc(16384));   // 18: iat_sym
+  mem_set_i64(c, 19, 0);                  // 19: iat_count
+  mem_set_i64(c, 20, mem_alloc(8192));    // 20: fn_pos (1024 * 8)
+  mem_set_i64(c, 21, mem_alloc(8192));    // 21: fn_len
+  mem_set_i64(c, 22, mem_alloc(8192));    // 22: fn_lbl
+  mem_set_i64(c, 23, 0);                  // 23: fn_count
+  mem_set_i64(c, 24, mem_alloc(1024));    // 24: loc_pos (128 * 8)
+  mem_set_i64(c, 25, mem_alloc(1024));    // 25: loc_len
+  mem_set_i64(c, 26, mem_alloc(1024));    // 26: loc_disp
+  mem_set_i64(c, 27, 0);                  // 27: loc_count
+  mem_set_i64(c, 28, 0);                  // 28: tdepth
+  mem_set_i64(c, 29, 0);                  // 29: cur_epi
+  mem_set_i64(c, 30, 0);                  // 30: err
+  mem_set_i64(c, 31, 0);                  // 31: rt_print
+  mem_set_i64(c, 32, 0);                  // 32: rt_alloc
+  mem_set_i64(c, 33, 0);                  // 33: rt_read
+  mem_set_i64(c, 34, 0);                  // 34: rt_write
+  mem_set_i64(c, 35, 0);                  // 35: rt_arg
+  mem_set_i64(c, 36, 0);                  // 36: rt_swrite
+  mem_set_i64(c, 37, -1);                 // 37: fn_main_lbl
+  mem_set_i64(c, 38, mem_alloc(1024));    // 38: in_path
+  mem_set_i64(c, 39, mem_alloc(1024));    // 39: out_path
+  mem_set_i64(c, 40, mem_alloc(1048576)); // 40: tmp_buf (1MB)
+  mem_set_i64(c, 41, mem_alloc(1048576)); // 41: pe_buf (1MB)
+  mem_set_i64(c, 42, mem_alloc(1024));    // 42: path_tmp
+  mem_set_i64(c, 43, 0);                  // 43: rt_mkdir
+  mem_set_i64(c, 44, 0);                  // 44: rt_remove
+  mem_set_i64(c, 45, 0);                  // 45: rt_rename
+  mem_set_i64(c, 46, 0);                  // 46: rt_proc
+  mem_set_i64(c, 47, 0);                  // 47: rt_time
+  mem_set_i64(c, 48, 0);                  // 48: rt_dll_open
+  mem_set_i64(c, 49, 0);                  // 49: rt_dll_sym
+  mem_set_i64(c, 50, 0);                  // 50: rt_dll_c0
+  mem_set_i64(c, 51, 0);                  // 51: rt_dll_c1
+  mem_set_i64(c, 52, 0);                  // 52: rt_dll_c2
+  mem_set_i64(c, 53, 0);                  // 53: rt_dll_c3
+  mem_set_i64(c, 54, 0);                  // 54: rt_dll_c4
+  mem_set_i64(c, 55, mem_alloc(8192));    // 55: fn_is_pub (1024 * 8)
+  mem_set_i64(c, 56, 0);                  // 56: is_dll (0=exe, 1=dll)
+  mem_set_i64(c, 57, mem_alloc(8192));    // 57: fn_arity (1024 * 8)
+  mem_set_i64(c, 58, mem_alloc(1024));    // 58: loc_mut (128 * 8)
+  mem_set_i64(c, 59, 1);                  // 59: cur_eff_mask (1=pure,2=io,4=fs_r,8=fs_w,16=shell,32=ffi)
+  mem_set_i64(c, 60, mem_alloc(8192));    // 60: fn_eff_mask (1024 * 8)
+  mem_set_i64(c, 61, mem_alloc(1024));    // 61: loc_reg (128 * 8, -1=스택)
+  mem_set_i64(c, 62, -1);                 // 62: magic_idx_reg
+  mem_set_i64(c, 63, -1);                 // 63: magic_div_reg
+  mem_set_i64(c, 64, 0);                  // 64: cur_fn_p
+  mem_set_i64(c, 65, 0);                  // 65: cur_fn_l
+  mem_set_i64(c, 66, -1);                 // 66: cur_fn_lbl
+  mem_set_i64(c, 67, -1);                 // 67: magic_bound_reg (CGO 0 <= idx <= bound)
+  mem_set_i64(c, 68, 0);                  // 68: scratch_depth (r10/r11 사용 깊이)
+  return c;
+}
+
+fn cget(c: i64, k: i64) -> i64 effects { pure } {
+  return mem_get_i64(c, k);
+}
+
+fn cset(c: i64, k: i64, v: i64) -> i64 effects { pure } {
+  return mem_set_i64(c, k, v);
+}
+
+fn fail_err(c: i64, code: i64) -> i64 effects { pure } {
+  if cget(c, 30) == 0 {
+    cset(c, 30, code);
+  }
+  return 0;
+}
+
+fn ch_at(buf: i64, pos: i64) -> i64 effects { pure } {
+  return mem_get_u8(buf, pos);
+}
+
+fn eq_slice(buf: i64, p1: i64, l1: i64, p2: i64, l2: i64) -> i64 effects { pure } {
+  if l1 != l2 {
+    return 0;
+  }
+  let mut i = 0;
+  while i < l1 {
+    if mem_get_u8(buf, p1 + i) != mem_get_u8(buf, p2 + i) {
+      return 0;
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn eq2(s: i64, p: i64, l: i64, a: i64, b: i64) -> i64 effects { pure } {
+  if l != 2 { return 0; }
+  return ch_at(s, p) == a && ch_at(s, p + 1) == b;
+}
+
+fn eq3(s: i64, p: i64, l: i64, a: i64, b: i64, c: i64) -> i64 effects { pure } {
+  if l != 3 { return 0; }
+  return ch_at(s, p) == a && ch_at(s, p + 1) == b && ch_at(s, p + 2) == c;
+}
+
+fn eq4(s: i64, p: i64, l: i64, a: i64, b: i64, c: i64, d: i64) -> i64 effects { pure } {
+  if l != 4 { return 0; }
+  return ch_at(s, p) == a && ch_at(s, p + 1) == b && ch_at(s, p + 2) == c && ch_at(s, p + 3) == d;
+}
+
+fn eq5(s: i64, p: i64, l: i64, a: i64, b: i64, c: i64, d: i64, e: i64) -> i64 effects { pure } {
+  if l != 5 { return 0; }
+  return ch_at(s, p) == a && ch_at(s, p + 1) == b && ch_at(s, p + 2) == c && ch_at(s, p + 3) == d && ch_at(s, p + 4) == e;
+}
+
+fn eq6(s: i64, p: i64, l: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 effects { pure } {
+  if l != 6 { return 0; }
+  return ch_at(s, p) == a && ch_at(s, p + 1) == b && ch_at(s, p + 2) == c && ch_at(s, p + 3) == d && ch_at(s, p + 4) == e && ch_at(s, p + 5) == f;
+}
+
+fn eq7(s: i64, p: i64, l: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i64 effects { pure } {
+  if l != 7 { return 0; }
+  return ch_at(s, p) == a && ch_at(s, p + 1) == b && ch_at(s, p + 2) == c && ch_at(s, p + 3) == d && ch_at(s, p + 4) == e && ch_at(s, p + 5) == f && ch_at(s, p + 6) == g;
+}
+
+fn is_ws(ch: i64) -> i64 effects { pure } {
+  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
+}
+
+fn is_digit(ch: i64) -> i64 effects { pure } {
+  return ch >= '0' && ch <= '9';
+}
+
+fn hex_val(ch: i64) -> i64 effects { pure } {
+  if ch >= '0' && ch <= '9' { return ch - '0'; }
+  if ch >= 'a' && ch <= 'f' { return ch - 'a' + 10; }
+  if ch >= 'A' && ch <= 'F' { return ch - 'A' + 10; }
+  return -1;
+}
+
+fn is_alpha(ch: i64) -> i64 effects { pure } {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+}
+
+fn is_alnum(ch: i64) -> i64 effects { pure } {
+  return is_alpha(ch) || is_digit(ch);
+}
+
+// ===================== 렉서 (토큰 종류: 1=INT, 2=ID, 3=STR, 4=SYM, 5=EOF) =====================
+
+fn push_tok(c: i64, kind: i64, val: i64, pos: i64, len: i64) -> i64 effects { pure } {
+  let n = cget(c, 6);
+  if n >= 65500 {
+    return fail_err(c, 10);
+  }
+  mem_set_i64(cget(c, 2), n, kind);
+  mem_set_i64(cget(c, 3), n, val);
+  mem_set_i64(cget(c, 4), n, pos);
+  mem_set_i64(cget(c, 5), n, len);
+  cset(c, 6, n + 1);
+  return 0;
+}
+
+fn tokenize(c: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let slen = cget(c, 1);
+  let mut i = 0;
+
+  while i < slen {
+    let ch = ch_at(s, i);
+    if is_ws(ch) {
+      i = i + 1;
+    } else if ch == '/' && i + 1 < slen && ch_at(s, i + 1) == '/' {
+      i = i + 2;
+      while i < slen && ch_at(s, i) != '\n' {
+        i = i + 1;
+      }
+    } else if ch == '/' && i + 1 < slen && ch_at(s, i + 1) == '*' {
+      i = i + 2;
+      let mut closed = 0;
+      while i + 1 < slen && closed == 0 {
+        if ch_at(s, i) == '*' && ch_at(s, i + 1) == '/' {
+          i = i + 2;
+          closed = 1;
+        } else {
+          i = i + 1;
+        }
+      }
+    } else if ch == '"' {
+      let start = i + 1;
+      i = i + 1;
+      let mut done_s = 0;
+      while i < slen && done_s == 0 {
+        let sc = ch_at(s, i);
+        if sc == '\\' {
+          i = i + 2;
+        } else if sc == '"' {
+          push_tok(c, 3, 0, start, i - start);
+          i = i + 1;
+          done_s = 1;
+        } else {
+          i = i + 1;
+        }
+      }
+    } else if ch == '\'' {
+      i = i + 1;
+      let mut code = ch_at(s, i);
+      if code == '\\' {
+        i = i + 1;
+        let ec = ch_at(s, i);
+        if ec == 'n' { code = 10; }
+        else if ec == 't' { code = 9; }
+        else if ec == 'r' { code = 13; }
+        else if ec == '0' { code = 0; }
+        else { code = ec; }
+      }
+      i = i + 1;
+      if i < slen && ch_at(s, i) == '\'' {
+        i = i + 1;
+      }
+      push_tok(c, 1, code, i, 1);
+    } else if ch == '0' && i + 1 < slen && (ch_at(s, i + 1) == 'x' || ch_at(s, i + 1) == 'X') {
+      let start = i;
+      i = i + 2;
+      let mut val = 0;
+      while i < slen && hex_val(ch_at(s, i)) >= 0 {
+        val = shl(val, 4) + hex_val(ch_at(s, i));
+        i = i + 1;
+      }
+      push_tok(c, 1, val, start, i - start);
+    } else if is_digit(ch) {
+      let start = i;
+      let mut val = 0;
+      while i < slen && is_digit(ch_at(s, i)) {
+        val = val * 10 + (ch_at(s, i) - '0');
+        i = i + 1;
+      }
+      push_tok(c, 1, val, start, i - start);
+    } else if is_alpha(ch) {
+      let start = i;
+      while i < slen && is_alnum(ch_at(s, i)) {
+        i = i + 1;
+      }
+      push_tok(c, 2, 0, start, i - start);
+    } else {
+      let mut matched2 = 0;
+      if i + 1 < slen {
+        let ch2 = ch_at(s, i + 1);
+        if (ch == '=' && ch2 == '=') || (ch == '!' && ch2 == '=') || (ch == '<' && ch2 == '=') || (ch == '>' && ch2 == '=') || (ch == '&' && ch2 == '&') || (ch == '|' && ch2 == '|') || (ch == '-' && ch2 == '>') || (ch == '=' && ch2 == '>') {
+          push_tok(c, 4, ch * 256 + ch2, i, 2);
+          i = i + 2;
+          matched2 = 1;
+        }
+      }
+      if matched2 == 0 {
+        push_tok(c, 4, ch, i, 1);
+        i = i + 1;
+      }
+    }
+  }
+  push_tok(c, 5, 0, slen, 0);
+  return cget(c, 30);
+}
+
+fn tk_kind(c: i64, idx: i64) -> i64 effects { pure } {
+  if idx >= cget(c, 6) { return 5; }
+  return mem_get_i64(cget(c, 2), idx);
+}
+
+fn tk_val(c: i64, idx: i64) -> i64 effects { pure } {
+  if idx >= cget(c, 6) { return 0; }
+  return mem_get_i64(cget(c, 3), idx);
+}
+
+fn tk_pos(c: i64, idx: i64) -> i64 effects { pure } {
+  if idx >= cget(c, 6) { return 0; }
+  return mem_get_i64(cget(c, 4), idx);
+}
+
+fn tk_len(c: i64, idx: i64) -> i64 effects { pure } {
+  if idx >= cget(c, 6) { return 0; }
+  return mem_get_i64(cget(c, 5), idx);
+}
+
+fn cur_k(c: i64) -> i64 effects { pure } { return tk_kind(c, cget(c, 7)); }
+fn cur_v(c: i64) -> i64 effects { pure } { return tk_val(c, cget(c, 7)); }
+fn cur_p(c: i64) -> i64 effects { pure } { return tk_pos(c, cget(c, 7)); }
+fn cur_l(c: i64) -> i64 effects { pure } { return tk_len(c, cget(c, 7)); }
+fn adv(c: i64) -> i64 effects { pure } {
+  let i = cget(c, 7);
+  cset(c, 7, i + 1);
+  return i;
+}
+
+fn is_sym(c: i64, v: i64) -> i64 effects { pure } {
+  return cur_k(c) == 4 && cur_v(c) == v;
+}
+
+fn expect_sym(c: i64, v: i64) -> i64 effects { pure } {
+  if is_sym(c, v) {
+    adv(c);
+    return 1;
+  }
+  fail_err(c, 20);
+  return 0;
+}
+
+fn is_kw2(c: i64, a: i64, b: i64) -> i64 effects { pure } {
+  return cur_k(c) == 2 && eq2(cget(c, 0), cur_p(c), cur_l(c), a, b);
+}
+
+fn is_kw3(c: i64, a: i64, b: i64, d: i64) -> i64 effects { pure } {
+  return cur_k(c) == 2 && eq3(cget(c, 0), cur_p(c), cur_l(c), a, b, d);
+}
+
+fn is_kw4(c: i64, a: i64, b: i64, d: i64, e: i64) -> i64 effects { pure } {
+  return cur_k(c) == 2 && eq4(cget(c, 0), cur_p(c), cur_l(c), a, b, d, e);
+}
+
+fn is_kw5(c: i64, a: i64, b: i64, d: i64, e: i64, f: i64) -> i64 effects { pure } {
+  return cur_k(c) == 2 && eq5(cget(c, 0), cur_p(c), cur_l(c), a, b, d, e, f);
+}
+
+fn is_kw6(c: i64, a: i64, b: i64, d: i64, e: i64, f: i64, g: i64) -> i64 effects { pure } {
+  return cur_k(c) == 2 && eq6(cget(c, 0), cur_p(c), cur_l(c), a, b, d, e, f, g);
+}
+
+fn is_kw7(c: i64, a: i64, b: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 effects { pure } {
+  return cur_k(c) == 2 && eq7(cget(c, 0), cur_p(c), cur_l(c), a, b, d, e, f, g, h);
+}
+
+fn is_kw_requires(c: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let p = cur_p(c);
+  if cur_k(c) != 2 || cur_l(c) != 8 { return 0; }
+  return ch_at(s, p) == 'r' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'q' && ch_at(s, p + 3) == 'u' && ch_at(s, p + 4) == 'i' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'e' && ch_at(s, p + 7) == 's';
+}
+
+// ===================== x86-64 머신코드 방출기 =====================
+
+fn e1(c: i64, b: i64) -> i64 effects { pure } {
+  let p = cget(c, 9);
+  mem_set_u8(cget(c, 8), p, bit_and(b, 0xFF));
+  cset(c, 9, p + 1);
+  return 0;
+}
+
+fn e2(c: i64, a: i64, b: i64) -> i64 effects { pure } {
+  e1(c, a);
+  return e1(c, b);
+}
+
+fn e3(c: i64, a: i64, b: i64, d: i64) -> i64 effects { pure } {
+  e1(c, a); e1(c, b);
+  return e1(c, d);
+}
+
+fn e4(c: i64, a: i64, b: i64, d: i64, e: i64) -> i64 effects { pure } {
+  e1(c, a); e1(c, b); e1(c, d);
+  return e1(c, e);
+}
+
+fn e_u32(c: i64, v: i64) -> i64 effects { pure } {
+  e1(c, v);
+  e1(c, shr(v, 8));
+  e1(c, shr(v, 16));
+  return e1(c, shr(v, 24));
+}
+
+fn e_u64(c: i64, v: i64) -> i64 effects { pure } {
+  e_u32(c, v);
+  return e_u32(c, shr(v, 32));
+}
+
+fn buf_u16(b: i64, off: i64, v: i64) -> i64 effects { pure } {
+  mem_set_u8(b, off, bit_and(v, 0xFF));
+  return mem_set_u8(b, off + 1, bit_and(shr(v, 8), 0xFF));
+}
+
+fn buf_u32(b: i64, off: i64, v: i64) -> i64 effects { pure } {
+  buf_u16(b, off, v);
+  return buf_u16(b, off + 2, shr(v, 16));
+}
+
+fn buf_u64(b: i64, off: i64, v: i64) -> i64 effects { pure } {
+  buf_u32(b, off, v);
+  return buf_u32(b, off + 4, shr(v, 32));
+}
+
+fn new_lbl(c: i64) -> i64 effects { pure } {
+  let id = cget(c, 11);
+  mem_set_i64(cget(c, 10), id, -1);
+  cset(c, 11, id + 1);
+  return id;
+}
+
+fn bind_lbl(c: i64, id: i64) -> i64 effects { pure } {
+  return mem_set_i64(cget(c, 10), id, cget(c, 9));
+}
+
+fn add_fix(c: i64, ppos: i64, nrip: i64, lbl: i64) -> i64 effects { pure } {
+  let n = cget(c, 15);
+  mem_set_i64(cget(c, 12), n, ppos);
+  mem_set_i64(cget(c, 13), n, nrip);
+  mem_set_i64(cget(c, 14), n, lbl);
+  cset(c, 15, n + 1);
+  return 0;
+}
+
+fn e_rex(c: i64, w: i64, r: i64, x: i64, b: i64) -> i64 effects { pure } {
+  return e1(c, 0x40 + shl(w, 3) + shl(r, 2) + shl(x, 1) + b);
+}
+
+fn modrm(md: i64, reg: i64, rm: i64) -> i64 effects { pure } {
+  return shl(md, 6) + shl(bit_and(reg, 7), 3) + bit_and(rm, 7);
+}
+
+fn e_push(c: i64, r: i64) -> i64 effects { pure } {
+  if r >= 8 { e1(c, 0x41); }
+  return e1(c, 0x50 + bit_and(r, 7));
+}
+
+fn e_pop(c: i64, r: i64) -> i64 effects { pure } {
+  if r >= 8 { e1(c, 0x41); }
+  return e1(c, 0x58 + bit_and(r, 7));
+}
+
+fn e_mov_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
+  e1(c, 0x89);
+  return e1(c, modrm(3, src, dst));
+}
+
+fn e_mov_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0xC7);
+  e1(c, modrm(3, 0, dst));
+  return e_u32(c, imm);
+}
+
+fn e_mov_ri64(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0xB8 + bit_and(dst, 7));
+  return e_u64(c, imm);
+}
+
+fn e_mov_imm(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  if imm == 0 {
+    return e_xor_rr(c, dst, dst);
+  }
+  if imm >= -2147483648 && imm <= 2147483647 {
+    return e_mov_ri32(c, dst, imm);
+  }
+  return e_mov_ri64(c, dst, imm);
+}
+
+fn e_movsxd(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(dst, 3), 0, shr(src, 3));
+  e1(c, 0x63);
+  return e1(c, modrm(3, dst, src));
+}
+
+fn e_mov_rm_rbp(c: i64, dst: i64, disp: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(dst, 3), 0, 0);
+  e1(c, 0x8B);
+  e1(c, modrm(2, dst, 5));
+  return e_u32(c, disp);
+}
+
+fn e_mov_mr_rbp(c: i64, disp: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, 0);
+  e1(c, 0x89);
+  e1(c, modrm(2, src, 5));
+  return e_u32(c, disp);
+}
+
+fn e_lea_rbp(c: i64, dst: i64, disp: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(dst, 3), 0, 0);
+  e1(c, 0x8D);
+  e1(c, modrm(2, dst, 5));
+  return e_u32(c, disp);
+}
+
+fn e_mov_mr_rsp(c: i64, disp: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, 0);
+  e1(c, 0x89);
+  e1(c, modrm(2, src, 4));
+  e1(c, 0x24);
+  return e_u32(c, disp);
+}
+
+fn e_mov_rm_rsp(c: i64, dst: i64, disp: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(dst, 3), 0, 0);
+  e1(c, 0x8B);
+  e1(c, modrm(2, dst, 4));
+  e1(c, 0x24);
+  return e_u32(c, disp);
+}
+
+fn e_add_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e_rex(c, 1, 0, 0, shr(dst, 3));
+    e1(c, 0x83);
+    e1(c, modrm(3, 0, dst));
+    return e1(c, imm);
+  }
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0x81);
+  e1(c, modrm(3, 0, dst));
+  return e_u32(c, imm);
+}
+
+fn e_sub_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e_rex(c, 1, 0, 0, shr(dst, 3));
+    e1(c, 0x83);
+    e1(c, modrm(3, 5, dst));
+    return e1(c, imm);
+  }
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0x81);
+  e1(c, modrm(3, 5, dst));
+  return e_u32(c, imm);
+}
+
+fn e_and_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e_rex(c, 1, 0, 0, shr(dst, 3));
+    e1(c, 0x83);
+    e1(c, modrm(3, 4, dst));
+    return e1(c, imm);
+  }
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0x81);
+  e1(c, modrm(3, 4, dst));
+  return e_u32(c, imm);
+}
+
+fn e_or_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e_rex(c, 1, 0, 0, shr(dst, 3));
+    e1(c, 0x83);
+    e1(c, modrm(3, 1, dst));
+    return e1(c, imm);
+  }
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0x81);
+  e1(c, modrm(3, 1, dst));
+  return e_u32(c, imm);
+}
+
+fn e_imul_rri32(c: i64, dst: i64, src: i64, imm: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(dst, 3), 0, shr(src, 3));
+  e1(c, 0x69);
+  e1(c, modrm(3, dst, src));
+  return e_u32(c, imm);
+}
+
+fn e_shl_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0xC1);
+  e1(c, modrm(3, 4, dst));
+  return e1(c, imm);
+}
+
+fn e_shr_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(dst, 3));
+  e1(c, 0xC1);
+  e1(c, modrm(3, 5, dst));
+  return e1(c, imm);
+}
+
+fn e_add_m_rbp_ri32(c: i64, disp: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e3(c, 0x48, 0x83, 0x85);
+    e_u32(c, disp);
+    return e1(c, imm);
+  }
+  e3(c, 0x48, 0x81, 0x85);
+  e_u32(c, disp);
+  return e_u32(c, imm);
+}
+
+fn e_sub_m_rbp_ri32(c: i64, disp: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e3(c, 0x48, 0x83, 0xAD);
+    e_u32(c, disp);
+    return e1(c, imm);
+  }
+  e3(c, 0x48, 0x81, 0xAD);
+  e_u32(c, disp);
+  return e_u32(c, imm);
+}
+
+fn pow2_shift_sn(v: i64) -> i64 effects { pure } {
+  if v <= 1 || bit_and(v, v - 1) != 0 { return -1; }
+  let mut sh = 0;
+  let mut x = v;
+  while x > 1 {
+    x = shr(x, 1);
+    sh = sh + 1;
+  }
+  return sh;
+}
+
+fn e_call_r(c: i64, r: i64) -> i64 effects { pure } {
+  if r >= 8 { e1(c, 0x41); }
+  e1(c, 0xFF);
+  return e1(c, modrm(3, 2, r));
+}
+
+fn e_mov_mr_rsp_i32(c: i64, disp: i64, imm: i64) -> i64 effects { pure } {
+  e4(c, 0x48, 0xC7, 0x84, 0x24);
+  e_u32(c, disp);
+  return e_u32(c, imm);
+}
+
+fn e_sub_rsp(c: i64, imm: i64) -> i64 effects { pure } {
+  e3(c, 0x48, 0x81, 0xEC);
+  return e_u32(c, imm);
+}
+
+fn e_add_rsp(c: i64, imm: i64) -> i64 effects { pure } {
+  e3(c, 0x48, 0x81, 0xC4);
+  return e_u32(c, imm);
+}
+
+fn e_add_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
+  e1(c, 0x01);
+  return e1(c, modrm(3, src, dst));
+}
+
+fn e_sub_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
+  e1(c, 0x29);
+  return e1(c, modrm(3, src, dst));
+}
+
+fn e_imul_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(dst, 3), 0, shr(src, 3));
+  e2(c, 0x0F, 0xAF);
+  return e1(c, modrm(3, dst, src));
+}
+
+fn e_neg(c: i64, r: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(r, 3));
+  e1(c, 0xF7);
+  return e1(c, modrm(3, 3, r));
+}
+
+fn e_xor_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
+  e1(c, 0x31);
+  return e1(c, modrm(3, src, dst));
+}
+
+fn e_and_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
+  e1(c, 0x21);
+  return e1(c, modrm(3, src, dst));
+}
+
+fn e_or_rr(c: i64, dst: i64, src: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
+  e1(c, 0x09);
+  return e1(c, modrm(3, src, dst));
+}
+
+fn e_cmp_rr(c: i64, a: i64, b: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(b, 3), 0, shr(a, 3));
+  e1(c, 0x39);
+  return e1(c, modrm(3, b, a));
+}
+
+fn e_cmp_ri(c: i64, r: i64, imm: i64) -> i64 effects { pure } {
+  if imm >= -128 && imm <= 127 {
+    e_rex(c, 1, 0, 0, shr(r, 3));
+    e1(c, 0x83);
+    e1(c, modrm(3, 7, r));
+    return e1(c, imm);
+  }
+  e_rex(c, 1, 0, 0, shr(r, 3));
+  e1(c, 0x81);
+  e1(c, modrm(3, 7, r));
+  return e_u32(c, imm);
+}
+
+fn e_mul_r(c: i64, r: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(r, 3));
+  e1(c, 0xF7);
+  return e1(c, modrm(3, 4, r));
+}
+
+fn e_div_r(c: i64, r: i64) -> i64 effects { pure } {
+  e_rex(c, 1, 0, 0, shr(r, 3));
+  e1(c, 0xF7);
+  return e1(c, modrm(3, 6, r));
+}
+
+fn e_test_rr(c: i64, a: i64, b: i64) -> i64 effects { pure } {
+  e_rex(c, 1, shr(b, 3), 0, shr(a, 3));
+  e1(c, 0x85);
+  return e1(c, modrm(3, b, a));
+}
+
+fn e_setcc_rax(c: i64, cc: i64) -> i64 effects { pure } {
+  e3(c, 0x0F, 0x90 + cc, 0xC0);
+  return e4(c, 0x48, 0x0F, 0xB6, 0xC0);
+}
+
+fn e_jmp(c: i64, lbl: i64) -> i64 effects { pure } {
+  e1(c, 0xE9);
+  let p = cget(c, 9);
+  e_u32(c, 0);
+  return add_fix(c, p, cget(c, 9), lbl);
+}
+
+fn e_jcc(c: i64, cc: i64, lbl: i64) -> i64 effects { pure } {
+  e2(c, 0x0F, 0x80 + cc);
+  let p = cget(c, 9);
+  e_u32(c, 0);
+  return add_fix(c, p, cget(c, 9), lbl);
+}
+
+fn e_call(c: i64, lbl: i64) -> i64 effects { pure } {
+  e1(c, 0xE8);
+  let p = cget(c, 9);
+  e_u32(c, 0);
+  return add_fix(c, p, cget(c, 9), lbl);
+}
+
+fn e_call_iat(c: i64, sym_id: i64) -> i64 effects { pure } {
+  e2(c, 0xFF, 0x15);
+  let p = cget(c, 9);
+  e_u32(c, 0);
+  let n = cget(c, 19);
+  mem_set_i64(cget(c, 16), n, p);
+  mem_set_i64(cget(c, 17), n, cget(c, 9));
+  mem_set_i64(cget(c, 18), n, sym_id);
+  cset(c, 19, n + 1);
+  return 0;
+}
+
+// ===================== Win64 런타임 헬퍼 방출 (IAT: 0=Exit, 1=StdH, 2=Write, 3=Heap, 4=Alloc, 5=CreateA, 6=Read, 7=Close, 8=CmdLine) =====================
+
+fn e_rt_pro(c: i64) -> i64 effects { pure } {
+  e_push(c, 5);
+  e_mov_rr(c, 5, 4);
+  e_push(c, 7);
+  e_push(c, 6);
+  return e_sub_rsp(c, 128);
+}
+
+fn e_rt_epi(c: i64) -> i64 effects { pure } {
+  e_add_rsp(c, 128);
+  e_pop(c, 6);
+  e_pop(c, 7);
+  e_pop(c, 5);
+  return e1(c, 0xC3);
+}
+
+fn emit_runtime_helpers(c: i64) -> i64 effects { pure } {
+  // DLL 모드: DllMain(return TRUE) + IAT 임포트 0개 스텁 바인딩
+  if cget(c, 56) != 0 {
+    e_mov_ri32(c, 0, 1);
+    e1(c, 0xC3);
+    bind_lbl(c, cget(c, 31)); bind_lbl(c, cget(c, 32)); bind_lbl(c, cget(c, 33));
+    bind_lbl(c, cget(c, 34)); bind_lbl(c, cget(c, 35)); bind_lbl(c, cget(c, 36));
+    bind_lbl(c, cget(c, 43)); bind_lbl(c, cget(c, 44)); bind_lbl(c, cget(c, 45));
+    bind_lbl(c, cget(c, 46)); bind_lbl(c, cget(c, 47)); bind_lbl(c, cget(c, 48));
+    bind_lbl(c, cget(c, 49)); bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51));
+    bind_lbl(c, cget(c, 52)); bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
+    e_xor_rr(c, 0, 0);
+    return e1(c, 0xC3);
+  }
+
+  // 0) _start
+  let l_main = cget(c, 37);
+  e_sub_rsp(c, 40);
+  e_call(c, l_main);
+  e_mov_rr(c, 1, 0);
+  e_call_iat(c, 0); // ExitProcess
+  e2(c, 0x0F, 0x0B);
+
+  // 1) __sn_print_i64
+  bind_lbl(c, cget(c, 31));
+  e_push(c, 5); e_mov_rr(c, 5, 4); e_push(c, 7); e_push(c, 6); e_sub_rsp(c, 112);
+  e_mov_rr(c, 0, 1); // rax = rcx
+  e_xor_rr(c, 6, 6); // sign = 0
+  let p_nn = new_lbl(c);
+  e_cmp_ri(c, 0, 0);
+  e_jcc(c, 0xD, p_nn);
+  e_mov_ri32(c, 6, 1);
+  e_neg(c, 0);
+  bind_lbl(c, p_nn);
+  e_lea_rbp(c, 7, -25);
+  e3(c, 0xC6, 0x07, 10);
+  e3(c, 0x48, 0xFF, 0xCF);
+  let p_lp = new_lbl(c);
+  bind_lbl(c, p_lp);
+  e_xor_rr(c, 2, 2);
+  e_mov_ri32(c, 1, 10);
+  e3(c, 0x48, 0xF7, 0xF1); // div rcx
+  e3(c, 0x80, 0xC2, 48);   // add dl, '0'
+  e2(c, 0x88, 0x17);       // mov [rdi], dl
+  e3(c, 0x48, 0xFF, 0xCF);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, p_lp);
+  let p_nm = new_lbl(c);
+  e_test_rr(c, 6, 6);
+  e_jcc(c, 0x4, p_nm);
+  e3(c, 0xC6, 0x07, 45);
+  e3(c, 0x48, 0xFF, 0xCF);
+  bind_lbl(c, p_nm);
+  e4(c, 0x48, 0x83, 0xC7, 1);
+  e_mov_mr_rbp(c, -72, 7);
+  e_lea_rbp(c, 0, -24);
+  e_sub_rr(c, 0, 7);
+  e_mov_mr_rbp(c, -80, 0);
+  e_mov_ri32(c, 1, -11);
+  e_call_iat(c, 1); // GetStdHandle
+  e_mov_rr(c, 1, 0);
+  e_mov_rm_rbp(c, 2, -72);
+  e_mov_rm_rbp(c, 8, -80);
+  e_lea_rbp(c, 9, -64);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 2); // WriteFile
+  e_xor_rr(c, 0, 0);
+  e_add_rsp(c, 112); e_pop(c, 6); e_pop(c, 7); e_pop(c, 5); e1(c, 0xC3);
+
+  // 2) __sn_mem_alloc(size=rcx)
+  bind_lbl(c, cget(c, 32));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_call_iat(c, 3); // GetProcessHeap
+  e_mov_rr(c, 1, 0);
+  e_mov_ri32(c, 2, 8); // HEAP_ZERO_MEMORY
+  e_mov_rm_rbp(c, 8, -24);
+  e_call_iat(c, 4); // HeapAlloc
+  e_rt_epi(c);
+
+  // 3) __sn_fs_read_bytes(path=rcx, out=rdx, max=r8)
+  bind_lbl(c, cget(c, 33));
+  let r_ok = new_lbl(c);
+  let r_rd = new_lbl(c);
+  let r_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 2);
+  e_mov_mr_rbp(c, -32, 8);
+  e_mov_ri64(c, 2, 0x80000000); // GENERIC_READ
+  e_mov_ri32(c, 8, 1);          // FILE_SHARE_READ
+  e_xor_rr(c, 9, 9);
+  e_mov_mr_rsp_i32(c, 32, 3);   // OPEN_EXISTING
+  e_mov_mr_rsp_i32(c, 40, 0x80);
+  e_mov_mr_rsp_i32(c, 48, 0);
+  e_call_iat(c, 5); // CreateFileA
+  e_cmp_ri(c, 0, -1);
+  e_jcc(c, 0x5, r_ok);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, r_dn);
+  bind_lbl(c, r_ok);
+  e_mov_mr_rbp(c, -40, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -48);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 6); // ReadFile
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_call_iat(c, 7); // CloseHandle
+  e_mov_rm_rbp(c, 0, -56);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, r_rd);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, r_dn);
+  bind_lbl(c, r_rd);
+  e_mov_rm_rbp(c, 0, -48);
+  bind_lbl(c, r_dn);
+  e_rt_epi(c);
+
+  // 4) __sn_fs_write_bytes(path=rcx, buf=rdx, len=r8)
+  bind_lbl(c, cget(c, 34));
+  let w_ok = new_lbl(c);
+  let w_wr = new_lbl(c);
+  let w_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 2);
+  e_mov_mr_rbp(c, -32, 8);
+  e_mov_ri64(c, 2, 0x40000000); // GENERIC_WRITE
+  e_xor_rr(c, 8, 8);
+  e_xor_rr(c, 9, 9);
+  e_mov_mr_rsp_i32(c, 32, 2);   // CREATE_ALWAYS
+  e_mov_mr_rsp_i32(c, 40, 0x80);
+  e_mov_mr_rsp_i32(c, 48, 0);
+  e_call_iat(c, 5); // CreateFileA
+  e_cmp_ri(c, 0, -1);
+  e_jcc(c, 0x5, w_ok);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, w_dn);
+  bind_lbl(c, w_ok);
+  e_mov_mr_rbp(c, -40, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -48);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 2); // WriteFile
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_call_iat(c, 7); // CloseHandle
+  e_mov_rm_rbp(c, 0, -56);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, w_wr);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, w_dn);
+  bind_lbl(c, w_wr);
+  e_mov_rm_rbp(c, 0, -48);
+  bind_lbl(c, w_dn);
+  e_rt_epi(c);
+
+  // 5) __sn_cli_arg_copy(idx=rcx, out=rdx, max=r8)
+  bind_lbl(c, cget(c, 35));
+  let a_fail = new_lbl(c);
+  let a_ws = new_lbl(c);
+  let a_wsi = new_lbl(c);
+  let a_nw = new_lbl(c);
+  let a_cp = new_lbl(c);
+  let a_sq = new_lbl(c);
+  let a_sqd = new_lbl(c);
+  let a_su = new_lbl(c);
+  let a_nx = new_lbl(c);
+  let a_cu = new_lbl(c);
+  let a_cql = new_lbl(c);
+  let a_cul = new_lbl(c);
+  let a_csq = new_lbl(c);
+  let a_csu = new_lbl(c);
+  let a_cd = new_lbl(c);
+  let a_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_mov_mr_rbp(c, -40, 8);
+  e_cmp_ri(c, 8, 1);
+  e_jcc(c, 0xE, a_fail);
+  e_call_iat(c, 8); // GetCommandLineA
+  e_mov_rr(c, 6, 0);
+  e_xor_rr(c, 8, 8);
+  bind_lbl(c, a_ws);
+  e3(c, 0x0F, 0xB6, 0x06); // movzx eax, [rsi]
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_fail);
+  e2(c, 0x3C, 32); e_jcc(c, 0x4, a_wsi);
+  e2(c, 0x3C, 9); e_jcc(c, 0x5, a_nw);
+  bind_lbl(c, a_wsi);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_ws);
+  bind_lbl(c, a_nw);
+  e_mov_rm_rbp(c, 0, -24);
+  e_cmp_rr(c, 8, 0);
+  e_jcc(c, 0x4, a_cp);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 34); e_jcc(c, 0x5, a_su);
+  e3(c, 0x48, 0xFF, 0xC6);
+  bind_lbl(c, a_sq);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_fail);
+  e2(c, 0x3C, 34); e_jcc(c, 0x4, a_sqd);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_sq);
+  bind_lbl(c, a_sqd);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_nx);
+  bind_lbl(c, a_su);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_nx);
+  e2(c, 0x3C, 32); e_jcc(c, 0x4, a_nx);
+  e2(c, 0x3C, 9); e_jcc(c, 0x4, a_nx);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_su);
+  bind_lbl(c, a_nx);
+  e3(c, 0x49, 0xFF, 0xC0); e_jmp(c, a_ws); // inc r8
+  bind_lbl(c, a_cp);
+  e_mov_rm_rbp(c, 7, -32);
+  e_mov_rm_rbp(c, 9, -40);
+  e_mov_ri32(c, 0, 1);
+  e_sub_rr(c, 9, 0);
+  e_xor_rr(c, 10, 10);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 34); e_jcc(c, 0x5, a_cu);
+  e3(c, 0x48, 0xFF, 0xC6);
+  bind_lbl(c, a_cql);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_cd);
+  e2(c, 0x3C, 34); e_jcc(c, 0x4, a_cd);
+  e_cmp_rr(c, 10, 9); e_jcc(c, 0xD, a_csq);
+  e2(c, 0x88, 0x07); e3(c, 0x48, 0xFF, 0xC7); e3(c, 0x49, 0xFF, 0xC2);
+  bind_lbl(c, a_csq);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_cql);
+  bind_lbl(c, a_cu);
+  bind_lbl(c, a_cul);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_cd);
+  e2(c, 0x3C, 32); e_jcc(c, 0x4, a_cd);
+  e2(c, 0x3C, 9); e_jcc(c, 0x4, a_cd);
+  e_cmp_rr(c, 10, 9); e_jcc(c, 0xD, a_csu);
+  e2(c, 0x88, 0x07); e3(c, 0x48, 0xFF, 0xC7); e3(c, 0x49, 0xFF, 0xC2);
+  bind_lbl(c, a_csu);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_cul);
+  bind_lbl(c, a_cd);
+  e3(c, 0xC6, 0x07, 0);
+  e_mov_rr(c, 0, 10);
+  e_jmp(c, a_dn);
+  bind_lbl(c, a_fail);
+  e_mov_ri32(c, 0, -1);
+  bind_lbl(c, a_dn);
+  e_rt_epi(c);
+
+  // 6) __sn_sys_write_buf(buf=rcx, len=rdx)
+  bind_lbl(c, cget(c, 36));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_mov_ri32(c, 1, -11);
+  e_call_iat(c, 1);
+  e_mov_rr(c, 1, 0);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -40);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 2);
+  e_rt_epi(c);
+
+  // 7) __sn_fs_mkdir(path=rcx) -> CreateDirectoryA(rcx, 0)
+  bind_lbl(c, cget(c, 43));
+  e_rt_pro(c);
+  e_xor_rr(c, 2, 2);
+  e_call_iat(c, 9);
+  e_rt_epi(c);
+
+  // 8) __sn_fs_remove(path=rcx) -> DeleteFileA(rcx)
+  bind_lbl(c, cget(c, 44));
+  e_rt_pro(c);
+  e_call_iat(c, 10);
+  e_rt_epi(c);
+
+  // 9) __sn_fs_rename(old=rcx, new=rdx) -> MoveFileExA(rcx, rdx, 1)
+  bind_lbl(c, cget(c, 45));
+  e_rt_pro(c);
+  e_mov_ri32(c, 8, 1);
+  e_call_iat(c, 11);
+  e_rt_epi(c);
+
+  // 10) __sn_proc_run(cmd=rcx) -> CreateProcessA + Wait + GetExitCodeProcess
+  bind_lbl(c, cget(c, 46));
+  let pr_ok = new_lbl(c);
+  let pr_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_call_iat(c, 3); // GetProcessHeap
+  e_mov_rr(c, 1, 0);
+  e_mov_ri32(c, 2, 8); // HEAP_ZERO_MEMORY
+  e_mov_ri32(c, 8, 128);
+  e_call_iat(c, 4); // HeapAlloc
+  e_mov_mr_rbp(c, -32, 0); // si_ptr
+  e2(c, 0xC7, 0x00); e_u32(c, 104); // si.cb = 104
+  e_add_ri32(c, 0, 104);
+  e_mov_mr_rbp(c, -40, 0); // pi_ptr
+  e_xor_rr(c, 1, 1);
+  e_mov_rm_rbp(c, 2, -24);
+  e_xor_rr(c, 8, 8);
+  e_xor_rr(c, 9, 9);
+  e_mov_ri32(c, 0, 1);
+  e_mov_mr_rsp(c, 32, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rsp(c, 40, 0);
+  e_mov_mr_rsp(c, 48, 0);
+  e_mov_mr_rsp(c, 56, 0);
+  e_mov_rm_rbp(c, 0, -32);
+  e_mov_mr_rsp(c, 64, 0);
+  e_mov_rm_rbp(c, 0, -40);
+  e_mov_mr_rsp(c, 72, 0);
+  e_call_iat(c, 12); // CreateProcessA
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, pr_ok);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, pr_dn);
+  bind_lbl(c, pr_ok);
+  e_mov_rm_rbp(c, 0, -40);
+  e4(c, 0x48, 0x8B, 0x40, 0); // rax = pi.hProcess
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rr(c, 1, 0);
+  e_mov_ri32(c, 2, -1); // INFINITE
+  e_call_iat(c, 13); // WaitForSingleObject
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rm_rbp(c, 1, -48);
+  e_lea_rbp(c, 2, -56);
+  e_call_iat(c, 14); // GetExitCodeProcess
+  e_mov_rm_rbp(c, 1, -48);
+  e_call_iat(c, 7); // CloseHandle(hProcess)
+  e_mov_rm_rbp(c, 0, -40);
+  e4(c, 0x48, 0x8B, 0x40, 8); // rax = pi.hThread
+  e_mov_rr(c, 1, 0);
+  e_call_iat(c, 7); // CloseHandle(hThread)
+  e_mov_rm_rbp(c, 0, -56);
+  bind_lbl(c, pr_dn);
+  e_rt_epi(c);
+
+  // 11) __sn_sys_time_ms() -> GetTickCount64()
+  bind_lbl(c, cget(c, 47));
+  e_rt_pro(c);
+  e_call_iat(c, 15);
+  e_rt_epi(c);
+
+  // 12) __sn_dll_open(path=rcx) -> LoadLibraryA(rcx)
+  bind_lbl(c, cget(c, 48));
+  e_rt_pro(c);
+  e_call_iat(c, 16);
+  e_rt_epi(c);
+
+  // 13) __sn_dll_sym(handle=rcx, name=rdx) -> GetProcAddress(rcx, rdx)
+  bind_lbl(c, cget(c, 49));
+  e_rt_pro(c);
+  e_call_iat(c, 17);
+  e_rt_epi(c);
+
+  // 14) __sn_dll_call0(fn=rcx)
+  bind_lbl(c, cget(c, 50));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 15) __sn_dll_call1(fn=rcx, a0=rdx)
+  bind_lbl(c, cget(c, 51));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 16) __sn_dll_call2(fn=rcx, a0=rdx, a1=r8)
+  bind_lbl(c, cget(c, 52));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 17) __sn_dll_call3(fn=rcx, a0=rdx, a1=r8, a2=r9)
+  bind_lbl(c, cget(c, 53));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_mov_rr(c, 8, 9);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 18) __sn_dll_call4(fn=rcx, a0=rdx, a1=r8, a2=r9, a3=[rsp+40])
+  bind_lbl(c, cget(c, 54));
+  e_mov_rm_rsp(c, 10, 40);
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_mov_rr(c, 8, 9);
+  e_mov_rr(c, 9, 10);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  return e1(c, 0xC3);
+}
+
+// ===================== 함수 / 로컬 심볼 테이블 =====================
+
+fn find_fn_idx(c: i64, p: i64, l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let n = cget(c, 23);
+  let fp = cget(c, 20);
+  let fl = cget(c, 21);
+  let mut i = 0;
+  while i < n {
+    if eq_slice(s, mem_get_i64(fp, i), mem_get_i64(fl, i), p, l) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn find_fn(c: i64, p: i64, l: i64) -> i64 effects { pure } {
+  let idx = find_fn_idx(c, p, l);
+  if idx < 0 { return -1; }
+  return mem_get_i64(cget(c, 22), idx);
+}
+
+fn reg_fn(c: i64, p: i64, l: i64, is_pub: i64, arity: i64) -> i64 effects { pure } {
+  let ex = find_fn(c, p, l);
+  if ex >= 0 { return ex; }
+  let n = cget(c, 23);
+  if n >= 1020 { fail_err(c, 30); return 0; }
+  let lbl = new_lbl(c);
+  mem_set_i64(cget(c, 20), n, p);
+  mem_set_i64(cget(c, 21), n, l);
+  mem_set_i64(cget(c, 22), n, lbl);
+  mem_set_i64(cget(c, 55), n, is_pub);
+  mem_set_i64(cget(c, 57), n, arity);
+  mem_set_i64(cget(c, 60), n, 1);
+  cset(c, 23, n + 1);
+  if eq4(cget(c, 0), p, l, 'm', 'a', 'i', 'n') {
+    cset(c, 37, lbl);
+  }
+  return lbl;
+}
+
+fn find_loc_idx(c: i64, p: i64, l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let n = cget(c, 27);
+  let lp = cget(c, 24);
+  let ll = cget(c, 25);
+  let mut i = n - 1;
+  while i >= 0 {
+    if eq_slice(s, mem_get_i64(lp, i), mem_get_i64(ll, i), p, l) {
+      return i;
+    }
+    i = i - 1;
+  }
+  return -1;
+}
+
+fn find_loc(c: i64, p: i64, l: i64) -> i64 effects { pure } {
+  let idx = find_loc_idx(c, p, l);
+  if idx < 0 { return 0; }
+  return mem_get_i64(cget(c, 26), idx);
+}
+
+fn reg_for_slot(idx: i64) -> i64 effects { pure } {
+  if idx == 0 { return 3; }  // rbx
+  if idx == 1 { return 12; } // r12
+  if idx == 2 { return 13; } // r13
+  if idx == 3 { return 14; } // r14
+  if idx == 4 { return 15; } // r15
+  if idx == 5 { return 6; }  // rsi
+  return -1;
+}
+
+fn add_loc_idx(c: i64, p: i64, l: i64, is_mut: i64) -> i64 effects { pure } {
+  let n = cget(c, 27);
+  if n >= 126 { fail_err(c, 31); return 0; }
+  let r = reg_for_slot(n);
+  let mut disp = 0;
+  if r < 0 {
+    disp = -8 * (n + 2); // [rbp-64..] (보존 레지스터 -8..-56과 비중첩)
+  }
+  mem_set_i64(cget(c, 24), n, p);
+  mem_set_i64(cget(c, 25), n, l);
+  mem_set_i64(cget(c, 26), n, disp);
+  mem_set_i64(cget(c, 58), n, is_mut);
+  mem_set_i64(cget(c, 61), n, r);
+  cset(c, 27, n + 1);
+  return n;
+}
+
+fn load_loc(c: i64, dst: i64, lidx: i64) -> i64 effects { pure } {
+  let r = mem_get_i64(cget(c, 61), lidx);
+  if r >= 0 {
+    if r != dst { return e_mov_rr(c, dst, r); }
+    return 0;
+  }
+  return e_mov_rm_rbp(c, dst, mem_get_i64(cget(c, 26), lidx));
+}
+
+fn store_loc(c: i64, lidx: i64, src: i64) -> i64 effects { pure } {
+  let r = mem_get_i64(cget(c, 61), lidx);
+  if r >= 0 {
+    if r != src { return e_mov_rr(c, r, src); }
+    return 0;
+  }
+  return e_mov_mr_rbp(c, mem_get_i64(cget(c, 26), lidx), src);
+}
+
+fn loc_reg_at(c: i64, p: i64, l: i64) -> i64 effects { pure } {
+  let idx = find_loc_idx(c, p, l);
+  if idx < 0 { return -1; }
+  return mem_get_i64(cget(c, 61), idx);
+}
+
+fn require_eff(c: i64, bit: i64) -> i64 effects { pure } {
+  if bit_and(cget(c, 59), bit) == 0 {
+    return fail_err(c, 47);
+  }
+  return 0;
+}
+
+fn parse_effects_mask(c: i64) -> i64 effects { pure } {
+  if !is_sym(c, '{') { return 1; }
+  adv(c);
+  let mut mask = 0;
+  let mut depth = 1;
+  while depth > 0 && cur_k(c) != 5 {
+    if is_sym(c, '{') { depth = depth + 1; }
+    else if is_sym(c, '}') { depth = depth - 1; }
+    else if cur_k(c) == 2 {
+      if is_kw4(c, 'p', 'u', 'r', 'e') { mask = bit_or(mask, 1); }
+      else if is_kw2(c, 'i', 'o') { mask = bit_or(mask, 2); }
+      else if is_kw7(c, 'f', 's', '_', 'r', 'e', 'a', 'd') { mask = bit_or(mask, 4); }
+      else if cur_l(c) == 8 && ch_at(cget(c, 0), cur_p(c)) == 'f' && ch_at(cget(c, 0), cur_p(c) + 3) == 'w' {
+        mask = bit_or(mask, 8);
+      }
+      else if is_kw5(c, 's', 'h', 'e', 'l', 'l') { mask = bit_or(mask, 16); }
+      else if is_kw3(c, 'f', 'f', 'i') { mask = bit_or(mask, 32); }
+    }
+    adv(c);
+  }
+  if mask == 0 { return 1; }
+  return mask;
+}
+
+fn push_tmp(c: i64, r: i64) -> i64 effects { pure } {
+  let d = cget(c, 28);
+  let disp = -8 * (135 + d);
+  cset(c, 28, d + 1);
+  e_mov_mr_rbp(c, disp, r);
+  return disp;
+}
+
+fn pop_tmp(c: i64, r: i64) -> i64 effects { pure } {
+  let d = cget(c, 28) - 1;
+  cset(c, 28, d);
+  return e_mov_rm_rbp(c, r, -8 * (135 + d));
+}
+
+// ===================== 파서 보조 (타입/블록 스킵 및 내장 식별) =====================
+
+fn skip_braces(c: i64) -> i64 effects { pure } {
+  if !is_sym(c, '{') { return 0; }
+  adv(c);
+  let mut depth = 1;
+  while depth > 0 && cur_k(c) != 5 {
+    if is_sym(c, '{') { depth = depth + 1; }
+    else if is_sym(c, '}') { depth = depth - 1; }
+    adv(c);
+  }
+  return 0;
+}
+
+fn skip_type(c: i64) -> i64 effects { pure } {
+  if cur_k(c) == 2 {
+    adv(c);
+    if is_sym(c, '<') {
+      adv(c);
+      let mut d = 1;
+      while d > 0 && cur_k(c) != 5 {
+        if is_sym(c, '<') { d = d + 1; }
+        else if is_sym(c, '>') { d = d - 1; }
+        adv(c);
+      }
+    }
+  }
+  return 0;
+}
+
+fn arg_reg_of(idx: i64) -> i64 effects { pure } {
+  if idx == 0 { return 1; } // rcx
+  if idx == 1 { return 2; } // rdx
+  if idx == 2 { return 8; } // r8
+  return 9;                 // r9
+}
+
+fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { pure } {
+  if l == 3 {
+    if eq3(s, p, l, 'a', 'b', 's') { return 1; }
+    if eq3(s, p, l, 'm', 'i', 'n') { return 2; }
+    if eq3(s, p, l, 'm', 'a', 'x') { return 3; }
+    if eq3(s, p, l, 's', 'h', 'l') { return 4; }
+    if eq3(s, p, l, 's', 'h', 'r') { return 5; }
+    return 0;
+  }
+  if l == 5 && eq5(s, p, l, 'c', 'l', 'a', 'm', 'p') { return 6; }
+  if l == 7 {
+    if eq7(s, p, l, 'b', 'i', 't', '_', 'a', 'n', 'd') { return 7; }
+    if eq7(s, p, l, 'b', 'i', 't', '_', 'x', 'o', 'r') { return 8; }
+    if eq7(s, p, l, 'd', 'l', 'l', '_', 's', 'y', 'm') { return 28; }
+    return 0;
+  }
+  if l == 6 && eq6(s, p, l, 'b', 'i', 't', '_', 'o', 'r') { return 9; }
+  if l == 8 {
+    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'm' && ch_at(s, p + 4) == 'k' && ch_at(s, p + 5) == 'd' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == 'r' { return 22; }
+    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 2) == 'o' && ch_at(s, p + 3) == 'c' && ch_at(s, p + 4) == '_' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'u' && ch_at(s, p + 7) == 'n' { return 25; }
+    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'o' && ch_at(s, p + 5) == 'p' && ch_at(s, p + 6) == 'e' && ch_at(s, p + 7) == 'n' { return 27; }
+    return 0;
+  }
+  if l == 9 {
+    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 5) == '_' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == '6' && ch_at(s, p + 8) == '4' { return 10; } // print_i64
+    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 5) == '_' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == '3' && ch_at(s, p + 8) == '2' { return 11; } // print_i32
+    if ch_at(s, p) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'a' && ch_at(s, p + 5) == 'l' && ch_at(s, p + 8) == 'c' { return 12; } // mem_alloc
+    if ch_at(s, p) == 'f' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'r' && ch_at(s, p + 4) == 'e' && ch_at(s, p + 5) == 'm' && ch_at(s, p + 8) == 'e' { return 23; } // fs_remove
+    if ch_at(s, p) == 'f' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'r' && ch_at(s, p + 4) == 'e' && ch_at(s, p + 5) == 'n' && ch_at(s, p + 8) == 'e' { return 24; } // fs_rename
+    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'l' && ch_at(s, p + 7) == 'l' {
+      let dc = ch_at(s, p + 8);
+      if dc == '0' { return 29; }
+      if dc == '1' { return 30; }
+      if dc == '2' { return 31; }
+      if dc == '3' { return 32; }
+      if dc == '4' { return 33; }
+    }
+    return 0;
+  }
+  if l == 10 {
+    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'g' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'u' && ch_at(s, p + 9) == '8' { return 13; } // mem_get_u8
+    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 's' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'u' && ch_at(s, p + 9) == '8' { return 14; } // mem_set_u8
+    return 0;
+  }
+  if l == 11 {
+    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'g' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'i' && ch_at(s, p + 9) == '6' && ch_at(s, p + 10) == '4' { return 15; } // mem_get_i64
+    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 's' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'i' && ch_at(s, p + 9) == '6' && ch_at(s, p + 10) == '4' { return 16; } // mem_set_i64
+    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 't' && ch_at(s, p + 5) == 'i' && ch_at(s, p + 6) == 'm' && ch_at(s, p + 7) == 'e' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'm' && ch_at(s, p + 10) == 's' { return 26; } // sys_time_ms
+    return 0;
+  }
+  if l == 12 {
+    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'a' && ch_at(s, p + 2) == 'n' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'i' && ch_at(s, p + 10) == '3' && ch_at(s, p + 11) == '2' { return 17; } // sanitize_i32
+    if ch_at(s, p) == 'c' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'i' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'a' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'c' && ch_at(s, p + 11) == 'y' { return 18; } // cli_arg_copy
+    return 0;
+  }
+  if l == 13 {
+    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'r' && ch_at(s, p + 4) == 'e' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'd' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'b' && ch_at(s, p + 12) == 's' { return 19; } // fs_read_bytes
+    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'w' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 9) == '_' && ch_at(s, p + 10) == 'b' && ch_at(s, p + 12) == 'f' { return 20; } // sys_write_buf
+    return 0;
+  }
+  if l == 14 && ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'w' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'b' && ch_at(s, p + 13) == 's' { return 21; } // fs_write_bytes
+  return 0;
+}
+
+// ===================== 표현식 & 문장 재귀 하강 코드젠 =====================
+
+fn parse_primary(c: i64) -> i64 effects { pure } {
+  let k = cur_k(c);
+  if k == 1 {
+    let v = cur_v(c);
+    adv(c);
+    return e_mov_imm(c, 0, v);
+  }
+  if is_kw4(c, 't', 'r', 'u', 'e') {
+    adv(c);
+    return e_mov_ri32(c, 0, 1);
+  }
+  if is_kw5(c, 'f', 'a', 'l', 's', 'e') {
+    adv(c);
+    return e_xor_rr(c, 0, 0);
+  }
+  if is_sym(c, '(') {
+    adv(c);
+    parse_expr(c);
+    expect_sym(c, ')');
+    return 0;
+  }
+  if k == 2 {
+    let np = cur_p(c);
+    let nl = cur_l(c);
+    adv(c);
+    if is_sym(c, '(') {
+      adv(c);
+      let bid = match_builtin(cget(c, 0), np, nl);
+      if bid == 10 || bid == 11 { // print_i64 / print_i32
+        require_eff(c, 2);
+        parse_expr(c);
+        expect_sym(c, ')');
+        if bid == 11 { e_movsxd(c, 0, 0); }
+        e_mov_rr(c, 1, 0);
+        return e_call(c, cget(c, 31));
+      }
+      if bid == 12 { // mem_alloc
+        parse_expr(c);
+        expect_sym(c, ')');
+        e_mov_rr(c, 1, 0);
+        return e_call(c, cget(c, 32));
+      }
+      if bid == 1 { // abs
+        if cget(c, 62) >= 0 && cget(c, 67) >= 0 {
+          let ati = cget(c, 7);
+          if tk_kind(c, ati) == 2 && tk_kind(c, ati + 1) == 4 && tk_val(c, ati + 1) == ')' {
+            let lr = loc_reg_at(c, tk_pos(c, ati), tk_len(c, ati));
+            if lr == cget(c, 62) {
+              adv(c);
+              expect_sym(c, ')');
+              return e_mov_rr(c, 0, lr);
+            }
+          }
+        }
+        parse_expr(c);
+        expect_sym(c, ')');
+        let ld = new_lbl(c);
+        e_cmp_ri(c, 0, 0);
+        e_jcc(c, 0xD, ld);
+        e_neg(c, 0);
+        return bind_lbl(c, ld);
+      }
+      if bid == 2 || bid == 3 { // min / max
+        parse_expr(c); push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); expect_sym(c, ')');
+        e_mov_rr(c, 1, 0); pop_tmp(c, 0);
+        let ld = new_lbl(c);
+        e_cmp_rr(c, 0, 1);
+        if bid == 2 { e_jcc(c, 0xE, ld); } else { e_jcc(c, 0xD, ld); }
+        e_mov_rr(c, 0, 1);
+        return bind_lbl(c, ld);
+      }
+      if bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 13 || bid == 15 {
+        // 교환 가능 비트 연산(bit_and/bit_or/bit_xor)의 좌측 레지스터 무스필 패스트패스
+        if bid == 7 || bid == 8 || bid == 9 {
+          let bti = cget(c, 7);
+          if tk_kind(c, bti) == 2 && tk_kind(c, bti + 1) == 4 && tk_val(c, bti + 1) == ',' {
+            let lr = loc_reg_at(c, tk_pos(c, bti), tk_len(c, bti));
+            if lr >= 0 {
+              adv(c); adv(c);
+              parse_expr(c);
+              expect_sym(c, ')');
+              if bid == 7 { return e_and_rr(c, 0, lr); }
+              if bid == 8 { return e_xor_rr(c, 0, lr); }
+              return e_or_rr(c, 0, lr);
+            }
+          }
+        }
+        parse_expr(c);
+        if bid == 4 || bid == 5 || bid == 7 || bid == 9 {
+          let ti = cget(c, 7);
+          if is_sym(c, ',') && tk_kind(c, ti + 1) == 1 && tk_kind(c, ti + 2) == 4 && tk_val(c, ti + 2) == ')' {
+            let kv = tk_val(c, ti + 1);
+            if (bid == 4 || bid == 5) && kv >= 0 && kv < 64 {
+              adv(c); adv(c); adv(c);
+              if bid == 4 { return e_shl_ri8(c, 0, kv); }
+              return e_shr_ri8(c, 0, kv);
+            }
+            if (bid == 7 || bid == 9) && kv >= -2147483648 && kv <= 2147483647 {
+              adv(c); adv(c); adv(c);
+              if bid == 7 { return e_and_ri32(c, 0, kv); }
+              return e_or_ri32(c, 0, kv);
+            }
+          }
+        }
+        push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); expect_sym(c, ')');
+        e_mov_rr(c, 1, 0); pop_tmp(c, 0);
+        if bid == 4 { return e3(c, 0x48, 0xD3, 0xE0); } // shl
+        if bid == 5 { return e3(c, 0x48, 0xD3, 0xE8); } // shr
+        if bid == 7 { return e_and_rr(c, 0, 1); }
+        if bid == 8 { return e_xor_rr(c, 0, 1); }
+        if bid == 9 { return e_or_rr(c, 0, 1); }
+        if bid == 13 { e4(c, 0x48, 0x0F, 0xB6, 0x04); return e1(c, 0x08); } // mem_get_u8
+        return e4(c, 0x48, 0x8B, 0x04, 0xC8); // mem_get_i64
+      }
+      if bid == 6 || bid == 17 { // clamp / sanitize_i32
+        if bid == 6 && cget(c, 62) >= 0 && cget(c, 67) >= 0 {
+          let cti = cget(c, 7);
+          if tk_kind(c, cti) == 2
+            && tk_kind(c, cti + 1) == 4 && tk_val(c, cti + 1) == ','
+            && tk_kind(c, cti + 2) == 1 && tk_val(c, cti + 2) == 0
+            && tk_kind(c, cti + 3) == 4 && tk_val(c, cti + 3) == ','
+            && tk_kind(c, cti + 4) == 2
+            && tk_kind(c, cti + 5) == 4 && tk_val(c, cti + 5) == ')'
+          {
+            let lr = loc_reg_at(c, tk_pos(c, cti), tk_len(c, cti));
+            let br = loc_reg_at(c, tk_pos(c, cti + 4), tk_len(c, cti + 4));
+            if lr == cget(c, 62) && br == cget(c, 67) {
+              cset(c, 7, cti + 6);
+              return e_mov_rr(c, 0, lr);
+            }
+          }
+        }
+        parse_expr(c); let dv = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let dlo = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let dhi = push_tmp(c, 0); expect_sym(c, ')');
+        let lhi = new_lbl(c);
+        let ldn = new_lbl(c);
+        e_mov_rm_rbp(c, 0, dv);
+        e_mov_rm_rbp(c, 1, dlo);
+        e_cmp_rr(c, 0, 1); e_jcc(c, 0xD, lhi);
+        e_mov_rr(c, 0, 1); e_jmp(c, ldn);
+        bind_lbl(c, lhi);
+        e_mov_rm_rbp(c, 1, dhi);
+        e_cmp_rr(c, 0, 1); e_jcc(c, 0xE, ldn);
+        e_mov_rr(c, 0, 1);
+        bind_lbl(c, ldn);
+        cset(c, 28, cget(c, 28) - 3);
+        return 0;
+      }
+      if bid == 14 || bid == 16 { // mem_set_u8 / mem_set_i64
+        parse_expr(c); let dp = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let di = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); expect_sym(c, ')');
+        e_mov_rr(c, 2, 0); // rdx = val
+        e_mov_rm_rbp(c, 1, di); // rcx = idx
+        e_mov_rm_rbp(c, 0, dp); // rax = ptr
+        if bid == 14 { e3(c, 0x88, 0x14, 0x08); }
+        else { e4(c, 0x48, 0x89, 0x14, 0xC8); }
+        cset(c, 28, cget(c, 28) - 2);
+        return e_xor_rr(c, 0, 0);
+      }
+      if bid == 20 { // sys_write_buf
+        require_eff(c, 2);
+        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ')');
+        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1);
+        cset(c, 28, cget(c, 28) - 2);
+        return e_call(c, cget(c, 36));
+      }
+      if bid == 18 || bid == 19 || bid == 21 { // cli_arg_copy / fs_read_bytes / fs_write_bytes
+        if bid == 18 { require_eff(c, 2); }
+        else if bid == 19 { require_eff(c, 4); }
+        else { require_eff(c, 8); }
+        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ')');
+        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2);
+        cset(c, 28, cget(c, 28) - 3);
+        if bid == 18 { return e_call(c, cget(c, 35)); }
+        if bid == 19 { return e_call(c, cget(c, 33)); }
+        return e_call(c, cget(c, 34));
+      }
+      if bid == 26 { // sys_time_ms()
+        require_eff(c, 2);
+        expect_sym(c, ')');
+        return e_call(c, cget(c, 47));
+      }
+      if bid == 22 || bid == 23 || bid == 25 || bid == 27 || bid == 29 { // 1인자 Win32/DLL
+        if bid == 22 || bid == 23 { require_eff(c, 8); }
+        else if bid == 25 { require_eff(c, 16); }
+        else { require_eff(c, 32); }
+        parse_expr(c);
+        expect_sym(c, ')');
+        e_mov_rr(c, 1, 0);
+        if bid == 22 { return e_call(c, cget(c, 43)); }
+        if bid == 23 { return e_call(c, cget(c, 44)); }
+        if bid == 25 { return e_call(c, cget(c, 46)); }
+        if bid == 27 { return e_call(c, cget(c, 48)); }
+        return e_call(c, cget(c, 50));
+      }
+      if bid == 24 || bid == 28 || bid == 30 { // fs_rename / dll_sym / dll_call1
+        if bid == 24 { require_eff(c, 8); } else { require_eff(c, 32); }
+        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ')');
+        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1);
+        cset(c, 28, cget(c, 28) - 2);
+        if bid == 24 { return e_call(c, cget(c, 45)); }
+        if bid == 28 { return e_call(c, cget(c, 49)); }
+        return e_call(c, cget(c, 51));
+      }
+      if bid == 31 { // dll_call2
+        require_eff(c, 32);
+        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ')');
+        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2);
+        cset(c, 28, cget(c, 28) - 3);
+        return e_call(c, cget(c, 52));
+      }
+      if bid == 32 { // dll_call3
+        require_eff(c, 32);
+        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d3 = push_tmp(c, 0); expect_sym(c, ')');
+        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2); e_mov_rm_rbp(c, 9, d3);
+        cset(c, 28, cget(c, 28) - 4);
+        return e_call(c, cget(c, 53));
+      }
+      if bid == 33 { // dll_call4
+        require_eff(c, 32);
+        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d3 = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let d4 = push_tmp(c, 0); expect_sym(c, ')');
+        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2); e_mov_rm_rbp(c, 9, d3);
+        e_mov_rm_rbp(c, 0, d4);
+        e_mov_mr_rsp(c, 32, 0);
+        cset(c, 28, cget(c, 28) - 5);
+        return e_call(c, cget(c, 54));
+      }
+      if eq2(cget(c, 0), np, nl, 'O', 'k') {
+        parse_expr(c);
+        expect_sym(c, ')');
+        return 0;
+      }
+
+      // 일반 사용자 함수 호출 (1인자 무스필 패스트패스 + SN-ARITY-001 검사)
+      let fidx = find_fn_idx(c, np, nl);
+      if fidx < 0 { fail_err(c, 40); return 0; }
+      let target = mem_get_i64(cget(c, 22), fidx);
+      let expect_arity = mem_get_i64(cget(c, 57), fidx);
+      if expect_arity == 1 && !is_sym(c, ')') {
+        let mut scan = cget(c, 7);
+        let mut pd = 1;
+        let mut has_comma = 0;
+        while pd > 0 && tk_kind(c, scan) != 5 {
+          if tk_kind(c, scan) == 4 {
+            let tv = tk_val(c, scan);
+            if tv == '(' { pd = pd + 1; }
+            else if tv == ')' { pd = pd - 1; }
+            else if tv == ',' && pd == 1 { has_comma = 1; }
+          }
+          scan = scan + 1;
+        }
+        if has_comma == 0 {
+          parse_expr(c);
+          expect_sym(c, ')');
+          e_mov_rr(c, 1, 0);
+          return e_call(c, target);
+        }
+      }
+      let disps = mem_alloc(128);
+      let mut argc = 0;
+      if !is_sym(c, ')') {
+        parse_expr(c);
+        mem_set_i64(disps, argc, push_tmp(c, 0));
+        argc = argc + 1;
+        while is_sym(c, ',') {
+          adv(c);
+          parse_expr(c);
+          mem_set_i64(disps, argc, push_tmp(c, 0));
+          argc = argc + 1;
+        }
+      }
+      expect_sym(c, ')');
+      if argc != expect_arity { fail_err(c, 44); return 0; }
+      let mut j = 0;
+      while j < argc {
+        let dp = mem_get_i64(disps, j);
+        if j < 4 {
+          e_mov_rm_rbp(c, arg_reg_of(j), dp);
+        } else {
+          e_mov_rm_rbp(c, 0, dp);
+          e_mov_mr_rsp(c, 32 + (j - 4) * 8, 0);
+        }
+        j = j + 1;
+      }
+      cset(c, 28, cget(c, 28) - argc);
+      return e_call(c, target);
+    }
+
+    let lidx = find_loc_idx(c, np, nl);
+    if lidx < 0 { fail_err(c, 41); return 0; }
+    return load_loc(c, 0, lidx);
+  }
+  fail_err(c, 42);
+  return 0;
+}
+
+fn parse_unary(c: i64) -> i64 effects { pure } {
+  if is_sym(c, '-') {
+    adv(c);
+    parse_unary(c);
+    return e_neg(c, 0);
+  }
+  if is_sym(c, '!') {
+    adv(c);
+    parse_unary(c);
+    e_test_rr(c, 0, 0);
+    return e_setcc_rax(c, 0x4);
+  }
+  parse_primary(c);
+  if is_sym(c, '?') { adv(c); }
+  return 0;
+}
+
+fn parse_mul(c: i64) -> i64 effects { pure } {
+  let lhs_ti = cget(c, 7);
+  parse_unary(c);
+  while is_sym(c, '*') || is_sym(c, '/') || is_sym(c, '%') {
+    let op_ti = cget(c, 7);
+    let op = cur_v(c); adv(c);
+    // SN-DIV0-001: 상수 0 나눗셈·나머지 컴파일 타임 차단
+    if (op == '/' || op == '%') && cur_k(c) == 1 && cur_v(c) == 0 {
+      return fail_err(c, 46);
+    }
+    let mut fast_done = 0;
+    // 루프 불변 매직 곱셈 고속 경로: idx / d -> mul rdi; mov rax, rdx
+    if op == '/' && cget(c, 62) >= 0 && cur_k(c) == 2 && tk_kind(c, lhs_ti) == 2 && lhs_ti + 1 == op_ti {
+      let lr = loc_reg_at(c, tk_pos(c, lhs_ti), tk_len(c, lhs_ti));
+      let rr = loc_reg_at(c, cur_p(c), cur_l(c));
+      if lr == cget(c, 62) && rr == cget(c, 63) {
+        e_mul_r(c, 7);
+        e_mov_rr(c, 0, 2);
+        adv(c);
+        fast_done = 1;
+      }
+    }
+    // 곱셈 즉치 강도 축소 (* 2^k -> shl, 그 외 i32 즉치 -> imul imm32)
+    if fast_done == 0 && op == '*' && cur_k(c) == 1 {
+      let kv = cur_v(c);
+      let sh = pow2_shift_sn(kv);
+      if sh > 0 {
+        e_shl_ri8(c, 0, sh);
+        adv(c);
+        fast_done = 1;
+      } else if kv == 1 {
+        adv(c);
+        fast_done = 1;
+      } else if kv >= -2147483648 && kv <= 2147483647 {
+        e_imul_rri32(c, 0, 0, kv);
+        adv(c);
+        fast_done = 1;
+      }
+    }
+    // 음이 아닌 2^k 상수 나눗셈/나머지 -> shr / and (CGO 불변식 시 분기·폴백 제거)
+    if fast_done == 0 && (op == '/' || op == '%') && cur_k(c) == 1 {
+      let kv = cur_v(c);
+      let sh = pow2_shift_sn(kv);
+      if sh > 0 && kv <= 2147483647 {
+        let mut is_cgo_nonneg = 0;
+        if cget(c, 62) >= 0 && cget(c, 67) >= 0
+          && tk_kind(c, lhs_ti) == 2 && lhs_ti + 1 == op_ti
+        {
+          if loc_reg_at(c, tk_pos(c, lhs_ti), tk_len(c, lhs_ti)) == cget(c, 62) {
+            is_cgo_nonneg = 1;
+          }
+        }
+        if is_cgo_nonneg != 0 {
+          if op == '/' { e_shr_ri8(c, 0, sh); } else { e_and_ri32(c, 0, kv - 1); }
+        } else {
+          let ls = new_lbl(c);
+          let ld = new_lbl(c);
+          e_test_rr(c, 0, 0);
+          e_jcc(c, 0x8, ls); // js slow
+          if op == '/' { e_shr_ri8(c, 0, sh); } else { e_and_ri32(c, 0, kv - 1); }
+          e_jmp(c, ld);
+          bind_lbl(c, ls);
+          e_mov_ri32(c, 1, kv);
+          e2(c, 0x48, 0x99);
+          e3(c, 0x48, 0xF7, 0xF9);
+          if op == '%' { e_mov_rr(c, 0, 2); }
+          bind_lbl(c, ld);
+        }
+        adv(c);
+        fast_done = 1;
+      }
+    }
+    if fast_done == 0 {
+      push_tmp(c, 0);
+      parse_unary(c);
+      e_mov_rr(c, 1, 0);
+      pop_tmp(c, 0);
+      if op == '*' { e_imul_rr(c, 0, 1); }
+      else {
+        let lok = new_lbl(c);
+        let ldn = new_lbl(c);
+        e_test_rr(c, 1, 1); e_jcc(c, 0x5, lok);
+        e_xor_rr(c, 0, 0); e_jmp(c, ldn);
+        bind_lbl(c, lok);
+        e2(c, 0x48, 0x99); // cqo
+        e3(c, 0x48, 0xF7, 0xF9); // idiv rcx
+        if op == '%' { e_mov_rr(c, 0, 2); }
+        bind_lbl(c, ldn);
+      }
+    }
+  }
+  return 0;
+}
+
+fn parse_add(c: i64) -> i64 effects { pure } {
+  parse_mul(c);
+  while is_sym(c, '+') || is_sym(c, '-') {
+    let op = cur_v(c); adv(c);
+    // 즉치 가감 패스트 패스 (스택 임시 슬롯 생략)
+    let mut fast_done = 0;
+    if cur_k(c) == 1 {
+      let kv = cur_v(c);
+      let nx_k = tk_kind(c, cget(c, 7) + 1);
+      let nx_v = tk_val(c, cget(c, 7) + 1);
+      let is_mul_op = nx_k == 4 && (nx_v == '*' || nx_v == '/' || nx_v == '%');
+      if !is_mul_op && kv >= -2147483648 && kv <= 2147483647 {
+        adv(c);
+        if op == '+' { e_add_ri32(c, 0, kv); } else { e_sub_ri32(c, 0, kv); }
+        fast_done = 1;
+      }
+    }
+    // 우측 레지스터 변수 패스트 패스
+    if fast_done == 0 && cur_k(c) == 2 {
+      let nx_k = tk_kind(c, cget(c, 7) + 1);
+      let nx_v = tk_val(c, cget(c, 7) + 1);
+      let is_post = nx_k == 4 && (nx_v == '*' || nx_v == '/' || nx_v == '%' || nx_v == '(');
+      if !is_post {
+        let rr = loc_reg_at(c, cur_p(c), cur_l(c));
+        if rr >= 0 {
+          adv(c);
+          if op == '+' { e_add_rr(c, 0, rr); } else { e_sub_rr(c, 0, rr); }
+          fast_done = 1;
+        }
+      }
+    }
+    if fast_done == 0 {
+      let sd = cget(c, 68);
+      if sd < 2 && term_has_call(c, cget(c, 7)) == 0 {
+        let sreg = 10 + sd; // r10 / r11 스크래치 레지스터
+        e_mov_rr(c, sreg, 0);
+        cset(c, 68, sd + 1);
+        parse_mul(c);
+        cset(c, 68, sd);
+        if op == '+' { e_add_rr(c, 0, sreg); }
+        else { e_sub_rr(c, sreg, 0); e_mov_rr(c, 0, sreg); }
+      } else {
+        push_tmp(c, 0);
+        parse_mul(c);
+        e_mov_rr(c, 1, 0);
+        pop_tmp(c, 0);
+        if op == '+' { e_add_rr(c, 0, 1); } else { e_sub_rr(c, 0, 1); }
+      }
+    }
+  }
+  return 0;
+}
+
+fn parse_cmp(c: i64) -> i64 effects { pure } {
+  parse_add(c);
+  let op_eq = '=' * 256 + '=';
+  let op_ne = '!' * 256 + '=';
+  let op_le = '<' * 256 + '=';
+  let op_ge = '>' * 256 + '=';
+  while is_sym(c, op_eq) || is_sym(c, op_ne) || is_sym(c, '<') || is_sym(c, op_le) || is_sym(c, '>') || is_sym(c, op_ge) {
+    let op = cur_v(c); adv(c);
+    push_tmp(c, 0);
+    parse_add(c);
+    e_mov_rr(c, 1, 0);
+    pop_tmp(c, 0);
+    e_cmp_rr(c, 0, 1);
+    if op == op_eq { e_setcc_rax(c, 0x4); }
+    else if op == op_ne { e_setcc_rax(c, 0x5); }
+    else if op == '<' { e_setcc_rax(c, 0xC); }
+    else if op == op_le { e_setcc_rax(c, 0xE); }
+    else if op == '>' { e_setcc_rax(c, 0xF); }
+    else { e_setcc_rax(c, 0xD); }
+  }
+  return 0;
+}
+
+fn parse_and(c: i64) -> i64 effects { pure } {
+  parse_cmp(c);
+  let op_and = '&' * 256 + '&';
+  while is_sym(c, op_and) {
+    adv(c);
+    let lf = new_lbl(c);
+    let ld = new_lbl(c);
+    e_test_rr(c, 0, 0); e_jcc(c, 0x4, lf);
+    parse_cmp(c);
+    e_test_rr(c, 0, 0); e_setcc_rax(c, 0x5); e_jmp(c, ld);
+    bind_lbl(c, lf);
+    e_xor_rr(c, 0, 0);
+    bind_lbl(c, ld);
+  }
+  return 0;
+}
+
+fn parse_expr(c: i64) -> i64 effects { pure } {
+  parse_and(c);
+  let op_or = '|' * 256 + '|';
+  while is_sym(c, op_or) {
+    adv(c);
+    let lt = new_lbl(c);
+    let ld = new_lbl(c);
+    e_test_rr(c, 0, 0); e_jcc(c, 0x5, lt);
+    parse_and(c);
+    e_test_rr(c, 0, 0); e_setcc_rax(c, 0x5); e_jmp(c, ld);
+    bind_lbl(c, lt);
+    e_mov_ri32(c, 0, 1);
+    bind_lbl(c, ld);
+  }
+  return 0;
+}
+
+fn cmp_op_cc(op: i64) -> i64 effects { pure } {
+  if op == ('=' * 256 + '=') { return 0x4; }
+  if op == ('!' * 256 + '=') { return 0x5; }
+  if op == '<' { return 0xC; }
+  if op == ('<' * 256 + '=') { return 0xE; }
+  if op == '>' { return 0xF; }
+  if op == ('>' * 256 + '=') { return 0xD; }
+  return -1;
+}
+
+// 비교-분기 융합: `<var_reg> <cmp> <var_reg|imm32> {` -> cmp + jcc (2명령)
+fn try_emit_fused_cond(c: i64, cond_tok: i64, jump_on_true: i64, target: i64) -> i64 effects { pure } {
+  if tk_kind(c, cond_tok) != 2 || tk_kind(c, cond_tok + 1) != 4 { return 0; }
+  if tk_kind(c, cond_tok + 3) != 4 || tk_val(c, cond_tok + 3) != '{' { return 0; }
+  let base_cc = cmp_op_cc(tk_val(c, cond_tok + 1));
+  if base_cc < 0 { return 0; }
+  let lr = loc_reg_at(c, tk_pos(c, cond_tok), tk_len(c, cond_tok));
+  if lr < 0 { return 0; }
+  let mut cc = base_cc;
+  if jump_on_true == 0 { cc = bit_xor(base_cc, 1); }
+  if tk_kind(c, cond_tok + 2) == 2 {
+    let rr = loc_reg_at(c, tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2));
+    if rr >= 0 {
+      e_cmp_rr(c, lr, rr);
+      e_jcc(c, cc, target);
+      return 1;
+    }
+  } else if tk_kind(c, cond_tok + 2) == 1 {
+    let kv = tk_val(c, cond_tok + 2);
+    if kv >= -2147483648 && kv <= 2147483647 {
+      e_cmp_ri(c, lr, kv);
+      e_jcc(c, cc, target);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// 루프 본문에서 `idx_var / div_var` (불변 레지스터 제수) 탐지
+fn find_loop_magic_div_reg(c: i64, body_start: i64, idx_p: i64, idx_l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  if tk_kind(c, body_start) != 4 || tk_val(c, body_start) != '{' { return -1; }
+  let mut j = body_start + 1;
+  let mut depth = 1;
+  let mut cand_p = 0;
+  let mut cand_l = 0;
+  let mut cand_r = -1;
+  while depth > 0 && tk_kind(c, j) != 5 {
+    if tk_kind(c, j) == 4 && tk_val(c, j) == '{' { depth = depth + 1; }
+    else if tk_kind(c, j) == 4 && tk_val(c, j) == '}' { depth = depth - 1; }
+    else if cand_r < 0
+      && tk_kind(c, j) == 2
+      && eq_slice(s, tk_pos(c, j), tk_len(c, j), idx_p, idx_l)
+      && tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '/'
+      && tk_kind(c, j + 2) == 2
+    {
+      let dp = tk_pos(c, j + 2);
+      let dl = tk_len(c, j + 2);
+      if !eq_slice(s, dp, dl, idx_p, idx_l) {
+        let dr = loc_reg_at(c, dp, dl);
+        if dr >= 0 {
+          cand_p = dp;
+          cand_l = dl;
+          cand_r = dr;
+        }
+      }
+    }
+    j = j + 1;
+  }
+  if cand_r < 0 { return -1; }
+  // 루프 내 div_var 재대입 여부 확인 (불변성 보장)
+  let mut k = body_start + 1;
+  let mut d2 = 1;
+  while d2 > 0 && tk_kind(c, k) != 5 {
+    if tk_kind(c, k) == 4 && tk_val(c, k) == '{' { d2 = d2 + 1; }
+    else if tk_kind(c, k) == 4 && tk_val(c, k) == '}' { d2 = d2 - 1; }
+    else if tk_kind(c, k) == 2
+      && eq_slice(s, tk_pos(c, k), tk_len(c, k), cand_p, cand_l)
+      && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '='
+    {
+      return -1;
+    }
+    k = k + 1;
+  }
+  return cand_r;
+}
+
+// 루프 본문에서 `idx` 대입이 모두 양수 상수 단조 증가(`idx = idx + k;`, 1 <= k <= i32::MAX)인지 검증
+fn is_loop_idx_nonneg_mono(c: i64, body_start: i64, idx_p: i64, idx_l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  if tk_kind(c, body_start) != 4 || tk_val(c, body_start) != '{' { return 0; }
+  let mut j = body_start + 1;
+  let mut depth = 1;
+  while depth > 0 && tk_kind(c, j) != 5 {
+    let k = tk_kind(c, j);
+    let v = tk_val(c, j);
+    if k == 4 && v == '{' { depth = depth + 1; }
+    else if k == 4 && v == '}' { depth = depth - 1; }
+    else if k == 2 && eq_slice(s, tk_pos(c, j), tk_len(c, j), idx_p, idx_l) {
+      let prev_k = tk_kind(c, j - 1);
+      let prev_p = tk_pos(c, j - 1);
+      let prev_l = tk_len(c, j - 1);
+      if prev_k == 2 && (eq3(s, prev_p, prev_l, 'l', 'e', 't') || eq3(s, prev_p, prev_l, 'm', 'u', 't')) {
+        return 0;
+      }
+      if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '=' {
+        if !(tk_kind(c, j + 2) == 2
+          && eq_slice(s, tk_pos(c, j + 2), tk_len(c, j + 2), idx_p, idx_l)
+          && tk_kind(c, j + 3) == 4 && tk_val(c, j + 3) == '+'
+          && tk_kind(c, j + 4) == 1 && tk_val(c, j + 4) > 0 && tk_val(c, j + 4) <= 2147483647
+          && tk_kind(c, j + 5) == 4 && tk_val(c, j + 5) == ';')
+        {
+          return 0;
+        }
+      }
+    }
+    j = j + 1;
+  }
+  return 1;
+}
+
+// 현재 가감 항 내부에 r10/r11을 보존하지 못할 수 있는 함수 호출이 있는지 검사
+fn term_has_call(c: i64, start_ti: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let mut scan = start_ti;
+  let mut pd = 0;
+  let op_eq = '=' * 256 + '=';
+  let op_ne = '!' * 256 + '=';
+  let op_le = '<' * 256 + '=';
+  let op_ge = '>' * 256 + '=';
+  let op_and = '&' * 256 + '&';
+  let op_or = '|' * 256 + '|';
+  while tk_kind(c, scan) != 5 {
+    let sk = tk_kind(c, scan);
+    let sv = tk_val(c, scan);
+    if sk == 4 && pd == 0 {
+      if sv == '+' || sv == '-' || sv == ';' || sv == ',' || sv == ')' || sv == '}'
+        || sv == op_eq || sv == op_ne || sv == '<' || sv == op_le || sv == '>' || sv == op_ge
+        || sv == op_and || sv == op_or
+      {
+        return 0;
+      }
+    }
+    if sk == 4 && sv == '(' { pd = pd + 1; }
+    else if sk == 4 && sv == ')' {
+      if pd == 0 { return 0; }
+      pd = pd - 1;
+    }
+    else if sk == 2 && tk_kind(c, scan + 1) == 4 && tk_val(c, scan + 1) == '(' {
+      let bid = match_builtin(s, tk_pos(c, scan), tk_len(c, scan));
+      if !(bid == 1 || bid == 4 || bid == 5 || bid == 6 || bid == 7 || bid == 8 || bid == 9) {
+        return 1;
+      }
+    }
+    scan = scan + 1;
+  }
+  return 0;
+}
+
+fn has_top_level_low_op(c: i64, start_ti: i64) -> i64 effects { pure } {
+  let mut scan = start_ti;
+  let mut pd = 0;
+  let op_eq = '=' * 256 + '=';
+  let op_ne = '!' * 256 + '=';
+  let op_le = '<' * 256 + '=';
+  let op_ge = '>' * 256 + '=';
+  let op_and = '&' * 256 + '&';
+  let op_or = '|' * 256 + '|';
+  while tk_kind(c, scan) != 5 {
+    let sk = tk_kind(c, scan);
+    let sv = tk_val(c, scan);
+    if sk == 4 && sv == ';' && pd == 0 { return 0; }
+    if sk == 4 && sv == '(' { pd = pd + 1; }
+    else if sk == 4 && sv == ')' { pd = pd - 1; }
+    else if sk == 4 && pd == 0 {
+      if sv == '+' || sv == '-' || sv == op_eq || sv == op_ne || sv == '<' || sv == op_le || sv == '>' || sv == op_ge || sv == op_and || sv == op_or {
+        return 1;
+      }
+    }
+    scan = scan + 1;
+  }
+  return 1;
+}
+
+fn parse_stmt(c: i64) -> i64 effects { pure } {
+  if cget(c, 30) != 0 { return 0; }
+  if is_kw3(c, 'l', 'e', 't') {
+    adv(c);
+    let mut is_mut = 0;
+    if is_kw3(c, 'm', 'u', 't') { is_mut = 1; adv(c); }
+    let np = cur_p(c); let nl = cur_l(c); adv(c);
+    if is_sym(c, ':') { adv(c); skip_type(c); }
+    expect_sym(c, '=');
+    parse_expr(c);
+    expect_sym(c, ';');
+    let lidx = add_loc_idx(c, np, nl, is_mut);
+    return store_loc(c, lidx, 0);
+  }
+  if is_kw2(c, 'i', 'f') {
+    adv(c);
+    let lel = new_lbl(c);
+    let len = new_lbl(c);
+    let cond_tok = cget(c, 7);
+    if try_emit_fused_cond(c, cond_tok, 0, lel) != 0 {
+      cset(c, 7, cond_tok + 3);
+    } else {
+      parse_expr(c);
+      e_test_rr(c, 0, 0);
+      e_jcc(c, 0x4, lel);
+    }
+    parse_block(c);
+    if is_kw4(c, 'e', 'l', 's', 'e') {
+      e_jmp(c, len);
+      bind_lbl(c, lel);
+      adv(c);
+      if is_kw2(c, 'i', 'f') { parse_stmt(c); } else { parse_block(c); }
+      bind_lbl(c, len);
+    } else {
+      bind_lbl(c, lel);
+    }
+    return 0;
+  }
+  if is_kw5(c, 'w', 'h', 'i', 'l', 'e') {
+    adv(c);
+    let cond_tok = cget(c, 7);
+    let mut body_tok = cond_tok;
+    while tk_kind(c, body_tok) != 5 && !(tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{') {
+      body_tok = body_tok + 1;
+    }
+    // 루프 불변 매직 곱셈 버저닝: while r_idx < r_bound { ... r_idx / r_d ... }
+    if cget(c, 62) < 0
+      && tk_kind(c, cond_tok) == 2
+      && tk_kind(c, cond_tok + 1) == 4
+      && (tk_val(c, cond_tok + 1) == '<' || tk_val(c, cond_tok + 1) == ('<' * 256 + '='))
+      && tk_kind(c, cond_tok + 2) == 2
+      && cond_tok + 3 == body_tok
+    {
+      let r_idx = loc_reg_at(c, tk_pos(c, cond_tok), tk_len(c, cond_tok));
+      let r_bound = loc_reg_at(c, tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2));
+      if r_idx >= 0 && r_bound >= 0 {
+        let r_d = find_loop_magic_div_reg(c, body_tok, tk_pos(c, cond_tok), tk_len(c, cond_tok));
+        if r_d >= 0 {
+          let cc = cmp_op_cc(tk_val(c, cond_tok + 1));
+          let lslow = new_lbl(c);
+          let lslow_cond = new_lbl(c);
+          let lslow_body = new_lbl(c);
+          let lfast_cond = new_lbl(c);
+          let lfast_body = new_lbl(c);
+          let lexit = new_lbl(c);
+
+          // 안전 가드: idx >= 0 && 2 <= d <= i32::MAX && bound <= i32::MAX
+          e_cmp_ri(c, r_idx, 0); e_jcc(c, 0xC, lslow);
+          e_cmp_ri(c, r_d, 2); e_jcc(c, 0xC, lslow);
+          e_cmp_ri(c, r_d, 2147483647); e_jcc(c, 0xF, lslow);
+          e_cmp_ri(c, r_bound, 2147483647); e_jcc(c, 0xF, lslow);
+
+          // magic = (u64::MAX / d) + 1 -> rdi(7)
+          e_mov_ri32(c, 0, -1);
+          e_xor_rr(c, 2, 2);
+          e_div_r(c, r_d);
+          e_add_ri32(c, 0, 1);
+          e_mov_rr(c, 7, 0);
+
+          let saved_loc_cnt = cget(c, 27);
+          let is_mono = is_loop_idx_nonneg_mono(c, body_tok, tk_pos(c, cond_tok), tk_len(c, cond_tok));
+          cset(c, 62, r_idx);
+          cset(c, 63, r_d);
+          if is_mono != 0 { cset(c, 67, r_bound); }
+          e_jmp(c, lfast_cond);
+          bind_lbl(c, lfast_body);
+          cset(c, 7, body_tok);
+          parse_block(c);
+          bind_lbl(c, lfast_cond);
+          e_cmp_rr(c, r_idx, r_bound);
+          e_jcc(c, cc, lfast_body);
+          e_jmp(c, lexit);
+          cset(c, 62, -1);
+          cset(c, 63, -1);
+          cset(c, 67, -1);
+
+          // 폴백 경로 (idiv 보장)
+          bind_lbl(c, lslow);
+          e_jmp(c, lslow_cond);
+          bind_lbl(c, lslow_body);
+          cset(c, 27, saved_loc_cnt);
+          cset(c, 7, body_tok);
+          parse_block(c);
+          bind_lbl(c, lslow_cond);
+          e_cmp_rr(c, r_idx, r_bound);
+          e_jcc(c, cc, lslow_body);
+          bind_lbl(c, lexit);
+          return 0;
+        }
+      }
+    }
+
+    // 일반 하단 검사 루프 역전 + 비교-분기 융합
+    let lcond = new_lbl(c);
+    let lbody = new_lbl(c);
+    e_jmp(c, lcond);
+    cset(c, 7, body_tok);
+    bind_lbl(c, lbody);
+    parse_block(c);
+    let after_tok = cget(c, 7);
+    bind_lbl(c, lcond);
+    if try_emit_fused_cond(c, cond_tok, 1, lbody) == 0 {
+      cset(c, 7, cond_tok);
+      parse_expr(c);
+      e_test_rr(c, 0, 0);
+      e_jcc(c, 0x5, lbody);
+    }
+    cset(c, 7, after_tok);
+    return 0;
+  }
+  if is_kw6(c, 'r', 'e', 't', 'u', 'r', 'n') {
+    adv(c);
+    if is_sym(c, ';') {
+      e_xor_rr(c, 0, 0);
+    } else {
+      parse_expr(c);
+    }
+    expect_sym(c, ';');
+    return e_jmp(c, cget(c, 29));
+  }
+  if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '=' {
+    let ti = cget(c, 7);
+    let np = cur_p(c); let nl = cur_l(c);
+    let lidx = find_loc_idx(c, np, nl);
+    if lidx < 0 { fail_err(c, 43); return 0; }
+    // SN-MUT-001: 불변 변수/파라미터 대입 컴파일 타임 차단
+    if mem_get_i64(cget(c, 58), lidx) == 0 { fail_err(c, 45); return 0; }
+    let lreg = mem_get_i64(cget(c, 61), lidx);
+    let disp = mem_get_i64(cget(c, 26), lidx);
+    // x = x +/- imm32; (레지스터 직접 또는 메모리 직접 누적)
+    if tk_kind(c, ti + 2) == 2
+       && eq_slice(cget(c, 0), np, nl, tk_pos(c, ti + 2), tk_len(c, ti + 2))
+       && tk_kind(c, ti + 3) == 4
+       && (tk_val(c, ti + 3) == '+' || tk_val(c, ti + 3) == '-')
+       && tk_kind(c, ti + 4) == 1
+       && tk_kind(c, ti + 5) == 4
+       && tk_val(c, ti + 5) == ';'
+    {
+      let kv = tk_val(c, ti + 4);
+      if kv >= -2147483648 && kv <= 2147483647 {
+        let aop = tk_val(c, ti + 3);
+        cset(c, 7, ti + 6);
+        if lreg >= 0 {
+          if aop == '+' { return e_add_ri32(c, lreg, kv); }
+          return e_sub_ri32(c, lreg, kv);
+        }
+        if aop == '+' { return e_add_m_rbp_ri32(c, disp, kv); }
+        return e_sub_m_rbp_ri32(c, disp, kv);
+      }
+    }
+    // x = x +/- <single_term>; (레지스터 변수 무스필 누적)
+    if lreg >= 0
+       && tk_kind(c, ti + 2) == 2
+       && eq_slice(cget(c, 0), np, nl, tk_pos(c, ti + 2), tk_len(c, ti + 2))
+       && tk_kind(c, ti + 3) == 4
+       && (tk_val(c, ti + 3) == '+' || tk_val(c, ti + 3) == '-')
+       && has_top_level_low_op(c, ti + 4) == 0
+    {
+      let aop = tk_val(c, ti + 3);
+      cset(c, 7, ti + 4);
+      parse_expr(c);
+      expect_sym(c, ';');
+      if aop == '+' { return e_add_rr(c, lreg, 0); }
+      return e_sub_rr(c, lreg, 0);
+    }
+    adv(c); adv(c);
+    parse_expr(c);
+    expect_sym(c, ';');
+    return store_loc(c, lidx, 0);
+  }
+  parse_expr(c);
+  if is_sym(c, ';') { adv(c); }
+  return 0;
+}
+
+fn parse_block(c: i64) -> i64 effects { pure } {
+  expect_sym(c, '{');
+  while !is_sym(c, '}') && cur_k(c) != 5 && cget(c, 30) == 0 {
+    parse_stmt(c);
+  }
+  return expect_sym(c, '}');
+}
+
+// ===================== 2-패스 컴파일러 (전방 호출·재귀 완전 지원) =====================
+
+fn scan_functions(c: i64) -> i64 effects { pure } {
+  cset(c, 7, 0);
+  while cur_k(c) != 5 {
+    let mut fpub = 0;
+    if is_kw3(c, 'p', 'u', 'b') { fpub = 1; adv(c); }
+    if is_kw2(c, 'f', 'n') {
+      adv(c);
+      let mut fn_p = 0;
+      let mut fn_l = 0;
+      let mut has_fn = 0;
+      if cur_k(c) == 2 {
+        fn_p = cur_p(c);
+        fn_l = cur_l(c);
+        has_fn = 1;
+        adv(c);
+      }
+      let mut arity = 0;
+      if is_sym(c, '(') {
+        adv(c);
+        let mut d = 1;
+        while d > 0 && cur_k(c) != 5 {
+          if is_sym(c, '(') { d = d + 1; }
+          else if is_sym(c, ')') { d = d - 1; }
+          else if d == 1 && is_sym(c, ':') { arity = arity + 1; }
+          adv(c);
+        }
+      }
+      if has_fn != 0 {
+        reg_fn(c, fn_p, fn_l, fpub, arity);
+      }
+      while !is_sym(c, '{') && !is_sym(c, ';') && cur_k(c) != 5 { adv(c); }
+      if is_sym(c, '{') { skip_braces(c); } else if is_sym(c, ';') { adv(c); }
+    } else if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
+      adv(c);
+      while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
+      skip_braces(c);
+    } else {
+      adv(c);
+    }
+  }
+  return 0;
+}
+
+// 순수 2파라미터 꼬리 재귀 등차수열 합 SCEV (O(N)->O(1))
+// 패턴: `{ if p_n <= 0 { return p_acc; } return self(p_n - 1, p_acc + p_n); }`
+fn try_emit_scev_tail_sum(c: i64, bt: i64, fp: i64, fl: i64, pn_p: i64, pn_l: i64, pa_p: i64, pa_l: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let op_le = '<' * 256 + '=';
+  if tk_kind(c, bt) != 4 || tk_val(c, bt) != '{' { return 0; }
+  // if p_n <= 0 { return p_acc; }
+  if !(tk_kind(c, bt + 1) == 2 && eq2(s, tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')) { return 0; }
+  if !(tk_kind(c, bt + 2) == 2 && eq_slice(s, tk_pos(c, bt + 2), tk_len(c, bt + 2), pn_p, pn_l)) { return 0; }
+  if !(tk_kind(c, bt + 3) == 4 && tk_val(c, bt + 3) == op_le) { return 0; }
+  if !(tk_kind(c, bt + 4) == 1 && tk_val(c, bt + 4) == 0) { return 0; }
+  if !(tk_kind(c, bt + 5) == 4 && tk_val(c, bt + 5) == '{') { return 0; }
+  if !(tk_kind(c, bt + 6) == 2 && eq6(s, tk_pos(c, bt + 6), tk_len(c, bt + 6), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 7) == 2 && eq_slice(s, tk_pos(c, bt + 7), tk_len(c, bt + 7), pa_p, pa_l)) { return 0; }
+  if !(tk_kind(c, bt + 8) == 4 && tk_val(c, bt + 8) == ';') { return 0; }
+  if !(tk_kind(c, bt + 9) == 4 && tk_val(c, bt + 9) == '}') { return 0; }
+  // return self(p_n - 1, p_acc + p_n); }
+  if !(tk_kind(c, bt + 10) == 2 && eq6(s, tk_pos(c, bt + 10), tk_len(c, bt + 10), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 11) == 2 && eq_slice(s, tk_pos(c, bt + 11), tk_len(c, bt + 11), fp, fl)) { return 0; }
+  if !(tk_kind(c, bt + 12) == 4 && tk_val(c, bt + 12) == '(') { return 0; }
+  if !(tk_kind(c, bt + 13) == 2 && eq_slice(s, tk_pos(c, bt + 13), tk_len(c, bt + 13), pn_p, pn_l)) { return 0; }
+  if !(tk_kind(c, bt + 14) == 4 && tk_val(c, bt + 14) == '-') { return 0; }
+  if !(tk_kind(c, bt + 15) == 1 && tk_val(c, bt + 15) == 1) { return 0; }
+  if !(tk_kind(c, bt + 16) == 4 && tk_val(c, bt + 16) == ',') { return 0; }
+  let a1_ok = tk_kind(c, bt + 17) == 2 && eq_slice(s, tk_pos(c, bt + 17), tk_len(c, bt + 17), pa_p, pa_l)
+    && tk_kind(c, bt + 18) == 4 && tk_val(c, bt + 18) == '+'
+    && tk_kind(c, bt + 19) == 2 && eq_slice(s, tk_pos(c, bt + 19), tk_len(c, bt + 19), pn_p, pn_l);
+  let a2_ok = tk_kind(c, bt + 17) == 2 && eq_slice(s, tk_pos(c, bt + 17), tk_len(c, bt + 17), pn_p, pn_l)
+    && tk_kind(c, bt + 18) == 4 && tk_val(c, bt + 18) == '+'
+    && tk_kind(c, bt + 19) == 2 && eq_slice(s, tk_pos(c, bt + 19), tk_len(c, bt + 19), pa_p, pa_l);
+  if !(a1_ok || a2_ok) { return 0; }
+  if !(tk_kind(c, bt + 20) == 4 && tk_val(c, bt + 20) == ')') { return 0; }
+  if !(tk_kind(c, bt + 21) == 4 && tk_val(c, bt + 21) == ';') { return 0; }
+  if !(tk_kind(c, bt + 22) == 4 && tk_val(c, bt + 22) == '}') { return 0; }
+
+  // 무프레임 O(1) 방출: rcx=n, rdx=acc
+  let lbase = new_lbl(c);
+  e_cmp_ri(c, 1, 0);
+  e_jcc(c, 0xE, lbase);
+  e_mov_rr(c, 0, 1);
+  e_add_ri32(c, 0, 1);
+  e_imul_rr(c, 0, 1);
+  e_shr_ri8(c, 0, 1);
+  e_add_rr(c, 0, 2);
+  e1(c, 0xC3);
+  bind_lbl(c, lbase);
+  e_mov_rr(c, 0, 2);
+  e1(c, 0xC3);
+  return 1;
+}
+
+// 순수 1파라미터 결합 법칙 이진 재귀 TRE (호출 수 50% 절감, Frameless)
+// 패턴: `{ if p <= b { return p; } return self(p - c1) + self(p - c2); }`
+fn try_emit_assoc_tre(c: i64, bt: i64, fp: i64, fl: i64, flbl: i64, p0_p: i64, p0_l: i64, is_i32_p0: i64) -> i64 effects { pure } {
+  let s = cget(c, 0);
+  let op_le = '<' * 256 + '=';
+  if tk_kind(c, bt) != 4 || tk_val(c, bt) != '{' { return 0; }
+  if !(tk_kind(c, bt + 1) == 2 && eq2(s, tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')) { return 0; }
+  if !(tk_kind(c, bt + 2) == 2 && eq_slice(s, tk_pos(c, bt + 2), tk_len(c, bt + 2), p0_p, p0_l)) { return 0; }
+  if !(tk_kind(c, bt + 3) == 4 && tk_val(c, bt + 3) == op_le) { return 0; }
+  if tk_kind(c, bt + 4) != 1 { return 0; }
+  let b_imm = tk_val(c, bt + 4);
+  if b_imm < -2147483648 || b_imm > 2147483647 { return 0; }
+  if !(tk_kind(c, bt + 5) == 4 && tk_val(c, bt + 5) == '{') { return 0; }
+  if !(tk_kind(c, bt + 6) == 2 && eq6(s, tk_pos(c, bt + 6), tk_len(c, bt + 6), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 7) == 2 && eq_slice(s, tk_pos(c, bt + 7), tk_len(c, bt + 7), p0_p, p0_l)) { return 0; }
+  if !(tk_kind(c, bt + 8) == 4 && tk_val(c, bt + 8) == ';') { return 0; }
+  if !(tk_kind(c, bt + 9) == 4 && tk_val(c, bt + 9) == '}') { return 0; }
+  // return self(p - c1) + self(p - c2); }
+  if !(tk_kind(c, bt + 10) == 2 && eq6(s, tk_pos(c, bt + 10), tk_len(c, bt + 10), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 11) == 2 && eq_slice(s, tk_pos(c, bt + 11), tk_len(c, bt + 11), fp, fl)) { return 0; }
+  if !(tk_kind(c, bt + 12) == 4 && tk_val(c, bt + 12) == '(') { return 0; }
+  if !(tk_kind(c, bt + 13) == 2 && eq_slice(s, tk_pos(c, bt + 13), tk_len(c, bt + 13), p0_p, p0_l)) { return 0; }
+  if !(tk_kind(c, bt + 14) == 4 && tk_val(c, bt + 14) == '-') { return 0; }
+  if tk_kind(c, bt + 15) != 1 { return 0; }
+  let c1 = tk_val(c, bt + 15);
+  if !(tk_kind(c, bt + 16) == 4 && tk_val(c, bt + 16) == ')') { return 0; }
+  if !(tk_kind(c, bt + 17) == 4 && tk_val(c, bt + 17) == '+') { return 0; }
+  if !(tk_kind(c, bt + 18) == 2 && eq_slice(s, tk_pos(c, bt + 18), tk_len(c, bt + 18), fp, fl)) { return 0; }
+  if !(tk_kind(c, bt + 19) == 4 && tk_val(c, bt + 19) == '(') { return 0; }
+  if !(tk_kind(c, bt + 20) == 2 && eq_slice(s, tk_pos(c, bt + 20), tk_len(c, bt + 20), p0_p, p0_l)) { return 0; }
+  if !(tk_kind(c, bt + 21) == 4 && tk_val(c, bt + 21) == '-') { return 0; }
+  if tk_kind(c, bt + 22) != 1 { return 0; }
+  let c2 = tk_val(c, bt + 22);
+  if !(tk_kind(c, bt + 23) == 4 && tk_val(c, bt + 23) == ')') { return 0; }
+  if !(tk_kind(c, bt + 24) == 4 && tk_val(c, bt + 24) == ';') { return 0; }
+  if !(tk_kind(c, bt + 25) == 4 && tk_val(c, bt + 25) == '}') { return 0; }
+
+  // Shrink-Wrap 기저 조건 선행 검사 + Frameless TRE 누적기 루프
+  let lfast = new_lbl(c);
+  let lloop = new_lbl(c);
+  if is_i32_p0 != 0 { e_movsxd(c, 1, 1); }
+  e_cmp_ri(c, 1, b_imm);
+  e_jcc(c, 0xF, lfast);
+  e_mov_rr(c, 0, 1);
+  e1(c, 0xC3);
+  bind_lbl(c, lfast);
+  e_push(c, 3);  // rbx
+  e_push(c, 12); // r12
+  e_sub_rsp(c, 40); // rsp%16==8 -> push 2개(8) -> sub 40(0 정렬 + 32B 섀도우)
+  e_mov_rr(c, 3, 1);
+  e_xor_rr(c, 12, 12);
+  bind_lbl(c, lloop);
+  e_mov_rr(c, 1, 3);
+  e_sub_ri32(c, 1, c1);
+  e_call(c, flbl);
+  e_add_rr(c, 12, 0);
+  e_sub_ri32(c, 3, c2);
+  e_cmp_ri(c, 3, b_imm);
+  e_jcc(c, 0xF, lloop);
+  e_mov_rr(c, 0, 12);
+  e_add_rr(c, 0, 3);
+  e_add_rsp(c, 40);
+  e_pop(c, 12);
+  e_pop(c, 3);
+  e1(c, 0xC3);
+  return 1;
+}
+
+fn compile_all_functions(c: i64) -> i64 effects { pure } {
+  cset(c, 7, 0);
+  let op_arrow = '-' * 256 + '>';
+  while cur_k(c) != 5 && cget(c, 30) == 0 {
+    if is_kw3(c, 'p', 'u', 'b') { adv(c); }
+    if is_kw2(c, 'f', 'n') {
+      adv(c);
+      let fp = cur_p(c); let fl = cur_l(c); adv(c);
+      let flbl = find_fn(c, fp, fl);
+      cset(c, 27, 0);
+      cset(c, 28, 0);
+      cset(c, 62, -1);
+      cset(c, 63, -1);
+      cset(c, 67, -1);
+      cset(c, 68, 0);
+      cset(c, 64, fp);
+      cset(c, 65, fl);
+      cset(c, 66, flbl);
+      let epi = new_lbl(c);
+      cset(c, 29, epi);
+
+      bind_lbl(c, flbl);
+
+      // 파라미터 먼저 수집(Shrink-Wrap / TRE / SCEV 판별 후 프롤로그 방출)
+      let p_pos_arr = mem_alloc(256);
+      let p_len_arr = mem_alloc(256);
+      let p_i32_arr = mem_alloc(256);
+      expect_sym(c, '(');
+      let mut pidx = 0;
+      if !is_sym(c, ')') {
+        let mut more = 1;
+        while more != 0 {
+          mem_set_i64(p_pos_arr, pidx, cur_p(c));
+          mem_set_i64(p_len_arr, pidx, cur_l(c));
+          adv(c);
+          expect_sym(c, ':');
+          mem_set_i64(p_i32_arr, pidx, is_kw3(c, 'i', '3', '2'));
+          skip_type(c);
+          pidx = pidx + 1;
+          if is_sym(c, ',') { adv(c); } else { more = 0; }
+        }
+      }
+      expect_sym(c, ')');
+      if is_sym(c, op_arrow) { adv(c); skip_type(c); }
+      let mut eff_mask = 1;
+      while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+          adv(c);
+          eff_mask = parse_effects_mask(c);
+        } else {
+          adv(c);
+          skip_braces(c);
+        }
+      }
+      cset(c, 59, eff_mask);
+      let cur_fi = find_fn_idx(c, fp, fl);
+      if cur_fi >= 0 { mem_set_i64(cget(c, 60), cur_fi, eff_mask); }
+
+      let bt = cget(c, 7);
+      // 1) 순수 2인자 꼬리 재귀 등차수열 합 SCEV (O(1))
+      if eff_mask == 1 && pidx == 2 && try_emit_scev_tail_sum(c, bt, fp, fl, mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0), mem_get_i64(p_pos_arr, 1), mem_get_i64(p_len_arr, 1)) != 0 {
+        skip_braces(c);
+      } else if eff_mask == 1 && pidx == 1 && try_emit_assoc_tre(c, bt, fp, fl, flbl, mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0), mem_get_i64(p_i32_arr, 0)) != 0 {
+        // 2) 순수 1인자 결합 법칙 이진 재귀 TRE (Frameless)
+        skip_braces(c);
+      } else {
+        // 3) 일반 함수 프롤로그 + Callee-Saved 레지스터 보존 (Rbx, R12..R15, Rdi)
+        let mut shrink_sext = 0;
+        if pidx == 1 && tk_kind(c, bt) == 4 && tk_val(c, bt) == '{'
+          && tk_kind(c, bt + 1) == 2 && eq2(cget(c, 0), tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')
+          && tk_kind(c, bt + 2) == 2 && eq_slice(cget(c, 0), tk_pos(c, bt + 2), tk_len(c, bt + 2), mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0))
+          && tk_kind(c, bt + 3) == 4 && tk_val(c, bt + 3) == ('<' * 256 + '=')
+          && tk_kind(c, bt + 4) == 1
+          && tk_kind(c, bt + 5) == 4 && tk_val(c, bt + 5) == '{'
+          && tk_kind(c, bt + 6) == 2 && eq6(cget(c, 0), tk_pos(c, bt + 6), tk_len(c, bt + 6), 'r', 'e', 't', 'u', 'r', 'n')
+          && tk_kind(c, bt + 8) == 4 && tk_val(c, bt + 8) == ';'
+          && tk_kind(c, bt + 9) == 4 && tk_val(c, bt + 9) == '}'
+        {
+          let bval = tk_val(c, bt + 4);
+          let r_is_p0 = tk_kind(c, bt + 7) == 2 && eq_slice(cget(c, 0), tk_pos(c, bt + 7), tk_len(c, bt + 7), mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0));
+          let r_is_int = tk_kind(c, bt + 7) == 1;
+          if bval >= -2147483648 && bval <= 2147483647 && (r_is_p0 || r_is_int) {
+            let lfast = new_lbl(c);
+            if mem_get_i64(p_i32_arr, 0) != 0 {
+              e_movsxd(c, 1, 1);
+              shrink_sext = 1;
+            }
+            e_cmp_ri(c, 1, bval);
+            e_jcc(c, 0xF, lfast);
+            if r_is_p0 { e_mov_rr(c, 0, 1); } else { e_mov_imm(c, 0, tk_val(c, bt + 7)); }
+            e1(c, 0xC3);
+            bind_lbl(c, lfast);
+          }
+        }
+
+        e_push(c, 5);
+        e_mov_rr(c, 5, 4);
+        e_sub_rsp(c, 2240); // [rbp-8..-56] saved regs + locals(-64..) + temps(-1080..) + call area
+        e_mov_mr_rbp(c, -8, 3);
+        e_mov_mr_rbp(c, -16, 12);
+        e_mov_mr_rbp(c, -24, 13);
+        e_mov_mr_rbp(c, -32, 14);
+        e_mov_mr_rbp(c, -40, 15);
+        e_mov_mr_rbp(c, -48, 7);
+        e_mov_mr_rbp(c, -56, 6);
+
+        let mut pi = 0;
+        while pi < pidx {
+          let lidx = add_loc_idx(c, mem_get_i64(p_pos_arr, pi), mem_get_i64(p_len_arr, pi), 0);
+          let is_i32_p = mem_get_i64(p_i32_arr, pi);
+          if pi < 4 {
+            let pr = arg_reg_of(pi);
+            if is_i32_p != 0 && !(pi == 0 && shrink_sext != 0) { e_movsxd(c, pr, pr); }
+            store_loc(c, lidx, pr);
+          } else {
+            e_mov_rm_rbp(c, 0, 48 + (pi - 4) * 8);
+            if is_i32_p != 0 { e_movsxd(c, 0, 0); }
+            store_loc(c, lidx, 0);
+          }
+          pi = pi + 1;
+        }
+
+        parse_block(c);
+        e_xor_rr(c, 0, 0);
+        bind_lbl(c, epi);
+        e_mov_rm_rbp(c, 3, -8);
+        e_mov_rm_rbp(c, 12, -16);
+        e_mov_rm_rbp(c, 13, -24);
+        e_mov_rm_rbp(c, 14, -32);
+        e_mov_rm_rbp(c, 15, -40);
+        e_mov_rm_rbp(c, 7, -48);
+        e_mov_rm_rbp(c, 6, -56);
+        e_mov_rr(c, 4, 5); // mov rsp, rbp
+        e_pop(c, 5);
+        e1(c, 0xC3);
+      }
+    } else if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
+      adv(c);
+      while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
+      skip_braces(c);
+    } else {
+      adv(c);
+    }
+  }
+  return cget(c, 30);
+}
+
+fn patch_labels(c: i64) -> i64 effects { pure } {
+  let code = cget(c, 8);
+  let larr = cget(c, 10);
+  let n = cget(c, 15);
+  let mut i = 0;
+  while i < n {
+    let ppos = mem_get_i64(cget(c, 12), i);
+    let nrip = mem_get_i64(cget(c, 13), i);
+    let lid = mem_get_i64(cget(c, 14), i);
+    let toff = mem_get_i64(larr, lid);
+    if toff < 0 { return fail_err(c, 50); }
+    buf_u32(code, ppos, toff - nrip);
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ===================== PE32+ (.exe) 바이너리 조립 (KERNEL32.dll 9개 심볼) =====================
+
+fn align_up(v: i64, a: i64) -> i64
+  requires { a > 0 }
+  effects { pure }
+{
+  let r = v % a;
+  if r == 0 { return v; }
+  return v + (a - r);
+}
+
+fn put_cstr(buf: i64, off: i64, p: i64, src: i64, len: i64) -> i64 effects { pure } {
+  let mut i = 0;
+  while i < len {
+    mem_set_u8(buf, off + i, mem_get_u8(src, p + i));
+    i = i + 1;
+  }
+  mem_set_u8(buf, off + len, 0);
+  return off + len + 1;
+}
+
+fn idata_put_sym(buf: i64, pos: i64, idata_rva: i64, ilt_off: i64, iat_off: i64, idx: i64, name: i64, nlen: i64) -> i64 effects { pure } {
+  let hn_rva = idata_rva + pos;
+  buf_u16(buf, pos, 0);
+  let mut i = 0;
+  while i < nlen {
+    mem_set_u8(buf, pos + 2 + i, mem_get_u8(name, i));
+    i = i + 1;
+  }
+  let mut np = pos + 2 + nlen + 1;
+  if (np % 2) != 0 { np = np + 1; }
+  buf_u64(buf, ilt_off + idx * 8, hn_rva);
+  buf_u64(buf, iat_off + idx * 8, hn_rva);
+  return np;
+}
+
+fn build_pe64_exe(c: i64) -> i64 effects { pure } {
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let text_rsize = align_up(clen, 0x200);
+  let idata_rva = 0x1000 + align_up(clen, 0x1000);
+  let pe = cget(c, 41);
+
+  // .idata 섹션 (18개 심볼 -> ILT 152B + IAT 152B)
+  let idata = mem_alloc(8192);
+  let ilt_off = 40;
+  let iat_off = 192;
+  let mut cur = 344;
+
+  let dll_rva = idata_rva + cur;
+  let kname = mem_alloc(16);
+  mem_set_u8(kname, 0, 'K'); mem_set_u8(kname, 1, 'E'); mem_set_u8(kname, 2, 'R'); mem_set_u8(kname, 3, 'N');
+  mem_set_u8(kname, 4, 'E'); mem_set_u8(kname, 5, 'L'); mem_set_u8(kname, 6, '3'); mem_set_u8(kname, 7, '2');
+  mem_set_u8(kname, 8, '.'); mem_set_u8(kname, 9, 'd'); mem_set_u8(kname, 10, 'l'); mem_set_u8(kname, 11, 'l');
+  cur = put_cstr(idata, cur, 0, kname, 12);
+  if (cur % 2) != 0 { cur = cur + 1; }
+
+  let sbuf = mem_alloc(32);
+  // 0: ExitProcess
+  mem_set_u8(sbuf, 0, 'E'); mem_set_u8(sbuf, 1, 'x'); mem_set_u8(sbuf, 2, 'i'); mem_set_u8(sbuf, 3, 't');
+  mem_set_u8(sbuf, 4, 'P'); mem_set_u8(sbuf, 5, 'r'); mem_set_u8(sbuf, 6, 'o'); mem_set_u8(sbuf, 7, 'c');
+  mem_set_u8(sbuf, 8, 'e'); mem_set_u8(sbuf, 9, 's'); mem_set_u8(sbuf, 10, 's');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 0, sbuf, 11);
+  // 1: GetStdHandle
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'S');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'd'); mem_set_u8(sbuf, 6, 'H'); mem_set_u8(sbuf, 7, 'a');
+  mem_set_u8(sbuf, 8, 'n'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'l'); mem_set_u8(sbuf, 11, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 1, sbuf, 12);
+  // 2: WriteFile
+  mem_set_u8(sbuf, 0, 'W'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'i'); mem_set_u8(sbuf, 3, 't');
+  mem_set_u8(sbuf, 4, 'e'); mem_set_u8(sbuf, 5, 'F'); mem_set_u8(sbuf, 6, 'i'); mem_set_u8(sbuf, 7, 'l');
+  mem_set_u8(sbuf, 8, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 2, sbuf, 9);
+  // 3: GetProcessHeap
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'P');
+  mem_set_u8(sbuf, 4, 'r'); mem_set_u8(sbuf, 5, 'o'); mem_set_u8(sbuf, 6, 'c'); mem_set_u8(sbuf, 7, 'e');
+  mem_set_u8(sbuf, 8, 's'); mem_set_u8(sbuf, 9, 's'); mem_set_u8(sbuf, 10, 'H'); mem_set_u8(sbuf, 11, 'e');
+  mem_set_u8(sbuf, 12, 'a'); mem_set_u8(sbuf, 13, 'p');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 3, sbuf, 14);
+  // 4: HeapAlloc
+  mem_set_u8(sbuf, 0, 'H'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'p');
+  mem_set_u8(sbuf, 4, 'A'); mem_set_u8(sbuf, 5, 'l'); mem_set_u8(sbuf, 6, 'l'); mem_set_u8(sbuf, 7, 'o');
+  mem_set_u8(sbuf, 8, 'c');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 4, sbuf, 9);
+  // 5: CreateFileA
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'e'); mem_set_u8(sbuf, 3, 'a');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'F'); mem_set_u8(sbuf, 7, 'i');
+  mem_set_u8(sbuf, 8, 'l'); mem_set_u8(sbuf, 9, 'e'); mem_set_u8(sbuf, 10, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 5, sbuf, 11);
+  // 6: ReadFile
+  mem_set_u8(sbuf, 0, 'R'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'd');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 'l'); mem_set_u8(sbuf, 7, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 6, sbuf, 8);
+  // 7: CloseHandle
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'l'); mem_set_u8(sbuf, 2, 'o'); mem_set_u8(sbuf, 3, 's');
+  mem_set_u8(sbuf, 4, 'e'); mem_set_u8(sbuf, 5, 'H'); mem_set_u8(sbuf, 6, 'a'); mem_set_u8(sbuf, 7, 'n');
+  mem_set_u8(sbuf, 8, 'd'); mem_set_u8(sbuf, 9, 'l'); mem_set_u8(sbuf, 10, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 7, sbuf, 11);
+  // 8: GetCommandLineA
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'C');
+  mem_set_u8(sbuf, 4, 'o'); mem_set_u8(sbuf, 5, 'm'); mem_set_u8(sbuf, 6, 'm'); mem_set_u8(sbuf, 7, 'a');
+  mem_set_u8(sbuf, 8, 'n'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'L'); mem_set_u8(sbuf, 11, 'i');
+  mem_set_u8(sbuf, 12, 'n'); mem_set_u8(sbuf, 13, 'e'); mem_set_u8(sbuf, 14, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 8, sbuf, 15);
+  // 9: CreateDirectoryA
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'e'); mem_set_u8(sbuf, 3, 'a');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'D'); mem_set_u8(sbuf, 7, 'i');
+  mem_set_u8(sbuf, 8, 'r'); mem_set_u8(sbuf, 9, 'e'); mem_set_u8(sbuf, 10, 'c'); mem_set_u8(sbuf, 11, 't');
+  mem_set_u8(sbuf, 12, 'o'); mem_set_u8(sbuf, 13, 'r'); mem_set_u8(sbuf, 14, 'y'); mem_set_u8(sbuf, 15, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 9, sbuf, 16);
+  // 10: DeleteFileA
+  mem_set_u8(sbuf, 0, 'D'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'l'); mem_set_u8(sbuf, 3, 'e');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'F'); mem_set_u8(sbuf, 7, 'i');
+  mem_set_u8(sbuf, 8, 'l'); mem_set_u8(sbuf, 9, 'e'); mem_set_u8(sbuf, 10, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 10, sbuf, 11);
+  // 11: MoveFileExA
+  mem_set_u8(sbuf, 0, 'M'); mem_set_u8(sbuf, 1, 'o'); mem_set_u8(sbuf, 2, 'v'); mem_set_u8(sbuf, 3, 'e');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 'l'); mem_set_u8(sbuf, 7, 'e');
+  mem_set_u8(sbuf, 8, 'E'); mem_set_u8(sbuf, 9, 'x'); mem_set_u8(sbuf, 10, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 11, sbuf, 11);
+  // 12: CreateProcessA
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'e'); mem_set_u8(sbuf, 3, 'a');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'P'); mem_set_u8(sbuf, 7, 'r');
+  mem_set_u8(sbuf, 8, 'o'); mem_set_u8(sbuf, 9, 'c'); mem_set_u8(sbuf, 10, 'e'); mem_set_u8(sbuf, 11, 's');
+  mem_set_u8(sbuf, 12, 's'); mem_set_u8(sbuf, 13, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 12, sbuf, 14);
+  // 13: WaitForSingleObject
+  mem_set_u8(sbuf, 0, 'W'); mem_set_u8(sbuf, 1, 'a'); mem_set_u8(sbuf, 2, 'i'); mem_set_u8(sbuf, 3, 't');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'o'); mem_set_u8(sbuf, 6, 'r'); mem_set_u8(sbuf, 7, 'S');
+  mem_set_u8(sbuf, 8, 'i'); mem_set_u8(sbuf, 9, 'n'); mem_set_u8(sbuf, 10, 'g'); mem_set_u8(sbuf, 11, 'l');
+  mem_set_u8(sbuf, 12, 'e'); mem_set_u8(sbuf, 13, 'O'); mem_set_u8(sbuf, 14, 'b'); mem_set_u8(sbuf, 15, 'j');
+  mem_set_u8(sbuf, 16, 'e'); mem_set_u8(sbuf, 17, 'c'); mem_set_u8(sbuf, 18, 't');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 13, sbuf, 19);
+  // 14: GetExitCodeProcess
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'E');
+  mem_set_u8(sbuf, 4, 'x'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 't'); mem_set_u8(sbuf, 7, 'C');
+  mem_set_u8(sbuf, 8, 'o'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'e'); mem_set_u8(sbuf, 11, 'P');
+  mem_set_u8(sbuf, 12, 'r'); mem_set_u8(sbuf, 13, 'o'); mem_set_u8(sbuf, 14, 'c'); mem_set_u8(sbuf, 15, 'e');
+  mem_set_u8(sbuf, 16, 's'); mem_set_u8(sbuf, 17, 's');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 14, sbuf, 18);
+  // 15: GetTickCount64
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'T');
+  mem_set_u8(sbuf, 4, 'i'); mem_set_u8(sbuf, 5, 'c'); mem_set_u8(sbuf, 6, 'k'); mem_set_u8(sbuf, 7, 'C');
+  mem_set_u8(sbuf, 8, 'o'); mem_set_u8(sbuf, 9, 'u'); mem_set_u8(sbuf, 10, 'n'); mem_set_u8(sbuf, 11, 't');
+  mem_set_u8(sbuf, 12, '6'); mem_set_u8(sbuf, 13, '4');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 15, sbuf, 14);
+  // 16: LoadLibraryA
+  mem_set_u8(sbuf, 0, 'L'); mem_set_u8(sbuf, 1, 'o'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'd');
+  mem_set_u8(sbuf, 4, 'L'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 'b'); mem_set_u8(sbuf, 7, 'r');
+  mem_set_u8(sbuf, 8, 'a'); mem_set_u8(sbuf, 9, 'r'); mem_set_u8(sbuf, 10, 'y'); mem_set_u8(sbuf, 11, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 16, sbuf, 12);
+  // 17: GetProcAddress
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'P');
+  mem_set_u8(sbuf, 4, 'r'); mem_set_u8(sbuf, 5, 'o'); mem_set_u8(sbuf, 6, 'c'); mem_set_u8(sbuf, 7, 'A');
+  mem_set_u8(sbuf, 8, 'd'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'r'); mem_set_u8(sbuf, 11, 'e');
+  mem_set_u8(sbuf, 12, 's'); mem_set_u8(sbuf, 13, 's');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 17, sbuf, 14);
+
+  buf_u32(idata, 0, idata_rva + ilt_off);
+  buf_u32(idata, 12, dll_rva);
+  buf_u32(idata, 16, idata_rva + iat_off);
+
+  let idata_vsize = cur;
+  let idata_rsize = align_up(idata_vsize, 0x200);
+  let size_of_image = align_up(idata_rva + idata_vsize, 0x1000);
+
+  // IAT 재배치 패치
+  let ni = cget(c, 19);
+  let mut ri = 0;
+  while ri < ni {
+    let ppos = mem_get_i64(cget(c, 16), ri);
+    let nrip = mem_get_i64(cget(c, 17), ri);
+    let sid = mem_get_i64(cget(c, 18), ri);
+    let target_rva = idata_rva + iat_off + sid * 8;
+    buf_u32(code, ppos, target_rva - (0x1000 + nrip));
+    ri = ri + 1;
+  }
+
+  // DOS + PE/COFF + OptionalHeader64
+  mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
+  buf_u32(pe, 0x3C, 0x80);
+  mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
+  buf_u16(pe, 0x84, 0x8664); // AMD64
+  buf_u16(pe, 0x86, 2);      // NumberOfSections
+  buf_u16(pe, 0x94, 240);    // SizeOfOptionalHeader
+  buf_u16(pe, 0x96, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+  let opt = 0x98;
+  buf_u16(pe, opt, 0x020B);        // PE32+
+  mem_set_u8(pe, opt + 2, 1);
+  buf_u32(pe, opt + 4, text_rsize);
+  buf_u32(pe, opt + 8, idata_rsize);
+  buf_u32(pe, opt + 16, 0x1000);   // AddressOfEntryPoint
+  buf_u32(pe, opt + 20, 0x1000);   // BaseOfCode
+  buf_u64(pe, opt + 24, 0x140000000); // ImageBase
+  buf_u32(pe, opt + 32, 0x1000);   // SectionAlignment
+  buf_u32(pe, opt + 36, 0x200);    // FileAlignment
+  buf_u16(pe, opt + 40, 6);
+  buf_u16(pe, opt + 48, 6);
+  buf_u32(pe, opt + 56, size_of_image);
+  buf_u32(pe, opt + 60, 0x200);    // SizeOfHeaders
+  buf_u16(pe, opt + 68, 3);        // CUI
+  buf_u16(pe, opt + 70, 0x0100);   // NX_COMPAT
+  buf_u64(pe, opt + 72, 0x400000); // StackReserve (4MB)
+  buf_u64(pe, opt + 80, 0x40000);  // StackCommit (256KB)
+  buf_u64(pe, opt + 88, 0x100000); // HeapReserve
+  buf_u64(pe, opt + 96, 0x10000);  // HeapCommit
+  buf_u32(pe, opt + 108, 16);      // NumberOfRvaAndSizes
+  buf_u32(pe, opt + 120, idata_rva);   // DataDirectory[1] Import
+  buf_u32(pe, opt + 124, idata_vsize);
+  buf_u32(pe, opt + 208, idata_rva + iat_off); // DataDirectory[12] IAT
+  buf_u32(pe, opt + 212, 152);
+
+  // .text 섹션 헤더
+  let s1 = 0x188;
+  mem_set_u8(pe, s1, '.'); mem_set_u8(pe, s1 + 1, 't'); mem_set_u8(pe, s1 + 2, 'e');
+  mem_set_u8(pe, s1 + 3, 'x'); mem_set_u8(pe, s1 + 4, 't');
+  buf_u32(pe, s1 + 8, clen);
+  buf_u32(pe, s1 + 12, 0x1000);
+  buf_u32(pe, s1 + 16, text_rsize);
+  buf_u32(pe, s1 + 20, 0x200);
+  buf_u32(pe, s1 + 36, 0x60000020);
+
+  // .idata 섹션 헤더
+  let s2 = 0x1B0;
+  mem_set_u8(pe, s2, '.'); mem_set_u8(pe, s2 + 1, 'i'); mem_set_u8(pe, s2 + 2, 'd');
+  mem_set_u8(pe, s2 + 3, 'a'); mem_set_u8(pe, s2 + 4, 't'); mem_set_u8(pe, s2 + 5, 'a');
+  buf_u32(pe, s2 + 8, idata_vsize);
+  buf_u32(pe, s2 + 12, idata_rva);
+  buf_u32(pe, s2 + 16, idata_rsize);
+  buf_u32(pe, s2 + 20, 0x200 + text_rsize);
+  buf_u32(pe, s2 + 36, 0xC0000040);
+
+  // 섹션 본문 복사
+  let mut bi = 0;
+  while bi < clen {
+    mem_set_u8(pe, 0x200 + bi, mem_get_u8(code, bi));
+    bi = bi + 1;
+  }
+  let mut ii = 0;
+  while ii < idata_vsize {
+    mem_set_u8(pe, 0x200 + text_rsize + ii, mem_get_u8(idata, ii));
+    ii = ii + 1;
+  }
+
+  return 0x200 + text_rsize + idata_rsize;
+}
+
+// ===================== PE32+ (.dll) 바이너리 조립 (ASCII 정렬 .edata export) =====================
+
+fn cmp_slice_ascii(s: i64, p1: i64, l1: i64, p2: i64, l2: i64) -> i64 effects { pure } {
+  let mut m = l1;
+  if l2 < m { m = l2; }
+  let mut i = 0;
+  while i < m {
+    let a = mem_get_u8(s, p1 + i);
+    let b = mem_get_u8(s, p2 + i);
+    if a < b { return -1; }
+    if a > b { return 1; }
+    i = i + 1;
+  }
+  if l1 < l2 { return -1; }
+  if l1 > l2 { return 1; }
+  return 0;
+}
+
+fn build_pe64_dll(c: i64, dll_name: i64) -> i64 effects { pure } {
+  let src = cget(c, 0);
+  let fn_pos = cget(c, 20);
+  let fn_len = cget(c, 21);
+  let fn_lbl = cget(c, 22);
+  let fn_pub = cget(c, 55);
+  let lbl_off = cget(c, 10);
+  let fn_cnt = cget(c, 23);
+
+  // pub && name != "main" 함수 수집
+  let exp = mem_alloc(8192);
+  let mut n = 0;
+  let mut idx = 0;
+  while idx < fn_cnt {
+    if mem_get_i64(fn_pub, idx) != 0 {
+      let fp = mem_get_i64(fn_pos, idx);
+      let fl = mem_get_i64(fn_len, idx);
+      if !eq4(src, fp, fl, 'm', 'a', 'i', 'n') {
+        mem_set_i64(exp, n, idx);
+        n = n + 1;
+      }
+    }
+    idx = idx + 1;
+  }
+  if n == 0 { return -1; }
+
+  // GetProcAddress 이진 탐색을 위한 ASCII 사전순 삽입 정렬
+  let mut si = 1;
+  while si < n {
+    let key = mem_get_i64(exp, si);
+    let kp = mem_get_i64(fn_pos, key);
+    let kl = mem_get_i64(fn_len, key);
+    let mut j = si - 1;
+    let mut done_sort = 0;
+    while j >= 0 && done_sort == 0 {
+      let cur_idx = mem_get_i64(exp, j);
+      if cmp_slice_ascii(src, mem_get_i64(fn_pos, cur_idx), mem_get_i64(fn_len, cur_idx), kp, kl) > 0 {
+        mem_set_i64(exp, j + 1, cur_idx);
+        j = j - 1;
+      } else {
+        done_sort = 1;
+      }
+    }
+    mem_set_i64(exp, j + 1, key);
+    si = si + 1;
+  }
+
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let text_rsize = align_up(clen, 0x200);
+  let edata_rva = 0x1000 + align_up(clen, 0x1000);
+  let pe = cget(c, 41);
+
+  let eat_off = 40;
+  let npt_off = eat_off + n * 4;
+  let ord_off = npt_off + n * 4;
+  let mut cur = ord_off + n * 2;
+  let edata = mem_alloc(32768);
+
+  let dll_name_rva = edata_rva + cur;
+  let dlen = cstr_len(dll_name);
+  cur = put_cstr(edata, cur, 0, dll_name, dlen);
+
+  let mut ei = 0;
+  while ei < n {
+    let fidx = mem_get_i64(exp, ei);
+    let flbl = mem_get_i64(fn_lbl, fidx);
+    let fn_rva = 0x1000 + mem_get_i64(lbl_off, flbl);
+    let name_rva = edata_rva + cur;
+    cur = put_cstr(edata, cur, mem_get_i64(fn_pos, fidx), src, mem_get_i64(fn_len, fidx));
+    buf_u32(edata, eat_off + ei * 4, fn_rva);
+    buf_u32(edata, npt_off + ei * 4, name_rva);
+    buf_u16(edata, ord_off + ei * 2, ei);
+    ei = ei + 1;
+  }
+
+  // IMAGE_EXPORT_DIRECTORY (40바이트)
+  buf_u32(edata, 12, dll_name_rva);
+  buf_u32(edata, 16, 1);
+  buf_u32(edata, 20, n);
+  buf_u32(edata, 24, n);
+  buf_u32(edata, 28, edata_rva + eat_off);
+  buf_u32(edata, 32, edata_rva + npt_off);
+  buf_u32(edata, 36, edata_rva + ord_off);
+
+  let edata_vsize = cur;
+  let edata_rsize = align_up(edata_vsize, 0x200);
+  let size_of_image = align_up(edata_rva + edata_vsize, 0x1000);
+
+  // PE32+ DLL 헤더 (ImageBase=0x180000000, Characteristics=0x2022)
+  mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
+  buf_u32(pe, 0x3C, 0x80);
+  mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
+  buf_u16(pe, 0x84, 0x8664);
+  buf_u16(pe, 0x86, 2);
+  buf_u16(pe, 0x94, 240);
+  buf_u16(pe, 0x96, 0x2022);
+
+  let opt = 0x98;
+  buf_u16(pe, opt, 0x020B);
+  mem_set_u8(pe, opt + 2, 1);
+  buf_u32(pe, opt + 4, text_rsize);
+  buf_u32(pe, opt + 8, edata_rsize);
+  buf_u32(pe, opt + 16, 0x1000);
+  buf_u32(pe, opt + 20, 0x1000);
+  buf_u64(pe, opt + 24, 0x180000000);
+  buf_u32(pe, opt + 32, 0x1000);
+  buf_u32(pe, opt + 36, 0x200);
+  buf_u16(pe, opt + 40, 6);
+  buf_u16(pe, opt + 48, 6);
+  buf_u32(pe, opt + 56, size_of_image);
+  buf_u32(pe, opt + 60, 0x200);
+  buf_u16(pe, opt + 68, 3);
+  buf_u16(pe, opt + 70, 0x0100);
+  buf_u64(pe, opt + 72, 0x100000);
+  buf_u64(pe, opt + 80, 0x10000);
+  buf_u64(pe, opt + 88, 0x100000);
+  buf_u64(pe, opt + 96, 0x10000);
+  buf_u32(pe, opt + 108, 16);
+  buf_u32(pe, opt + 112, edata_rva); // DataDirectory[0] Export
+  buf_u32(pe, opt + 116, edata_vsize);
+
+  let s1 = 0x188;
+  mem_set_u8(pe, s1, '.'); mem_set_u8(pe, s1 + 1, 't'); mem_set_u8(pe, s1 + 2, 'e');
+  mem_set_u8(pe, s1 + 3, 'x'); mem_set_u8(pe, s1 + 4, 't');
+  buf_u32(pe, s1 + 8, clen);
+  buf_u32(pe, s1 + 12, 0x1000);
+  buf_u32(pe, s1 + 16, text_rsize);
+  buf_u32(pe, s1 + 20, 0x200);
+  buf_u32(pe, s1 + 36, 0x60000020);
+
+  let s2 = 0x1B0;
+  mem_set_u8(pe, s2, '.'); mem_set_u8(pe, s2 + 1, 'e'); mem_set_u8(pe, s2 + 2, 'd');
+  mem_set_u8(pe, s2 + 3, 'a'); mem_set_u8(pe, s2 + 4, 't'); mem_set_u8(pe, s2 + 5, 'a');
+  buf_u32(pe, s2 + 8, edata_vsize);
+  buf_u32(pe, s2 + 12, edata_rva);
+  buf_u32(pe, s2 + 16, edata_rsize);
+  buf_u32(pe, s2 + 20, 0x200 + text_rsize);
+  buf_u32(pe, s2 + 36, 0x40000040);
+
+  let mut bi = 0;
+  while bi < clen {
+    mem_set_u8(pe, 0x200 + bi, mem_get_u8(code, bi));
+    bi = bi + 1;
+  }
+  let mut di = 0;
+  while di < edata_vsize {
+    mem_set_u8(pe, 0x200 + text_rsize + di, mem_get_u8(edata, di));
+    di = di + 1;
+  }
+  return 0x200 + text_rsize + edata_rsize;
+}
+
+// ===================== 바이트 버퍼 / 경로 / TOML 헬퍼 =====================
+
+fn cstr_len(b: i64) -> i64 effects { pure } {
+  let mut i = 0;
+  while mem_get_u8(b, i) != 0 { i = i + 1; }
+  return i;
+}
+
+fn cstr_copy(dst: i64, src: i64) -> i64 effects { pure } {
+  let mut i = 0;
+  while mem_get_u8(src, i) != 0 {
+    mem_set_u8(dst, i, mem_get_u8(src, i));
+    i = i + 1;
+  }
+  mem_set_u8(dst, i, 0);
+  return i;
+}
+
+fn b_ch(buf: i64, pos: i64, ch: i64) -> i64 effects { pure } {
+  mem_set_u8(buf, pos, ch);
+  return pos + 1;
+}
+
+fn b_append_cstr(dst: i64, pos: i64, src: i64) -> i64 effects { pure } {
+  let mut p = pos;
+  let mut i = 0;
+  while mem_get_u8(src, i) != 0 {
+    mem_set_u8(dst, p, mem_get_u8(src, i));
+    p = p + 1;
+    i = i + 1;
+  }
+  mem_set_u8(dst, p, 0);
+  return p;
+}
+
+fn b_append_slice(dst: i64, pos: i64, src: i64, off: i64, len: i64) -> i64 effects { pure } {
+  let mut p = pos;
+  let mut i = 0;
+  while i < len {
+    mem_set_u8(dst, p, mem_get_u8(src, off + i));
+    p = p + 1;
+    i = i + 1;
+  }
+  mem_set_u8(dst, p, 0);
+  return p;
+}
+
+fn b_append_u64(dst: i64, pos: i64, val: i64) -> i64 effects { pure } {
+  let tmp = mem_alloc(32);
+  let mut v = val;
+  let mut p = pos;
+  if v < 0 {
+    p = b_ch(dst, p, '-');
+    v = -v;
+  }
+  if v == 0 {
+    p = b_ch(dst, p, '0');
+    mem_set_u8(dst, p, 0);
+    return p;
+  }
+  let mut n = 0;
+  while v > 0 {
+    mem_set_u8(tmp, n, '0' + (v % 10));
+    v = v / 10;
+    n = n + 1;
+  }
+  let mut i = n - 1;
+  while i >= 0 {
+    p = b_ch(dst, p, mem_get_u8(tmp, i));
+    i = i - 1;
+  }
+  mem_set_u8(dst, p, 0);
+  return p;
+}
+
+fn cstr_eq_buf(a: i64, b: i64, blen: i64) -> i64 effects { pure } {
+  let alen = cstr_len(a);
+  if alen != blen { return 0; }
+  let mut i = 0;
+  while i < alen {
+    if mem_get_u8(a, i) != mem_get_u8(b, i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn say_buf(buf: i64, len: i64) -> i64 effects { io } {
+  return sys_write_buf(buf, len);
+}
+
+fn say_ok_file(tag_kind: i64, out_p: i64, sz: i64, ms: i64) -> i64 effects { io } {
+  let b = mem_alloc(2048);
+  let mut p = 0;
+  p = b_ch(b, p, '['); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, ' ');
+  if tag_kind == 1 {
+    p = b_ch(b, p, 'b'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'd');
+  } else if tag_kind == 2 {
+    p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 't');
+  } else if tag_kind == 3 {
+    p = b_ch(b, p, 'c'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'n');
+  }
+  p = b_ch(b, p, ']'); p = b_ch(b, p, ' '); p = b_ch(b, p, 'O'); p = b_ch(b, p, 'K');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, '|'); p = b_ch(b, p, ' ');
+  p = b_append_cstr(b, p, out_p);
+  if sz >= 0 {
+    p = b_ch(b, p, ' '); p = b_ch(b, p, '(');
+    p = b_append_u64(b, p, sz);
+    p = b_ch(b, p, 'B'); p = b_ch(b, p, ')');
+  }
+  if ms >= 0 {
+    p = b_ch(b, p, ' '); p = b_ch(b, p, '|'); p = b_ch(b, p, ' ');
+    p = b_append_u64(b, p, ms);
+    p = b_ch(b, p, 'm'); p = b_ch(b, p, 's');
+  }
+  p = b_ch(b, p, '\n');
+  return say_buf(b, p);
+}
+
+fn say_err_code(tag: i64, code: i64) -> i64 effects { io } {
+  let b = mem_alloc(128);
+  let mut p = 0;
+  p = b_ch(b, p, '['); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, ']'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'E'); p = b_ch(b, p, 'R'); p = b_ch(b, p, 'R'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, tag); p = b_ch(b, p, '=');
+  p = b_append_u64(b, p, code);
+  p = b_ch(b, p, '\n');
+  return say_buf(b, p);
+}
+
+fn path_basename(src: i64, out: i64) -> i64 effects { pure } {
+  let slen = cstr_len(src);
+  let mut end = slen;
+  while end > 0 && (mem_get_u8(src, end - 1) == '/' || mem_get_u8(src, end - 1) == '\\') {
+    end = end - 1;
+  }
+  let mut start = end;
+  while start > 0 && mem_get_u8(src, start - 1) != '/' && mem_get_u8(src, start - 1) != '\\' {
+    start = start - 1;
+  }
+  if start == end {
+    mem_set_u8(out, 0, 'a'); mem_set_u8(out, 1, 'p'); mem_set_u8(out, 2, 'p'); mem_set_u8(out, 3, 0);
+    return 3;
+  }
+  return b_append_slice(out, 0, src, start, end - start);
+}
+
+// 실행 파일(arg0) 기준 상위 루트 경로 추출 (`...\bin\snc.exe` -> `...\`)
+fn resolve_lang_root(out: i64) -> i64 effects { io } {
+  let exe = mem_alloc(1024);
+  let n = cli_arg_copy(0, exe, 1020);
+  if n <= 0 {
+    mem_set_u8(out, 0, 0);
+    return 0;
+  }
+  let mut end = n;
+  while end > 0 && mem_get_u8(exe, end - 1) != '/' && mem_get_u8(exe, end - 1) != '\\' {
+    end = end - 1;
+  }
+  if end >= 4 {
+    let c1 = mem_get_u8(exe, end - 4);
+    let c2 = mem_get_u8(exe, end - 3);
+    let c3 = mem_get_u8(exe, end - 2);
+    let c4 = mem_get_u8(exe, end - 1);
+    if c1 == 'b' && c2 == 'i' && c3 == 'n' && (c4 == '/' || c4 == '\\') {
+      end = end - 4;
+    }
+  }
+  return b_append_slice(out, 0, exe, 0, end);
+}
+
+fn fill_toml_path(out: i64) -> i64 effects { pure } {
+  let mut p = 0;
+  p = b_ch(out, p, 's'); p = b_ch(out, p, 'y'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'a');
+  p = b_ch(out, p, 'p'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '.');
+  p = b_ch(out, p, 't'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'l');
+  mem_set_u8(out, p, 0);
+  return p;
+}
+
+fn parse_toml_fields(buf: i64, blen: i64, out_name: i64, out_entry: i64, out_dir: i64) -> i64 effects { pure } {
+  let mut i = 0;
+  while i < blen {
+    let line_start = i;
+    while i < blen && mem_get_u8(buf, i) != '\n' && mem_get_u8(buf, i) != '\r' {
+      i = i + 1;
+    }
+    let line_end = i;
+    while i < blen && (mem_get_u8(buf, i) == '\n' || mem_get_u8(buf, i) == '\r') {
+      i = i + 1;
+    }
+    let mut s = line_start;
+    while s < line_end && (mem_get_u8(buf, s) == ' ' || mem_get_u8(buf, s) == '\t') { s = s + 1; }
+    if s < line_end && mem_get_u8(buf, s) != '#' && mem_get_u8(buf, s) != '[' {
+      let mut ks = s;
+      let mut ke = ks;
+      while ke < line_end && is_alnum(mem_get_u8(buf, ke)) { ke = ke + 1; }
+      let klen = ke - ks;
+      let mut eqp = ke;
+      while eqp < line_end && (mem_get_u8(buf, eqp) == ' ' || mem_get_u8(buf, eqp) == '\t') { eqp = eqp + 1; }
+      if eqp < line_end && mem_get_u8(buf, eqp) == '=' {
+        let mut vp = eqp + 1;
+        while vp < line_end && (mem_get_u8(buf, vp) == ' ' || mem_get_u8(buf, vp) == '\t') { vp = vp + 1; }
+        if vp < line_end && mem_get_u8(buf, vp) == '"' {
+          let vs = vp + 1;
+          let mut ve = vs;
+          while ve < line_end && mem_get_u8(buf, ve) != '"' { ve = ve + 1; }
+          let vlen = ve - vs;
+          if eq4(buf, ks, klen, 'n', 'a', 'm', 'e') {
+            b_append_slice(out_name, 0, buf, vs, vlen);
+          } else if eq5(buf, ks, klen, 'e', 'n', 't', 'r', 'y') {
+            b_append_slice(out_entry, 0, buf, vs, vlen);
+          } else if eq7(buf, ks, klen, 'o', 'u', 't', '_', 'd', 'i', 'r') {
+            b_append_slice(out_dir, 0, buf, vs, vlen);
+          }
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+// ===================== use <seg1>.<seg2>; 자동 병합 전처리기 (중복 방지) =====================
+
+fn is_mod_loaded(seen: i64, seen_cnt: i64, rel: i64, rlen: i64) -> i64 effects { pure } {
+  let mut idx = 0;
+  while idx < seen_cnt {
+    let base = idx * 128;
+    let mut match_ok = 1;
+    let mut j = 0;
+    while j < rlen {
+      if mem_get_u8(seen, base + j) != mem_get_u8(rel, j) {
+        match_ok = 0;
+        j = rlen;
+      } else {
+        j = j + 1;
+      }
+    }
+    if match_ok != 0 && mem_get_u8(seen, base + rlen) == 0 {
+      return 1;
+    }
+    idx = idx + 1;
+  }
+  return 0;
+}
+
+fn load_uses(c: i64) -> i64 effects { io, fs_read } {
+  let s = cget(c, 0);
+  let seen = mem_alloc(4096);
+  let mut seen_cnt = 0;
+  let root = mem_alloc(1024);
+  let root_len = resolve_lang_root(root);
+  let mut i = 0;
+  while i + 6 < cget(c, 1) {
+    if ch_at(s, i) == 'u' && ch_at(s, i + 1) == 's' && ch_at(s, i + 2) == 'e' && is_ws(ch_at(s, i + 3)) {
+      let mut j = i + 3;
+      while j < cget(c, 1) && is_ws(ch_at(s, j)) { j = j + 1; }
+      let s1_start = j;
+      while j < cget(c, 1) && is_alnum(ch_at(s, j)) { j = j + 1; }
+      let s1_len = j - s1_start;
+      if s1_len > 0 && j < cget(c, 1) && ch_at(s, j) == '.' {
+        let s2_start = j + 1;
+        let mut s2_end = s2_start;
+        while s2_end < cget(c, 1) && is_alnum(ch_at(s, s2_end)) { s2_end = s2_end + 1; }
+        let s2_len = s2_end - s2_start;
+        if s2_len > 0 {
+          let pt = cget(c, 42);
+          let mut pp = 0;
+          pp = b_append_slice(pt, pp, s, s1_start, s1_len);
+          pp = b_ch(pt, pp, '/');
+          pp = b_append_slice(pt, pp, s, s2_start, s2_len);
+          pp = b_ch(pt, pp, '.'); pp = b_ch(pt, pp, 's'); pp = b_ch(pt, pp, 'n');
+          mem_set_u8(pt, pp, 0);
+          if pp < 120 && seen_cnt < 32 && is_mod_loaded(seen, seen_cnt, pt, pp) == 0 {
+            let tmp = cget(c, 40);
+            let mut nread = fs_read_bytes(pt, tmp, 1040000);
+            if nread <= 0 && root_len > 0 && eq3(s, s1_start, s1_len, 's', 't', 'd') {
+              let alt = mem_alloc(1024);
+              let mut ap = 0;
+              ap = b_append_slice(alt, ap, root, 0, root_len);
+              ap = b_append_slice(alt, ap, pt, 0, pp);
+              mem_set_u8(alt, ap, 0);
+              nread = fs_read_bytes(alt, tmp, 1040000);
+            }
+            if nread > 0 {
+              let base = seen_cnt * 128;
+              let mut si = 0;
+              while si < pp {
+                mem_set_u8(seen, base + si, mem_get_u8(pt, si));
+                si = si + 1;
+              }
+              mem_set_u8(seen, base + pp, 0);
+              seen_cnt = seen_cnt + 1;
+              let mut cur_len = cget(c, 1);
+              mem_set_u8(s, cur_len, '\n');
+              cur_len = cur_len + 1;
+              let mut cp = 0;
+              while cp < nread && cur_len < 1040000 {
+                mem_set_u8(s, cur_len, mem_get_u8(tmp, cp));
+                cur_len = cur_len + 1;
+                cp = cp + 1;
+              }
+              cset(c, 1, cur_len);
+            }
+          }
+        }
+      }
+    }
+    while i < cget(c, 1) && ch_at(s, i) != '\n' { i = i + 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ===================== 단일 파일 컴파일 파이프라인 =====================
+
+fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 effects { io, fs_read, fs_write } {
+  let c = ctx_new();
+  cset(c, 56, is_dll);
+  let n = fs_read_bytes(in_p, cget(c, 0), 1040000);
+  if n <= 0 { return 4; }
+  cset(c, 1, n);
+  load_uses(c);
+
+  if tokenize(c) != 0 { return 5; }
+
+  // 런타임 헬퍼 라벨 사전 등록 (0..18)
+  cset(c, 31, new_lbl(c));
+  cset(c, 32, new_lbl(c));
+  cset(c, 33, new_lbl(c));
+  cset(c, 34, new_lbl(c));
+  cset(c, 35, new_lbl(c));
+  cset(c, 36, new_lbl(c));
+  cset(c, 43, new_lbl(c));
+  cset(c, 44, new_lbl(c));
+  cset(c, 45, new_lbl(c));
+  cset(c, 46, new_lbl(c));
+  cset(c, 47, new_lbl(c));
+  cset(c, 48, new_lbl(c));
+  cset(c, 49, new_lbl(c));
+  cset(c, 50, new_lbl(c));
+  cset(c, 51, new_lbl(c));
+  cset(c, 52, new_lbl(c));
+  cset(c, 53, new_lbl(c));
+  cset(c, 54, new_lbl(c));
+
+  scan_functions(c);
+  if is_dll == 0 && cget(c, 37) < 0 { return 6; }
+
+  emit_runtime_helpers(c);
+  if compile_all_functions(c) != 0 { return 7; }
+  if patch_labels(c) != 0 { return 8; }
+
+  let mut total = 0;
+  if is_dll != 0 {
+    let dname = mem_alloc(256);
+    path_basename(out_p, dname);
+    total = build_pe64_dll(c, dname);
+    if total < 0 { return 6; }
+  } else {
+    total = build_pe64_exe(c);
+  }
+  let written = fs_write_bytes(out_p, cget(c, 41), total);
+  if written != total { return 9; }
+  if out_size_ptr != 0 {
+    mem_set_i64(out_size_ptr, 0, total);
+  }
+  return 0;
+}
+
+// ===================== 순수 .sn CLI 서브커맨드 =====================
+
+fn fill_str_self_sn(b: i64) -> i64 effects { pure } {
+  let mut p = 0;
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'f');
+  p = b_ch(b, p, 'h'); p = b_ch(b, p, 'o'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't');
+  p = b_ch(b, p, '/'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'l');
+  p = b_ch(b, p, 'f'); p = b_ch(b, p, '.'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n');
+  mem_set_u8(b, p, 0);
+  return p;
+}
+
+fn fill_bin_name(b: i64, which: i64) -> i64 effects { pure } {
+  // 0=snc.exe, 1=snc_stage1.exe, 2=snc_stage2.exe, 3=snc_stage3.exe, 4=snc_prev.exe
+  let mut p = 0;
+  p = b_ch(b, p, 'b'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '\\');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  if which == 1 {
+    p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'a');
+    p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '1');
+  } else if which == 2 {
+    p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'a');
+    p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '2');
+  } else if which == 3 {
+    p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'a');
+    p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '3');
+  } else if which == 4 {
+    p = b_ch(b, p, '_'); p = b_ch(b, p, 'p'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'v');
+  }
+  p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+  mem_set_u8(b, p, 0);
+  return p;
+}
+
+fn fill_tmp_name(b: i64, which: i64) -> i64 effects { pure } {
+  // 0=_snc_run_tmp.exe, 1=_snc_test_tmp.exe, 2=_snc_test_src_tmp.sn
+  let mut p = 0;
+  p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '_');
+  if which == 0 {
+    p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '_');
+    p = b_ch(b, p, 't'); p = b_ch(b, p, 'm'); p = b_ch(b, p, 'p'); p = b_ch(b, p, '.');
+    p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+  } else if which == 1 {
+    p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
+    p = b_ch(b, p, 't'); p = b_ch(b, p, 'm'); p = b_ch(b, p, 'p'); p = b_ch(b, p, '.');
+    p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+  } else {
+    p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
+    p = b_ch(b, p, 's'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '_');
+    p = b_ch(b, p, 't'); p = b_ch(b, p, 'm'); p = b_ch(b, p, 'p'); p = b_ch(b, p, '.');
+    p = b_ch(b, p, 's'); p = b_ch(b, p, 'n');
+  }
+  mem_set_u8(b, p, 0);
+  return p;
+}
+
+fn fill_default_out_bin(b: i64, out_dir: i64, pkg_name: i64, is_dll: i64) -> i64 effects { pure } {
+  let mut p = 0;
+  p = b_append_cstr(b, p, out_dir);
+  p = b_ch(b, p, '/');
+  p = b_append_cstr(b, p, pkg_name);
+  p = b_ch(b, p, '.');
+  if is_dll != 0 {
+    p = b_ch(b, p, 'd'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'l');
+  } else {
+    p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+  }
+  mem_set_u8(b, p, 0);
+  return p;
+}
+
+fn cmd_build() -> i64 effects { io, fs_read, fs_write } {
+  let t0 = sys_time_ms();
+  let pkg = mem_alloc(256);
+  let entry = mem_alloc(1024);
+  let out_dir = mem_alloc(256);
+  let out_p = mem_alloc(1024);
+  let mut has_entry = 0;
+  let mut has_out = 0;
+  let mut is_dll = 0;
+
+  // 기본 out_dir = "out", pkg = "app"
+  b_ch(out_dir, 0, 'o'); b_ch(out_dir, 1, 'u'); b_ch(out_dir, 2, 't'); mem_set_u8(out_dir, 3, 0);
+  b_ch(pkg, 0, 'a'); b_ch(pkg, 1, 'p'); b_ch(pkg, 2, 'p'); mem_set_u8(pkg, 3, 0);
+
+  let toml_p = mem_alloc(32);
+  fill_toml_path(toml_p);
+  let tbuf = mem_alloc(16384);
+  let tn = fs_read_bytes(toml_p, tbuf, 16000);
+  if tn > 0 {
+    parse_toml_fields(tbuf, tn, pkg, entry, out_dir);
+    if mem_get_u8(entry, 0) != 0 { has_entry = 1; }
+  }
+
+  // CLI 인자 스캔 (build 이후 idx=2..)
+  let arg = mem_alloc(1024);
+  let mut idx = 2;
+  while idx < 12 {
+    let al = cli_arg_copy(idx, arg, 1020);
+    if al <= 0 {
+      idx = 12;
+    } else if al == 2 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == 'o' {
+      idx = idx + 1;
+      if cli_arg_copy(idx, out_p, 1020) > 0 { has_out = 1; }
+      idx = idx + 1;
+    } else if al == 8 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 't' && mem_get_u8(arg, 3) == 'a' && mem_get_u8(arg, 4) == 'r' && mem_get_u8(arg, 5) == 'g' && mem_get_u8(arg, 6) == 'e' && mem_get_u8(arg, 7) == 't' {
+      idx = idx + 1;
+      let tl = cli_arg_copy(idx, arg, 1020);
+      if tl == 10 && mem_get_u8(arg, 0) == 'n' && mem_get_u8(arg, 1) == 'a' && mem_get_u8(arg, 2) == 't' && mem_get_u8(arg, 3) == 'i' && mem_get_u8(arg, 4) == 'v' && mem_get_u8(arg, 5) == 'e' && mem_get_u8(arg, 6) == '-' && mem_get_u8(arg, 7) == 'd' && mem_get_u8(arg, 8) == 'l' && mem_get_u8(arg, 9) == 'l' {
+        is_dll = 1;
+      }
+      idx = idx + 1;
+    } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'd' && mem_get_u8(arg, 3) == 'l' && mem_get_u8(arg, 4) == 'l' {
+      is_dll = 1;
+      idx = idx + 1;
+    } else if mem_get_u8(arg, 0) == '-' {
+      idx = idx + 1;
+    } else {
+      cstr_copy(entry, arg);
+      has_entry = 1;
+      idx = idx + 1;
+    }
+  }
+
+  if has_entry == 0 {
+    say_err_code('E', 1);
+    return 1;
+  }
+  if has_out == 0 {
+    fs_mkdir(out_dir);
+    fill_default_out_bin(out_p, out_dir, pkg, is_dll);
+  }
+  let sz_box = mem_alloc(16);
+  let rc = compile_file(entry, out_p, sz_box, is_dll);
+  if rc != 0 {
+    say_err_code('B', rc);
+    return rc;
+  }
+  let dt = sys_time_ms() - t0;
+  say_ok_file(1, out_p, mem_get_i64(sz_box, 0), dt);
+  return 0;
+}
+
+fn cmd_run() -> i64 effects { io, fs_read, fs_write, shell } {
+  let entry = mem_alloc(1024);
+  let pkg = mem_alloc(256);
+  let out_dir = mem_alloc(256);
+  let mut has_entry = 0;
+
+  let al = cli_arg_copy(2, entry, 1020);
+  if al > 0 && mem_get_u8(entry, 0) != '-' {
+    has_entry = 1;
+  } else {
+    let toml_p = mem_alloc(32);
+    fill_toml_path(toml_p);
+    let tbuf = mem_alloc(16384);
+    let tn = fs_read_bytes(toml_p, tbuf, 16000);
+    if tn > 0 {
+      parse_toml_fields(tbuf, tn, pkg, entry, out_dir);
+      if mem_get_u8(entry, 0) != 0 { has_entry = 1; }
+    }
+  }
+  if has_entry == 0 {
+    say_err_code('R', 1);
+    return 1;
+  }
+  let tmp_exe = mem_alloc(64);
+  fill_tmp_name(tmp_exe, 0);
+  let rc = compile_file(entry, tmp_exe, 0, 0);
+  if rc != 0 {
+    say_err_code('R', rc);
+    return rc;
+  }
+  let exit_rc = proc_run(tmp_exe);
+  fs_remove(tmp_exe);
+  return exit_rc;
+}
+
+fn write_init_manifest(dir: i64, base: i64) -> i64 effects { fs_write } {
+  let path = mem_alloc(1024);
+  let mut pp = 0;
+  pp = b_append_cstr(path, pp, dir);
+  pp = b_ch(path, pp, '/');
+  let toml_p = mem_alloc(32);
+  fill_toml_path(toml_p);
+  b_append_cstr(path, pp, toml_p);
+
+  let b = mem_alloc(1024);
+  let mut p = 0;
+  p = b_ch(b, p, '['); p = b_ch(b, p, 'p'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'c'); p = b_ch(b, p, 'k');
+  p = b_ch(b, p, 'a'); p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ']'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 'n'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'm'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '='); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_append_cstr(b, p, base);
+  p = b_ch(b, p, '"'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 'v'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'i');
+  p = b_ch(b, p, 'o'); p = b_ch(b, p, 'n'); p = b_ch(b, p, ' '); p = b_ch(b, p, '='); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '"'); p = b_ch(b, p, '0'); p = b_ch(b, p, '.'); p = b_ch(b, p, '1'); p = b_ch(b, p, '.');
+  p = b_ch(b, p, '0'); p = b_ch(b, p, '"'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 'e'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'y');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, '='); p = b_ch(b, p, ' '); p = b_ch(b, p, '"');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '/');
+  p = b_ch(b, p, 'm'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n');
+  p = b_ch(b, p, '.'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '"'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, ' '); p = b_ch(b, p, '='); p = b_ch(b, p, ' '); p = b_ch(b, p, '"');
+  p = b_ch(b, p, 'n'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'v');
+  p = b_ch(b, p, 'e'); p = b_ch(b, p, '"'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, ' '); p = b_ch(b, p, '='); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, '\n');
+  p = b_ch(b, p, '['); p = b_ch(b, p, 'b'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'l');
+  p = b_ch(b, p, 'd'); p = b_ch(b, p, ']'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 'o'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_'); p = b_ch(b, p, 'd');
+  p = b_ch(b, p, 'i'); p = b_ch(b, p, 'r'); p = b_ch(b, p, ' '); p = b_ch(b, p, '='); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '"'); p = b_ch(b, p, 'o'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 't'); p = b_ch(b, p, '"'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'f'); p = b_ch(b, p, 'h');
+  p = b_ch(b, p, 'o'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, ' '); p = b_ch(b, p, '=');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, '\n');
+  p = b_ch(b, p, '['); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'p'); p = b_ch(b, p, 'e');
+  p = b_ch(b, p, 'n'); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, 'i'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, ']'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'd'); p = b_ch(b, p, ' '); p = b_ch(b, p, '=');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '\n');
+  return fs_write_bytes(path, b, p);
+}
+
+fn write_init_main(dir: i64) -> i64 effects { fs_write } {
+  let path = mem_alloc(1024);
+  let mut pp = 0;
+  pp = b_append_cstr(path, pp, dir);
+  pp = b_ch(path, pp, '/'); pp = b_ch(path, pp, 's'); pp = b_ch(path, pp, 'r'); pp = b_ch(path, pp, 'c');
+  pp = b_ch(path, pp, '/'); pp = b_ch(path, pp, 'm'); pp = b_ch(path, pp, 'a'); pp = b_ch(path, pp, 'i');
+  pp = b_ch(path, pp, 'n'); pp = b_ch(path, pp, '.'); pp = b_ch(path, pp, 's'); pp = b_ch(path, pp, 'n');
+  mem_set_u8(path, pp, 0);
+
+  let b = mem_alloc(1024);
+  let mut p = 0;
+  // use std.math;\n\npub fn main() -> i32 effects { io } {\n  print_i64(sum_range(10));\n  return 0;\n}\n
+  p = b_ch(b, p, 'u'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'd'); p = b_ch(b, p, '.');
+  p = b_ch(b, p, 'm'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'h'); p = b_ch(b, p, ';');
+  p = b_ch(b, p, '\n'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 'p'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'b'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'f'); p = b_ch(b, p, 'n'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'm'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n');
+  p = b_ch(b, p, '('); p = b_ch(b, p, ')'); p = b_ch(b, p, ' '); p = b_ch(b, p, '-'); p = b_ch(b, p, '>');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, 'i'); p = b_ch(b, p, '3'); p = b_ch(b, p, '2'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'e'); p = b_ch(b, p, 'f'); p = b_ch(b, p, 'f'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, 's'); p = b_ch(b, p, ' '); p = b_ch(b, p, '{'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'i'); p = b_ch(b, p, 'o'); p = b_ch(b, p, ' '); p = b_ch(b, p, '}'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '{'); p = b_ch(b, p, '\n'); p = b_ch(b, p, ' '); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'p'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 't');
+  p = b_ch(b, p, '_'); p = b_ch(b, p, 'i'); p = b_ch(b, p, '6'); p = b_ch(b, p, '4'); p = b_ch(b, p, '(');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'm'); p = b_ch(b, p, '_'); p = b_ch(b, p, 'r');
+  p = b_ch(b, p, 'a'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '(');
+  p = b_ch(b, p, '1'); p = b_ch(b, p, '0'); p = b_ch(b, p, ')'); p = b_ch(b, p, ')'); p = b_ch(b, p, ';');
+  p = b_ch(b, p, '\n'); p = b_ch(b, p, ' '); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'r');
+  p = b_ch(b, p, 'n'); p = b_ch(b, p, ' '); p = b_ch(b, p, '0'); p = b_ch(b, p, ';'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, '}'); p = b_ch(b, p, '\n');
+  return fs_write_bytes(path, b, p);
+}
+
+fn write_init_test(dir: i64) -> i64 effects { fs_write } {
+  let path = mem_alloc(1024);
+  let mut pp = 0;
+  pp = b_append_cstr(path, pp, dir);
+  pp = b_ch(path, pp, '/'); pp = b_ch(path, pp, 't'); pp = b_ch(path, pp, 'e'); pp = b_ch(path, pp, 's');
+  pp = b_ch(path, pp, 't'); pp = b_ch(path, pp, 's'); pp = b_ch(path, pp, '/');
+  pp = b_ch(path, pp, 'b'); pp = b_ch(path, pp, 'a'); pp = b_ch(path, pp, 's'); pp = b_ch(path, pp, 'i');
+  pp = b_ch(path, pp, 'c'); pp = b_ch(path, pp, '_'); pp = b_ch(path, pp, 't'); pp = b_ch(path, pp, 'e');
+  pp = b_ch(path, pp, 's'); pp = b_ch(path, pp, 't'); pp = b_ch(path, pp, '.'); pp = b_ch(path, pp, 's');
+  pp = b_ch(path, pp, 'n');
+  mem_set_u8(path, pp, 0);
+
+  let b = mem_alloc(1024);
+  let mut p = 0;
+  // use std.math;\n\npub fn test_sum_range() -> i32 effects { pure } {\n  if sum_range(10) == 55 { return 0; }\n  return 1;\n}\n
+  p = b_ch(b, p, 'u'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'd'); p = b_ch(b, p, '.');
+  p = b_ch(b, p, 'm'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'h'); p = b_ch(b, p, ';');
+  p = b_ch(b, p, '\n'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, 'p'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'b'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'f'); p = b_ch(b, p, 'n'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'm'); p = b_ch(b, p, '_');
+  p = b_ch(b, p, 'r'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e');
+  p = b_ch(b, p, '('); p = b_ch(b, p, ')'); p = b_ch(b, p, ' '); p = b_ch(b, p, '-'); p = b_ch(b, p, '>');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, 'i'); p = b_ch(b, p, '3'); p = b_ch(b, p, '2'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'e'); p = b_ch(b, p, 'f'); p = b_ch(b, p, 'f'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, 't'); p = b_ch(b, p, 's'); p = b_ch(b, p, ' '); p = b_ch(b, p, '{'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'p'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '}'); p = b_ch(b, p, ' '); p = b_ch(b, p, '{'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'f'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'm'); p = b_ch(b, p, '_');
+  p = b_ch(b, p, 'r'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e');
+  p = b_ch(b, p, '('); p = b_ch(b, p, '1'); p = b_ch(b, p, '0'); p = b_ch(b, p, ')'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '='); p = b_ch(b, p, '='); p = b_ch(b, p, ' '); p = b_ch(b, p, '5'); p = b_ch(b, p, '5');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, '{'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'r');
+  p = b_ch(b, p, 'n'); p = b_ch(b, p, ' '); p = b_ch(b, p, '0'); p = b_ch(b, p, ';'); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, '}'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, ' ');
+  p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'r');
+  p = b_ch(b, p, 'n'); p = b_ch(b, p, ' '); p = b_ch(b, p, '1'); p = b_ch(b, p, ';'); p = b_ch(b, p, '\n');
+  p = b_ch(b, p, '}'); p = b_ch(b, p, '\n');
+  return fs_write_bytes(path, b, p);
+}
+
+fn cmd_init() -> i64 effects { io, fs_write } {
+  let dir = mem_alloc(1024);
+  let dl = cli_arg_copy(2, dir, 1020);
+  if dl <= 0 {
+    mem_set_u8(dir, 0, '.'); mem_set_u8(dir, 1, 0);
+  }
+  let base = mem_alloc(256);
+  path_basename(dir, base);
+
+  let sub = mem_alloc(1024);
+  fs_mkdir(dir);
+  let mut sp = b_append_cstr(sub, 0, dir);
+  sp = b_ch(sub, sp, '/'); sp = b_ch(sub, sp, 's'); sp = b_ch(sub, sp, 'r'); sp = b_ch(sub, sp, 'c');
+  mem_set_u8(sub, sp, 0);
+  fs_mkdir(sub);
+
+  sp = b_append_cstr(sub, 0, dir);
+  sp = b_ch(sub, sp, '/'); sp = b_ch(sub, sp, 't'); sp = b_ch(sub, sp, 'e'); sp = b_ch(sub, sp, 's');
+  sp = b_ch(sub, sp, 't'); sp = b_ch(sub, sp, 's');
+  mem_set_u8(sub, sp, 0);
+  fs_mkdir(sub);
+
+  write_init_manifest(dir, base);
+  write_init_main(dir);
+  write_init_test(dir);
+  say_ok_file(2, dir, -1, -1);
+  return 0;
+}
+
+fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell } {
+  let t0 = sys_time_ms();
+  let tpath = mem_alloc(1024);
+  let src = mem_alloc(1048576);
+  let mut n = 0;
+
+  if cli_arg_copy(2, tpath, 1020) > 0 {
+    n = fs_read_bytes(tpath, src, 1000000);
+  } else {
+    let mut p = 0;
+    p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'e'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't');
+    p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, '/');
+    p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'd'); p = b_ch(tpath, p, 'l');
+    p = b_ch(tpath, p, 'i'); p = b_ch(tpath, p, 'b'); p = b_ch(tpath, p, '_'); p = b_ch(tpath, p, 't');
+    p = b_ch(tpath, p, 'e'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, '.');
+    p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 'n'); mem_set_u8(tpath, p, 0);
+    n = fs_read_bytes(tpath, src, 1000000);
+    if n <= 0 {
+      p = 0;
+      p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'e'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't');
+      p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, '/');
+      p = b_ch(tpath, p, 'b'); p = b_ch(tpath, p, 'a'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 'i');
+      p = b_ch(tpath, p, 'c'); p = b_ch(tpath, p, '_'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'e');
+      p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, '.'); p = b_ch(tpath, p, 's');
+      p = b_ch(tpath, p, 'n'); mem_set_u8(tpath, p, 0);
+      n = fs_read_bytes(tpath, src, 1000000);
+    }
+  }
+  if n <= 0 {
+    say_err_code('T', 4);
+    return 4;
+  }
+
+  // `fn test_<name>(` 패턴 스캔 및 테스트 래퍼 main 합성
+  let mut wlen = n;
+  wlen = b_ch(src, wlen, '\n');
+  wlen = b_ch(src, wlen, 'p'); wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 'b'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, 'n'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'm'); wlen = b_ch(src, wlen, 'a'); wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, 'n');
+  wlen = b_ch(src, wlen, '('); wlen = b_ch(src, wlen, ')'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, '-'); wlen = b_ch(src, wlen, '>'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, '3'); wlen = b_ch(src, wlen, '2'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, 'e');
+  wlen = b_ch(src, wlen, 'c'); wlen = b_ch(src, wlen, 't'); wlen = b_ch(src, wlen, 's'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, '{'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'p'); wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 'r'); wlen = b_ch(src, wlen, 'e');
+  wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, '{'); wlen = b_ch(src, wlen, '\n');
+  wlen = b_ch(src, wlen, 'l'); wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 't'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'm'); wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 't'); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, '='); wlen = b_ch(src, wlen, ' ');
+  wlen = b_ch(src, wlen, '0'); wlen = b_ch(src, wlen, ';'); wlen = b_ch(src, wlen, '\n');
+
+  let mut total = 0;
+  let mut i = 0;
+  while i + 9 < n {
+    if mem_get_u8(src, i) == 'f' && mem_get_u8(src, i + 1) == 'n' && is_ws(mem_get_u8(src, i + 2)) {
+      let mut j = i + 2;
+      while j < n && is_ws(mem_get_u8(src, j)) { j = j + 1; }
+      if j + 5 < n && mem_get_u8(src, j) == 't' && mem_get_u8(src, j + 1) == 'e' && mem_get_u8(src, j + 2) == 's' && mem_get_u8(src, j + 3) == 't' && mem_get_u8(src, j + 4) == '_' {
+        let ns = j;
+        let mut ne = j;
+        while ne < n && is_alnum(mem_get_u8(src, ne)) { ne = ne + 1; }
+        if ne + 1 < n && mem_get_u8(src, ne) == '(' && mem_get_u8(src, ne + 1) == ')' {
+          wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, ' ');
+          wlen = b_append_slice(src, wlen, src, ns, ne - ns);
+          wlen = b_ch(src, wlen, '('); wlen = b_ch(src, wlen, ')'); wlen = b_ch(src, wlen, ' ');
+          wlen = b_ch(src, wlen, '!'); wlen = b_ch(src, wlen, '='); wlen = b_ch(src, wlen, ' ');
+          wlen = b_ch(src, wlen, '0'); wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, '{');
+          wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, '='); wlen = b_ch(src, wlen, 'f');
+          wlen = b_ch(src, wlen, '+'); wlen = b_ch(src, wlen, '1'); wlen = b_ch(src, wlen, ';');
+          wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, '\n');
+          total = total + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  wlen = b_ch(src, wlen, 'r'); wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 't');
+  wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 'r'); wlen = b_ch(src, wlen, 'n');
+  wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, ';');
+  wlen = b_ch(src, wlen, '\n'); wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, '\n');
+
+  if total == 0 {
+    say_err_code('T', 2);
+    return 2;
+  }
+
+  let tmp_src = mem_alloc(64);
+  let tmp_exe = mem_alloc(64);
+  fill_tmp_name(tmp_src, 2);
+  fill_tmp_name(tmp_exe, 1);
+  fs_write_bytes(tmp_src, src, wlen);
+  let crc = compile_file(tmp_src, tmp_exe, 0, 0);
+  if crc != 0 {
+    fs_remove(tmp_src);
+    say_err_code('T', crc);
+    return crc;
+  }
+  let fail_cnt = proc_run(tmp_exe);
+  fs_remove(tmp_src);
+  fs_remove(tmp_exe);
+  let dt = sys_time_ms() - t0;
+
+  let msg = mem_alloc(256);
+  let mut mp = 0;
+  mp = b_ch(msg, mp, '['); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, 'n'); mp = b_ch(msg, mp, 'c');
+  mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, 't'); mp = b_ch(msg, mp, 'e'); mp = b_ch(msg, mp, 's');
+  mp = b_ch(msg, mp, 't'); mp = b_ch(msg, mp, ']'); mp = b_ch(msg, mp, ' ');
+  if fail_cnt == 0 {
+    mp = b_ch(msg, mp, 'P'); mp = b_ch(msg, mp, 'A'); mp = b_ch(msg, mp, 'S'); mp = b_ch(msg, mp, 'S');
+  } else {
+    mp = b_ch(msg, mp, 'F'); mp = b_ch(msg, mp, 'A'); mp = b_ch(msg, mp, 'I'); mp = b_ch(msg, mp, 'L');
+  }
+  mp = b_ch(msg, mp, ' ');
+  mp = b_append_u64(msg, mp, total - fail_cnt);
+  mp = b_ch(msg, mp, '/');
+  mp = b_append_u64(msg, mp, total);
+  mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+  mp = b_append_u64(msg, mp, dt);
+  mp = b_ch(msg, mp, 'm'); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, '\n');
+  say_buf(msg, mp);
+  return fail_cnt;
+}
+
+fn cmd_bootstrap() -> i64 effects { io, fs_read, fs_write, shell } {
+  let t0 = sys_time_ms();
+  let self_sn = mem_alloc(64);
+  let b_cur = mem_alloc(64);
+  let b_st1 = mem_alloc(64);
+  let b_st2 = mem_alloc(64);
+  let b_st3 = mem_alloc(64);
+  let b_prv = mem_alloc(64);
+  fill_str_self_sn(self_sn);
+  fill_bin_name(b_cur, 0);
+  fill_bin_name(b_st1, 1);
+  fill_bin_name(b_st2, 2);
+  fill_bin_name(b_st3, 3);
+  fill_bin_name(b_prv, 4);
+
+  // Stage 0 -> Stage 1 (현재 순수 .sn snc.exe가 selfhost/snc_self.sn 컴파일)
+  let sz1 = mem_alloc(16);
+  let rc1 = compile_file(self_sn, b_st1, sz1, 0);
+  if rc1 != 0 {
+    say_err_code('1', rc1);
+    return 1;
+  }
+
+  // Stage 1 -> Stage 2
+  let cmd = mem_alloc(512);
+  let mut cp = 0;
+  cp = b_append_cstr(cmd, cp, b_st1); cp = b_ch(cmd, cp, ' ');
+  cp = b_append_cstr(cmd, cp, self_sn); cp = b_ch(cmd, cp, ' ');
+  cp = b_append_cstr(cmd, cp, b_st2); mem_set_u8(cmd, cp, 0);
+  let rc2 = proc_run(cmd);
+  if rc2 != 0 {
+    say_err_code('2', rc2);
+    return 2;
+  }
+
+  // Stage 2 -> Stage 3
+  cp = 0;
+  cp = b_append_cstr(cmd, cp, b_st2); cp = b_ch(cmd, cp, ' ');
+  cp = b_append_cstr(cmd, cp, self_sn); cp = b_ch(cmd, cp, ' ');
+  cp = b_append_cstr(cmd, cp, b_st3); mem_set_u8(cmd, cp, 0);
+  let rc3 = proc_run(cmd);
+  if rc3 != 0 {
+    say_err_code('3', rc3);
+    return 3;
+  }
+
+  // 바이트 단위 고정점 비교 (Stage 2 == Stage 3)
+  let buf2 = mem_alloc(1048576);
+  let buf3 = mem_alloc(1048576);
+  let n2 = fs_read_bytes(b_st2, buf2, 1040000);
+  let n3 = fs_read_bytes(b_st3, buf3, 1040000);
+  if n2 <= 0 || n2 != n3 {
+    say_err_code('F', 1);
+    return 4;
+  }
+  let mut bi = 0;
+  while bi < n2 {
+    if mem_get_u8(buf2, bi) != mem_get_u8(buf3, bi) {
+      say_err_code('F', 2);
+      return 5;
+    }
+    bi = bi + 1;
+  }
+
+  // Windows 실행 파일 잠금 회피 안전 교체 (snc.exe -> snc_prev.exe, snc_stage3.exe -> snc.exe)
+  fs_rename(b_cur, b_prv);
+  let rrc = fs_rename(b_st3, b_cur);
+  if rrc == 0 {
+    say_err_code('M', 1);
+    return 6;
+  }
+  fs_remove(b_st1);
+  fs_remove(b_st2);
+  let dt = sys_time_ms() - t0;
+
+  let msg = mem_alloc(256);
+  let mut mp = 0;
+  mp = b_ch(msg, mp, '['); mp = b_ch(msg, mp, 'b'); mp = b_ch(msg, mp, 'o'); mp = b_ch(msg, mp, 'o');
+  mp = b_ch(msg, mp, 't'); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, 't'); mp = b_ch(msg, mp, 'r');
+  mp = b_ch(msg, mp, 'a'); mp = b_ch(msg, mp, 'p'); mp = b_ch(msg, mp, ']'); mp = b_ch(msg, mp, ' ');
+  mp = b_ch(msg, mp, 'F'); mp = b_ch(msg, mp, 'I'); mp = b_ch(msg, mp, 'X'); mp = b_ch(msg, mp, 'E');
+  mp = b_ch(msg, mp, 'D'); mp = b_ch(msg, mp, '-'); mp = b_ch(msg, mp, 'P'); mp = b_ch(msg, mp, 'O');
+  mp = b_ch(msg, mp, 'I'); mp = b_ch(msg, mp, 'N'); mp = b_ch(msg, mp, 'T'); mp = b_ch(msg, mp, ' ');
+  mp = b_ch(msg, mp, 'O'); mp = b_ch(msg, mp, 'K'); mp = b_ch(msg, mp, ' ');
+  mp = b_append_u64(msg, mp, n2);
+  mp = b_ch(msg, mp, 'B'); mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+  mp = b_append_u64(msg, mp, dt);
+  mp = b_ch(msg, mp, 'm'); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, '\n');
+  say_buf(msg, mp);
+  return 0;
+}
+
+fn cmd_clean() -> i64 effects { io, fs_write } {
+  let p = mem_alloc(256);
+  fill_tmp_name(p, 0); fs_remove(p);
+  fill_tmp_name(p, 1); fs_remove(p);
+  fill_tmp_name(p, 2); fs_remove(p);
+  fill_bin_name(p, 4); fs_remove(p);
+  let mut k = 0;
+  k = b_ch(p, k, 'o'); k = b_ch(p, k, 'u'); k = b_ch(p, k, 't'); k = b_ch(p, k, '/');
+  k = b_ch(p, k, 's'); k = b_ch(p, k, 'y'); k = b_ch(p, k, 'n'); k = b_ch(p, k, 'a');
+  k = b_ch(p, k, 'p'); k = b_ch(p, k, 's'); k = b_ch(p, k, 'e'); k = b_ch(p, k, '-');
+  k = b_ch(p, k, 'l'); k = b_ch(p, k, 'a'); k = b_ch(p, k, 'n'); k = b_ch(p, k, 'g');
+  k = b_ch(p, k, '.'); k = b_ch(p, k, 'e'); k = b_ch(p, k, 'x'); k = b_ch(p, k, 'e');
+  mem_set_u8(p, k, 0);
+  fs_remove(p);
+  let ok_lbl = mem_alloc(16);
+  b_ch(ok_lbl, 0, 'c'); b_ch(ok_lbl, 1, 'l'); b_ch(ok_lbl, 2, 'e'); b_ch(ok_lbl, 3, 'a'); b_ch(ok_lbl, 4, 'n');
+  mem_set_u8(ok_lbl, 5, 0);
+  say_ok_file(3, ok_lbl, -1, -1);
+  return 0;
+}
+
+// ===================== 진입점: snc <init|build|run|test|bootstrap|clean> 또는 <in.sn> <out.exe> =====================
+
+pub fn main() -> i32
+  effects { io, fs_read, fs_write, shell }
+{
+  let a1 = mem_alloc(1024);
+  let n1 = cli_arg_copy(1, a1, 1020);
+  if n1 <= 0 {
+    return 2;
+  }
+  if eq5(a1, 0, n1, 'b', 'u', 'i', 'l', 'd') {
+    return cmd_build();
+  }
+  if eq3(a1, 0, n1, 'r', 'u', 'n') {
+    return cmd_run();
+  }
+  if eq4(a1, 0, n1, 'i', 'n', 'i', 't') {
+    return cmd_init();
+  }
+  if eq4(a1, 0, n1, 't', 'e', 's', 't') {
+    return cmd_test();
+  }
+  if eq5(a1, 0, n1, 'c', 'l', 'e', 'a', 'n') {
+    return cmd_clean();
+  }
+  if n1 == 9 && ch_at(a1, 0) == 'b' && ch_at(a1, 1) == 'o' && ch_at(a1, 2) == 'o' && ch_at(a1, 3) == 't' && ch_at(a1, 4) == 's' && ch_at(a1, 5) == 't' && ch_at(a1, 6) == 'r' && ch_at(a1, 7) == 'a' && ch_at(a1, 8) == 'p' {
+    return cmd_bootstrap();
+  }
+
+  // 하위 호환: snc <in.sn> <out.exe>
+  let a2 = mem_alloc(1024);
+  if cli_arg_copy(2, a2, 1020) <= 0 {
+    return 3;
+  }
+  return compile_file(a1, a2, 0, 0);
+}

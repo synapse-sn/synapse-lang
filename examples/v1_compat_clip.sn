@@ -1,0 +1,33 @@
+// 시냅스 제어 언어 v1 호환 표준 시나리오 (D:\synapse\runtime\tests\sn.test.ts 동등)
+policy strict_edge {
+  taint untrusted -> deny shell, fs_write, native_ffi;
+  allow bus_emit, vault_read;
+  quota timeout_ms = 200;
+  quota max_memory_mb = 32;
+}
+
+native fn fast_score(a: i32, b: i32) -> i32 via wasm {
+  return (a * 2) + b;
+}
+
+native fn is_within_limit(val: i32, limit: i32) -> bool via wasm {
+  return val <= limit && val >= 0;
+}
+
+native fn rust_blake3(ptr: i64, len: i32) -> i64 via ffi "synapse_native_core";
+
+invariant clip_payload_valid {
+  cause "클립 점수가 음수이거나 허용 상한을 초과했습니다.";
+  require is_within_limit(payload.score, 100) && payload.len > 0;
+  effect "전송 차단 및 dead_letter 폴백 라우팅";
+  severity critical;
+}
+
+wire aside_to_bot {
+  from "aside.clip.captured" as untrusted;
+  guard strict_edge;
+  sanitize clip_sanitizer;
+  check clip_payload_valid;
+  to "bot.discord.publish";
+  on_error "runner.dead_letter";
+}

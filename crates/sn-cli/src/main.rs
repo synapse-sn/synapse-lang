@@ -1,0 +1,827 @@
+//! `snc` — Synapse Lang (`.sn` v2.0) 공식 컴파일러 CLI (외부 크레이트 0개)
+//! 명령:
+//!   snc init [dir]
+//!   snc check [file_or_dir] [--no-cache]
+//!   snc verify <file> [--strict] [--emit-mir <out.snmir>] [--emit-assumptions <out.json>]
+//!   snc build [file] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost]
+//!   snc run [file] [--strict] [--selfhost]
+//!   snc test [path] [--strict]
+//!   snc bootstrap [--keep-stages]
+//!   snc clean
+//!   snc hash <file>
+
+mod loader;
+mod manifest;
+mod project;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use loader::load_with_deps;
+use manifest::{load_manifest, write_lockfile};
+use project::{build_with_selfhost, cmd_bootstrap, cmd_clean, cmd_init, cmd_test};
+use sn_core::recheck_mir_text;
+use sn_mir::{escape_json, serialize_mir, sha256_hex};
+use sn_native::{emit_elf64_exe, emit_pe64_dll, emit_pe64_exe};
+use sn_syntax::parse_source;
+use sn_typeck::{
+    check_and_lower, compute_program_interface_sha256, plan_incremental_check, ModuleInput,
+    OpaqueIncrementalCache,
+};
+use sn_verify::verify_module;
+use sn_wasm::{
+    emit_rust_ffi_stub, emit_svelte_ts_client, emit_tauri_capabilities_json,
+    emit_tauri_rust_bridge, emit_wasm_module,
+};
+
+fn module_name_of(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("module")
+        .to_string()
+}
+
+fn collect_sn_files(target: &Path, out: &mut Vec<PathBuf>) {
+    if target.is_file() {
+        if target.extension().and_then(|e| e.to_str()) == Some("sn") {
+            out.push(target.to_path_buf());
+        }
+        return;
+    }
+    let Ok(entries) = fs::read_dir(target) else {
+        return;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            collect_sn_files(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("sn") {
+            out.push(p);
+        }
+    }
+}
+
+fn print_help() {
+    eprintln!(
+        "Synapse Lang Compiler & Project Manager (snc v2.2.0 — Self-Hosting · Cargo-Free)\n\
+         사용법:\n\
+         \tsnc init [dir]\n\
+         \tsnc check [path] [--no-cache]\n\
+         \tsnc verify <file.sn> [--strict] [--emit-mir <out.snmir>] [--emit-assumptions <out.json>]\n\
+         \tsnc build [file.sn] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost]\n\
+         \tsnc bindgen <file.sn> --tauri [--dll <name.dll>] [-o <out_dir>] [--strict]\n\
+         \tsnc run [file.sn] [--strict] [--selfhost]\n\
+         \tsnc test [path] [--strict]\n\
+         \tsnc bootstrap [--keep-stages]\n\
+         \tsnc clean\n\
+         \tsnc hash <file.sn>"
+    );
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print_help();
+        return ExitCode::from(2);
+    };
+
+    match cmd {
+        "-h" | "--help" => {
+            print_help();
+            ExitCode::SUCCESS
+        }
+        "init" => cmd_init(&args[1..]),
+        "hash" => cmd_hash(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "verify" => cmd_verify(&args[1..]),
+        "build" => cmd_build(&args[1..]),
+        "bindgen" => cmd_bindgen(&args[1..]),
+        "run" => cmd_run(&args[1..]),
+        "test" => cmd_test(&args[1..]),
+        "bootstrap" => cmd_bootstrap(&args[1..]),
+        "clean" => cmd_clean(),
+        other => {
+            eprintln!("오류: 알 수 없는 명령 '{other}'입니다.");
+            print_help();
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_hash(args: &[String]) -> ExitCode {
+    let Some(path_s) = args.first() else {
+        eprintln!("오류: 해시를 계산할 .sn 파일 경로를 지정하세요.");
+        return ExitCode::from(2);
+    };
+    let src = match fs::read_to_string(path_s) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("오류: 파일 읽기 실패 ({path_s}): {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let prog = match parse_source(&src) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("구문 오류: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let body_sha = sha256_hex(src.as_bytes());
+    let iface_sha = compute_program_interface_sha256(&prog);
+    println!("body_sha256={body_sha}");
+    println!("interface_sha256={iface_sha}");
+    ExitCode::SUCCESS
+}
+
+fn cmd_check(args: &[String]) -> ExitCode {
+    let t0 = Instant::now();
+    let no_cache = args.iter().any(|a| a == "--no-cache");
+    let Some(target_s) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("오류: 검사할 파일 또는 디렉토리 경로를 지정하세요.");
+        return ExitCode::from(2);
+    };
+    let target = Path::new(target_s);
+    let cache_root = if target.is_dir() {
+        target
+    } else {
+        target.parent().unwrap_or_else(|| Path::new("."))
+    };
+
+    let mut files = Vec::new();
+    collect_sn_files(target, &mut files);
+    files.sort();
+    if files.is_empty() {
+        eprintln!("오류: 검사할 .sn 파일이 없습니다: {target_s}");
+        return ExitCode::from(2);
+    }
+
+    let mut modules = Vec::new();
+    for f in &files {
+        let src = match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("오류: 파일 읽기 실패 ({}): {e}", f.display());
+                return ExitCode::from(2);
+            }
+        };
+        let prog = match parse_source(&src) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("[PARSE][{}] {e}", f.display());
+                return ExitCode::from(1);
+            }
+        };
+        modules.push(ModuleInput {
+            name: module_name_of(f),
+            source: src,
+            program: prog,
+        });
+    }
+
+    let mut cache = if no_cache {
+        OpaqueIncrementalCache::default()
+    } else {
+        OpaqueIncrementalCache::load(cache_root)
+    };
+    let plan = plan_incremental_check(&modules, &cache);
+    let mut err_count = 0usize;
+
+    for m in &modules {
+        if !no_cache && !plan.recheck.contains(&m.name) {
+            continue;
+        }
+        match check_and_lower(&m.name, &m.source, &m.program) {
+            Ok(_) => {
+                if !no_cache {
+                    cache.update_from(m, true);
+                }
+            }
+            Err(errs) => {
+                if !no_cache {
+                    cache.update_from(m, false);
+                }
+                err_count += errs.len();
+                for e in errs {
+                    eprintln!("[{}] {e}", m.name);
+                }
+            }
+        }
+    }
+
+    if !no_cache {
+        let _ = cache.save(cache_root);
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if err_count > 0 {
+        eprintln!(
+            "[snc check] 실패 | 파일 {}개 | 오류 {}건 | {:.2}ms",
+            modules.len(),
+            err_count,
+            ms
+        );
+        ExitCode::from(1)
+    } else {
+        println!(
+            "[snc check] 통과 | 파일 {}개 (캐시 적중 {}개 · Opaque 격리 {}개) | 오류 0건 | {:.2}ms",
+            modules.len(),
+            plan.cached_hits.len(),
+            plan.opaque_contained.len(),
+            ms
+        );
+        ExitCode::SUCCESS
+    }
+}
+
+fn cmd_verify(args: &[String]) -> ExitCode {
+    let mut file_s: Option<String> = None;
+    let mut strict = false;
+    let mut emit_mir: Option<String> = None;
+    let mut emit_assumptions: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict" => strict = true,
+            "--emit-mir" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: --emit-mir 뒤에 출력 경로가 필요합니다.");
+                    return ExitCode::from(2);
+                }
+                emit_mir = Some(args[i].clone());
+            }
+            "--emit-assumptions" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: --emit-assumptions 뒤에 출력 경로가 필요합니다.");
+                    return ExitCode::from(2);
+                }
+                emit_assumptions = Some(args[i].clone());
+            }
+            p if !p.starts_with('-') && file_s.is_none() => file_s = Some(p.to_string()),
+            other => {
+                eprintln!("오류: 알 수 없는 인자 '{other}'입니다.");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let Some(path_s) = file_s else {
+        eprintln!("오류: 검증할 .sn 파일 경로를 지정하세요.");
+        return ExitCode::from(2);
+    };
+    let path = Path::new(&path_s);
+    let loaded = match load_with_deps(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mod_name = loaded.module_name.clone();
+    let module = match check_and_lower(&mod_name, &loaded.combined_source, &loaded.program) {
+        Ok(m) => m,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+    let (mir_text, mod_sha) = serialize_mir(&module);
+    if let Some(mir_out) = emit_mir {
+        if let Err(e) = fs::write(&mir_out, &mir_text) {
+            eprintln!("오류: SN-MIR 출력 실패 ({mir_out}): {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    let verdict = verify_module(&module, strict);
+    let status = if verdict.ok { "PASSED" } else { "REFUSED" };
+
+    if let Some(asm_out) = emit_assumptions {
+        let mut items = Vec::new();
+        for a in &verdict.assumptions {
+            items.push(format!(
+                "    {{\"kind\":\"{}\",\"subject\":\"{}\",\"detail\":\"{}\"}}",
+                escape_json(a.kind.as_str()),
+                escape_json(&a.subject),
+                escape_json(&a.detail)
+            ));
+        }
+        let arr = if items.is_empty() {
+            "[]".to_string()
+        } else {
+            format!("[\n{}\n  ]", items.join(",\n"))
+        };
+        let json = format!(
+            "{{\n  \"formatVersion\": 1,\n  \"module\": \"{}\",\n  \"strict\": {},\n  \"status\": \"{}\",\n  \"moduleSha256\": \"{}\",\n  \"assumptionCount\": {},\n  \"assumptions\": {}\n}}\n",
+            escape_json(&mod_name),
+            strict,
+            status,
+            escape_json(&mod_sha),
+            verdict.assumptions.len(),
+            arr
+        );
+        if let Err(e) = fs::write(&asm_out, json) {
+            eprintln!("오류: 가정 목록 JSON 출력 실패 ({asm_out}): {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    for iss in &verdict.issues {
+        eprintln!("[{}][{}] {}", iss.severity, iss.fn_name, iss.message);
+    }
+
+    if verdict.ok {
+        println!(
+            "[snc verify] PASSED | module={mod_name} | proved={} | assumptions={} | interface_sha={}",
+            verdict.proved_clauses,
+            verdict.assumptions.len(),
+            &module.interface_sha256[..12]
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!(
+            "[snc verify] REFUSED | module={mod_name} | refuted={} | unknown={}",
+            verdict.refuted_clauses, verdict.unknown_clauses
+        );
+        ExitCode::from(1)
+    }
+}
+
+fn cmd_build(args: &[String]) -> ExitCode {
+    let mut file_s: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut out_path: Option<String> = None;
+    let mut strict = false;
+    let mut tcb = false;
+    let mut selfhost_flag = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: --target 뒤에 wasm|rust-ffi|native|native-dll|elf64를 지정하세요.");
+                    return ExitCode::from(2);
+                }
+                target = Some(args[i].clone());
+            }
+            "-o" | "--out" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: -o 뒤에 출력 파일 경로를 지정하세요.");
+                    return ExitCode::from(2);
+                }
+                out_path = Some(args[i].clone());
+            }
+            "--strict" => strict = true,
+            "--tcb" => tcb = true,
+            "--selfhost" => selfhost_flag = true,
+            p if !p.starts_with('-') && file_s.is_none() => file_s = Some(p.to_string()),
+            other => {
+                eprintln!("오류: 알 수 없는 인자 '{other}'입니다.");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mf = match load_manifest(&cwd) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("오류: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(ref m) = mf {
+        if m.strict {
+            strict = true;
+        }
+    }
+
+    let path_s = match file_s.or_else(|| mf.as_ref().map(|m| m.entry.clone())) {
+        Some(s) => s,
+        None => {
+            print_help();
+            return ExitCode::from(2);
+        }
+    };
+    let tgt = target
+        .or_else(|| mf.as_ref().map(|m| m.target.clone()))
+        .unwrap_or_else(|| "native".to_string());
+    let out_s = out_path.unwrap_or_else(|| {
+        let out_dir = mf
+            .as_ref()
+            .map(|m| m.out_dir.clone())
+            .unwrap_or_else(|| "out".to_string());
+        let name = mf
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| module_name_of(Path::new(&path_s)));
+        let ext = match tgt.as_str() {
+            "native" => ".exe",
+            "native-dll" => ".dll",
+            "wasm" => ".wasm",
+            "rust-ffi" => ".rs",
+            _ => "",
+        };
+        Path::new(&out_dir)
+            .join(format!("{name}{ext}"))
+            .display()
+            .to_string()
+    });
+    let use_selfhost = selfhost_flag || (tgt == "native" && mf.as_ref().map(|m| m.selfhost).unwrap_or(false));
+
+    let path = Path::new(&path_s);
+    if let Some(parent) = Path::new(&out_s).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+
+    let loaded = match load_with_deps(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let module = match check_and_lower(&loaded.module_name, &loaded.combined_source, &loaded.program) {
+        Ok(m) => m,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+    // Fail-Closed: 계약 검증 통과 전에는 산출물을 생성하지 않는다.
+    if strict || tcb {
+        let (mir_text, _) = serialize_mir(&module);
+        match recheck_mir_text(&mir_text, strict) {
+            Ok(cv) if cv.ok => {}
+            Ok(cv) => {
+                for iss in &cv.issues {
+                    eprintln!("[{}][{}] {}", iss.severity, iss.fn_name, iss.message);
+                }
+                eprintln!("[snc build][sn-core TCB] 계약 재검증 실패로 빌드를 중단합니다.");
+                return ExitCode::from(1);
+            }
+            Err(e) => {
+                eprintln!("[snc build][sn-core TCB] SN-MIR 오류: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    } else {
+        let verdict = verify_module(&module, false);
+        if !verdict.ok {
+            for iss in &verdict.issues {
+                eprintln!("[{}][{}] {}", iss.severity, iss.fn_name, iss.message);
+            }
+            eprintln!("[snc build] 계약 검증 실패로 빌드를 중단합니다.");
+            return ExitCode::from(1);
+        }
+    }
+
+    if use_selfhost && tgt == "native" {
+        if let Err(e) = build_with_selfhost(path, Path::new(&out_s)) {
+            eprintln!("[snc build][selfhost] 오류: {e}");
+            return ExitCode::from(1);
+        }
+        let sz = fs::metadata(&out_s).map(|m| m.len()).unwrap_or(0);
+        let _ = write_lockfile(&cwd, mf.as_ref(), &module, &loaded.loaded_modules, "selfhost");
+        println!(
+            "[snc build][selfhost] 순수 .sn 컴파일 완료 | {} ({} bytes) | modules=[{}]",
+            out_s,
+            sz,
+            loaded.loaded_modules.join(", ")
+        );
+        return ExitCode::SUCCESS;
+    }
+
+    let rc = match tgt.as_str() {
+        "wasm" => match emit_wasm_module(&module) {
+            Ok((bytes, exports)) => {
+                if let Err(e) = fs::write(&out_s, &bytes) {
+                    eprintln!("오류: WASM 출력 실패 ({out_s}): {e}");
+                    return ExitCode::from(2);
+                }
+                println!(
+                    "[snc build] WASM 완료 | {} ({} bytes) | exports=[{}]",
+                    out_s,
+                    bytes.len(),
+                    exports.join(", ")
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("[snc build] WASM 오류: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "rust-ffi" => {
+            let stub = emit_rust_ffi_stub(&module);
+            if let Err(e) = fs::write(&out_s, stub) {
+                eprintln!("오류: Rust FFI 스텁 출력 실패 ({out_s}): {e}");
+                return ExitCode::from(2);
+            }
+            println!("[snc build] Rust FFI 스텁 완료 | {out_s}");
+            ExitCode::SUCCESS
+        }
+        "native" => match emit_pe64_exe(&module) {
+            Ok(art) => {
+                if let Err(e) = fs::write(&out_s, &art.bytes) {
+                    eprintln!("오류: 네이티브 EXE 출력 실패 ({out_s}): {e}");
+                    return ExitCode::from(2);
+                }
+                println!(
+                    "[snc build] Native PE32+ EXE 완료 | {} ({} bytes) | modules=[{}]",
+                    out_s,
+                    art.bytes.len(),
+                    loaded.loaded_modules.join(", ")
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("[snc build] Native EXE 오류: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "native-dll" => match emit_pe64_dll(&module) {
+            Ok(art) => {
+                if let Err(e) = fs::write(&out_s, &art.bytes) {
+                    eprintln!("오류: 네이티브 DLL 출력 실패 ({out_s}): {e}");
+                    return ExitCode::from(2);
+                }
+                println!(
+                    "[snc build] Native PE32+ DLL 완료 | {} ({} bytes) | exports=[{}]",
+                    out_s,
+                    art.bytes.len(),
+                    art.exports.join(", ")
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("[snc build] Native DLL 오류: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "elf64" => match emit_elf64_exe(&module) {
+            Ok(art) => {
+                if let Err(e) = fs::write(&out_s, &art.bytes) {
+                    eprintln!("오류: Linux ELF64 출력 실패 ({out_s}): {e}");
+                    return ExitCode::from(2);
+                }
+                println!(
+                    "[snc build] Linux ELF64 완료 | {} ({} bytes) | modules=[{}]",
+                    out_s,
+                    art.bytes.len(),
+                    loaded.loaded_modules.join(", ")
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("[snc build] ELF64 오류: {e}");
+                ExitCode::from(1)
+            }
+        },
+        other => {
+            eprintln!("오류: 지원하지 않는 타깃 '{other}' (wasm | rust-ffi | native | native-dll | elf64)");
+            ExitCode::from(2)
+        }
+    };
+    if rc == ExitCode::SUCCESS && mf.is_some() {
+        let _ = write_lockfile(&cwd, mf.as_ref(), &module, &loaded.loaded_modules, "snc-native");
+    }
+    rc
+}
+
+fn cmd_bindgen(args: &[String]) -> ExitCode {
+    let mut file_s: Option<String> = None;
+    let mut out_dir_s = "out/tauri".to_string();
+    let mut dll_override: Option<String> = None;
+    let mut tauri_mode = false;
+    let mut strict = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tauri" => tauri_mode = true,
+            "--strict" => strict = true,
+            "--dll" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: --dll 뒤에 DLL 파일명이 필요합니다.");
+                    return ExitCode::from(2);
+                }
+                dll_override = Some(args[i].clone());
+            }
+            "-o" | "--out-dir" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: -o 뒤에 출력 디렉토리 경로가 필요합니다.");
+                    return ExitCode::from(2);
+                }
+                out_dir_s = args[i].clone();
+            }
+            p if !p.starts_with('-') && file_s.is_none() => file_s = Some(p.to_string()),
+            other => {
+                eprintln!("오류: 알 수 없는 인자 '{other}'입니다.");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    if !tauri_mode {
+        eprintln!("오류: 현재 --tauri 모드를 지정해야 합니다 (예: snc bindgen core.sn --tauri).");
+        return ExitCode::from(2);
+    }
+    let Some(path_s) = file_s else {
+        eprintln!("오류: 바인딩을 생성할 .sn 파일 경로를 지정하세요.");
+        return ExitCode::from(2);
+    };
+
+    let path = Path::new(&path_s);
+    let loaded = match load_with_deps(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let module = match check_and_lower(&loaded.module_name, &loaded.combined_source, &loaded.program) {
+        Ok(m) => m,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+    // Fail-Closed: TCB 독립 재검증 통과 시에만 DLL과 브릿지 파일을 생성한다.
+    let (mir_text, _) = serialize_mir(&module);
+    match recheck_mir_text(&mir_text, strict) {
+        Ok(cv) if cv.ok => {}
+        Ok(cv) => {
+            for iss in &cv.issues {
+                eprintln!("[{}][{}] {}", iss.severity, iss.fn_name, iss.message);
+            }
+            eprintln!("[snc bindgen][sn-core TCB] 계약 재검증 실패로 생성을 중단합니다.");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            eprintln!("[snc bindgen][sn-core TCB] SN-MIR 오류: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    let out_dir = Path::new(&out_dir_s);
+    if let Err(e) = fs::create_dir_all(out_dir) {
+        eprintln!("오류: 출력 디렉토리 생성 실패 ({}): {e}", out_dir.display());
+        return ExitCode::from(2);
+    }
+
+    let dll_name = dll_override.unwrap_or_else(|| format!("{}.dll", loaded.module_name));
+    let dll_art = match emit_pe64_dll(&module) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[snc bindgen] Native DLL 생성 오류: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let rust_bridge = emit_tauri_rust_bridge(&module, &dll_name);
+    let ts_client = emit_svelte_ts_client(&module);
+    let caps_json = emit_tauri_capabilities_json(&module);
+
+    let dll_path = out_dir.join(&dll_name);
+    let rs_path = out_dir.join("sn_bridge.rs");
+    let ts_path = out_dir.join("sn_ipc.ts");
+    let cap_path = out_dir.join("sn-capabilities.json");
+
+    if let Err(e) = fs::write(&dll_path, &dll_art.bytes)
+        .and_then(|_| fs::write(&rs_path, &rust_bridge))
+        .and_then(|_| fs::write(&ts_path, &ts_client))
+        .and_then(|_| fs::write(&cap_path, &caps_json))
+    {
+        eprintln!("오류: Tauri 브릿지 산출물 기록 실패: {e}");
+        return ExitCode::from(2);
+    }
+
+    println!(
+        "[snc bindgen][tauri] 생성 완료 | {} ({} bytes) + sn_bridge.rs + sn_ipc.ts + sn-capabilities.json | exports=[{}]",
+        dll_path.display(),
+        dll_art.bytes.len(),
+        dll_art.exports.join(", ")
+    );
+    ExitCode::SUCCESS
+}
+
+fn cmd_run(args: &[String]) -> ExitCode {
+    let mut strict = args.iter().any(|a| a == "--strict");
+    let selfhost_flag = args.iter().any(|a| a == "--selfhost");
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mf = load_manifest(&cwd).ok().flatten();
+    if let Some(ref m) = mf {
+        if m.strict {
+            strict = true;
+        }
+    }
+    let Some(path_s) = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .cloned()
+        .or_else(|| mf.as_ref().map(|m| m.entry.clone()))
+    else {
+        eprintln!("오류: 실행할 .sn 파일 경로를 지정하세요.");
+        return ExitCode::from(2);
+    };
+
+    let path = Path::new(&path_s);
+    let loaded = match load_with_deps(path) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let module = match check_and_lower(&loaded.module_name, &loaded.combined_source, &loaded.program) {
+        Ok(m) => m,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("{e}");
+            }
+            return ExitCode::from(1);
+        }
+    };
+
+    // 실행 전 반드시 `sn-core` TCB 독립 재검증을 통과해야 한다.
+    let (mir_text, _) = serialize_mir(&module);
+    match recheck_mir_text(&mir_text, strict) {
+        Ok(cv) if cv.ok => {}
+        Ok(cv) => {
+            for iss in &cv.issues {
+                eprintln!("[{}][{}] {}", iss.severity, iss.fn_name, iss.message);
+            }
+            eprintln!("[snc run][sn-core TCB] 계약 재검증 실패로 실행을 중단합니다.");
+            return ExitCode::from(1);
+        }
+        Err(e) => {
+            eprintln!("[snc run][sn-core TCB] SN-MIR 오류: {e}");
+            return ExitCode::from(2);
+        }
+    }
+
+    let tmp_path = env::temp_dir().join(format!(
+        "snc_run_{}_{}{}",
+        std::process::id(),
+        loaded.module_name,
+        if cfg!(windows) { ".exe" } else { "" }
+    ));
+
+    if selfhost_flag {
+        if let Err(e) = build_with_selfhost(path, &tmp_path) {
+            eprintln!("[snc run][selfhost] {e}");
+            return ExitCode::from(1);
+        }
+    } else {
+        #[cfg(windows)]
+        let art_res = emit_pe64_exe(&module);
+        #[cfg(not(windows))]
+        let art_res = emit_elf64_exe(&module);
+        let art = match art_res {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("[snc run] 네이티브 빌드 오류: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Err(e) = fs::write(&tmp_path, &art.bytes) {
+            eprintln!("오류: 임시 실행 파일 생성 실패 ({}): {e}", tmp_path.display());
+            return ExitCode::from(2);
+        }
+    }
+
+    let status = Command::new(&tmp_path).status();
+    let _ = fs::remove_file(&tmp_path);
+
+    match status {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(e) => {
+            eprintln!("오류: 네이티브 바이너리 실행 실패: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
