@@ -1,7 +1,7 @@
 // Synapse Lang (.sn v2.0) 셀프호스팅 네이티브 x86-64 컴파일러 & 독립 CLI (`selfhost/snc_self.sn`)
 // - 오직 Synapse Lang 자신만으로 작성됨 (Rust/Cargo/LLVM/MSVC 의존성 0%)
-// - CLI: init / build / run / test / bootstrap / clean (+ 하위 호환: <input.sn> <output.exe>)
-// - 출력: Windows PE32+ x86-64 실행 파일 (.exe, KERNEL32.dll 18개 심볼 최소 임포트)
+// - CLI: init / check / build / run / test / bootstrap / clean (+ 하위 호환: <input.sn> <output.exe>)
+// - 출력: Windows PE32+ (.exe/.dll) 및 Linux x86-64 ELF64 (--target elf64, syscall 직결)
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -63,7 +63,7 @@ fn ctx_new() -> i64 effects { pure } {
   mem_set_i64(c, 53, 0);                  // 53: rt_dll_c3
   mem_set_i64(c, 54, 0);                  // 54: rt_dll_c4
   mem_set_i64(c, 55, mem_alloc(8192));    // 55: fn_is_pub (1024 * 8)
-  mem_set_i64(c, 56, 0);                  // 56: is_dll (0=exe, 1=dll)
+  mem_set_i64(c, 56, 0);                  // 56: out_mode (0=pe-exe, 1=pe-dll, 2=linux-elf64)
   mem_set_i64(c, 57, mem_alloc(8192));    // 57: fn_arity (1024 * 8)
   mem_set_i64(c, 58, mem_alloc(1024));    // 58: loc_mut (128 * 8)
   mem_set_i64(c, 59, 1);                  // 59: cur_eff_mask (1=pure,2=io,4=fs_r,8=fs_w,16=shell,32=ffi)
@@ -782,8 +782,8 @@ fn e_rt_epi(c: i64) -> i64 effects { pure } {
 }
 
 fn emit_runtime_helpers(c: i64) -> i64 effects { pure } {
-  // DLL 모드: DllMain(return TRUE) + IAT 임포트 0개 스텁 바인딩
-  if cget(c, 56) != 0 {
+  // DLL 모드(1): DllMain(return TRUE) + IAT 임포트 0개 스텁 바인딩
+  if cget(c, 56) == 1 {
     e_mov_ri32(c, 0, 1);
     e1(c, 0xC3);
     bind_lbl(c, cget(c, 31)); bind_lbl(c, cget(c, 32)); bind_lbl(c, cget(c, 33));
@@ -792,6 +792,71 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { pure } {
     bind_lbl(c, cget(c, 46)); bind_lbl(c, cget(c, 47)); bind_lbl(c, cget(c, 48));
     bind_lbl(c, cget(c, 49)); bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51));
     bind_lbl(c, cget(c, 52)); bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
+    bind_lbl(c, cget(c, 70));
+    e_xor_rr(c, 0, 0);
+    return e1(c, 0xC3);
+  }
+
+  // Linux ELF64 모드(2): syscall 직결 (Win32 IAT 0개, 내부 ABI는 Win64 레지스터 유지)
+  if cget(c, 56) == 2 {
+    let l_main_elf = cget(c, 37);
+    e4(c, 0x48, 0x83, 0xE4, 0xF0); // and rsp, -16
+    e_call(c, l_main_elf);
+    e_mov_rr(c, 7, 0);             // mov rdi, rax
+    e_mov_ri32(c, 0, 60);          // SYS_exit
+    e2(c, 0x0F, 0x05);             // syscall
+    e2(c, 0x0F, 0x0B);             // ud2
+
+    // __sn_print_i64(val=rcx) -> Linux SYS_write(1, ptr, len)
+    bind_lbl(c, cget(c, 31));
+    e_push(c, 5); e_mov_rr(c, 5, 4); e_push(c, 7); e_push(c, 6); e_sub_rsp(c, 112);
+    e_mov_rr(c, 0, 1); // rax = rcx
+    e_xor_rr(c, 6, 6); // sign = 0
+    let ep_nn = new_lbl(c);
+    e_cmp_ri(c, 0, 0);
+    e_jcc(c, 0xD, ep_nn);
+    e_mov_ri32(c, 6, 1);
+    e_neg(c, 0);
+    bind_lbl(c, ep_nn);
+    e_lea_rbp(c, 7, -25);
+    e3(c, 0xC6, 0x07, 10);
+    e3(c, 0x48, 0xFF, 0xCF);
+    let ep_lp = new_lbl(c);
+    bind_lbl(c, ep_lp);
+    e_xor_rr(c, 2, 2);
+    e_mov_ri32(c, 1, 10);
+    e3(c, 0x48, 0xF7, 0xF1); // div rcx
+    e3(c, 0x80, 0xC2, 48);   // add dl, '0'
+    e2(c, 0x88, 0x17);       // mov [rdi], dl
+    e3(c, 0x48, 0xFF, 0xCF);
+    e_test_rr(c, 0, 0);
+    e_jcc(c, 0x5, ep_lp);
+    let ep_nm = new_lbl(c);
+    e_test_rr(c, 6, 6);
+    e_jcc(c, 0x4, ep_nm);
+    e3(c, 0xC6, 0x07, 45);
+    e3(c, 0x48, 0xFF, 0xCF);
+    bind_lbl(c, ep_nm);
+    e4(c, 0x48, 0x83, 0xC7, 1);
+    e_mov_mr_rbp(c, -72, 7);
+    e_lea_rbp(c, 0, -24);
+    e_sub_rr(c, 0, 7);
+    e_mov_mr_rbp(c, -80, 0);
+    e_mov_ri32(c, 0, 1);      // SYS_write
+    e_mov_ri32(c, 7, 1);      // stdout
+    e_mov_rm_rbp(c, 6, -72);  // buf
+    e_mov_rm_rbp(c, 2, -80);  // len
+    e2(c, 0x0F, 0x05);        // syscall
+    e_xor_rr(c, 0, 0);
+    e_add_rsp(c, 112); e_pop(c, 6); e_pop(c, 7); e_pop(c, 5); e1(c, 0xC3);
+
+    bind_lbl(c, cget(c, 32)); bind_lbl(c, cget(c, 33)); bind_lbl(c, cget(c, 34));
+    bind_lbl(c, cget(c, 35)); bind_lbl(c, cget(c, 36));
+    bind_lbl(c, cget(c, 43)); bind_lbl(c, cget(c, 44)); bind_lbl(c, cget(c, 45));
+    bind_lbl(c, cget(c, 46)); bind_lbl(c, cget(c, 47)); bind_lbl(c, cget(c, 48));
+    bind_lbl(c, cget(c, 49)); bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51));
+    bind_lbl(c, cget(c, 52)); bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
+    bind_lbl(c, cget(c, 70));
     e_xor_rr(c, 0, 0);
     return e1(c, 0xC3);
   }
@@ -3237,6 +3302,58 @@ fn build_pe64_exe(c: i64) -> i64 effects { pure } {
   return 0x200 + text_rsize + idata_rsize;
 }
 
+// ===================== Linux ELF64 (x86-64) 정적 실행 파일 조립 =====================
+
+fn build_elf64_exe(c: i64) -> i64 effects { pure } {
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let elf = cget(c, 41);
+  let total = 120 + clen;
+
+  let mut zi = 0;
+  while zi < 120 {
+    mem_set_u8(elf, zi, 0);
+    zi = zi + 1;
+  }
+
+  // e_ident (16B)
+  mem_set_u8(elf, 0, 0x7F);
+  mem_set_u8(elf, 1, 'E');
+  mem_set_u8(elf, 2, 'L');
+  mem_set_u8(elf, 3, 'F');
+  mem_set_u8(elf, 4, 2); // ELFCLASS64
+  mem_set_u8(elf, 5, 1); // ELFDATA2LSB
+  mem_set_u8(elf, 6, 1); // EV_CURRENT
+
+  buf_u16(elf, 16, 2);        // ET_EXEC
+  buf_u16(elf, 18, 62);       // EM_X86_64
+  buf_u32(elf, 20, 1);        // EV_CURRENT
+  buf_u64(elf, 24, 0x400078); // e_entry (0x400000 + 120)
+  buf_u64(elf, 32, 64);       // e_phoff
+  buf_u64(elf, 40, 0);        // e_shoff
+  buf_u32(elf, 48, 0);        // e_flags
+  buf_u16(elf, 52, 64);       // e_ehsize
+  buf_u16(elf, 54, 56);       // e_phentsize
+  buf_u16(elf, 56, 1);        // e_phnum
+
+  // PT_LOAD Program Header (56B)
+  buf_u32(elf, 64, 1);        // PT_LOAD
+  buf_u32(elf, 68, 5);        // PF_R | PF_X
+  buf_u64(elf, 72, 0);        // p_offset
+  buf_u64(elf, 80, 0x400000); // p_vaddr
+  buf_u64(elf, 88, 0x400000); // p_paddr
+  buf_u64(elf, 96, total);    // p_filesz
+  buf_u64(elf, 104, total);   // p_memsz
+  buf_u64(elf, 112, 0x1000);  // p_align
+
+  let mut bi = 0;
+  while bi < clen {
+    mem_set_u8(elf, 120 + bi, mem_get_u8(code, bi));
+    bi = bi + 1;
+  }
+  return total;
+}
+
 // ===================== PE32+ (.dll) 바이너리 조립 (ASCII 정렬 .edata export) =====================
 
 fn cmp_slice_ascii(s: i64, p1: i64, l1: i64, p2: i64, l2: i64) -> i64 effects { pure } {
@@ -3783,18 +3900,20 @@ fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 ef
   cset(c, 70, new_lbl(c));
 
   scan_functions(c);
-  if is_dll == 0 && cget(c, 37) < 0 { return 6; }
+  if is_dll != 1 && cget(c, 37) < 0 { return 6; }
 
   emit_runtime_helpers(c);
   if compile_all_functions(c) != 0 { return 7; }
   if patch_labels(c) != 0 { return 8; }
 
   let mut total = 0;
-  if is_dll != 0 {
+  if is_dll == 1 {
     let dname = mem_alloc(256);
     path_basename(out_p, dname);
     total = build_pe64_dll(c, dname);
     if total < 0 { return 6; }
+  } else if is_dll == 2 {
+    total = build_elf64_exe(c);
   } else {
     total = build_pe64_exe(c);
   }
@@ -3868,14 +3987,185 @@ fn fill_default_out_bin(b: i64, out_dir: i64, pkg_name: i64, is_dll: i64) -> i64
   p = b_append_cstr(b, p, out_dir);
   p = b_ch(b, p, '/');
   p = b_append_cstr(b, p, pkg_name);
-  p = b_ch(b, p, '.');
-  if is_dll != 0 {
+  if is_dll == 1 {
+    p = b_ch(b, p, '.');
     p = b_ch(b, p, 'd'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'l');
-  } else {
+  } else if is_dll == 0 {
+    p = b_ch(b, p, '.');
     p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
   }
   mem_set_u8(b, p, 0);
   return p;
+}
+
+fn fill_check_cache_path(b: i64) -> i64 effects { pure } {
+  let mut p = 0;
+  p = b_ch(b, p, '.'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '_');
+  p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'f');
+  p = b_ch(b, p, '_'); p = b_ch(b, p, 'c'); p = b_ch(b, p, 'h'); p = b_ch(b, p, 'e');
+  p = b_ch(b, p, 'c'); p = b_ch(b, p, 'k'); p = b_ch(b, p, '.'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, 'a'); p = b_ch(b, p, 'c'); p = b_ch(b, p, 'h'); p = b_ch(b, p, 'e');
+  mem_set_u8(b, p, 0);
+  return p;
+}
+
+fn hash_bytes_pair(buf: i64, len: i64, h2_box: i64) -> i64 effects { pure } {
+  let mut h1 = 2166136261;
+  let mut h2 = 5381;
+  let mut i = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    h1 = bit_and(bit_xor(h1, ch) * 16777619, 4294967295);
+    h2 = bit_and(h2 * 33 + ch, 4294967295);
+    i = i + 1;
+  }
+  mem_set_i64(h2_box, 0, h2);
+  return h1;
+}
+
+fn say_check_status(is_hit: i64, in_p: i64, ms: i64) -> i64 effects { io } {
+  let b = mem_alloc(2048);
+  let mut p = 0;
+  p = b_ch(b, p, '['); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  p = b_ch(b, p, ' '); p = b_ch(b, p, 'c'); p = b_ch(b, p, 'h'); p = b_ch(b, p, 'e');
+  p = b_ch(b, p, 'c'); p = b_ch(b, p, 'k'); p = b_ch(b, p, ']');
+  if is_hit != 0 {
+    p = b_ch(b, p, '['); p = b_ch(b, p, 'c'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'c');
+    p = b_ch(b, p, 'h'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ']');
+    p = b_ch(b, p, ' '); p = b_ch(b, p, 'H'); p = b_ch(b, p, 'I'); p = b_ch(b, p, 'T');
+  } else {
+    p = b_ch(b, p, ' '); p = b_ch(b, p, 'O'); p = b_ch(b, p, 'K');
+  }
+  p = b_ch(b, p, ' '); p = b_ch(b, p, '|'); p = b_ch(b, p, ' ');
+  p = b_append_cstr(b, p, in_p);
+  p = b_ch(b, p, ' '); p = b_ch(b, p, '|'); p = b_ch(b, p, ' ');
+  p = b_append_u64(b, p, ms);
+  p = b_ch(b, p, 'm'); p = b_ch(b, p, 's'); p = b_ch(b, p, '\n');
+  return say_buf(b, p);
+}
+
+fn cmd_check() -> i64 effects { io, fs_read, fs_write } {
+  let t0 = sys_time_ms();
+  let entry = mem_alloc(1024);
+  let arg = mem_alloc(1024);
+  let mut has_entry = 0;
+  let mut strict = 0;
+  let mut no_cache = 0;
+
+  let mut idx = 2;
+  while idx < 10 {
+    let al = cli_arg_copy(idx, arg, 1020);
+    if al <= 0 {
+      idx = 10;
+    } else if al == 8 && eq6(arg, 2, 6, 's', 't', 'r', 'i', 'c', 't') && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' {
+      strict = 1;
+      idx = idx + 1;
+    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'n' && mem_get_u8(arg, 3) == 'o' && mem_get_u8(arg, 4) == '-' && mem_get_u8(arg, 5) == 'c' && mem_get_u8(arg, 6) == 'a' && mem_get_u8(arg, 7) == 'c' && mem_get_u8(arg, 8) == 'h' && mem_get_u8(arg, 9) == 'e' {
+      no_cache = 1;
+      idx = idx + 1;
+    } else if mem_get_u8(arg, 0) == '-' {
+      idx = idx + 1;
+    } else {
+      cstr_copy(entry, arg);
+      has_entry = 1;
+      idx = idx + 1;
+    }
+  }
+  if has_entry == 0 {
+    say_err_code('C', 1);
+    return 1;
+  }
+
+  let c = ctx_new();
+  cset(c, 56, 0);
+  let n = fs_read_bytes(entry, cget(c, 0), 1040000);
+  if n <= 0 {
+    say_err_code('C', 4);
+    return 4;
+  }
+  cset(c, 1, n);
+  load_uses(c, entry);
+  let full_len = cget(c, 1);
+
+  let h2_box = mem_alloc(16);
+  let h1 = hash_bytes_pair(cget(c, 0), full_len, h2_box);
+  let h2 = mem_get_i64(h2_box, 0);
+
+  let key_buf = mem_alloc(2048);
+  let mut kp = 0;
+  kp = b_append_u64(key_buf, kp, h1);
+  kp = b_ch(key_buf, kp, ':');
+  kp = b_append_u64(key_buf, kp, h2);
+  kp = b_ch(key_buf, kp, ':');
+  kp = b_append_u64(key_buf, kp, full_len);
+  kp = b_ch(key_buf, kp, ':');
+  kp = b_append_u64(key_buf, kp, strict);
+  kp = b_ch(key_buf, kp, ':');
+  kp = b_append_cstr(key_buf, kp, entry);
+  kp = b_ch(key_buf, kp, '\n');
+
+  let cache_p = mem_alloc(64);
+  fill_check_cache_path(cache_p);
+  if no_cache == 0 {
+    let cbuf = mem_alloc(4096);
+    let cn = fs_read_bytes(cache_p, cbuf, 4000);
+    if cn == kp {
+      let mut same = 1;
+      let mut ci = 0;
+      while ci < kp {
+        if mem_get_u8(cbuf, ci) != mem_get_u8(key_buf, ci) {
+          same = 0;
+          ci = kp;
+        } else {
+          ci = ci + 1;
+        }
+      }
+      if same != 0 {
+        say_check_status(1, entry, sys_time_ms() - t0);
+        return 0;
+      }
+    }
+  }
+
+  if tokenize(c) != 0 {
+    say_err_code('C', 5);
+    return 5;
+  }
+  cset(c, 31, new_lbl(c));
+  cset(c, 32, new_lbl(c));
+  cset(c, 33, new_lbl(c));
+  cset(c, 34, new_lbl(c));
+  cset(c, 35, new_lbl(c));
+  cset(c, 36, new_lbl(c));
+  cset(c, 43, new_lbl(c));
+  cset(c, 44, new_lbl(c));
+  cset(c, 45, new_lbl(c));
+  cset(c, 46, new_lbl(c));
+  cset(c, 47, new_lbl(c));
+  cset(c, 48, new_lbl(c));
+  cset(c, 49, new_lbl(c));
+  cset(c, 50, new_lbl(c));
+  cset(c, 51, new_lbl(c));
+  cset(c, 52, new_lbl(c));
+  cset(c, 53, new_lbl(c));
+  cset(c, 54, new_lbl(c));
+  cset(c, 70, new_lbl(c));
+
+  scan_functions(c);
+  if strict != 0 && cget(c, 23) == 0 {
+    say_err_code('C', 6);
+    return 6;
+  }
+  emit_runtime_helpers(c);
+  if compile_all_functions(c) != 0 {
+    say_err_code('C', 7);
+    return 7;
+  }
+  if no_cache == 0 {
+    fs_write_bytes(cache_p, key_buf, kp);
+  }
+  say_check_status(0, entry, sys_time_ms() - t0);
+  return 0;
 }
 
 fn cmd_build() -> i64 effects { io, fs_read, fs_write } {
@@ -3917,6 +4207,8 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write } {
       let tl = cli_arg_copy(idx, arg, 1020);
       if tl == 10 && mem_get_u8(arg, 0) == 'n' && mem_get_u8(arg, 1) == 'a' && mem_get_u8(arg, 2) == 't' && mem_get_u8(arg, 3) == 'i' && mem_get_u8(arg, 4) == 'v' && mem_get_u8(arg, 5) == 'e' && mem_get_u8(arg, 6) == '-' && mem_get_u8(arg, 7) == 'd' && mem_get_u8(arg, 8) == 'l' && mem_get_u8(arg, 9) == 'l' {
         is_dll = 1;
+      } else if eq5(arg, 0, tl, 'e', 'l', 'f', '6', '4') {
+        is_dll = 2;
       }
       idx = idx + 1;
     } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'd' && mem_get_u8(arg, 3) == 'l' && mem_get_u8(arg, 4) == 'l' {
@@ -4397,6 +4689,9 @@ pub fn main() -> i32
   }
   if eq5(a1, 0, n1, 'b', 'u', 'i', 'l', 'd') {
     return cmd_build();
+  }
+  if eq5(a1, 0, n1, 'c', 'h', 'e', 'c', 'k') {
+    return cmd_check();
   }
   if eq3(a1, 0, n1, 'r', 'u', 'n') {
     return cmd_run();

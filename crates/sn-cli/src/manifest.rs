@@ -15,6 +15,7 @@ pub struct SynapseManifest {
     pub out_dir: String,
     pub selfhost: bool,
     pub use_std: bool,
+    pub dependencies: Vec<(String, String)>,
     pub members: Vec<String>,
 }
 
@@ -29,6 +30,7 @@ impl Default for SynapseManifest {
             out_dir: "out".to_string(),
             selfhost: false,
             use_std: true,
+            dependencies: Vec::new(),
             members: Vec::new(),
         }
     }
@@ -108,11 +110,80 @@ pub fn parse_manifest_str(text: &str) -> Result<SynapseManifest, String> {
             ("build", "out_dir") => m.out_dir = unquote(val),
             ("build", "selfhost") => m.selfhost = parse_bool(val, m.selfhost),
             ("dependencies", "std") => m.use_std = parse_bool(val, m.use_std),
+            ("dependencies", dep_name) if !dep_name.is_empty() => {
+                let dep_path = unquote(val);
+                if let Some(pos) = m.dependencies.iter().position(|(k, _)| k == dep_name) {
+                    m.dependencies[pos].1 = dep_path;
+                } else {
+                    m.dependencies.push((dep_name.to_string(), dep_path));
+                }
+            }
             ("workspace", "members") => m.members = parse_str_array(val),
             _ => {}
         }
     }
     Ok(m)
+}
+
+/// `synapse.toml`의 `[dependencies]` 섹션에 로컬 패키지 경로를 추가하거나 갱신한다.
+pub fn add_dependency(dir: &Path, name: &str, dep_path: &str) -> Result<(), String> {
+    if name.trim().is_empty() || name.contains([' ', '=', '[', ']']) {
+        return Err(format!("유효하지 않은 패키지 이름입니다: '{name}'"));
+    }
+    let path = dir.join("synapse.toml");
+    let raw = if path.is_file() {
+        fs::read_to_string(&path)
+            .map_err(|e| format!("synapse.toml 읽기 실패 ({}): {e}", path.display()))?
+    } else {
+        "[package]\nname = \"synapse-app\"\nversion = \"0.1.0\"\nentry = \"src/main.sn\"\n\n[dependencies]\nstd = true\n".to_string()
+    };
+
+    let norm_path = dep_path.replace('\\', "/");
+    let entry_line = format!("{name} = \"{norm_path}\"");
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let mut in_deps = false;
+    let mut deps_header_idx: Option<usize> = None;
+    let mut deps_end_idx: Option<usize> = None;
+    let mut replaced = false;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_deps && deps_end_idx.is_none() {
+                deps_end_idx = Some(idx);
+            }
+            in_deps = trimmed == "[dependencies]";
+            if in_deps {
+                deps_header_idx = Some(idx);
+            }
+            continue;
+        }
+        if in_deps {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    *line = entry_line.clone();
+                    replaced = true;
+                }
+            }
+        }
+    }
+
+    if !replaced {
+        if deps_header_idx.is_some() {
+            let insert_at = deps_end_idx.unwrap_or(lines.len());
+            lines.insert(insert_at, entry_line);
+        } else {
+            if !lines.is_empty() && !lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+                lines.push(String::new());
+            }
+            lines.push("[dependencies]".to_string());
+            lines.push(entry_line);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    fs::write(&path, out).map_err(|e| format!("synapse.toml 기록 실패 ({}): {e}", path.display()))
 }
 
 /// 빌드 결과의 `interface_sha256` / `body_sha256` / `module_sha256`을 `sn.lock`에 결정론적으로 기록한다.
@@ -174,6 +245,7 @@ selfhost = true
 
 [dependencies]
 std = true
+mathlib = "../packages/mathlib"
 "#;
         let m = parse_manifest_str(raw).expect("매니페스트 파싱 성공");
         assert_eq!(m.name, "demo");
@@ -182,5 +254,7 @@ std = true
         assert_eq!(m.out_dir, "dist");
         assert!(m.selfhost);
         assert!(m.strict);
+        assert_eq!(m.dependencies.len(), 1);
+        assert_eq!(m.dependencies[0], ("mathlib".to_string(), "../packages/mathlib".to_string()));
     }
 }

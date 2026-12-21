@@ -7,10 +7,13 @@
 //!   snc run [file] [--strict] [--selfhost]
 //!   snc test [path] [--strict]
 //!   snc bootstrap [--keep-stages]
+//!   snc lsp
+//!   snc pkg <list|add <name> <path>>
 //!   snc clean
 //!   snc hash <file>
 
 mod loader;
+mod lsp;
 mod manifest;
 mod project;
 
@@ -22,7 +25,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use loader::load_with_deps;
-use manifest::{load_manifest, write_lockfile};
+use manifest::{add_dependency, load_manifest, write_lockfile};
 use project::{build_with_selfhost, cmd_bootstrap, cmd_clean, cmd_init, cmd_test};
 use sn_core::recheck_mir_text;
 use sn_mir::{escape_json, serialize_mir, sha256_hex};
@@ -72,10 +75,12 @@ fn print_help() {
          \tsnc init [dir]\n\
          \tsnc check [path] [--no-cache]\n\
          \tsnc verify <file.sn> [--strict] [--emit-mir <out.snmir>] [--emit-assumptions <out.json>]\n\
-         \tsnc build [file.sn] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--strict] [--tcb] [--selfhost] [--no-cache]\n\
+         \tsnc build [file.sn] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--emit-map <out.json>] [--strict] [--tcb] [--selfhost] [--no-cache]\n\
          \tsnc bindgen <file.sn> --tauri [--dll <name.dll>] [-o <out_dir>] [--strict]\n\
          \tsnc run [file.sn] [--strict] [--selfhost]\n\
          \tsnc test [path] [--strict]\n\
+         \tsnc lsp\n\
+         \tsnc pkg <list|add <name> <path>>\n\
          \tsnc bootstrap [--keep-stages]\n\
          \tsnc clean\n\
          \tsnc hash <file.sn>"
@@ -103,6 +108,8 @@ fn main() -> ExitCode {
         "run" => cmd_run(&args[1..]),
         "test" => cmd_test(&args[1..]),
         "bootstrap" => cmd_bootstrap(&args[1..]),
+        "lsp" => lsp::cmd_lsp(),
+        "pkg" => cmd_pkg(&args[1..]),
         "clean" => cmd_clean(),
         other => {
             eprintln!("오류: 알 수 없는 명령 '{other}'입니다.");
@@ -403,10 +410,106 @@ fn compute_build_body_fingerprint(inputs: &[ModuleInput]) -> String {
     sha256_hex(buf.as_bytes())
 }
 
+fn cmd_pkg(args: &[String]) -> ExitCode {
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => match load_manifest(&cwd) {
+            Ok(Some(mf)) => {
+                println!("[snc pkg] 패키지={} v{}", mf.name, mf.version);
+                println!("  - std: {}", if mf.use_std { "enabled" } else { "disabled" });
+                for (name, p) in &mf.dependencies {
+                    println!("  - {name} = \"{p}\"");
+                }
+                if mf.dependencies.is_empty() {
+                    println!("  (등록된 외부/로컬 패키지 의존성 없음)");
+                }
+                ExitCode::SUCCESS
+            }
+            Ok(None) => {
+                println!("[snc pkg] 현재 디렉토리에 synapse.toml이 없습니다.");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("오류: {e}");
+                ExitCode::from(1)
+            }
+        },
+        "add" => {
+            if args.len() < 3 {
+                eprintln!("오류: 사용법: snc pkg add <name> <path>");
+                return ExitCode::from(2);
+            }
+            match add_dependency(&cwd, &args[1], &args[2]) {
+                Ok(()) => {
+                    println!(
+                        "[snc pkg] 의존성 추가 완료 | {} = \"{}\"",
+                        args[1],
+                        args[2].replace('\\', "/")
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("오류: {e}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("오류: 알 수 없는 pkg 하위 명령 '{other}' (list | add <name> <path>)");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn write_symbol_map_json(
+    map_path: &str,
+    module: &sn_mir::MirModule,
+    target: &str,
+    loaded_modules: &[String],
+) -> Result<(), String> {
+    let mods_json = loaded_modules
+        .iter()
+        .map(|m| format!("\"{}\"", escape_json(m)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let fns_json = module
+        .functions
+        .iter()
+        .map(|f| {
+            let effs = f
+                .effects
+                .iter()
+                .map(|e| format!("\"{}\"", escape_json(e.as_str())))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "    {{\"name\":\"{}\",\"pub\":{},\"arity\":{},\"effects\":[{}]}}",
+                escape_json(&f.name),
+                f.is_pub,
+                f.params.len(),
+                effs
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",\n");
+    let json = format!(
+        "{{\n  \"formatVersion\": 1,\n  \"module\": \"{}\",\n  \"target\": \"{}\",\n  \"interfaceSha256\": \"{}\",\n  \"moduleSha256\": \"{}\",\n  \"loadedModules\": [{}],\n  \"functions\": [\n{}\n  ]\n}}\n",
+        escape_json(&module.name),
+        escape_json(target),
+        escape_json(&module.interface_sha256),
+        escape_json(&module.module_sha256),
+        mods_json,
+        fns_json
+    );
+    fs::write(map_path, json).map_err(|e| format!("심볼 맵 JSON 출력 실패 ({map_path}): {e}"))
+}
+
 fn cmd_build(args: &[String]) -> ExitCode {
     let mut file_s: Option<String> = None;
     let mut target: Option<String> = None;
     let mut out_path: Option<String> = None;
+    let mut emit_map: Option<String> = None;
     let mut strict = false;
     let mut tcb = false;
     let mut selfhost_flag = false;
@@ -430,6 +533,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
                 out_path = Some(args[i].clone());
+            }
+            "--emit-map" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("오류: --emit-map 뒤에 출력 JSON 경로를 지정하세요.");
+                    return ExitCode::from(2);
+                }
+                emit_map = Some(args[i].clone());
             }
             "--strict" => strict = true,
             "--tcb" => tcb = true,
@@ -517,7 +628,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let plan = plan_incremental_check(&loaded.module_inputs, &cache);
     let art_key = sha256_hex(format!("{out_s}|{tgt}|{strict}|{tcb}|{use_selfhost}").as_bytes());
     let body_fp = compute_build_body_fingerprint(&loaded.module_inputs);
-    if !no_cache && plan.recheck.is_empty() {
+    if !no_cache && emit_map.is_none() && plan.recheck.is_empty() {
         if let Ok(meta) = fs::metadata(&out_s) {
             if let Some((saved_fp, saved_sz)) = load_artifact_entries(cache_root).get(&art_key) {
                 if saved_fp == &body_fp && *saved_sz == meta.len() {
@@ -582,6 +693,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
         if let Err(e) = build_with_selfhost(path, Path::new(&out_s)) {
             eprintln!("[snc build][selfhost] 오류: {e}");
             return ExitCode::from(1);
+        }
+        if let Some(ref map_path) = emit_map {
+            if let Err(e) = write_symbol_map_json(map_path, &module, &tgt, &loaded.loaded_modules) {
+                eprintln!("오류: {e}");
+                return ExitCode::from(2);
+            }
         }
         let sz = fs::metadata(&out_s).map(|m| m.len()).unwrap_or(0);
         if !no_cache {
@@ -696,6 +813,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     };
     if rc == ExitCode::SUCCESS {
+        if let Some(ref map_path) = emit_map {
+            if let Err(e) = write_symbol_map_json(map_path, &module, &tgt, &loaded.loaded_modules) {
+                eprintln!("오류: {e}");
+                return ExitCode::from(2);
+            }
+        }
         if !no_cache {
             for m in &loaded.module_inputs {
                 if plan.recheck.contains(&m.name) {

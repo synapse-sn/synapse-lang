@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use sn_syntax::{parse_source, Program};
 use sn_typeck::ModuleInput;
 
+use crate::manifest::load_manifest;
+
 pub struct LoadedProgram {
     pub module_name: String,
     pub combined_source: String,
@@ -42,7 +44,33 @@ fn find_std_dir(entry_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn resolve_use_path(use_name: &str, base_dir: &Path, std_dir: Option<&Path>) -> Option<PathBuf> {
+fn find_manifest_deps(entry_path: &Path) -> (Option<PathBuf>, Vec<(String, String)>) {
+    if let Ok(abs) = fs::canonicalize(entry_path) {
+        for anc in abs.ancestors() {
+            if anc.join("synapse.toml").is_file() {
+                if let Ok(Some(mf)) = load_manifest(anc) {
+                    return (Some(anc.to_path_buf()), mf.dependencies);
+                }
+            }
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        if cwd.join("synapse.toml").is_file() {
+            if let Ok(Some(mf)) = load_manifest(&cwd) {
+                return (Some(cwd), mf.dependencies);
+            }
+        }
+    }
+    (None, Vec::new())
+}
+
+fn resolve_use_path(
+    use_name: &str,
+    base_dir: &Path,
+    std_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    deps: &[(String, String)],
+) -> Option<PathBuf> {
     let norm = use_name
         .trim()
         .trim_start_matches("./")
@@ -62,6 +90,39 @@ fn resolve_use_path(use_name: &str, base_dir: &Path, std_dir: Option<&Path>) -> 
         }
         p.set_extension("sn");
         return if p.is_file() { Some(p) } else { None };
+    }
+
+    // `synapse.toml` [dependencies] 로컬 패키지 우선 탐색
+    if let Some((_, dep_rel)) = deps.iter().find(|(k, _)| k == segs[0]) {
+        let raw_dep = Path::new(dep_rel);
+        let dep_base = if raw_dep.is_absolute() {
+            raw_dep.to_path_buf()
+        } else if let Some(mdir) = manifest_dir {
+            mdir.join(raw_dep)
+        } else {
+            base_dir.join(raw_dep)
+        };
+        if segs.len() == 1 {
+            let candidates = [
+                dep_base.with_extension("sn"),
+                dep_base.join("lib.sn"),
+                dep_base.join("mod.sn"),
+            ];
+            for c in candidates {
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        } else {
+            let mut p = dep_base;
+            for s in &segs[1..] {
+                p.push(s);
+            }
+            p.set_extension("sn");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
     }
 
     // 로컬 디렉토리 우선 탐색 후 std/ 폴백
@@ -127,6 +188,8 @@ fn merge_dependency(dst: &mut Program, dep: Program, is_entry: bool) {
 fn load_recursive(
     path: &Path,
     std_dir: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    deps: &[(String, String)],
     is_entry: bool,
     visiting: &mut HashSet<PathBuf>,
     visited: &mut HashSet<PathBuf>,
@@ -151,7 +214,7 @@ fn load_recursive(
 
     let base_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
     for use_name in &prog.uses {
-        let Some(dep_path) = resolve_use_path(use_name, base_dir, std_dir) else {
+        let Some(dep_path) = resolve_use_path(use_name, base_dir, std_dir, manifest_dir, deps) else {
             return Err(format!(
                 "모듈 '{}'에서 참조한 '{use_name}' 파일을 찾을 수 없습니다.",
                 canonical.display()
@@ -160,6 +223,8 @@ fn load_recursive(
         load_recursive(
             &dep_path,
             std_dir,
+            manifest_dir,
+            deps,
             false,
             visiting,
             visited,
@@ -196,6 +261,7 @@ fn load_recursive(
 /// 진입 `.sn` 파일과 모든 `use` 의존 모듈(`std/` 및 로컬)을 재귀 로드·병합한다.
 pub fn load_with_deps(entry_path: &Path) -> Result<LoadedProgram, String> {
     let std_dir = find_std_dir(entry_path);
+    let (manifest_dir, deps) = find_manifest_deps(entry_path);
     let mut visiting = HashSet::new();
     let mut visited = HashSet::new();
     let mut merged = Program {
@@ -213,6 +279,8 @@ pub fn load_with_deps(entry_path: &Path) -> Result<LoadedProgram, String> {
     load_recursive(
         entry_path,
         std_dir.as_deref(),
+        manifest_dir.as_deref(),
+        &deps,
         true,
         &mut visiting,
         &mut visited,
