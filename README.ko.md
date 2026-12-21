@@ -1,0 +1,280 @@
+# ⚡ Synapse Lang (`snc`) v1.0.0
+
+> **100% 순수 `.sn` 셀프호스팅 네이티브 컴파일러 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
+> 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
+> **최신 릴리즈**: [synapse-lang-v1.0.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.0.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+
+`Synapse Lang`은 **효과(Effect)·계약(Contract)·소유권(Ownership)**을 1급 문법으로 강제하면서도, 외부 링커나 LLVM 없이 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`)**을 밀리초 단위로 직접 컴파일하는 시스템 프로그래밍 언어입니다.
+
+---
+
+## 📌 목차
+1. [설치 및 빠른 시작](#-설치-및-빠른-시작)
+2. [CLI 명령어 레퍼런스 (16종)](#-cli-명령어-레퍼런스)
+3. [타깃별 빌드 가이드](#-타깃별-빌드-가이드)
+4. [언어 문법 요약](#-언어-문법-요약)
+5. [C · C++ · Rust · Linux `.so` 호환 가이드](#-c--c--rust--linux-so-호환-가이드)
+6. [표준 라이브러리 (`std/`)](#-표준-라이브러리-std)
+7. [디버깅 · 계약 검증 · 패키지 락파일](#-디버깅--계약-검증--패키지-락파일)
+8. [3단계 셀프호스팅 부트스트랩](#-3단계-셀프호스팅-부트스트랩)
+
+---
+
+## 🚀 설치 및 빠른 시작
+
+### 1. 단일 바이너리 다운로드 (권장)
+[synapse-lang-v1.0.0 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.0.0)에서 `snc.exe` (`952,832 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+
+```powershell
+# SHA-256 무결성 검증 (v1.0.0)
+Get-FileHash .\snc.exe -Algorithm SHA256
+# 기대값: 0E16BA232DE7EF1B9C2738C947F1336A1FABEC5172C87A620F86DEC2E31033B3
+```
+
+### 2. 첫 프로젝트 생성 & 실행
+```powershell
+# 새 프로젝트 초기화 (synapse.toml + src/main.sn 생성)
+.\bin\snc.exe init my_app
+cd my_app
+
+# 정적 효과·계약 검증 + 실행
+..\bin\snc.exe verify src\main.sn --strict
+..\bin\snc.exe run src\main.sn
+
+# 네이티브 PE32+ 실행 파일 빌드 (+ 디버그 심볼 .sndbg.json)
+..\bin\snc.exe build src\main.sn --debug -o out\my_app.exe
+```
+
+저장소 루트(`synapse-kit/`)에서는 Bun 스크립트로도 바로 실행할 수 있습니다:
+```powershell
+bun run lang:verify      # selfhost/snc_self.sn 엄격 검증
+bun run lang:check       # 증분 체크
+bun run lang:test        # stdlib 단위 테스트 실행
+bun run lang:bootstrap   # 3단계 고정점 셀프호스팅 부트스트랩
+bun run lang:lsp         # 0-Dep 순수 .sn LSP 서버 기동 (stdio JSON-RPC 2.0)
+```
+
+---
+
+## 💻 CLI 명령어 레퍼런스
+
+| 명령어 | 설명 |
+| :--- | :--- |
+| `snc init [dir]` | `synapse.toml`과 기본 `src/main.sn` 프로젝트 생성 |
+| `snc build <in.sn> [--target <t>] [--debug] [--emit-map <m.json>] [-o <out>]` | 네이티브 `.exe`/`.dll`, Linux ELF64, WASM 빌드 |
+| `snc run <in.sn>` | 임시 바이너리 컴파일 후 즉시 실행 및 정리 |
+| `snc check <in.sn> [--strict] [--no-cache]` | 빠른 증분 구문·타입·효과 정적 검사 |
+| `snc verify <in.sn> [--strict]` | 보안(0 나눗셈·효과 격리) + 관계형 SMT 사후조건 계약 검증 |
+| `snc test <test.sn>` | `fn test_*()` 함수 자동 탐지·실행 테스트 러너 |
+| `snc cimport <hdr.h> --dll <lib.dll> [-o <out.sn>]` | C 헤더(`.h`) → `extern "C"` `.sn` 바인딩 자동 생성 (가변인자 `...` 포함) |
+| `snc rsimport <lib.rs> --dll <crate.dll> [-o <out.sn>] [--shim <bridge.rs>]` | Rust 크레이트 → `extern "Rust"` + `catch_unwind` 패닉 안전 `cdylib` 브리지 생성 |
+| `snc cppimport <hdr.hpp> --dll <lib.dll> [-o <out.sn>] [--shim <bridge.cpp>]` | C++ 클래스·네임스페이스 → `extern "C++"` + `try/catch` 예외 안전 브리지 생성 |
+| `snc bindgen <in.sn> --tauri --dll <name.dll> [-o <dir>]` | Tauri v2용 PE32+ DLL + SHA-256 검증 + `sn_ipc.ts` + `sn-capabilities.json` 생성 |
+| `snc pkg <list\|add\|sync\|lock\|verify>` | 의존성 목록·추가·원격 Git 동기화·SHA-256 락파일(`synapse.lock`) 생성 및 변조 검증 |
+| `snc hash <file>` | 0-Dep FIPS 180-4 SHA-256 해시 및 바이트 크기 출력 |
+| `snc trace <bin.sndbg.json> <rva>` | 크래시 RVA/오프셋을 소스 함수명·줄 번호(`fn=... \| line=... \| off=+...`)로 역추적 |
+| `snc lsp` | 0-Dep stdio JSON-RPC 2.0 언어 서버 (진단·호버·정의 이동·자동완성, `16 MiB` DoS 상한) |
+| `snc bootstrap` | 3단계 셀프호스팅 컴파일 및 `Stage2 == Stage3` 바이트 고정점 검증 |
+| `snc clean` | 빌드 캐시 및 임시 아티팩트 정리 |
+
+---
+
+## 🎯 타깃별 빌드 가이드
+
+```powershell
+# 1. Windows x86-64 실행 파일 (PE32+, ASLR/DEP/HighEntropyVA, 기본값)
+snc build examples\v1_showcase.sn -o app.exe
+
+# 2. Windows x86-64 동적 라이브러리 (PE32+ DLL, .edata 내보내기 + 다중 .idata 정적 임포트)
+snc build examples\tauri_core_demo.sn --target native-dll -o core.dll
+
+# 3. Linux x86-64 정적 PIE 실행 파일 (외부 로더 0%, 커널 syscall 직결)
+snc build examples\bench_vs_rust.sn --target elf64 -o bench_linux
+
+# 4. Linux x86-64 동적 링크 ELF64 PIE (libc.so.6 / libm.so.6 / 커스텀 .so 호출, System V AMD64 ABI)
+snc build linux_app.sn --target elf64-dyn -o linux_app
+
+# 5. WebAssembly 1.0 MVP 모듈 (.wasm, Bun/브라우저/Wasmtime 직접 실행)
+snc build math_mod.sn --target wasm -o math_mod.wasm
+```
+
+---
+
+## ✍️ 언어 문법 요약
+
+실행 가능한 전체 예제는 [examples/v1_showcase.sn](./examples/v1_showcase.sn)에서 바로 실행(`snc run examples\v1_showcase.sn`)해 볼 수 있습니다.
+
+```synapse
+extern "C" from "msvcrt.dll" {
+  fn strlen(s: i64) -> i64;
+  fn qsort(base: i64, num: i64, size: i64, cmp: i64) -> i64;
+}
+
+struct Vec2 {
+  x: f64,
+  y: f64,
+}
+
+impl Vec2 {
+  pub fn new(x: f64, y: f64) -> Vec2 effects { mem } {
+    return Vec2 { x: x, y: y };
+  }
+  pub fn norm_sq(self) -> f64 effects { mem } {
+    return self.x * self.x + self.y * self.y;
+  }
+  pub fn drop(self) -> i64 effects { mem } {
+    mem_free(self);
+    return 0;
+  }
+}
+
+enum Action {
+  Add(i64, i64),
+  Mul(i64, i64),
+}
+
+fn identity<T>(v: T) -> T effects { pure } {
+  return v;
+}
+
+// 관계형 계약: snc verify --strict 가 사후조건을 정적으로 검증
+pub fn safe_limit(x: i64, limit: i64) -> i64
+  ensures { result <= limit }
+  effects { pure }
+{
+  return clamp(x, 0, limit);
+}
+
+pub fn main() -> i32 effects { io, ffi, mem } {
+  // owned RAII (함수 종료 시 Vec2::drop 자동 호출) + defer LIFO 정리
+  owned let v = Vec2::new(3.0, 4.0);
+  defer { print_i64(999); }
+  print_i64(f64_to_i64(v.norm_sq())); // 25
+
+  // 열거형 패턴 매칭
+  let act = Action::Mul(6, 7);
+  let mut res = 0;
+  match act {
+    Action::Add(a, b) => { res = a + b; },
+    Action::Mul(a, b) => { res = a * b; },
+  }
+  print_i64(identity(res)); // 42
+
+  // for ..= / break / continue
+  let mut sum = 0;
+  for i in 1..=10 {
+    if i > 6 { break; }
+    if i % 2 != 0 { continue; }
+    sum = sum + i;
+  }
+  print_i64(sum); // 12
+
+  // 배열 리터럴 + 인라인 람다로 C qsort 직접 호출
+  let arr = [30, 10, 20];
+  qsort(arr, 3, 8, |pa, pb| mem_get_i64(pa, 0) - mem_get_i64(pb, 0));
+  print_i64(arr[0] * 100 + arr[1] * 10 + arr[2]); // 1230
+
+  // 문자열 연결 + str_from_i64
+  print_i64(strlen("Synapse-v1.0:" + str_from_i64(safe_limit(99, 50)))); // 15
+  return 0;
+}
+```
+
+### 효과(Effect) & 소유권 규칙
+- **`effects { ... }`**: `pure`, `io`, `fs_read`, `fs_write`, `shell`, `ffi`, `mem` 중 실제 사용하는 권한을 명시해야 합니다. 미선언 함수에서 `extern "C"`, 파일 I/O, 원시 메모리 호출 시 컴파일 타임에 차단됩니다.
+- **`owned let` + `move(x)`**: `owned let` 변수는 스코프 종료 시 `drop` 또는 `mem_free`를 자동 호출합니다. `move(x)`로 소유권을 이전한 뒤 `x`를 다시 읽으면 컴파일 에러(`ERR 48`)로 Use-After-Move를 차단합니다.
+
+---
+
+## 🔗 C · C++ · Rust · Linux `.so` 호환 가이드
+
+### 1. C 라이브러리 (`.h` 자동 임포트 · 가변인자 · 값 전달 구조체)
+```powershell
+snc cimport api.h --dll mylib.dll -o mylib_bind.sn
+```
+- 최대 **12인자**, `i32`/`i64`/`f64`/`f32`(XMM) 인자·반환, 가변인자(`...`, 예: `sprintf`/`printf`), 콜백(`fn_addr(cb)` 또는 인라인 `|a, b| ...`), 4B/8B C 구조체 값 전달(`pack_u8_4`, `pack_u32_2`, `unpack_lo32`, `unpack_hi32`)을 지원합니다.
+- 실전 예제: [examples/c_interop_demo.sn](./examples/c_interop_demo.sn)
+
+### 2. Rust 크레이트 (`snc rsimport`)
+```powershell
+# 일반 pub fn + &str / String / Option<i64> / Result<i64, _> 자동 브리지 생성
+snc rsimport src\lib.rs --dll my_crate.dll -o rs_bind.sn --shim src\sn_shim.rs
+rustc --crate-type=cdylib -O src\lib.rs -o my_crate.dll
+```
+- 모든 Rust 브리지 함수에 `std::panic::catch_unwind` 패닉 방화벽을 자동 삽입하여, Rust 패닉이 FFI 경계를 넘어 `.sn` 프로세스를 중단시키지 않습니다.
+
+### 3. C++ 클래스 · 네임스페이스 · 맹글링 심볼 (`snc cppimport`)
+```powershell
+# class 생성자(<Cls>_new), 소멸자(<Cls>_delete), public 메서드, std::string 자동 브리지
+snc cppimport geom.hpp --dll geom.dll -o geom_bind.sn --shim geom_shim.cpp
+g++ -shared -O2 geom_shim.cpp -o geom.dll -static-libgcc -static-libstdc++
+```
+- 모든 C++ 브리지 함수에 `try { ... } catch (...)` 예외 방화벽을 자동 삽입합니다.
+- 브리지 없이 C++ 맹글링 심볼을 직접 정적 임포트하는 것도 가능합니다:
+  ```synapse
+  extern "C++" from "my_cpp.dll" {
+    fn add_mangled(a: i32, b: i32) -> i32 as "_ZN10direct_cpp11add_mangledEii";
+  }
+  ```
+
+### 4. Linux `.so` 동적 라이브러리 (`--target elf64-dyn`)
+```synapse
+extern "C" from "libc.so.6" {
+  fn strlen(s: i64) -> i64;
+  fn c_abs(x: i32) -> i32 as "abs";
+}
+extern "C" from "libm.so.6" {
+  fn pow(x: f64, y: f64) -> f64;
+}
+```
+```powershell
+snc build linux_app.sn --target elf64-dyn -o linux_app
+```
+
+---
+
+## 📚 표준 라이브러리 (`std/`)
+
+| 모듈 | 역할 |
+| :--- | :--- |
+| [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | 동적 배열, 해시맵, 문자열 유틸리티 |
+| [std/arena.sn](./std/arena.sn), [std/result.sn](./std/result.sn) | 아레나 메모리 할당자, 결과 헬퍼 |
+| [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | 정수·부동소수점 수학 함수 |
+| [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint 정제 및 보안 정책 헬퍼 |
+| [std/ffi.sn](./std/ffi.sn) | 동적 DLL 안전 호출(`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
+| [std/thread.sn](./std/thread.sn), [std/sync.sn](./std/sync.sn) | Win32 OS 멀티스레드(`CreateThread`) · `CriticalSection` 뮤텍스 · 슬립 |
+| [std/net.sn](./std/net.sn), [std/https.sn](./std/https.sn) | Win32 `ws2_32.dll` TCP 소켓 및 `winhttp.dll` 네이티브 TLS 1.2/1.3 HTTPS |
+
+---
+
+## 🔍 디버깅 · 계약 검증 · 패키지 락파일
+
+```powershell
+# 1. 디버그 심볼 생성 및 크래시 RVA 역추적
+snc build app.sn --debug -o app.exe
+snc trace app.exe.sndbg.json 0x1D4F
+# 출력 예: [snc trace] fn=main | line=43 | off=+16
+
+# 2. 관계형 계약 & 보안 정적 검증
+snc verify app.sn --strict
+# 위반 예: ensures { result <= limit } 불일치 시 ERR V=72 차단
+
+# 3. 의존성 추가 · 원격 Git 동기화 · SHA-256 락파일 검증
+snc pkg add mylib ./libs/mylib
+snc pkg add remote_dep https://github.com/org/repo.git
+snc pkg sync       # .synapse_deps/<name> 안전 클론
+snc pkg lock       # synapse.lock SHA-256 기록
+snc pkg verify     # 1바이트라도 변조되면 ERR L=7 차단
+```
+
+---
+
+## 🔁 3단계 셀프호스팅 부트스트랩
+
+컴파일러 소스는 전부 [selfhost/](./selfhost) 아래 13개 순수 `.sn` 모듈로 구성되어 있습니다. 컴파일러를 수정한 뒤 아래 명령 한 줄로 3단계 고정점(`Stage2 == Stage3`)을 검증할 수 있습니다:
+
+```powershell
+cd lang
+.\bin\snc.exe bootstrap
+# [bootstrap] FIXED-POINT OK 952832B | 547ms
+```
