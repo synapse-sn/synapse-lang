@@ -1,0 +1,299 @@
+// Synapse Lang v1.2.0 Lock-free Atomic & x86-64 SSE/AVX2 FMA3 SIMD 백엔드 (selfhost/snc_simd.sn)
+// - 외부 의존성 0% · 순수 x86-64 하드웨어 기계어 직접 방출 (Rust core::sync::atomic & core::arch::x86_64 동급)
+// - Atomic(70..74): atomic_load / atomic_store(xchg) / atomic_add(lock xadd) / atomic_cas(lock cmpxchg) / atomic_fence(mfence)
+// - f32 & SIMD(75..84): mem_get_f32 / mem_set_f32 / simd_f32x4_add|mul / simd_f32x8_add|mul|fma / simd_f32_dot|gain|mac_buf
+
+// [bid 70..84] 네이티브 x86-64 코드젠 디스패치
+pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
+  // 70: atomic_load(ptr) -> mov rax, [rax] (x86-64 TSO Acquire)
+  if bid == 70 {
+    require_eff(c, 64);
+    parse_expr(c); expect_sym(c, ')');
+    e3(c, 0x48, 0x8B, 0x00);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 71: atomic_store(ptr, val) -> xchg [rcx], rax (SeqCst, 이전 값 반환)
+  if bid == 71 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rm_rbp(c, 1, d0); // rcx = ptr, rax = val
+    cset(c, 28, cget(c, 28) - 1);
+    e3(c, 0x48, 0x87, 0x01); // xchg [rcx], rax
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 72: atomic_add(ptr, delta) -> lock xadd [rcx], rax (원자 fetch-add, 이전 값 반환)
+  if bid == 72 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rm_rbp(c, 1, d0); // rcx = ptr, rax = delta
+    cset(c, 28, cget(c, 28) - 1);
+    e4(c, 0xF0, 0x48, 0x0F, 0xC1); e1(c, 0x01); // lock xadd [rcx], rax
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 73: atomic_cas(ptr, expected, desired) -> lock cmpxchg [rcx], rdx; sete al -> 0|1
+  if bid == 73 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 2, 0);      // rdx = desired
+    e_mov_rm_rbp(c, 0, d1); // rax = expected
+    e_mov_rm_rbp(c, 1, d0); // rcx = ptr
+    cset(c, 28, cget(c, 28) - 2);
+    e4(c, 0xF0, 0x48, 0x0F, 0xB1); e1(c, 0x11); // lock cmpxchg [rcx], rdx
+    cset(c, 92, 0);
+    return e_setcc_rax(c, 0x4);
+  }
+  // 74: atomic_fence() -> mfence
+  if bid == 74 {
+    expect_sym(c, ')');
+    e3(c, 0x0F, 0xAE, 0xF0);
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 75: mem_get_f32(ptr, idx) -> mov eax, [rax + rcx*4] (f32 32비트 패턴)
+  if bid == 75 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 1, 0);
+    e_mov_rm_rbp(c, 0, d0);
+    cset(c, 28, cget(c, 28) - 1);
+    e3(c, 0x8B, 0x04, 0x88); // mov eax, [rax + rcx*4]
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 76: mem_set_f32(ptr, idx, bits) -> mov [rax + rcx*4], edx
+  if bid == 76 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 2, 0);
+    e_mov_rm_rbp(c, 1, d1);
+    e_mov_rm_rbp(c, 0, d0);
+    cset(c, 28, cget(c, 28) - 2);
+    e3(c, 0x89, 0x14, 0x88); // mov [rax + rcx*4], edx
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 77/78: simd_f32x4_add / simd_f32x4_mul (dst, a, b) -> SSE 128-bit 4-lane
+  if bid == 77 || bid == 78 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 2, 0);      // rdx = b
+    e_mov_rm_rbp(c, 1, d1); // rcx = a
+    e_mov_rm_rbp(c, 0, d0); // rax = dst
+    cset(c, 28, cget(c, 28) - 2);
+    e3(c, 0x0F, 0x10, 0x01); // movups xmm0, [rcx]
+    e3(c, 0x0F, 0x10, 0x0A); // movups xmm1, [rdx]
+    if bid == 77 { e3(c, 0x0F, 0x58, 0xC1); } // addps xmm0, xmm1
+    else { e3(c, 0x0F, 0x59, 0xC1); }         // mulps xmm0, xmm1
+    e3(c, 0x0F, 0x11, 0x00); // movups [rax], xmm0
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 79/80: simd_f32x8_add / simd_f32x8_mul (dst, a, b) -> AVX2 256-bit 8-lane
+  if bid == 79 || bid == 80 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 2, 0);      // rdx = b
+    e_mov_rm_rbp(c, 1, d1); // rcx = a
+    e_mov_rm_rbp(c, 0, d0); // rax = dst
+    cset(c, 28, cget(c, 28) - 2);
+    e4(c, 0xC5, 0xFC, 0x10, 0x01); // vmovups ymm0, [rcx]
+    e4(c, 0xC5, 0xFC, 0x10, 0x0A); // vmovups ymm1, [rdx]
+    if bid == 79 { e4(c, 0xC5, 0xFC, 0x58, 0xC1); } // vaddps ymm0, ymm0, ymm1
+    else { e4(c, 0xC5, 0xFC, 0x59, 0xC1); }         // vmulps ymm0, ymm0, ymm1
+    e4(c, 0xC5, 0xFC, 0x11, 0x00); // vmovups [rax], ymm0
+    e3(c, 0xC5, 0xF8, 0x77);       // vzeroupper
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 81: simd_f32x8_fma(dst, a, b, c) -> dst = a*b + c (AVX2+FMA3 8-lane)
+  if bid == 81 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8 = c
+    e_mov_rm_rbp(c, 2, d2); // rdx = b
+    e_mov_rm_rbp(c, 1, d1); // rcx = a
+    e_mov_rm_rbp(c, 0, d0); // rax = dst
+    cset(c, 28, cget(c, 28) - 3);
+    e4(c, 0xC5, 0xFC, 0x10, 0x01);       // vmovups ymm0, [rcx]
+    e4(c, 0xC5, 0xFC, 0x10, 0x0A);       // vmovups ymm1, [rdx]
+    e4(c, 0xC4, 0xC1, 0x7C, 0x10); e1(c, 0x10); // vmovups ymm2, [r8]
+    e4(c, 0xC4, 0xE2, 0x7D, 0xB8); e1(c, 0xD1); // vfmadd231ps ymm2, ymm0, ymm1
+    e4(c, 0xC5, 0xFC, 0x11, 0x10);       // vmovups [rax], ymm2
+    e3(c, 0xC5, 0xF8, 0x77);             // vzeroupper
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 82: simd_f32_dot(a, b, len) -> AVX2+FMA3 8-lane 내적 커널 (반환: f64 비트)
+  if bid == 82 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8 = len
+    e_mov_rm_rbp(c, 2, d1); // rdx = b
+    e_mov_rm_rbp(c, 1, d0); // rcx = a
+    cset(c, 28, cget(c, 28) - 2);
+
+    let lloop8 = new_lbl(c);
+    let ltail = new_lbl(c);
+    let ldone = new_lbl(c);
+    e4(c, 0xC5, 0xFC, 0x57, 0xC0); // vxorps ymm0, ymm0, ymm0
+    e3(c, 0x4D, 0x31, 0xC9);       // xor r9, r9
+    bind_lbl(c, lloop8);
+    e4(c, 0x4D, 0x8D, 0x51, 8);    // lea r10, [r9 + 8]
+    e3(c, 0x4D, 0x39, 0xC2);       // cmp r10, r8
+    e_jcc(c, 0xF, ltail);          // jg ltail
+    e4(c, 0xC4, 0xA1, 0x7C, 0x10); e2(c, 0x0C, 0x89); // vmovups ymm1, [rcx + r9*4]
+    e4(c, 0xC4, 0xA1, 0x7C, 0x10); e2(c, 0x14, 0x8A); // vmovups ymm2, [rdx + r9*4]
+    e4(c, 0xC4, 0xE2, 0x75, 0xB8); e1(c, 0xC2);       // vfmadd231ps ymm0, ymm1, ymm2
+    e4(c, 0x49, 0x83, 0xC1, 8);    // add r9, 8
+    e_jmp(c, lloop8);
+
+    bind_lbl(c, ltail);
+    // ymm0 8-lane -> xmm0[0] 수평 합산
+    e4(c, 0xC4, 0xE3, 0x7D, 0x19); e2(c, 0xC1, 0x01); // vextractf128 xmm1, ymm0, 1
+    e4(c, 0xC5, 0xF8, 0x58, 0xC1); // vaddps xmm0, xmm0, xmm1
+    e4(c, 0xC5, 0xFB, 0x7C, 0xC0); // vhaddps xmm0, xmm0, xmm0
+    e4(c, 0xC5, 0xFB, 0x7C, 0xC0); // vhaddps xmm0, xmm0, xmm0
+    let ltail_loop = new_lbl(c);
+    bind_lbl(c, ltail_loop);
+    e3(c, 0x4D, 0x39, 0xC1);       // cmp r9, r8
+    e_jcc(c, 0xD, ldone);          // jge ldone
+    e4(c, 0xC4, 0xA1, 0x7A, 0x10); e2(c, 0x0C, 0x89); // vmovss xmm1, [rcx + r9*4]
+    e4(c, 0xC4, 0xA1, 0x7A, 0x10); e2(c, 0x14, 0x8A); // vmovss xmm2, [rdx + r9*4]
+    e4(c, 0xC4, 0xE2, 0x71, 0xB9); e1(c, 0xC2);       // vfmadd231ss xmm0, xmm1, xmm2
+    e4(c, 0x49, 0x83, 0xC1, 1);    // add r9, 1
+    e_jmp(c, ltail_loop);
+
+    bind_lbl(c, ldone);
+    e4(c, 0xC5, 0xFA, 0x5A, 0xC0); // vcvtss2sd xmm0, xmm0, xmm0
+    e3(c, 0xC5, 0xF8, 0x77);       // vzeroupper
+    cset(c, 92, 1);                // 반환 타입 = f64
+    return e_movq_rax_xmm0(c);
+  }
+  // 83/84: simd_f32_gain(dst, src, gain_f32_bits, len) / simd_f32_mac_buf(acc, src, gain_f32_bits, len)
+  if bid == 83 || bid == 84 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8 = len
+    e_mov_rm_rbp(c, 2, d2); // rdx = gain_f32_bits
+    e_mov_rm_rbp(c, 1, d1); // rcx = src
+    e_mov_rm_rbp(c, 0, d0); // rax = dst/acc
+    cset(c, 28, cget(c, 28) - 3);
+
+    let lloop8 = new_lbl(c);
+    let ltail = new_lbl(c);
+    let ldone = new_lbl(c);
+    e4(c, 0xC5, 0xF9, 0x6E, 0xCA);       // vmovd xmm1, edx
+    e4(c, 0xC4, 0xE2, 0x7D, 0x18); e1(c, 0xC9); // vbroadcastss ymm1, xmm1
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    bind_lbl(c, lloop8);
+    e4(c, 0x4D, 0x8D, 0x51, 8);          // lea r10, [r9 + 8]
+    e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
+    e_jcc(c, 0xF, ltail);                // jg ltail
+    e4(c, 0xC4, 0xA1, 0x7C, 0x10); e2(c, 0x04, 0x89); // vmovups ymm0, [rcx + r9*4]
+    if bid == 83 {
+      e4(c, 0xC5, 0xFC, 0x59, 0xC1);                   // vmulps ymm0, ymm0, ymm1
+      e4(c, 0xC4, 0xA1, 0x7C, 0x11); e2(c, 0x04, 0x88); // vmovups [rax + r9*4], ymm0
+    } else {
+      e4(c, 0xC4, 0xA1, 0x7C, 0x10); e2(c, 0x14, 0x88); // vmovups ymm2, [rax + r9*4]
+      e4(c, 0xC4, 0xE2, 0x7D, 0xB8); e1(c, 0xD1);       // vfmadd231ps ymm2, ymm0, ymm1
+      e4(c, 0xC4, 0xA1, 0x7C, 0x11); e2(c, 0x14, 0x88); // vmovups [rax + r9*4], ymm2
+    }
+    e4(c, 0x49, 0x83, 0xC1, 8);
+    e_jmp(c, lloop8);
+
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);
+    e_jcc(c, 0xD, ldone);
+    e4(c, 0xC4, 0xA1, 0x7A, 0x10); e2(c, 0x04, 0x89); // vmovss xmm0, [rcx + r9*4]
+    if bid == 83 {
+      e4(c, 0xC5, 0xFA, 0x59, 0xC1);                   // vmulss xmm0, xmm0, xmm1
+      e4(c, 0xC4, 0xA1, 0x7A, 0x11); e2(c, 0x04, 0x88); // vmovss [rax + r9*4], xmm0
+    } else {
+      e4(c, 0xC4, 0xA1, 0x7A, 0x10); e2(c, 0x14, 0x88); // vmovss xmm2, [rax + r9*4]
+      e4(c, 0xC4, 0xE2, 0x79, 0xB9); e1(c, 0xD1);       // vfmadd231ss xmm2, xmm0, xmm1
+      e4(c, 0xC4, 0xA1, 0x7A, 0x11); e2(c, 0x14, 0x88); // vmovss [rax + r9*4], xmm2
+    }
+    e4(c, 0x49, 0x83, 0xC1, 1);
+    e_jmp(c, ltail);
+
+    bind_lbl(c, ldone);
+    e3(c, 0xC5, 0xF8, 0x77); // vzeroupper
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  return 0;
+}
+
+// match_builtin 확장: Atomic(70..74) & f32/SIMD(75..84)
+pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  if l == 10 {
+    if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' {
+      if eq3(s, p + 7, 3, 'a', 'd', 'd') { return 72; }
+      if eq3(s, p + 7, 3, 'c', 'a', 's') { return 73; }
+    }
+    return 0;
+  }
+  if l == 11 {
+    if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' && eq4(s, p + 7, 4, 'l', 'o', 'a', 'd') { return 70; }
+    if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '3', '2') { return 75; }
+    if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '3', '2') { return 76; }
+    return 0;
+  }
+  if l == 12 {
+    if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' {
+      if eq5(s, p + 7, 5, 's', 't', 'o', 'r', 'e') { return 71; }
+      if eq5(s, p + 7, 5, 'f', 'e', 'n', 'c', 'e') { return 74; }
+    }
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq3(s, p + 9, 3, 'd', 'o', 't') { return 82; }
+    return 0;
+  }
+  if l == 13 {
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq4(s, p + 9, 4, 'g', 'a', 'i', 'n') { return 83; }
+    return 0;
+  }
+  if l == 14 {
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq5(s, p + 5, 5, 'f', '3', '2', 'x', '4') && ch_at(s, p + 10) == '_' {
+      if eq3(s, p + 11, 3, 'a', 'd', 'd') { return 77; }
+      if eq3(s, p + 11, 3, 'm', 'u', 'l') { return 78; }
+    }
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq5(s, p + 5, 5, 'f', '3', '2', 'x', '8') && ch_at(s, p + 10) == '_' {
+      if eq3(s, p + 11, 3, 'a', 'd', 'd') { return 79; }
+      if eq3(s, p + 11, 3, 'm', 'u', 'l') { return 80; }
+      if eq3(s, p + 11, 3, 'f', 'm', 'a') { return 81; }
+    }
+    return 0;
+  }
+  if l == 16 {
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq7(s, p + 9, 7, 'm', 'a', 'c', '_', 'b', 'u', 'f') { return 84; }
+    return 0;
+  }
+  return 0;
+}

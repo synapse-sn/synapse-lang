@@ -1,0 +1,75 @@
+// Synapse Lang 1급 Lock-free Atomic & 무잠금 SPSC 링버퍼 표준 라이브러리 (std/atomic.sn)
+// - x86-64 하드웨어 atomic_load / atomic_store(xchg) / atomic_add(lock xadd) / atomic_cas(lock cmpxchg) / atomic_fence(mfence)
+// - SPSC 링버퍼: head(+0B)와 tail(+64B)을 64B 캐시라인 분리하여 멀티코어 False Sharing 0%
+//   헤더(192B): [0]=head, [8]=tail(+64B), [16]=cap(+128B), [17]=mask(+136B), [18]=buf(+144B)
+
+pub fn atomic_i64_new(init_val: i64) -> i64 effects { mem } {
+  let p = mem_alloc(8);
+  if p == 0 { return 0; }
+  atomic_store(p, init_val);
+  return p;
+}
+
+pub fn atomic_i64_free(p: i64) -> i64 effects { mem } {
+  if p != 0 { mem_free(p); }
+  return 0;
+}
+
+// 2의 거듭제곱 용량 Lock-free SPSC 링버퍼 생성 (오디오 스레드 <-> UI 스레드 무잠금 통신)
+pub fn spsc_new(cap_in: i64) -> i64 effects { mem } {
+  let mut cap = 16;
+  while cap < cap_in && cap < 1048576 { cap = cap * 2; }
+  let q = mem_alloc(192);
+  if q == 0 { return 0; }
+  let buf = mem_alloc(cap * 8);
+  if buf == 0 {
+    mem_free(q);
+    return 0;
+  }
+  atomic_store(q, 0);          // head = 0 (offset 0)
+  atomic_store(q + 64, 0);     // tail = 0 (offset 64, 별도 캐시라인)
+  mem_set_i64(q, 16, cap);     // cap
+  mem_set_i64(q, 17, cap - 1); // mask
+  mem_set_i64(q, 18, buf);     // buf
+  atomic_fence();
+  return q;
+}
+
+// Producer 전용 무잠금 삽입: 성공 시 1, 가득 차면 0 반환
+pub fn spsc_push(q: i64, val: i64) -> i64 effects { mem } {
+  let head = atomic_load(q);
+  let tail = atomic_load(q + 64);
+  let cap = mem_get_i64(q, 16);
+  if head - tail >= cap { return 0; }
+  let mask = mem_get_i64(q, 17);
+  let buf = mem_get_i64(q, 18);
+  mem_set_i64(buf, bit_and(head, mask), val);
+  atomic_store(q, head + 1);
+  return 1;
+}
+
+// Consumer 전용 무잠금 추출: 성공 시 1 (out_ptr[0]에 값 저장), 비어 있으면 0 반환
+pub fn spsc_pop(q: i64, out_ptr: i64) -> i64 effects { mem } {
+  let tail = atomic_load(q + 64);
+  let head = atomic_load(q);
+  if head == tail { return 0; }
+  let mask = mem_get_i64(q, 17);
+  let buf = mem_get_i64(q, 18);
+  mem_set_i64(out_ptr, 0, mem_get_i64(buf, bit_and(tail, mask)));
+  atomic_store(q + 64, tail + 1);
+  return 1;
+}
+
+pub fn spsc_len(q: i64) -> i64 effects { mem } {
+  let head = atomic_load(q);
+  let tail = atomic_load(q + 64);
+  return head - tail;
+}
+
+pub fn spsc_free(q: i64) -> i64 effects { mem } {
+  if q == 0 { return 0; }
+  let buf = mem_get_i64(q, 18);
+  if buf != 0 { mem_free(buf); }
+  mem_free(q);
+  return 0;
+}

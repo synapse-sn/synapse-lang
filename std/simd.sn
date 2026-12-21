@@ -1,0 +1,85 @@
+// Synapse Lang 1급 SSE/AVX2 FMA3 SIMD 벡터 연산 표준 라이브러리 (std/simd.sn)
+// - 네이티브 빌드 시 256-bit AVX2+FMA3 하드웨어 명령어(vmovups/vaddps/vmulps/vfmadd231ps/vzeroupper) 직접 실행
+// - VM 실행 시 세대-태그 힙 가드와 함께 비트 호환 실행
+
+pub fn f32_buf_new(len: i64) -> i64 effects { mem } {
+  if len <= 0 { return 0; }
+  return mem_alloc(len * 4);
+}
+
+pub fn f32_buf_set(buf: i64, idx: i64, v_f64: f64) -> i64 effects { mem } {
+  return mem_set_f32(buf, idx, f32_from_f64(v_f64));
+}
+
+pub fn f32_buf_get(buf: i64, idx: i64) -> f64 effects { mem } {
+  return f32_to_f64(mem_get_f32(buf, idx));
+}
+
+pub fn f32_buf_fill(buf: i64, len: i64, v_f64: f64) -> i64 effects { mem } {
+  let bits = f32_from_f64(v_f64);
+  let mut i = 0;
+  while i < len {
+    mem_set_f32(buf, i, bits);
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 8-lane AVX2 -> 4-lane SSE -> 스칼라 꼬리 벡터 덧셈 (dst[i] = a[i] + b[i])
+pub fn simd_vec_add(dst: i64, a: i64, b: i64, len: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 8 <= len {
+    let off = i * 4;
+    simd_f32x8_add(dst + off, a + off, b + off);
+    i = i + 8;
+  }
+  while i + 4 <= len {
+    let off = i * 4;
+    simd_f32x4_add(dst + off, a + off, b + off);
+    i = i + 4;
+  }
+  while i < len {
+    let fa = f32_to_f64(mem_get_f32(a, i));
+    let fb = f32_to_f64(mem_get_f32(b, i));
+    mem_set_f32(dst, i, f32_from_f64(f64_add(fa, fb)));
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 8-lane AVX2 -> 4-lane SSE -> 스칼라 꼬리 벡터 곱셈 (dst[i] = a[i] * b[i])
+pub fn simd_vec_mul(dst: i64, a: i64, b: i64, len: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 8 <= len {
+    let off = i * 4;
+    simd_f32x8_mul(dst + off, a + off, b + off);
+    i = i + 8;
+  }
+  while i + 4 <= len {
+    let off = i * 4;
+    simd_f32x4_mul(dst + off, a + off, b + off);
+    i = i + 4;
+  }
+  while i < len {
+    let fa = f32_to_f64(mem_get_f32(a, i));
+    let fb = f32_to_f64(mem_get_f32(b, i));
+    mem_set_f32(dst, i, f32_from_f64(f64_mul(fa, fb)));
+    i = i + 1;
+  }
+  return 0;
+}
+
+// AVX2 FMA 내적 (FIR 컨볼루션 핵심)
+pub fn simd_fir_dot(a: i64, b: i64, len: i64) -> f64 effects { mem } {
+  return simd_f32_dot(a, b, len);
+}
+
+// AVX2 브로드캐스트 게인 적용 (dst[i] = src[i] * gain)
+pub fn simd_apply_gain(dst: i64, src: i64, gain_f64: f64, len: i64) -> i64 effects { mem } {
+  return simd_f32_gain(dst, src, f32_from_f64(gain_f64), len);
+}
+
+// AVX2 FMA 버퍼 누적 믹싱 (acc[i] += src[i] * gain)
+pub fn simd_mix_add(acc: i64, src: i64, gain_f64: f64, len: i64) -> i64 effects { mem } {
+  return simd_f32_mac_buf(acc, src, f32_from_f64(gain_f64), len);
+}

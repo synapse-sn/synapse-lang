@@ -1,0 +1,79 @@
+// Synapse Lang 실시간 오디오 DSP 표준 라이브러리 (std/audio.sn)
+// - Vesper DSP 불변량 1급 지원:
+//   1) Win32 VirtualLock / VirtualUnlock (오디오 버퍼 물리 RAM 고정 -> 하드 페이지 폴트 0%)
+//   2) Windows MMCSS Pro Audio 실시간 스레드 등록 (avrt.dll AvSetMmThreadCharacteristicsA)
+//   3) Biquad IIR 필터(Direct Form II Transposed) + AVX2 FMA FIR 컨볼루션 + 게인/믹싱
+
+extern "C" from "kernel32.dll" {
+  fn VirtualLock(addr: i64, size: i64) -> i32;
+  fn VirtualUnlock(addr: i64, size: i64) -> i32;
+}
+
+extern "C" from "avrt.dll" {
+  fn AvSetMmThreadCharacteristicsA(task_name: i64, task_index_ptr: i64) -> i64;
+  fn AvRevertMmThreadCharacteristics(avrt_handle: i64) -> i32;
+}
+
+// 오디오 버퍼를 물리 RAM에 고정 (성공 시 != 0)
+pub fn audio_lock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
+  if ptr == 0 || bytes <= 0 { return 0; }
+  return VirtualLock(ptr, bytes);
+}
+
+pub fn audio_unlock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
+  if ptr == 0 || bytes <= 0 { return 0; }
+  return VirtualUnlock(ptr, bytes);
+}
+
+// 현재 스레드를 Windows MMCSS "Pro Audio" 실시간 스케줄러에 등록 (핸들 반환)
+pub fn audio_enter_pro_audio(task_idx_box: i64) -> i64 effects { ffi, mem } {
+  mem_set_i64(task_idx_box, 0, 0);
+  return AvSetMmThreadCharacteristicsA("Pro Audio", task_idx_box);
+}
+
+pub fn audio_leave_pro_audio(handle: i64) -> i64 effects { ffi, mem } {
+  if handle == 0 { return 0; }
+  return AvRevertMmThreadCharacteristics(handle);
+}
+
+// Biquad IIR 필터 상태 (64B = 8 * f64):
+// [0]=b0, [1]=b1, [2]=b2, [3]=a1, [4]=a2, [5]=z1, [6]=z2
+pub fn biquad_new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> i64 effects { mem } {
+  let bq = mem_alloc(64);
+  if bq == 0 { return 0; }
+  mem_set_i64(bq, 0, b0);
+  mem_set_i64(bq, 1, b1);
+  mem_set_i64(bq, 2, b2);
+  mem_set_i64(bq, 3, a1);
+  mem_set_i64(bq, 4, a2);
+  mem_set_i64(bq, 5, f64_from_i64(0));
+  mem_set_i64(bq, 6, f64_from_i64(0));
+  return bq;
+}
+
+pub fn biquad_process_f32(bq: i64, buf: i64, len: i64) -> i64 effects { mem } {
+  let b0 = mem_get_i64(bq, 0);
+  let b1 = mem_get_i64(bq, 1);
+  let b2 = mem_get_i64(bq, 2);
+  let a1 = mem_get_i64(bq, 3);
+  let a2 = mem_get_i64(bq, 4);
+  let mut z1 = mem_get_i64(bq, 5);
+  let mut z2 = mem_get_i64(bq, 6);
+  let mut i = 0;
+  while i < len {
+    let x = f32_to_f64(mem_get_f32(buf, i));
+    let y = f64_add(f64_mul(b0, x), z1);
+    z1 = f64_add(f64_sub(f64_mul(b1, x), f64_mul(a1, y)), z2);
+    z2 = f64_sub(f64_mul(b2, x), f64_mul(a2, y));
+    mem_set_f32(buf, i, f32_from_f64(y));
+    i = i + 1;
+  }
+  mem_set_i64(bq, 5, z1);
+  mem_set_i64(bq, 6, z2);
+  return 0;
+}
+
+pub fn biquad_free(bq: i64) -> i64 effects { mem } {
+  if bq != 0 { mem_free(bq); }
+  return 0;
+}
