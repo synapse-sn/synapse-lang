@@ -1,0 +1,166 @@
+// Synapse Lang 순수 .sn FIPS 180-4 SHA-256 구현 (selfhost/snc_sha256.sn)
+// 외부 의존성·Cargo 0% — 32비트 마스크 기반 오버플로우 안전 정수 연산
+
+pub fn sha_u32(x: i64) -> i64 effects { pure } {
+  return bit_and(x, 4294967295);
+}
+
+pub fn sha_rotr32(x: i64, n: i64) -> i64 effects { pure } {
+  let u = bit_and(x, 4294967295);
+  return bit_and(bit_or(shr(u, n), shl(u, 32 - n)), 4294967295);
+}
+
+pub fn sha_hex_nib(v: i64) -> i64 effects { pure } {
+  let d = bit_and(v, 15);
+  if d < 10 { return '0' + d; }
+  return 'a' + (d - 10);
+}
+
+pub fn sha256_init_k(k: i64) -> i64 effects { mem } {
+  mem_set_i64(k, 0, 0x428a2f98);  mem_set_i64(k, 1, 0x71374491);  mem_set_i64(k, 2, 0xb5c0fbcf);  mem_set_i64(k, 3, 0xe9b5dba5);
+  mem_set_i64(k, 4, 0x3956c25b);  mem_set_i64(k, 5, 0x59f111f1);  mem_set_i64(k, 6, 0x923f82a4);  mem_set_i64(k, 7, 0xab1c5ed5);
+  mem_set_i64(k, 8, 0xd807aa98);  mem_set_i64(k, 9, 0x12835b01);  mem_set_i64(k, 10, 0x243185be); mem_set_i64(k, 11, 0x550c7dc3);
+  mem_set_i64(k, 12, 0x72be5d74); mem_set_i64(k, 13, 0x80deb1fe); mem_set_i64(k, 14, 0x9bdc06a7); mem_set_i64(k, 15, 0xc19bf174);
+  mem_set_i64(k, 16, 0xe49b69c1); mem_set_i64(k, 17, 0xefbe4786); mem_set_i64(k, 18, 0x0fc19dc6); mem_set_i64(k, 19, 0x240ca1cc);
+  mem_set_i64(k, 20, 0x2de92c6f); mem_set_i64(k, 21, 0x4a7484aa); mem_set_i64(k, 22, 0x5cb0a9dc); mem_set_i64(k, 23, 0x76f988da);
+  mem_set_i64(k, 24, 0x983e5152); mem_set_i64(k, 25, 0xa831c66d); mem_set_i64(k, 26, 0xb00327c8); mem_set_i64(k, 27, 0xbf597fc7);
+  mem_set_i64(k, 28, 0xc6e00bf3); mem_set_i64(k, 29, 0xd5a79147); mem_set_i64(k, 30, 0x06ca6351); mem_set_i64(k, 31, 0x14292967);
+  mem_set_i64(k, 32, 0x27b70a85); mem_set_i64(k, 33, 0x2e1b2138); mem_set_i64(k, 34, 0x4d2c6dfc); mem_set_i64(k, 35, 0x53380d13);
+  mem_set_i64(k, 36, 0x650a7354); mem_set_i64(k, 37, 0x766a0abb); mem_set_i64(k, 38, 0x81c2c92e); mem_set_i64(k, 39, 0x92722c85);
+  mem_set_i64(k, 40, 0xa2bfe8a1); mem_set_i64(k, 41, 0xa81a664b); mem_set_i64(k, 42, 0xc24b8b70); mem_set_i64(k, 43, 0xc76c51a3);
+  mem_set_i64(k, 44, 0xd192e819); mem_set_i64(k, 45, 0xd6990624); mem_set_i64(k, 46, 0xf40e3585); mem_set_i64(k, 47, 0x106aa070);
+  mem_set_i64(k, 48, 0x19a4c116); mem_set_i64(k, 49, 0x1e376c08); mem_set_i64(k, 50, 0x2748774c); mem_set_i64(k, 51, 0x34b0bcb5);
+  mem_set_i64(k, 52, 0x391c0cb3); mem_set_i64(k, 53, 0x4ed8aa4a); mem_set_i64(k, 54, 0x5b9cca4f); mem_set_i64(k, 55, 0x682e6ff3);
+  mem_set_i64(k, 56, 0x748f82ee); mem_set_i64(k, 57, 0x78a5636f); mem_set_i64(k, 58, 0x84c87814); mem_set_i64(k, 59, 0x8cc70208);
+  mem_set_i64(k, 60, 0x90befffa); mem_set_i64(k, 61, 0xa4506ceb); mem_set_i64(k, 62, 0xbef9a3f7); mem_set_i64(k, 63, 0xc67178f2);
+  return 0;
+}
+
+pub fn sha256_compress(st: i64, blk: i64, blk_off: i64, k: i64, w: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 {
+    let bo = blk_off + i * 4;
+    let b0 = mem_get_u8(blk, bo);
+    let b1 = mem_get_u8(blk, bo + 1);
+    let b2 = mem_get_u8(blk, bo + 2);
+    let b3 = mem_get_u8(blk, bo + 3);
+    mem_set_i64(w, i, bit_or(bit_or(shl(b0, 24), shl(b1, 16)), bit_or(shl(b2, 8), b3)));
+    i = i + 1;
+  }
+  while i < 64 {
+    let w15 = mem_get_i64(w, i - 15);
+    let s0 = bit_xor(bit_xor(sha_rotr32(w15, 7), sha_rotr32(w15, 18)), shr(w15, 3));
+    let w2 = mem_get_i64(w, i - 2);
+    let s1 = bit_xor(bit_xor(sha_rotr32(w2, 17), sha_rotr32(w2, 19)), shr(w2, 10));
+    mem_set_i64(w, i, sha_u32(mem_get_i64(w, i - 16) + s0 + mem_get_i64(w, i - 7) + s1));
+    i = i + 1;
+  }
+
+  let mut a = mem_get_i64(st, 0);
+  let mut b = mem_get_i64(st, 1);
+  let mut cc = mem_get_i64(st, 2);
+  let mut d = mem_get_i64(st, 3);
+  let mut e = mem_get_i64(st, 4);
+  let mut f = mem_get_i64(st, 5);
+  let mut g = mem_get_i64(st, 6);
+  let mut h = mem_get_i64(st, 7);
+
+  let mut r = 0;
+  while r < 64 {
+    let s1 = bit_xor(bit_xor(sha_rotr32(e, 6), sha_rotr32(e, 11)), sha_rotr32(e, 25));
+    let ch = bit_xor(bit_and(e, f), bit_and(bit_xor(e, 4294967295), g));
+    let t1 = sha_u32(h + s1 + ch + mem_get_i64(k, r) + mem_get_i64(w, r));
+    let s0 = bit_xor(bit_xor(sha_rotr32(a, 2), sha_rotr32(a, 13)), sha_rotr32(a, 22));
+    let maj = bit_xor(bit_xor(bit_and(a, b), bit_and(a, cc)), bit_and(b, cc));
+    let t2 = sha_u32(s0 + maj);
+    h = g;
+    g = f;
+    f = e;
+    e = sha_u32(d + t1);
+    d = cc;
+    cc = b;
+    b = a;
+    a = sha_u32(t1 + t2);
+    r = r + 1;
+  }
+
+  mem_set_i64(st, 0, sha_u32(mem_get_i64(st, 0) + a));
+  mem_set_i64(st, 1, sha_u32(mem_get_i64(st, 1) + b));
+  mem_set_i64(st, 2, sha_u32(mem_get_i64(st, 2) + cc));
+  mem_set_i64(st, 3, sha_u32(mem_get_i64(st, 3) + d));
+  mem_set_i64(st, 4, sha_u32(mem_get_i64(st, 4) + e));
+  mem_set_i64(st, 5, sha_u32(mem_get_i64(st, 5) + f));
+  mem_set_i64(st, 6, sha_u32(mem_get_i64(st, 6) + g));
+  mem_set_i64(st, 7, sha_u32(mem_get_i64(st, 7) + h));
+  return 0;
+}
+
+pub fn sha256_hex_buf(data: i64, len: i64, out_hex: i64) -> i64 effects { mem } {
+  let st = mem_alloc(64);
+  let k = mem_alloc(512);
+  let w = mem_alloc(512);
+  let pad = mem_alloc(128);
+  sha256_init_k(k);
+
+  mem_set_i64(st, 0, 0x6a09e667);
+  mem_set_i64(st, 1, 0xbb67ae85);
+  mem_set_i64(st, 2, 0x3c6ef372);
+  mem_set_i64(st, 3, 0xa54ff53a);
+  mem_set_i64(st, 4, 0x510e527f);
+  mem_set_i64(st, 5, 0x9b05688c);
+  mem_set_i64(st, 6, 0x1f83d9ab);
+  mem_set_i64(st, 7, 0x5be0cd19);
+
+  let mut off = 0;
+  while off + 64 <= len {
+    sha256_compress(st, data, off, k, w);
+    off = off + 64;
+  }
+
+  let rem = len - off;
+  let mut ri = 0;
+  while ri < rem {
+    mem_set_u8(pad, ri, mem_get_u8(data, off + ri));
+    ri = ri + 1;
+  }
+  mem_set_u8(pad, rem, 0x80);
+  let mut pad_blocks = 1;
+  if rem >= 56 { pad_blocks = 2; }
+  let len_pos = pad_blocks * 64 - 8;
+  let bit_len = len * 8;
+  mem_set_u8(pad, len_pos + 0, bit_and(shr(bit_len, 56), 255));
+  mem_set_u8(pad, len_pos + 1, bit_and(shr(bit_len, 48), 255));
+  mem_set_u8(pad, len_pos + 2, bit_and(shr(bit_len, 40), 255));
+  mem_set_u8(pad, len_pos + 3, bit_and(shr(bit_len, 32), 255));
+  mem_set_u8(pad, len_pos + 4, bit_and(shr(bit_len, 24), 255));
+  mem_set_u8(pad, len_pos + 5, bit_and(shr(bit_len, 16), 255));
+  mem_set_u8(pad, len_pos + 6, bit_and(shr(bit_len, 8), 255));
+  mem_set_u8(pad, len_pos + 7, bit_and(bit_len, 255));
+
+  sha256_compress(st, pad, 0, k, w);
+  if pad_blocks == 2 {
+    sha256_compress(st, pad, 64, k, w);
+  }
+
+  let mut wi = 0;
+  let mut op = 0;
+  while wi < 8 {
+    let val = mem_get_i64(st, wi);
+    mem_set_u8(out_hex, op + 0, sha_hex_nib(shr(val, 28)));
+    mem_set_u8(out_hex, op + 1, sha_hex_nib(shr(val, 24)));
+    mem_set_u8(out_hex, op + 2, sha_hex_nib(shr(val, 20)));
+    mem_set_u8(out_hex, op + 3, sha_hex_nib(shr(val, 16)));
+    mem_set_u8(out_hex, op + 4, sha_hex_nib(shr(val, 12)));
+    mem_set_u8(out_hex, op + 5, sha_hex_nib(shr(val, 8)));
+    mem_set_u8(out_hex, op + 6, sha_hex_nib(shr(val, 4)));
+    mem_set_u8(out_hex, op + 7, sha_hex_nib(val));
+    op = op + 8;
+    wi = wi + 1;
+  }
+  mem_set_u8(out_hex, 64, 0);
+  mem_free(st);
+  mem_free(k);
+  mem_free(w);
+  mem_free(pad);
+  return 64;
+}

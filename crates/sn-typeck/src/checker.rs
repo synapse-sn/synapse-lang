@@ -152,6 +152,7 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("fs_write_bytes", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::FsWrite),
         ("cli_arg_copy", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Io),
         ("sys_write_buf", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Io),
+        ("sys_read_stdin", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Io),
         ("fs_mkdir", vec![MirType::I64], MirType::I64, EffectKind::FsWrite),
         ("fs_remove", vec![MirType::I64], MirType::I64, EffectKind::FsWrite),
         ("fs_rename", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::FsWrite),

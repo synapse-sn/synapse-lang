@@ -1,0 +1,565 @@
+// Synapse Lang 순수 .sn 0-Dep stdio JSON-RPC 2.0 LSP 서버 (selfhost/snc_lsp.sn)
+// 외부 의존성·Cargo 0% — Content-Length 상한(16MiB) DoS 방어 포함
+
+pub fn lsp_read_exact(dst: i64, need: i64) -> i64 effects { io, mem } {
+  let mut got = 0;
+  while got < need {
+    let n = sys_read_stdin(dst + got, need - got);
+    if n <= 0 { return got; }
+    got = got + n;
+  }
+  return got;
+}
+
+pub fn lsp_read_frame(body: i64, max_len: i64) -> i64 effects { io, mem } {
+  let hdr = mem_alloc(4096);
+  let ch_b = mem_alloc(8);
+  let mut hlen = 0;
+  let mut done = 0;
+  while done == 0 {
+    let n = sys_read_stdin(ch_b, 1);
+    if n <= 0 {
+      mem_free(hdr); mem_free(ch_b);
+      return -1;
+    }
+    if hlen >= 4090 {
+      mem_free(hdr); mem_free(ch_b);
+      return -2;
+    }
+    mem_set_u8(hdr, hlen, mem_get_u8(ch_b, 0));
+    hlen = hlen + 1;
+    if hlen >= 4
+      && mem_get_u8(hdr, hlen - 4) == 13 && mem_get_u8(hdr, hlen - 3) == 10
+      && mem_get_u8(hdr, hlen - 2) == 13 && mem_get_u8(hdr, hlen - 1) == 10 {
+      done = 1;
+    } else if hlen >= 2 && mem_get_u8(hdr, hlen - 2) == 10 && mem_get_u8(hdr, hlen - 1) == 10 {
+      done = 1;
+    }
+  }
+  mem_free(ch_b);
+
+  // Content-Length 값 파싱 (대소문자 무시, 숫자 추출)
+  let mut clen = -1;
+  let mut i = 0;
+  while i + 15 < hlen {
+    let c0 = mem_get_u8(hdr, i);
+    let c7 = mem_get_u8(hdr, i + 7);
+    let c8 = mem_get_u8(hdr, i + 8);
+    if (c0 == 'C' || c0 == 'c') && c7 == '-' && (c8 == 'L' || c8 == 'l') {
+      let mut j = i + 14;
+      while j < hlen && mem_get_u8(hdr, j) != ':' { j = j + 1; }
+      j = j + 1;
+      while j < hlen && (mem_get_u8(hdr, j) == ' ' || mem_get_u8(hdr, j) == '\t') { j = j + 1; }
+      let mut val = 0;
+      let mut any = 0;
+      while j < hlen && is_digit(mem_get_u8(hdr, j)) {
+        val = val * 10 + (mem_get_u8(hdr, j) - '0');
+        any = 1;
+        j = j + 1;
+        if val > 16777216 {
+          mem_free(hdr);
+          return -2;
+        }
+      }
+      if any != 0 { clen = val; }
+    }
+    i = i + 1;
+  }
+  mem_free(hdr);
+
+  if clen < 0 || clen > max_len || clen > 16777216 {
+    return -2;
+  }
+  let got = lsp_read_exact(body, clen);
+  if got != clen { return -1; }
+  mem_set_u8(body, clen, 0);
+  return clen;
+}
+
+pub fn lsp_send_frame(payload: i64, plen: i64) -> i64 effects { io, mem } {
+  let hdr = mem_alloc(128);
+  let mut p = 0;
+  p = b_ch(hdr, p, 'C'); p = b_ch(hdr, p, 'o'); p = b_ch(hdr, p, 'n'); p = b_ch(hdr, p, 't');
+  p = b_ch(hdr, p, 'e'); p = b_ch(hdr, p, 'n'); p = b_ch(hdr, p, 't'); p = b_ch(hdr, p, '-');
+  p = b_ch(hdr, p, 'L'); p = b_ch(hdr, p, 'e'); p = b_ch(hdr, p, 'n'); p = b_ch(hdr, p, 'g');
+  p = b_ch(hdr, p, 't'); p = b_ch(hdr, p, 'h'); p = b_ch(hdr, p, ':'); p = b_ch(hdr, p, ' ');
+  p = b_append_u64(hdr, p, plen);
+  p = b_ch(hdr, p, 13); p = b_ch(hdr, p, 10); p = b_ch(hdr, p, 13); p = b_ch(hdr, p, 10);
+  sys_write_buf(hdr, p);
+  mem_free(hdr);
+  return sys_write_buf(payload, plen);
+}
+
+// JSON 버퍼에서 `"key":` 위치를 찾고 값 시작 오프셋 반환(-1이면 없음)
+pub fn lsp_find_key_val(buf: i64, len: i64, key: i64, klen: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + klen + 3 < len {
+    if mem_get_u8(buf, i) == '"' && mem_get_u8(buf, i + klen + 1) == '"' {
+      let mut ok = 1;
+      let mut j = 0;
+      while j < klen {
+        if mem_get_u8(buf, i + 1 + j) != mem_get_u8(key, j) { ok = 0; j = klen; }
+        else { j = j + 1; }
+      }
+      if ok != 0 {
+        let mut p = i + klen + 2;
+        while p < len && (mem_get_u8(buf, p) == ' ' || mem_get_u8(buf, p) == '\t') { p = p + 1; }
+        if p < len && mem_get_u8(buf, p) == ':' {
+          p = p + 1;
+          while p < len && (mem_get_u8(buf, p) == ' ' || mem_get_u8(buf, p) == '\t') { p = p + 1; }
+          return p;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn lsp_extract_str(buf: i64, len: i64, key: i64, klen: i64, out: i64, max_out: i64) -> i64 effects { mem } {
+  let vp = lsp_find_key_val(buf, len, key, klen);
+  if vp < 0 || mem_get_u8(buf, vp) != '"' { return -1; }
+  let mut i = vp + 1;
+  let mut op = 0;
+  while i < len && op < max_out {
+    let ch = mem_get_u8(buf, i);
+    if ch == '"' {
+      mem_set_u8(out, op, 0);
+      return op;
+    }
+    if ch == '\\' && i + 1 < len {
+      let esc = mem_get_u8(buf, i + 1);
+      if esc == 'n' { mem_set_u8(out, op, '\n'); }
+      else if esc == 'r' { mem_set_u8(out, op, '\r'); }
+      else if esc == 't' { mem_set_u8(out, op, '\t'); }
+      else { mem_set_u8(out, op, esc); }
+      op = op + 1;
+      i = i + 2;
+    } else {
+      mem_set_u8(out, op, ch);
+      op = op + 1;
+      i = i + 1;
+    }
+  }
+  mem_set_u8(out, op, 0);
+  return op;
+}
+
+pub fn lsp_extract_id(buf: i64, len: i64, out: i64) -> i64 effects { mem } {
+  let k = mem_alloc(8);
+  mem_set_u8(k, 0, 'i'); mem_set_u8(k, 1, 'd'); mem_set_u8(k, 2, 0);
+  let vp = lsp_find_key_val(buf, len, k, 2);
+  mem_free(k);
+  if vp < 0 { return 0; }
+  let mut p = 0;
+  if mem_get_u8(buf, vp) == '"' {
+    let mut i = vp;
+    p = b_ch(out, p, '"'); i = i + 1;
+    while i < len && mem_get_u8(buf, i) != '"' && p < 60 {
+      p = b_ch(out, p, mem_get_u8(buf, i));
+      i = i + 1;
+    }
+    p = b_ch(out, p, '"');
+  } else {
+    let mut i = vp;
+    while i < len && (is_digit(mem_get_u8(buf, i)) || mem_get_u8(buf, i) == '-') && p < 60 {
+      p = b_ch(out, p, mem_get_u8(buf, i));
+      i = i + 1;
+    }
+  }
+  mem_set_u8(out, p, 0);
+  return p;
+}
+
+pub fn lsp_extract_int(buf: i64, len: i64, key: i64, klen: i64) -> i64 effects { mem } {
+  let vp = lsp_find_key_val(buf, len, key, klen);
+  if vp < 0 { return 0; }
+  let mut i = vp;
+  let mut v = 0;
+  while i < len && is_digit(mem_get_u8(buf, i)) {
+    v = v * 10 + (mem_get_u8(buf, i) - '0');
+    i = i + 1;
+  }
+  return v;
+}
+
+pub fn lsp_word_at(doc: i64, dlen: i64, target_line: i64, target_ch: i64, out_w: i64) -> i64 effects { mem } {
+  let mut cur_line = 0;
+  let mut i = 0;
+  while i < dlen && cur_line < target_line {
+    if mem_get_u8(doc, i) == '\n' { cur_line = cur_line + 1; }
+    i = i + 1;
+  }
+  let line_start = i;
+  let mut line_end = line_start;
+  while line_end < dlen && mem_get_u8(doc, line_end) != '\n' && mem_get_u8(doc, line_end) != '\r' {
+    line_end = line_end + 1;
+  }
+  let mut pos = line_start + target_ch;
+  if pos >= line_end && line_end > line_start { pos = line_end - 1; }
+  if pos < line_start || pos >= line_end { return 0; }
+  if !is_alnum(mem_get_u8(doc, pos)) && pos > line_start && is_alnum(mem_get_u8(doc, pos - 1)) {
+    pos = pos - 1;
+  }
+  if !is_alnum(mem_get_u8(doc, pos)) { return 0; }
+  let mut s = pos;
+  while s > line_start && is_alnum(mem_get_u8(doc, s - 1)) { s = s - 1; }
+  let mut e = pos + 1;
+  while e < line_end && is_alnum(mem_get_u8(doc, e)) { e = e + 1; }
+  let wl = e - s;
+  if wl > 120 { return 0; }
+  b_append_slice(out_w, 0, doc, s, wl);
+  return wl;
+}
+
+// 메모리 버퍼 소스를 검사하고 진단 에러코드(0=정상) 및 함수 컨텍스트를 갱신한다.
+pub fn lsp_analyze_buf(c: i64, doc: i64, dlen: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let mut i = 0;
+  while i < dlen && i < 1040000 {
+    mem_set_u8(s, i, mem_get_u8(doc, i));
+    i = i + 1;
+  }
+  cset(c, 1, i);
+  cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0); cset(c, 11, 0);
+  cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0); cset(c, 30, 0);
+  cset(c, 37, -1); cset(c, 56, 0);
+  if tokenize(c) != 0 { return 5; }
+  let sec_rc = verify_tokens_security(c);
+  if sec_rc != 0 { return sec_rc; }
+  init_rt_labels(c);
+  scan_functions(c);
+  emit_runtime_helpers(c);
+  if compile_all_functions(c) != 0 { return 7; }
+  return 0;
+}
+
+pub fn lsp_send_diagnostics(uri: i64, err_code: i64) -> i64 effects { io, mem } {
+  let out = mem_alloc(4096);
+  let mut p = 0;
+  p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'j'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'o');
+  p = b_ch(out, p, 'n'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'p'); p = b_ch(out, p, 'c'); p = b_ch(out, p, '"');
+  p = b_ch(out, p, ':'); p = b_ch(out, p, '"'); p = b_ch(out, p, '2'); p = b_ch(out, p, '.'); p = b_ch(out, p, '0');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, ',');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'h');
+  p = b_ch(out, p, 'o'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '"');
+  p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'x'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'D');
+  p = b_ch(out, p, 'o'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'e');
+  p = b_ch(out, p, 'n'); p = b_ch(out, p, 't'); p = b_ch(out, p, '/'); p = b_ch(out, p, 'p'); p = b_ch(out, p, 'u');
+  p = b_ch(out, p, 'b'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'h');
+  p = b_ch(out, p, 'D'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'g'); p = b_ch(out, p, 'n');
+  p = b_ch(out, p, 'o'); p = b_ch(out, p, 's'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'c');
+  p = b_ch(out, p, 's'); p = b_ch(out, p, '"'); p = b_ch(out, p, ',');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, 'p'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a');
+  p = b_ch(out, p, 'm'); p = b_ch(out, p, 's'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '{');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'i'); p = b_ch(out, p, '"');
+  p = b_ch(out, p, ':'); p = b_ch(out, p, '"'); p = b_append_cstr_json(out, p, uri); p = b_ch(out, p, '"');
+  p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'a');
+  p = b_ch(out, p, 'g'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 's'); p = b_ch(out, p, 't');
+  p = b_ch(out, p, 'i'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 's'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+  p = b_ch(out, p, '[');
+  if err_code != 0 {
+    p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'n');
+    p = b_ch(out, p, 'g'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+    p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'a');
+    p = b_ch(out, p, 'r'); p = b_ch(out, p, 't'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+    p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'n');
+    p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '0'); p = b_ch(out, p, ',');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'r');
+    p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '0'); p = b_ch(out, p, '}'); p = b_ch(out, p, ',');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"');
+    p = b_ch(out, p, ':'); p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i');
+    p = b_ch(out, p, 'n'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '0');
+    p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'a');
+    p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e');
+    p = b_ch(out, p, 'r'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '1'); p = b_ch(out, p, '}');
+    p = b_ch(out, p, '}'); p = b_ch(out, p, ',');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'v'); p = b_ch(out, p, 'e');
+    p = b_ch(out, p, 'r'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'y'); p = b_ch(out, p, '"');
+    p = b_ch(out, p, ':'); p = b_ch(out, p, '1'); p = b_ch(out, p, ',');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'r');
+    p = b_ch(out, p, 'c'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '"');
+    p = b_ch(out, p, 's'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'c'); p = b_ch(out, p, '-'); p = b_ch(out, p, 'l');
+    p = b_ch(out, p, 's'); p = b_ch(out, p, 'p'); p = b_ch(out, p, '"'); p = b_ch(out, p, ',');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 's'); p = b_ch(out, p, 's');
+    p = b_ch(out, p, 'a'); p = b_ch(out, p, 'g'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+    p = b_ch(out, p, '"'); p = b_ch(out, p, 'S'); p = b_ch(out, p, 'N'); p = b_ch(out, p, '-'); p = b_ch(out, p, 'E');
+    p = b_ch(out, p, 'R'); p = b_ch(out, p, 'R'); p = b_ch(out, p, '-'); p = b_append_u64(out, p, err_code);
+    p = b_ch(out, p, '"'); p = b_ch(out, p, '}');
+  }
+  p = b_ch(out, p, ']'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+  lsp_send_frame(out, p);
+  mem_free(out);
+  return 0;
+}
+
+pub fn lsp_offset_to_line_col(doc: i64, off: i64, out_col_box: i64) -> i64 effects { mem } {
+  let mut line = 0;
+  let mut col = 0;
+  let mut i = 0;
+  while i < off {
+    if mem_get_u8(doc, i) == '\n' {
+      line = line + 1;
+      col = 0;
+    } else {
+      col = col + 1;
+    }
+    i = i + 1;
+  }
+  mem_set_i64(out_col_box, 0, col);
+  return line;
+}
+
+pub fn lsp_find_fn_idx(c: i64, word: i64, wlen: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let fcnt = cget(c, 23);
+  let fp_arr = cget(c, 20);
+  let fl_arr = cget(c, 21);
+  let mut fi = 0;
+  while fi < fcnt {
+    let fl = mem_get_i64(fl_arr, fi);
+    if fl == wlen {
+      let fp = mem_get_i64(fp_arr, fi);
+      let mut ok = 1;
+      let mut j = 0;
+      while j < wlen {
+        if mem_get_u8(s, fp + j) != mem_get_u8(word, j) { ok = 0; j = wlen; }
+        else { j = j + 1; }
+      }
+      if ok != 0 { return fi; }
+    }
+    fi = fi + 1;
+  }
+  return -1;
+}
+
+pub fn lsp_append_prefix(out: i64, id_buf: i64) -> i64 effects { mem } {
+  let mut p = 0;
+  p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'j'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'o');
+  p = b_ch(out, p, 'n'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'p'); p = b_ch(out, p, 'c'); p = b_ch(out, p, '"');
+  p = b_ch(out, p, ':'); p = b_ch(out, p, '"'); p = b_ch(out, p, '2'); p = b_ch(out, p, '.'); p = b_ch(out, p, '0');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, ',');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+  p = b_append_cstr(out, p, id_buf);
+  p = b_ch(out, p, ',');
+  p = b_ch(out, p, '"'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'u');
+  p = b_ch(out, p, 'l'); p = b_ch(out, p, 't'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+  return p;
+}
+
+pub fn cmd_lsp() -> i64 effects { io, mem } {
+  let body = mem_alloc(1048576);
+  let doc = mem_alloc(1048576);
+  let mut dlen = 0;
+  let doc_uri = mem_alloc(1024);
+  let c = ctx_new();
+  let mut shut = 0;
+
+  let k_method = mem_alloc(16);
+  mem_set_u8(k_method, 0, 'm'); mem_set_u8(k_method, 1, 'e'); mem_set_u8(k_method, 2, 't');
+  mem_set_u8(k_method, 3, 'h'); mem_set_u8(k_method, 4, 'o'); mem_set_u8(k_method, 5, 'd');
+  let k_uri = mem_alloc(8);
+  mem_set_u8(k_uri, 0, 'u'); mem_set_u8(k_uri, 1, 'r'); mem_set_u8(k_uri, 2, 'i');
+  let k_text = mem_alloc(8);
+  mem_set_u8(k_text, 0, 't'); mem_set_u8(k_text, 1, 'e'); mem_set_u8(k_text, 2, 'x'); mem_set_u8(k_text, 3, 't');
+  let k_line = mem_alloc(8);
+  mem_set_u8(k_line, 0, 'l'); mem_set_u8(k_line, 1, 'i'); mem_set_u8(k_line, 2, 'n'); mem_set_u8(k_line, 3, 'e');
+  let k_char = mem_alloc(16);
+  mem_set_u8(k_char, 0, 'c'); mem_set_u8(k_char, 1, 'h'); mem_set_u8(k_char, 2, 'a'); mem_set_u8(k_char, 3, 'r');
+  mem_set_u8(k_char, 4, 'a'); mem_set_u8(k_char, 5, 'c'); mem_set_u8(k_char, 6, 't'); mem_set_u8(k_char, 7, 'e');
+  mem_set_u8(k_char, 8, 'r');
+
+  let method = mem_alloc(128);
+  let id_buf = mem_alloc(128);
+  let out = mem_alloc(131072);
+  let word = mem_alloc(256);
+  let col_box = mem_alloc(16);
+
+  let mut running = 1;
+  while running != 0 {
+    let blen = lsp_read_frame(body, 1040000);
+    if blen == -1 {
+      running = 0;
+    } else if blen == -2 {
+      return 1;
+    } else {
+      let ml = lsp_extract_str(body, blen, k_method, 6, method, 120);
+      let il = lsp_extract_id(body, blen, id_buf);
+
+      if ml == 10 && mem_get_u8(method, 0) == 'i' && mem_get_u8(method, 9) == 'e' {
+        // initialize
+        if il > 0 {
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'p');
+          p = b_ch(out, p, 'a'); p = b_ch(out, p, 'b'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i');
+          p = b_ch(out, p, 't'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 's'); p = b_ch(out, p, '"');
+          p = b_ch(out, p, ':'); p = b_ch(out, p, '{');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'x'); p = b_ch(out, p, 't');
+          p = b_ch(out, p, 'D'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'm');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'S'); p = b_ch(out, p, 'y');
+          p = b_ch(out, p, 'n'); p = b_ch(out, p, 'c'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '1');
+          p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'v');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'P'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'o');
+          p = b_ch(out, p, 'v'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'u');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, ',');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'f'); p = b_ch(out, p, 'i');
+          p = b_ch(out, p, 'n'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'o');
+          p = b_ch(out, p, 'n'); p = b_ch(out, p, 'P'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'v');
+          p = b_ch(out, p, 'i'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r'); p = b_ch(out, p, '"');
+          p = b_ch(out, p, ':'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'e');
+          p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'm');
+          p = b_ch(out, p, 'p'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'i');
+          p = b_ch(out, p, 'o'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'P'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'o');
+          p = b_ch(out, p, 'v'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '{'); p = b_ch(out, p, '}');
+          p = b_ch(out, p, '}'); p = b_ch(out, p, ',');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'v');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'I'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'f');
+          p = b_ch(out, p, 'o'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '{');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'e');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'n');
+          p = b_ch(out, p, 'c'); p = b_ch(out, p, '-'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'p');
+          p = b_ch(out, p, '-'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'f');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
+        // shutdown
+        shut = 1;
+        if il > 0 {
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_ch(out, p, 'n'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '}');
+          lsp_send_frame(out, p);
+        }
+      } else if eq4(method, 0, ml, 'e', 'x', 'i', 't') {
+        if shut != 0 { return 0; }
+        return 1;
+      } else if ml == 20 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 16) == 'O' {
+        // textDocument/didOpen
+        lsp_extract_str(body, blen, k_uri, 3, doc_uri, 1000);
+        let nl = lsp_extract_str(body, blen, k_text, 4, doc, 1040000);
+        if nl >= 0 {
+          dlen = nl;
+          let rc = lsp_analyze_buf(c, doc, dlen);
+          lsp_send_diagnostics(doc_uri, rc);
+        }
+      } else if ml == 22 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 16) == 'C' {
+        // textDocument/didChange
+        lsp_extract_str(body, blen, k_uri, 3, doc_uri, 1000);
+        let nl = lsp_extract_str(body, blen, k_text, 4, doc, 1040000);
+        if nl >= 0 {
+          dlen = nl;
+          let rc = lsp_analyze_buf(c, doc, dlen);
+          lsp_send_diagnostics(doc_uri, rc);
+        }
+      } else if ml == 21 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 16) == 'C' {
+        // textDocument/didClose
+        lsp_extract_str(body, blen, k_uri, 3, doc_uri, 1000);
+        dlen = 0;
+        lsp_send_diagnostics(doc_uri, 0);
+      } else if ml == 18 && mem_get_u8(method, 13) == 'h' {
+        // textDocument/hover
+        if il > 0 {
+          let ln = lsp_extract_int(body, blen, k_line, 4);
+          let ch = lsp_extract_int(body, blen, k_char, 9);
+          let wl = lsp_word_at(doc, dlen, ln, ch, word);
+          let mut p = lsp_append_prefix(out, id_buf);
+          let fi = lsp_find_fn_idx(c, word, wl);
+          if wl > 0 && fi >= 0 {
+            p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'o');
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'n');
+            p = b_ch(out, p, 't'); p = b_ch(out, p, 's'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+            p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'k'); p = b_ch(out, p, 'i');
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'r');
+            p = b_ch(out, p, 'k'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'w');
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, '"'); p = b_ch(out, p, ',');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, 'v'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'l');
+            p = b_ch(out, p, 'u'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, 'f'); p = b_ch(out, p, 'n'); p = b_ch(out, p, ' ');
+            p = b_append_slice(out, p, word, 0, wl);
+            p = b_ch(out, p, '('); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'i');
+            p = b_ch(out, p, 't'); p = b_ch(out, p, 'y'); p = b_ch(out, p, '=');
+            p = b_append_u64(out, p, mem_get_i64(cget(c, 57), fi));
+            p = b_ch(out, p, ')'); p = b_ch(out, p, '"'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+          } else {
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '}');
+          }
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 23 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 14) == 'e' {
+        // textDocument/definition
+        if il > 0 {
+          let ln = lsp_extract_int(body, blen, k_line, 4);
+          let ch = lsp_extract_int(body, blen, k_char, 9);
+          let wl = lsp_word_at(doc, dlen, ln, ch, word);
+          let mut p = lsp_append_prefix(out, id_buf);
+          let fi = lsp_find_fn_idx(c, word, wl);
+          if wl > 0 && fi >= 0 {
+            let def_off = mem_get_i64(cget(c, 20), fi);
+            let def_ln = lsp_offset_to_line_col(cget(c, 0), def_off, col_box);
+            let def_col = mem_get_i64(col_box, 0);
+            p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'i');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '"'); p = b_append_cstr_json(out, p, doc_uri);
+            p = b_ch(out, p, '"'); p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a');
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'g'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+            p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'a');
+            p = b_ch(out, p, 'r'); p = b_ch(out, p, 't'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '{');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'e');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_ln); p = b_ch(out, p, ',');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'r');
+            p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_col); p = b_ch(out, p, '}'); p = b_ch(out, p, ',');
+            p = b_ch(out, p, '"'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"');
+            p = b_ch(out, p, ':'); p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i');
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_ln);
+            p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'a');
+            p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e');
+            p = b_ch(out, p, 'r'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_col + wl);
+            p = b_ch(out, p, '}'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+          } else {
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '}');
+          }
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 23 && mem_get_u8(method, 13) == 'c' {
+        // textDocument/completion
+        if il > 0 {
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'I');
+          p = b_ch(out, p, 'n'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'p');
+          p = b_ch(out, p, 'l'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"');
+          p = b_ch(out, p, ':'); p = b_ch(out, p, 'f'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 's');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 't');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 's'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+          p = b_ch(out, p, '[');
+          // 대표 내장 심볼(f64_sqrt, print_i64, mem_alloc) + 문서 내 모든 함수
+          p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'b');
+          p = b_ch(out, p, 'e'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '"');
+          p = b_ch(out, p, 'f'); p = b_ch(out, p, '6'); p = b_ch(out, p, '4'); p = b_ch(out, p, '_'); p = b_ch(out, p, 's');
+          p = b_ch(out, p, 'q'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 't'); p = b_ch(out, p, '"'); p = b_ch(out, p, ',');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, 'k'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd');
+          p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '3'); p = b_ch(out, p, '}');
+          let fcnt = cget(c, 23);
+          let s = cget(c, 0);
+          let mut fi = 0;
+          while fi < fcnt && p + 128 < 131072 {
+            p = b_ch(out, p, ','); p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'a');
+            p = b_ch(out, p, 'b'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
+            p = b_ch(out, p, '"');
+            p = b_append_slice(out, p, s, mem_get_i64(cget(c, 20), fi), mem_get_i64(cget(c, 21), fi));
+            p = b_ch(out, p, '"'); p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'k'); p = b_ch(out, p, 'i');
+            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '3');
+            p = b_ch(out, p, '}');
+            fi = fi + 1;
+          }
+          p = b_ch(out, p, ']'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+          lsp_send_frame(out, p);
+        }
+      }
+    }
+  }
+  return 0;
+}

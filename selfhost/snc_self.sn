@@ -1,7 +1,11 @@
 // Synapse Lang (.sn v2.0) 셀프호스팅 네이티브 x86-64 컴파일러 & 독립 CLI (`selfhost/snc_self.sn`)
 // - 오직 Synapse Lang 자신만으로 작성됨 (Rust/Cargo/LLVM/MSVC 의존성 0%)
-// - CLI: init / check / build / run / test / bootstrap / clean (+ 하위 호환: <input.sn> <output.exe>)
-// - 출력: Windows PE32+ (.exe/.dll) 및 Linux x86-64 ELF64 (--target elf64, syscall 직결)
+// - CLI: init / check / verify / build / bindgen / run / test / pkg / hash / lsp / bootstrap / clean
+// - 출력: Windows PE32+ ASLR/DEP (.exe/.dll) 및 Linux x86-64 ELF64 정적 PIE (--target elf64, syscall 직결)
+
+use snc_sha256;
+use snc_dx;
+use snc_lsp;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -9,19 +13,19 @@ fn ctx_new() -> i64 effects { mem } {
   let c = mem_alloc(1024);
   mem_set_i64(c, 0, mem_alloc(1048576));  // 0: src (1MB)
   mem_set_i64(c, 1, 0);                   // 1: src_len
-  mem_set_i64(c, 2, mem_alloc(524288));   // 2: tok_kind (65536 * 8)
-  mem_set_i64(c, 3, mem_alloc(524288));   // 3: tok_val
-  mem_set_i64(c, 4, mem_alloc(524288));   // 4: tok_pos
-  mem_set_i64(c, 5, mem_alloc(524288));   // 5: tok_len
+  mem_set_i64(c, 2, mem_alloc(1048576));  // 2: tok_kind (131072 * 8)
+  mem_set_i64(c, 3, mem_alloc(1048576));  // 3: tok_val
+  mem_set_i64(c, 4, mem_alloc(1048576));  // 4: tok_pos
+  mem_set_i64(c, 5, mem_alloc(1048576));  // 5: tok_len
   mem_set_i64(c, 6, 0);                   // 6: tok_count
   mem_set_i64(c, 7, 0);                   // 7: tok_i
-  mem_set_i64(c, 8, mem_alloc(524288));   // 8: code (512KB)
+  mem_set_i64(c, 8, mem_alloc(1048576));  // 8: code (1MB)
   mem_set_i64(c, 9, 0);                   // 9: code_len
-  mem_set_i64(c, 10, mem_alloc(131072));  // 10: lbl_off (16384 * 8)
+  mem_set_i64(c, 10, mem_alloc(262144));  // 10: lbl_off (32768 * 8)
   mem_set_i64(c, 11, 0);                  // 11: lbl_count
-  mem_set_i64(c, 12, mem_alloc(131072));  // 12: fix_pos
-  mem_set_i64(c, 13, mem_alloc(131072));  // 13: fix_next
-  mem_set_i64(c, 14, mem_alloc(131072));  // 14: fix_lbl
+  mem_set_i64(c, 12, mem_alloc(262144));  // 12: fix_pos
+  mem_set_i64(c, 13, mem_alloc(262144));  // 13: fix_next
+  mem_set_i64(c, 14, mem_alloc(262144));  // 14: fix_lbl
   mem_set_i64(c, 15, 0);                  // 15: fix_count
   mem_set_i64(c, 16, mem_alloc(16384));   // 16: iat_pos (2048 * 8)
   mem_set_i64(c, 17, mem_alloc(16384));   // 17: iat_next
@@ -48,7 +52,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 38, mem_alloc(1024));    // 38: in_path
   mem_set_i64(c, 39, mem_alloc(1024));    // 39: out_path
   mem_set_i64(c, 40, mem_alloc(1048576)); // 40: tmp_buf (1MB)
-  mem_set_i64(c, 41, mem_alloc(1048576)); // 41: pe_buf (1MB)
+  mem_set_i64(c, 41, mem_alloc(1572864)); // 41: pe_buf (1.5MB)
   mem_set_i64(c, 42, mem_alloc(1024));    // 42: path_tmp
   mem_set_i64(c, 43, 0);                  // 43: rt_mkdir
   mem_set_i64(c, 44, 0);                  // 44: rt_remove
@@ -78,6 +82,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 68, 0);                  // 68: scratch_depth (r10/r11 사용 깊이)
   mem_set_i64(c, 69, 0);                  // 69: unroll_r11_busy (1이면 r11을 언롤 상한으로 예약)
   mem_set_i64(c, 70, 0);                  // 70: rt_mem_free
+  mem_set_i64(c, 71, 0);                  // 71: rt_sread (sys_read_stdin)
   return c;
 }
 
@@ -171,7 +176,7 @@ fn is_alnum(ch: i64) -> i64 effects { pure } {
 
 fn push_tok(c: i64, kind: i64, val: i64, pos: i64, len: i64) -> i64 effects { mem } {
   let n = cget(c, 6);
-  if n >= 65500 {
+  if n >= 131000 {
     return fail_err(c, 10);
   }
   mem_set_i64(cget(c, 2), n, kind);
@@ -361,7 +366,7 @@ fn is_kw_requires(c: i64) -> i64 effects { mem } {
 
 fn e1(c: i64, b: i64) -> i64 effects { mem } {
   let p = cget(c, 9);
-  if p >= 524280 { return fail_err(c, 60); }
+  if p >= 1048500 { return fail_err(c, 60); }
   mem_set_u8(cget(c, 8), p, bit_and(b, 0xFF));
   cset(c, 9, p + 1);
   return 0;
@@ -411,20 +416,20 @@ fn buf_u64(b: i64, off: i64, v: i64) -> i64 effects { mem } {
 
 fn new_lbl(c: i64) -> i64 effects { mem } {
   let id = cget(c, 11);
-  if id >= 16380 { return fail_err(c, 61); }
+  if id >= 32760 { return fail_err(c, 61); }
   mem_set_i64(cget(c, 10), id, -1);
   cset(c, 11, id + 1);
   return id;
 }
 
 fn bind_lbl(c: i64, id: i64) -> i64 effects { mem } {
-  if id < 0 || id >= 16380 { return fail_err(c, 61); }
+  if id < 0 || id >= 32760 { return fail_err(c, 61); }
   return mem_set_i64(cget(c, 10), id, cget(c, 9));
 }
 
 fn add_fix(c: i64, ppos: i64, nrip: i64, lbl: i64) -> i64 effects { mem } {
   let n = cget(c, 15);
-  if n >= 16380 { return fail_err(c, 62); }
+  if n >= 32760 { return fail_err(c, 62); }
   mem_set_i64(cget(c, 12), n, ppos);
   mem_set_i64(cget(c, 13), n, nrip);
   mem_set_i64(cget(c, 14), n, lbl);
@@ -798,6 +803,7 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
     bind_lbl(c, cget(c, 49)); bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51));
     bind_lbl(c, cget(c, 52)); bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
     bind_lbl(c, cget(c, 70));
+    bind_lbl(c, cget(c, 71));
     e_xor_rr(c, 0, 0);
     return e1(c, 0xC3);
   }
@@ -862,6 +868,7 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
     bind_lbl(c, cget(c, 49)); bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51));
     bind_lbl(c, cget(c, 52)); bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
     bind_lbl(c, cget(c, 70));
+    bind_lbl(c, cget(c, 71));
     e_xor_rr(c, 0, 0);
     return e1(c, 0xC3);
   }
@@ -1283,7 +1290,31 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_mov_rr(c, 9, 10);
   e_call_r(c, 0);
   e_add_rsp(c, 40);
-  return e1(c, 0xC3);
+  e1(c, 0xC3);
+
+  // 19) __sn_sys_read_stdin(buf=rcx, max=rdx) -> bytes_read (0 on EOF)
+  bind_lbl(c, cget(c, 71));
+  let sr_ok = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_mov_ri32(c, 1, -10); // STD_INPUT_HANDLE
+  e_call_iat(c, 1);      // GetStdHandle
+  e_mov_rr(c, 1, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -48);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 6);      // ReadFile
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, sr_ok);
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+  bind_lbl(c, sr_ok);
+  e_mov_rm_rbp(c, 0, -48);
+  return e_rt_epi(c);
 }
 
 // ===================== 함수 / 로컬 심볼 테이블 =====================
@@ -1556,7 +1587,10 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
     if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'w' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 9) == '_' && ch_at(s, p + 10) == 'b' && ch_at(s, p + 12) == 'f' { return 20; } // sys_write_buf
     return 0;
   }
-  if l == 14 && ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'w' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'b' && ch_at(s, p + 13) == 's' { return 21; } // fs_write_bytes
+  if l == 14 {
+    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'w' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'b' && ch_at(s, p + 13) == 's' { return 21; } // fs_write_bytes
+    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 'a' && ch_at(s, p + 7) == 'd' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 's' && ch_at(s, p + 10) == 't' && ch_at(s, p + 11) == 'd' && ch_at(s, p + 12) == 'i' && ch_at(s, p + 13) == 'n' { return 44; } // sys_read_stdin
+  }
   return 0;
 }
 
@@ -1772,12 +1806,13 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         cset(c, 28, cget(c, 28) - 2);
         return e_xor_rr(c, 0, 0);
       }
-      if bid == 20 { // sys_write_buf
+      if bid == 20 || bid == 44 { // sys_write_buf / sys_read_stdin
         require_eff(c, 2);
         parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ')');
         e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1);
         cset(c, 28, cget(c, 28) - 2);
+        if bid == 44 { return e_call(c, cget(c, 71)); }
         return e_call(c, cget(c, 36));
       }
       if bid == 18 || bid == 19 || bid == 21 { // cli_arg_copy / fs_read_bytes / fs_write_bytes
@@ -3232,7 +3267,7 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   let reloc_vsize = 12;
   let reloc_rsize = 0x200;
   let total_exe = 0x200 + text_rsize + idata_rsize + reloc_rsize;
-  if total_exe > 1048576 { return -1; }
+  if total_exe > 1572864 { return -1; }
   let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
 
   // IAT 재배치 패치
@@ -3341,7 +3376,7 @@ fn build_elf64_exe(c: i64) -> i64 effects { mem } {
   let clen = cget(c, 9);
   let elf = cget(c, 41);
   let total = 120 + clen;
-  if total > 1048576 { return -1; }
+  if total > 1572864 { return -1; }
 
   let mut zi = 0;
   while zi < 120 {
@@ -3496,7 +3531,7 @@ fn build_pe64_dll(c: i64, dll_name: i64) -> i64 effects { mem } {
   let reloc_vsize = 12;
   let reloc_rsize = 0x200;
   let total_dll = 0x200 + text_rsize + edata_rsize + reloc_rsize;
-  if total_dll > 1048576 { return -1; }
+  if total_dll > 1572864 { return -1; }
   let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
 
   // PE32+ DLL 헤더 (DEP + ASLR + HighEntropyVA, Characteristics=0x2022)
@@ -3841,6 +3876,22 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
     }
     ip = ip + 1;
   }
+  // `synapse.toml` [dependencies] 사전 로드 (진입 파일 디렉토리 -> CWD 순)
+  let toml_buf = mem_alloc(32768);
+  let mut toml_len = 0;
+  let toml_name = mem_alloc(32);
+  fill_toml_path(toml_name);
+  if dir_len > 0 && dir_len + 16 < 1000 {
+    let tdir_p = mem_alloc(1024);
+    let mut tp = 0;
+    tp = b_append_slice(tdir_p, tp, in_p, 0, dir_len);
+    tp = b_append_cstr(tdir_p, tp, toml_name);
+    toml_len = fs_read_bytes(tdir_p, toml_buf, 32000);
+  }
+  if toml_len <= 0 {
+    toml_len = fs_read_bytes(toml_name, toml_buf, 32000);
+  }
+  let dep_base = mem_alloc(1024);
   let mut i = 0;
   while i + 5 < cget(c, 1) {
     if ch_at(s, i) == 'u' && ch_at(s, i + 1) == 's' && ch_at(s, i + 2) == 'e' && is_ws(ch_at(s, i + 3)) {
@@ -3852,11 +3903,13 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
       let pt = cget(c, 42);
       let mut pp = 0;
       let mut is_std = 0;
+      let mut s2_start = 0;
+      let mut s2_len = 0;
       if s1_len > 0 && j < cget(c, 1) && ch_at(s, j) == '.' {
-        let s2_start = j + 1;
+        s2_start = j + 1;
         let mut s2_end = s2_start;
         while s2_end < cget(c, 1) && is_alnum(ch_at(s, s2_end)) { s2_end = s2_end + 1; }
-        let s2_len = s2_end - s2_start;
+        s2_len = s2_end - s2_start;
         if s2_len > 0 {
           pp = b_append_slice(pt, pp, s, s1_start, s1_len);
           pp = b_ch(pt, pp, '/');
@@ -3873,7 +3926,34 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
       if pp > 0 && pp < 120 && seen_cnt < 128 && is_mod_loaded(seen, seen_cnt, pt, pp) == 0 {
         let tmp = cget(c, 40);
         let mut nread = 0;
-        if dir_len > 0 && dir_len + pp < 1000 {
+        // 0) [dependencies] 로컬 패키지 우선 해석 (`use pkg;` -> `<dep>/lib.sn` | `<dep>.sn`, `use pkg.sub;` -> `<dep>/sub.sn`)
+        if toml_len > 0 && is_std == 0 {
+          let dbl = lookup_toml_dep(toml_buf, toml_len, s, s1_start, s1_len, dep_base);
+          if dbl > 0 && dbl < 800 {
+            let cand = mem_alloc(1024);
+            if s2_len > 0 {
+              let mut cp = b_append_slice(cand, 0, dep_base, 0, dbl);
+              cp = b_ch(cand, cp, '/');
+              cp = b_append_slice(cand, cp, s, s2_start, s2_len);
+              cp = b_ch(cand, cp, '.'); cp = b_ch(cand, cp, 's'); cp = b_ch(cand, cp, 'n');
+              mem_set_u8(cand, cp, 0);
+              nread = fs_read_bytes(cand, tmp, 1040000);
+            } else {
+              let mut cp1 = b_append_slice(cand, 0, dep_base, 0, dbl);
+              cp1 = b_ch(cand, cp1, '/'); cp1 = b_ch(cand, cp1, 'l'); cp1 = b_ch(cand, cp1, 'i'); cp1 = b_ch(cand, cp1, 'b');
+              cp1 = b_ch(cand, cp1, '.'); cp1 = b_ch(cand, cp1, 's'); cp1 = b_ch(cand, cp1, 'n');
+              mem_set_u8(cand, cp1, 0);
+              nread = fs_read_bytes(cand, tmp, 1040000);
+              if nread <= 0 {
+                let mut cp2 = b_append_slice(cand, 0, dep_base, 0, dbl);
+                cp2 = b_ch(cand, cp2, '.'); cp2 = b_ch(cand, cp2, 's'); cp2 = b_ch(cand, cp2, 'n');
+                mem_set_u8(cand, cp2, 0);
+                nread = fs_read_bytes(cand, tmp, 1040000);
+              }
+            }
+          }
+        }
+        if nread <= 0 && dir_len > 0 && dir_len + pp < 1000 {
           let alt = mem_alloc(1024);
           let mut ap = 0;
           ap = b_append_slice(alt, ap, in_p, 0, dir_len);
@@ -3922,17 +4002,7 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
 
 // ===================== 단일 파일 컴파일 파이프라인 =====================
 
-fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 effects { io, fs_read, fs_write, mem } {
-  let c = ctx_new();
-  cset(c, 56, is_dll);
-  let n = fs_read_bytes(in_p, cget(c, 0), 1040000);
-  if n <= 0 { return 4; }
-  cset(c, 1, n);
-  load_uses(c, in_p);
-
-  if tokenize(c) != 0 { return 5; }
-
-  // 런타임 헬퍼 라벨 사전 등록 (0..18)
+fn init_rt_labels(c: i64) -> i64 effects { mem } {
   cset(c, 31, new_lbl(c));
   cset(c, 32, new_lbl(c));
   cset(c, 33, new_lbl(c));
@@ -3952,6 +4022,19 @@ fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 ef
   cset(c, 53, new_lbl(c));
   cset(c, 54, new_lbl(c));
   cset(c, 70, new_lbl(c));
+  cset(c, 71, new_lbl(c));
+  return 0;
+}
+
+fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 effects { io, fs_read, fs_write, mem } {
+  cset(c, 56, is_dll);
+  let n = fs_read_bytes(in_p, cget(c, 0), 1040000);
+  if n <= 0 { return 4; }
+  cset(c, 1, n);
+  load_uses(c, in_p);
+
+  if tokenize(c) != 0 { return 5; }
+  init_rt_labels(c);
 
   scan_functions(c);
   if is_dll != 1 && cget(c, 37) < 0 { return 6; }
@@ -3977,6 +4060,11 @@ fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 ef
     mem_set_i64(out_size_ptr, 0, total);
   }
   return 0;
+}
+
+fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 effects { io, fs_read, fs_write, mem } {
+  let c = ctx_new();
+  return compile_file_ctx(c, in_p, out_p, out_size_ptr, is_dll);
 }
 
 // ===================== 순수 .sn CLI 서브커맨드 =====================
@@ -4211,6 +4299,7 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   cset(c, 53, new_lbl(c));
   cset(c, 54, new_lbl(c));
   cset(c, 70, new_lbl(c));
+  cset(c, 71, new_lbl(c));
 
   scan_functions(c);
   if strict != 0 && cget(c, 23) == 0 {
@@ -4235,8 +4324,10 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let entry = mem_alloc(1024);
   let out_dir = mem_alloc(256);
   let out_p = mem_alloc(1024);
+  let map_p = mem_alloc(1024);
   let mut has_entry = 0;
   let mut has_out = 0;
+  let mut has_map = 0;
   let mut is_dll = 0;
 
   // 기본 out_dir = "out", pkg = "app"
@@ -4272,6 +4363,10 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
         is_dll = 2;
       }
       idx = idx + 1;
+    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'e', 'm', 'i', 't') && mem_get_u8(arg, 6) == '-' && eq3(arg, 7, 3, 'm', 'a', 'p') {
+      idx = idx + 1;
+      if cli_arg_copy(idx, map_p, 1020) > 0 { has_map = 1; }
+      idx = idx + 1;
     } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'd' && mem_get_u8(arg, 3) == 'l' && mem_get_u8(arg, 4) == 'l' {
       is_dll = 1;
       idx = idx + 1;
@@ -4293,13 +4388,18 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
     fill_default_out_bin(out_p, out_dir, pkg, is_dll);
   }
   let sz_box = mem_alloc(16);
-  let rc = compile_file(entry, out_p, sz_box, is_dll);
+  let c = ctx_new();
+  let rc = compile_file_ctx(c, entry, out_p, sz_box, is_dll);
   if rc != 0 {
     say_err_code('B', rc);
     return rc;
   }
+  let bin_sz = mem_get_i64(sz_box, 0);
+  if has_map != 0 {
+    write_emit_map_json(c, entry, out_p, map_p, bin_sz, is_dll);
+  }
   let dt = sys_time_ms() - t0;
-  say_ok_file(1, out_p, mem_get_i64(sz_box, 0), dt);
+  say_ok_file(1, out_p, bin_sz, dt);
   return 0;
 }
 
@@ -4775,6 +4875,21 @@ pub fn main() -> i32
   }
   if eq5(a1, 0, n1, 'c', 'h', 'e', 'c', 'k') {
     return cmd_check();
+  }
+  if eq6(a1, 0, n1, 'v', 'e', 'r', 'i', 'f', 'y') {
+    return cmd_verify();
+  }
+  if eq7(a1, 0, n1, 'b', 'i', 'n', 'd', 'g', 'e', 'n') {
+    return cmd_bindgen();
+  }
+  if eq3(a1, 0, n1, 'p', 'k', 'g') {
+    return cmd_pkg();
+  }
+  if eq4(a1, 0, n1, 'h', 'a', 's', 'h') {
+    return cmd_hash();
+  }
+  if eq3(a1, 0, n1, 'l', 's', 'p') {
+    return cmd_lsp();
   }
   if eq3(a1, 0, n1, 'r', 'u', 'n') {
     return cmd_run();
