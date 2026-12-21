@@ -1,0 +1,436 @@
+// Synapse Lang v1.1.0 시계열 자기개선 엔진 (selfhost/snc_ts_evolve.sn)
+// 기능:
+//  1) 실행 시계열 원장 (.synapse/vm_timeseries.jsonl, 순환 상한 4,096건)
+//  2) 정수 EMA 기준선 (.synapse/ts_baseline.bin + .bak) -> 성능 회귀(35%+) 및 누수/메모리 회귀(50%+) 감지
+//  3) 반례 자동 면역 저장소 (.synapse/counterexamples.jsonl) -> 실패 입력/함수 자동 영구 회귀 등록
+//  4) TS-PGO 핫스팟 프로파일 (.synapse/pgo_hotspots.txt)
+//  5) CLI: snc evolve [status|report|seeds|rollback|reset]
+
+// 기준선 엔트리 크기 = 64B (8 * i64), 최대 256개 함수:
+// [0]=fn_hash, [1]=ema_steps, [2]=ema_mem, [3]=ema_leaks,
+// [4]=run_cnt, [5]=fail_cnt, [6]=last_fail_ts, [7]=total_steps
+
+pub fn ts_ensure_dir() -> i64 effects { fs_write, mem } {
+  let d = mem_alloc(32);
+  b_append_cstr(d, 0, ".synapse");
+  fs_mkdir(d);
+  mem_free(d);
+  return 0;
+}
+
+pub fn ts_hash_str(s: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let mut h = 2166136261;
+  let mut i = 0;
+  while i < len {
+    h = bit_and(bit_xor(h, mem_get_u8(s, off + i)) * 16777619, 4294967295);
+    i = i + 1;
+  }
+  if h == 0 { return 1; }
+  return h;
+}
+
+// 기준선 파일 로드 (매직 "SNTS" + ver=1 + cnt + entries[cnt*64])
+// 반환: 16512B 버퍼 ([0]=cnt, [1..]=entries)
+pub fn ts_load_baseline() -> i64 effects { fs_read, mem } {
+  let st = mem_alloc(16512);
+  mem_set_i64(st, 0, 0);
+  let raw = mem_alloc(16600);
+  let p = mem_alloc(64);
+  b_append_cstr(p, 0, ".synapse/ts_baseline.bin");
+  let mut n = fs_read_bytes(p, raw, 16590);
+  if n < 24 || mem_get_u8(raw, 0) != 'S' || mem_get_u8(raw, 1) != 'N' || mem_get_u8(raw, 2) != 'T' || mem_get_u8(raw, 3) != 'S' {
+    // 손상 시 .bak 자동 복구
+    b_append_cstr(p, 0, ".synapse/ts_baseline.bin.bak");
+    n = fs_read_bytes(p, raw, 16590);
+  }
+  mem_free(p);
+  if n < 24 || mem_get_u8(raw, 0) != 'S' || mem_get_u8(raw, 1) != 'N' || mem_get_u8(raw, 2) != 'T' || mem_get_u8(raw, 3) != 'S' {
+    mem_free(raw);
+    return st;
+  }
+  let cnt = snb_get_i64(raw, 8);
+  if cnt < 0 || cnt > 250 || 24 + cnt * 64 > n {
+    mem_free(raw);
+    return st;
+  }
+  mem_set_i64(st, 0, cnt);
+  let mut i = 0;
+  while i < cnt * 8 {
+    mem_set_i64(st, 1 + i, snb_get_i64(raw, 24 + i * 8));
+    i = i + 1;
+  }
+  mem_free(raw);
+  return st;
+}
+
+pub fn ts_save_baseline(st: i64) -> i64 effects { io, fs_read, fs_write, mem } {
+  ts_ensure_dir();
+  let cnt = mem_get_i64(st, 0);
+  let total = 24 + cnt * 64;
+  let raw = mem_alloc(total + 32);
+  let mut p = 0;
+  p = b_ch(raw, p, 'S'); p = b_ch(raw, p, 'N'); p = b_ch(raw, p, 'T'); p = b_ch(raw, p, 'S');
+  p = b_ch(raw, p, 1); p = b_ch(raw, p, 0); p = b_ch(raw, p, 0); p = b_ch(raw, p, 0);
+  p = snb_put_i64(raw, p, cnt);
+  p = snb_put_i64(raw, p, sys_time_ms());
+  let mut i = 0;
+  while i < cnt * 8 {
+    p = snb_put_i64(raw, p, mem_get_i64(st, 1 + i));
+    i = i + 1;
+  }
+  let path = mem_alloc(64);
+  let bak = mem_alloc(64);
+  b_append_cstr(path, 0, ".synapse/ts_baseline.bin");
+  b_append_cstr(bak, 0, ".synapse/ts_baseline.bin.bak");
+  // 기존 정상 파일 백업
+  let prev = mem_alloc(16600);
+  let pn = fs_read_bytes(path, prev, 16590);
+  if pn >= 24 { fs_write_bytes(bak, prev, pn); }
+  mem_free(prev);
+  fs_write_bytes(path, raw, p);
+  mem_free(path);
+  mem_free(bak);
+  mem_free(raw);
+  return 0;
+}
+
+pub fn ts_find_or_add(st: i64, fhash: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(st, 0);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(st, 1 + i * 8) == fhash { return i; }
+    i = i + 1;
+  }
+  if cnt >= 250 { return 249; }
+  let base = 1 + cnt * 8;
+  mem_set_i64(st, base + 0, fhash);
+  mem_set_i64(st, base + 1, 0);
+  mem_set_i64(st, base + 2, 0);
+  mem_set_i64(st, base + 3, 0);
+  mem_set_i64(st, base + 4, 0);
+  mem_set_i64(st, base + 5, 0);
+  mem_set_i64(st, base + 6, 0);
+  mem_set_i64(st, base + 7, 0);
+  mem_set_i64(st, 0, cnt + 1);
+  return cnt;
+}
+
+// 파일 끝에 JSONL 1줄 추가 (순환 상한 max_bytes 초과 시 앞부분 50% 자동 컴팩션)
+pub fn ts_append_jsonl(path: i64, line: i64, llen: i64, max_bytes: i64) -> i64 effects { fs_read, fs_write, mem } {
+  ts_ensure_dir();
+  let buf = mem_alloc(max_bytes + 4096);
+  let mut cur = fs_read_bytes(path, buf, max_bytes);
+  if cur < 0 { cur = 0; }
+  if cur + llen >= max_bytes {
+    // 앞쪽 절반 버리고 다음 줄바꿈 이후부터 보존 (순환 윈도우)
+    let mut cut = cur / 2;
+    while cut < cur && mem_get_u8(buf, cut) != '\n' { cut = cut + 1; }
+    if cut < cur { cut = cut + 1; }
+    let keep = cur - cut;
+    let mut k = 0;
+    while k < keep {
+      mem_set_u8(buf, k, mem_get_u8(buf, cut + k));
+      k = k + 1;
+    }
+    cur = keep;
+  }
+  let mut i = 0;
+  while i < llen {
+    mem_set_u8(buf, cur + i, mem_get_u8(line, i));
+    i = i + 1;
+  }
+  fs_write_bytes(path, buf, cur + llen);
+  mem_free(buf);
+  return 0;
+}
+
+// 시계열 원장 기록 + 정수 EMA 회귀/누수 판정 + 반례 자동 면역화
+// ev(64B): [0]=ok, [1]=err_code, [2]=steps, [3]=elapsed_ms, [4]=mem_peak, [5]=leak_cnt, [6]=line, [7]=out_drift
+// 반환 비트마스크: bit0=perf_regression(35%+), bit1=leak_regression
+pub fn ts_record_event(entry: i64, fn_name: i64, fn_len: i64, ev: i64) -> i64 effects { io, fs_read, fs_write, mem } {
+  let ok = mem_get_i64(ev, 0);
+  let err_code = mem_get_i64(ev, 1);
+  let steps = mem_get_i64(ev, 2);
+  let elapsed_ms = mem_get_i64(ev, 3);
+  let mem_peak = mem_get_i64(ev, 4);
+  let leak_cnt = mem_get_i64(ev, 5);
+  let line = mem_get_i64(ev, 6);
+  let now = sys_time_ms();
+  let fhash = ts_hash_str(fn_name, 0, fn_len);
+  let st = ts_load_baseline();
+  let idx = ts_find_or_add(st, fhash);
+  let base = 1 + idx * 8;
+
+  let ema_st = mem_get_i64(st, base + 1);
+  let ema_mem = mem_get_i64(st, base + 2);
+  let run_cnt = mem_get_i64(st, base + 4);
+  let fail_cnt = mem_get_i64(st, base + 5);
+  let tot_st = mem_get_i64(st, base + 7);
+
+  let mut flags = 0;
+  let mut drift = 0;
+  if run_cnt >= 3 && ema_st > 0 {
+    drift = ((steps - ema_st) * 100) / ema_st;
+    if steps * 100 > ema_st * 135 {
+      flags = bit_or(flags, 1); // 성능 회귀!
+    }
+  }
+  if leak_cnt > 0 || (run_cnt >= 3 && ema_mem > 0 && mem_peak * 100 > ema_mem * 150) {
+    flags = bit_or(flags, 2); // 누수/메모리 회귀!
+  }
+  mem_set_i64(ev, 7, drift);
+
+  // 통계 갱신 (EMA 기준선은 정상 + 무회귀일 때만 갱신해 오염 방지)
+  mem_set_i64(st, base + 4, run_cnt + 1);
+  mem_set_i64(st, base + 7, tot_st + steps);
+  if ok == 0 {
+    mem_set_i64(st, base + 5, fail_cnt + 1);
+    mem_set_i64(st, base + 6, now);
+  } else if bit_and(flags, 1) == 0 {
+    if ema_st == 0 {
+      mem_set_i64(st, base + 1, steps);
+      mem_set_i64(st, base + 2, mem_peak);
+    } else {
+      mem_set_i64(st, base + 1, (ema_st * 3 + steps) / 4);
+      mem_set_i64(st, base + 2, (ema_mem * 3 + mem_peak) / 4);
+    }
+  }
+  mem_set_i64(st, base + 3, leak_cnt);
+  ts_save_baseline(st);
+  mem_free(st);
+
+  // 시계열 원장 JSONL 1줄 기록
+  let jl = mem_alloc(1024);
+  let mut jp = 0;
+  jp = b_append_cstr(jl, jp, "{\"ts\":");
+  jp = b_append_u64(jl, jp, now);
+  jp = b_append_cstr(jl, jp, ",\"file\":\"");
+  jp = b_append_cstr_json(jl, jp, entry);
+  jp = b_append_cstr(jl, jp, "\",\"fn\":\"");
+  jp = b_append_json_esc(jl, jp, fn_name, 0, fn_len);
+  jp = b_append_cstr(jl, jp, "\",\"ok\":");
+  if ok != 0 { jp = b_append_cstr(jl, jp, "true"); } else { jp = b_append_cstr(jl, jp, "false"); }
+  jp = b_append_cstr(jl, jp, ",\"err\":");
+  jp = b_append_u64(jl, jp, err_code);
+  jp = b_append_cstr(jl, jp, ",\"steps\":");
+  jp = b_append_u64(jl, jp, steps);
+  jp = b_append_cstr(jl, jp, ",\"ms\":");
+  jp = b_append_u64(jl, jp, elapsed_ms);
+  jp = b_append_cstr(jl, jp, ",\"mem\":");
+  jp = b_append_u64(jl, jp, mem_peak);
+  jp = b_append_cstr(jl, jp, ",\"leaks\":");
+  jp = b_append_u64(jl, jp, leak_cnt);
+  jp = b_append_cstr(jl, jp, ",\"reg\":");
+  jp = b_append_u64(jl, jp, flags);
+  jp = b_append_cstr(jl, jp, "}\n");
+  let lpath = mem_alloc(64);
+  b_append_cstr(lpath, 0, ".synapse/vm_timeseries.jsonl");
+  ts_append_jsonl(lpath, jl, jp, 524288);
+  mem_free(lpath);
+  mem_free(jl);
+
+  // 실패 시 반례 자동 면역 저장소 등록
+  if ok == 0 {
+    let sl = mem_alloc(1024);
+    let mut sp = 0;
+    sp = b_append_cstr(sl, sp, "{\"ts\":");
+    sp = b_append_u64(sl, sp, now);
+    sp = b_append_cstr(sl, sp, ",\"file\":\"");
+    sp = b_append_cstr_json(sl, sp, entry);
+    sp = b_append_cstr(sl, sp, "\",\"fn\":\"");
+    sp = b_append_json_esc(sl, sp, fn_name, 0, fn_len);
+    sp = b_append_cstr(sl, sp, "\",\"err\":");
+    sp = b_append_u64(sl, sp, err_code);
+    sp = b_append_cstr(sl, sp, ",\"line\":");
+    sp = b_append_u64(sl, sp, line);
+    sp = b_append_cstr(sl, sp, ",\"steps\":");
+    sp = b_append_u64(sl, sp, steps);
+    sp = b_append_cstr(sl, sp, "}\n");
+    let spath = mem_alloc(64);
+    b_append_cstr(spath, 0, ".synapse/counterexamples.jsonl");
+    ts_append_jsonl(spath, sl, sp, 131072);
+    mem_free(spath);
+    mem_free(sl);
+  }
+  return flags;
+}
+
+// 특정 함수의 시계열 통계 조회 (SNN 입력 특징용): out[0]=run_cnt, [1]=fail_cnt, [2]=ema_steps, [3]=ema_mem, [4]=ema_leaks
+pub fn ts_query_fn_stats(fn_name: i64, fn_len: i64, out5: i64) -> i64 effects { fs_read, mem } {
+  let fhash = ts_hash_str(fn_name, 0, fn_len);
+  let st = ts_load_baseline();
+  let cnt = mem_get_i64(st, 0);
+  let mut found = 0;
+  let mut i = 0;
+  while i < cnt {
+    let base = 1 + i * 8;
+    if mem_get_i64(st, base) == fhash {
+      mem_set_i64(out5, 0, mem_get_i64(st, base + 4));
+      mem_set_i64(out5, 1, mem_get_i64(st, base + 5));
+      mem_set_i64(out5, 2, mem_get_i64(st, base + 1));
+      mem_set_i64(out5, 3, mem_get_i64(st, base + 2));
+      mem_set_i64(out5, 4, mem_get_i64(st, base + 3));
+      found = 1;
+      break;
+    }
+    i = i + 1;
+  }
+  if found == 0 {
+    mem_set_i64(out5, 0, 0); mem_set_i64(out5, 1, 0);
+    mem_set_i64(out5, 2, 0); mem_set_i64(out5, 3, 0); mem_set_i64(out5, 4, 0);
+  }
+  mem_free(st);
+  return found;
+}
+
+pub fn ts_count_lines(path: i64) -> i64 effects { fs_read, mem } {
+  let buf = mem_alloc(524288);
+  let n = fs_read_bytes(path, buf, 524000);
+  let mut lines = 0;
+  let mut i = 0;
+  while i < n {
+    if mem_get_u8(buf, i) == '\n' { lines = lines + 1; }
+    i = i + 1;
+  }
+  mem_free(buf);
+  return lines;
+}
+
+// ===================== snc evolve [status|report|seeds|rollback|reset] =====================
+
+pub fn cmd_evolve() -> i64 effects { io, fs_read, fs_write, mem } {
+  let sub = mem_alloc(64);
+  let sl = cli_arg_copy(2, sub, 60);
+  if sl <= 0 { b_append_cstr(sub, 0, "status"); }
+  let sub_len = cstr_len(sub);
+
+  if eq5(sub, 0, sub_len, 'r', 'e', 's', 'e', 't') {
+    let p = mem_alloc(64);
+    b_append_cstr(p, 0, ".synapse/ts_baseline.bin"); fs_remove(p);
+    b_append_cstr(p, 0, ".synapse/ts_baseline.bin.bak"); fs_remove(p);
+    b_append_cstr(p, 0, ".synapse/vm_timeseries.jsonl"); fs_remove(p);
+    b_append_cstr(p, 0, ".synapse/counterexamples.jsonl"); fs_remove(p);
+    b_append_cstr(p, 0, ".synapse/pgo_hotspots.txt"); fs_remove(p);
+    mem_free(p);
+    let m = "[snc evolve] timeseries ledger & baselines reset\n";
+    say_buf(m, cstr_len(m));
+    mem_free(sub);
+    return 0;
+  }
+
+  if sub_len == 8 && eq4(sub, 0, 4, 'r', 'o', 'l', 'l') && eq4(sub, 4, 4, 'b', 'a', 'c', 'k') {
+    let bak = mem_alloc(64);
+    let cur = mem_alloc(64);
+    b_append_cstr(bak, 0, ".synapse/ts_baseline.bin.bak");
+    b_append_cstr(cur, 0, ".synapse/ts_baseline.bin");
+    let raw = mem_alloc(16600);
+    let n = fs_read_bytes(bak, raw, 16590);
+    if n >= 24 {
+      fs_write_bytes(cur, raw, n);
+      let m = "[snc evolve] baseline rolled back from .bak\n";
+      say_buf(m, cstr_len(m));
+    } else {
+      let m = "[snc evolve] no backup baseline found\n";
+      say_buf(m, cstr_len(m));
+    }
+    mem_free(raw); mem_free(bak); mem_free(cur); mem_free(sub);
+    return 0;
+  }
+
+  if eq5(sub, 0, sub_len, 's', 'e', 'e', 'd', 's') {
+    let sp = mem_alloc(64);
+    b_append_cstr(sp, 0, ".synapse/counterexamples.jsonl");
+    let buf = mem_alloc(131072);
+    let n = fs_read_bytes(sp, buf, 130000);
+    if n > 0 { say_buf(buf, n); }
+    else { let m = "[snc evolve] 0 counterexample seeds recorded\n"; say_buf(m, cstr_len(m)); }
+    mem_free(buf); mem_free(sp); mem_free(sub);
+    return 0;
+  }
+
+  let st = ts_load_baseline();
+  let fcnt = mem_get_i64(st, 0);
+  let lp = mem_alloc(64);
+  b_append_cstr(lp, 0, ".synapse/vm_timeseries.jsonl");
+  let ev_cnt = ts_count_lines(lp);
+  b_append_cstr(lp, 0, ".synapse/counterexamples.jsonl");
+  let seed_cnt = ts_count_lines(lp);
+  mem_free(lp);
+
+  let mut tot_runs = 0;
+  let mut tot_fails = 0;
+  let mut tot_steps = 0;
+  let mut i = 0;
+  while i < fcnt {
+    let b = 1 + i * 8;
+    tot_runs = tot_runs + mem_get_i64(st, b + 4);
+    tot_fails = tot_fails + mem_get_i64(st, b + 5);
+    tot_steps = tot_steps + mem_get_i64(st, b + 7);
+    i = i + 1;
+  }
+
+  let out = mem_alloc(4096);
+  let mut op = 0;
+  op = b_append_cstr(out, op, "[snc evolve] tracked_fns=");
+  op = b_append_u64(out, op, fcnt);
+  op = b_append_cstr(out, op, " | events=");
+  op = b_append_u64(out, op, ev_cnt);
+  op = b_append_cstr(out, op, " | runs=");
+  op = b_append_u64(out, op, tot_runs);
+  op = b_append_cstr(out, op, " | fails=");
+  op = b_append_u64(out, op, tot_fails);
+  op = b_append_cstr(out, op, " | seeds=");
+  op = b_append_u64(out, op, seed_cnt);
+  op = b_append_cstr(out, op, " | total_steps=");
+  op = b_append_u64(out, op, tot_steps);
+  op = b_ch(out, op, '\n');
+
+  if eq6(sub, 0, sub_len, 'r', 'e', 'p', 'o', 'r', 't') {
+    let pgo = mem_alloc(4096);
+    let mut pp = 0;
+    i = 0;
+    while i < fcnt && i < 16 {
+      let b = 1 + i * 8;
+      let fh = mem_get_i64(st, b);
+      let est = mem_get_i64(st, b + 1);
+      let em = mem_get_i64(st, b + 2);
+      let rc = mem_get_i64(st, b + 4);
+      let fc = mem_get_i64(st, b + 5);
+      let ts = mem_get_i64(st, b + 7);
+      op = b_append_cstr(out, op, "  fn_hash=");
+      op = b_append_u64(out, op, fh);
+      op = b_append_cstr(out, op, " runs=");
+      op = b_append_u64(out, op, rc);
+      op = b_append_cstr(out, op, " fails=");
+      op = b_append_u64(out, op, fc);
+      op = b_append_cstr(out, op, " ema_steps=");
+      op = b_append_u64(out, op, est);
+      op = b_append_cstr(out, op, " ema_mem=");
+      op = b_append_u64(out, op, em);
+      op = b_append_cstr(out, op, " total_steps=");
+      op = b_append_u64(out, op, ts);
+      op = b_ch(out, op, '\n');
+      if tot_steps > 0 && ts * 100 >= tot_steps * 15 {
+        pp = b_append_cstr(pgo, pp, "hotspot fn_hash=");
+        pp = b_append_u64(pgo, pp, fh);
+        pp = b_append_cstr(pgo, pp, " share_pct=");
+        pp = b_append_u64(pgo, pp, (ts * 100) / tot_steps);
+        pp = b_ch(pgo, pp, '\n');
+      }
+      i = i + 1;
+    }
+    if pp > 0 {
+      ts_ensure_dir();
+      let hp = mem_alloc(64);
+      b_append_cstr(hp, 0, ".synapse/pgo_hotspots.txt");
+      fs_write_bytes(hp, pgo, pp);
+      mem_free(hp);
+    }
+    mem_free(pgo);
+  }
+  say_buf(out, op);
+  mem_free(out);
+  mem_free(st);
+  mem_free(sub);
+  return 0;
+}

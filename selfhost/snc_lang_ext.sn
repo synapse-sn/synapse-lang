@@ -365,7 +365,18 @@ pub fn emit_defers(c: i64) -> i64 effects { mem } {
         load_loc(c, 1, lidx);
         e_test_rr(c, 1, 1);
         e_jcc(c, 0x4, lskip);
-        if dlbl >= 0 {
+        if dlbl == -2 {
+          let lfree_hdr = new_lbl(c);
+          let d_reg = push_tmp(c, 1);
+          e3(c, 0x48, 0x8B, 0x09); // mov rcx, [rcx] (buf)
+          e_test_rr(c, 1, 1);
+          e_jcc(c, 0x4, lfree_hdr);
+          e_call(c, cget(c, 70)); // rt_mem_free(buf)
+          bind_lbl(c, lfree_hdr);
+          e_mov_rm_rbp(c, 1, d_reg);
+          cset(c, 28, cget(c, 28) - 1);
+          e_call(c, cget(c, 70)); // rt_mem_free(r)
+        } else if dlbl >= 0 {
           e_call(c, dlbl);
         } else {
           e_call(c, cget(c, 70)); // rt_mem_free
@@ -718,6 +729,17 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
       let fl = cur_l(c);
       adv(c);
       let bty = cget(c, 92);
+      if bty == 99 && eq5(cget(c, 0), fp, fl, 'a', 'l', 'l', 'o', 'c') && is_sym(c, '(') {
+        adv(c);
+        let d_reg = push_tmp(c, 0);
+        parse_expr(c);
+        expect_sym(c, ')');
+        e_mov_rr(c, 1, 0);
+        e_mov_rm_rbp(c, 0, d_reg);
+        cset(c, 28, cget(c, 28) - 1);
+        emit_region_alloc_inline(c);
+        cset(c, 92, 0);
+      } else {
       let sid = bty - 100;
       if sid < 0 || sid >= cget(c, 97) { fail_err(c, 41); return 0; }
       if is_sym(c, '(') {
@@ -759,6 +781,7 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
         if fidx < 0 { fail_err(c, 41); return 0; }
         e3(c, 0x48, 0x8B, 0x80); e_u32(c, fidx * 8); // mov rax, [rax + fidx*8]
         cset(c, 92, struct_field_ty(c, sid, fidx));
+      }
       }
     }
   }

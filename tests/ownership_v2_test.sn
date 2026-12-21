@@ -1,0 +1,79 @@
+// Synapse Lang v1.1.0 Better-Than-Rust 메모리 소유권 v2 통합 테스트 (tests/ownership_v2_test.sn)
+use std.own;
+
+struct Pair {
+  a: i64,
+  b: i64,
+}
+
+fn test_let_own_autodrop() -> i64 effects { mem } {
+  let own buf = mem_alloc(64);
+  mem_set_i64(buf, 0, 123);
+  mem_set_i64(buf, 1, 456);
+  let sum = mem_get_i64(buf, 0) + mem_get_i64(buf, 1);
+  if sum != 579 { return 1; }
+  return 0; // 스코프 종료 시 mem_free(buf) 자동 삽입
+}
+
+fn test_move_and_drop() -> i64 effects { mem } {
+  let own p1 = mem_alloc(32);
+  mem_set_i64(p1, 0, 77);
+  let own p2 = move p1;
+  let v = mem_get_i64(p2, 0);
+  drop(p2);
+  if v != 77 { return 1; }
+  return 0;
+}
+
+fn test_split_field_borrow_and_nll() -> i64 effects { mem } {
+  let mut p = Pair { a: 10, b: 20 };
+  // Rust보다 유연한 필드 단위 분리 가변 차용: &mut p.a 와 &mut p.b 동시 허용
+  let pa = &mut p.a;
+  let pb = &mut p.b;
+  *pa = *pa + 5;
+  *pb = *pb * 3;
+  // NLL-Lite: pa, pb의 마지막 사용 이후에는 p를 다시 불변/가변 차용 가능
+  let ra = &p.a;
+  let rb = &p.b;
+  let total = *ra + *rb;
+  mem_free(p);
+  if total != 75 { return 1; }
+  return 0;
+}
+
+fn test_region_o1_bump_and_nested() -> i64 effects { mem } {
+  let mut acc = 0;
+  region outer(4096) {
+    let p1 = outer.alloc(64);
+    mem_set_i64(p1, 0, 100);
+    region inner(1024) {
+      let p2 = region_alloc(inner, 64);
+      mem_set_i64(p2, 0, 23);
+      acc = mem_get_i64(p1, 0) + mem_get_i64(p2, 0);
+    }
+    // inner는 일괄 해제됨, outer는 여전히 유효
+    acc = acc + mem_get_i64(p1, 0);
+  }
+  if acc != 223 { return 1; }
+  return 0;
+}
+
+fn test_std_own_box_and_rc() -> i64 effects { mem } {
+  let b = own_box_new(32);
+  mem_set_i64(own_box_ptr(b), 0, 999);
+  let raw = own_box_take(b);
+  if own_box_is_alive(b) != 0 { return 1; }
+  let bv = mem_get_i64(raw, 0);
+  mem_free(raw);
+  own_box_drop(b); // 이미 take됐어도 Double-Free 없이 안전 정리
+
+  let r1 = rc_new(32);
+  mem_set_i64(rc_ptr(r1), 0, 42);
+  let r2 = rc_clone(r1);
+  if rc_count(r1) != 2 { return 2; }
+  let rv = mem_get_i64(rc_ptr(r2), 0);
+  if rc_release(r2) != 1 { return 3; }
+  if rc_release(r1) != 0 { return 4; }
+  if bv != 999 || rv != 42 { return 5; }
+  return 0;
+}

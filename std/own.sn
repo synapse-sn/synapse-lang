@@ -1,0 +1,162 @@
+// Synapse Lang 1급 메모리 소유권 표준 라이브러리 (std/own.sn)
+// 구성:
+//  1) OwnBox  : 단일 소유 힙 박스 (소유권 이전 시 원본 무효화, 이중 해제 방지)
+//  2) Rc      : 결정론적 참조 카운팅 공유 소유 (카운트 0 시 자동 해제)
+//  3) Region  : 제로 라이프타임 O(1) 선형 범프 아레나 리전 (일괄 O(1) 해제)
+
+// ===================== 1. OwnBox (24B 헤더: [0]=ptr, [1]=size, [2]=alive) =====================
+
+pub fn own_box_new(size: i64) -> i64 effects { mem } {
+  if size <= 0 || size > 536870912 { return 0; }
+  let b = mem_alloc(24);
+  if b == 0 { return 0; }
+  let p = mem_alloc(size);
+  if p == 0 {
+    mem_free(b);
+    return 0;
+  }
+  mem_set_i64(b, 0, p);
+  mem_set_i64(b, 1, size);
+  mem_set_i64(b, 2, 1);
+  return b;
+}
+
+pub fn own_box_ptr(b: i64) -> i64 effects { mem } {
+  if b == 0 { return 0; }
+  if mem_get_i64(b, 2) == 0 { return 0; }
+  return mem_get_i64(b, 0);
+}
+
+pub fn own_box_size(b: i64) -> i64 effects { mem } {
+  if b == 0 { return 0; }
+  if mem_get_i64(b, 2) == 0 { return 0; }
+  return mem_get_i64(b, 1);
+}
+
+pub fn own_box_is_alive(b: i64) -> i64 effects { mem } {
+  if b == 0 { return 0; }
+  return mem_get_i64(b, 2);
+}
+
+// 소유권 이전: 내부 포인터를 반환하고 원본 박스를 즉시 무효화(alive=0, ptr=0)
+pub fn own_box_take(b: i64) -> i64 effects { mem } {
+  if b == 0 { return 0; }
+  if mem_get_i64(b, 2) == 0 { return 0; }
+  let p = mem_get_i64(b, 0);
+  mem_set_i64(b, 0, 0);
+  mem_set_i64(b, 1, 0);
+  mem_set_i64(b, 2, 0);
+  return p;
+}
+
+// 안전 해제: 이미 take 또는 drop된 경우에도 Double-Free 없이 안전하게 헤더만 정리
+pub fn own_box_drop(b: i64) -> i64 effects { mem } {
+  if b == 0 { return 0; }
+  if mem_get_i64(b, 2) != 0 {
+    let p = mem_get_i64(b, 0);
+    mem_set_i64(b, 0, 0);
+    mem_set_i64(b, 2, 0);
+    if p != 0 { mem_free(p); }
+  }
+  mem_free(b);
+  return 0;
+}
+
+// ===================== 2. Rc (24B 헤더: [0]=ptr, [1]=size, [2]=refcnt) =====================
+
+pub fn rc_new(size: i64) -> i64 effects { mem } {
+  if size <= 0 || size > 536870912 { return 0; }
+  let r = mem_alloc(24);
+  if r == 0 { return 0; }
+  let p = mem_alloc(size);
+  if p == 0 {
+    mem_free(r);
+    return 0;
+  }
+  mem_set_i64(r, 0, p);
+  mem_set_i64(r, 1, size);
+  mem_set_i64(r, 2, 1);
+  return r;
+}
+
+pub fn rc_clone(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  let c = mem_get_i64(r, 2);
+  if c <= 0 { return 0; }
+  mem_set_i64(r, 2, c + 1);
+  return r;
+}
+
+pub fn rc_count(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  return mem_get_i64(r, 2);
+}
+
+pub fn rc_ptr(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  if mem_get_i64(r, 2) <= 0 { return 0; }
+  return mem_get_i64(r, 0);
+}
+
+// 참조 카운트 감소: 0에 도달하면 내부 데이터와 헤더를 자동 해제하고 0 반환
+pub fn rc_release(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  let c = mem_get_i64(r, 2);
+  if c <= 0 { return 0; }
+  let nc = c - 1;
+  mem_set_i64(r, 2, nc);
+  if nc == 0 {
+    let p = mem_get_i64(r, 0);
+    mem_set_i64(r, 0, 0);
+    if p != 0 { mem_free(p); }
+    mem_free(r);
+  }
+  return nc;
+}
+
+// ===================== 3. Region (32B 헤더: [0]=buf, [1]=cap, [2]=used, [3]=alloc_cnt) =====================
+
+pub fn region_enter(cap: i64) -> i64 effects { mem } {
+  let mut c = cap;
+  if c < 64 { c = 64; }
+  if c > 536870912 { return 0; }
+  let r = mem_alloc(32);
+  if r == 0 { return 0; }
+  let buf = mem_alloc(c);
+  if buf == 0 {
+    mem_free(r);
+    return 0;
+  }
+  mem_set_i64(r, 0, buf);
+  mem_set_i64(r, 1, c);
+  mem_set_i64(r, 2, 0);
+  mem_set_i64(r, 3, 0);
+  return r;
+}
+
+pub fn region_used(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  return mem_get_i64(r, 2);
+}
+
+pub fn region_count(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  return mem_get_i64(r, 3);
+}
+
+pub fn region_reset(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  mem_set_i64(r, 2, 0);
+  mem_set_i64(r, 3, 0);
+  return 0;
+}
+
+pub fn region_exit(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  let buf = mem_get_i64(r, 0);
+  mem_set_i64(r, 0, 0);
+  mem_set_i64(r, 2, 0);
+  if buf != 0 { mem_free(buf); }
+  mem_free(r);
+  return 0;
+}

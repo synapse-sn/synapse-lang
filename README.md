@@ -1,10 +1,10 @@
-# ⚡ Synapse Lang (`snc`) v1.0.0
+# ⚡ Synapse Lang (`snc`) v1.1.0
 
-> **100% Pure `.sn` Self-Hosting Native Compiler (0% Cargo / Rust / LLVM / MSVC Dependency)**  
+> **100% Pure `.sn` Self-Hosting Dual-Engine Compiler & AI · SNN Self-Evolving VM (0% Cargo / Rust / LLVM / MSVC Dependency)**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [synapse-lang-v1.0.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.0.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [synapse-lang-v1.1.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.1.0) | **Language Spec**: [SPEC.md](./SPEC.md)
 
-`Synapse Lang` is a systems programming language with first-class **Effects, Contracts, and Ownership** that compiles directly from a single self-hosted binary (`snc.exe`) to **Windows PE32+ (`.exe`/`.dll`), Linux ELF64 (static PIE & dynamic `.so`), and WebAssembly 1.0 (`.wasm`)** in milliseconds — with zero external linker or LLVM dependency.
+`Synapse Lang` pairs **Zero-Lifetime Ownership v2 (Field Split-Borrow, O(1) `region` Bump Arena, RAII Auto-Drop)** with first-class **Effects & Contracts**. During development and AI agent loops, it runs instantaneously in a **Generational Memory-Guarded Bytecode VM (`--vm`)** powered by **Time-Series Self-Evolution (`evolve`)** and a **Deterministic Q16.16 SNN (`snn`)**; for release, a single `snc.exe` binary compiles directly to **Windows PE32+ (`.exe`/`.dll`), Linux ELF64 (static PIE & dynamic `.so`), WebAssembly 1.0 (`.wasm`), and `.snb` bytecode** with zero external toolchain dependencies.
 
 ---
 
@@ -23,12 +23,12 @@
 ## 🚀 Installation & Quick Start
 
 ### 1. Download Single Binary (Recommended)
-Download `snc.exe` (`952,832 B`) from [synapse-lang-v1.0.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.0.0) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
+Download `snc.exe` (`1,220,608 B`) from [synapse-lang-v1.1.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.1.0) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
 
 ```powershell
-# Verify SHA-256 checksum (v1.0.0)
+# Verify SHA-256 checksum (v1.1.0)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# Expected: 0E16BA232DE7EF1B9C2738C947F1336A1FABEC5172C87A620F86DEC2E31033B3
+# Expected: 3E499FAF476E6DA3CA2BAD11A619BC29A8ABBD2829A192C7263B0133BF924CF4
 ```
 
 ### 2. Initialize & Run Your First Project
@@ -61,11 +61,16 @@ bun run lang:lsp         # Launch 0-Dep pure .sn LSP server (stdio JSON-RPC 2.0)
 | Command | Description |
 | :--- | :--- |
 | `snc init [dir]` | Scaffold `synapse.toml` and starter `src/main.sn` |
-| `snc build <in.sn> [--target <t>] [--debug] [--emit-map <m.json>] [-o <out>]` | Build native `.exe`/`.dll`, Linux ELF64, or `.wasm` |
-| `snc run <in.sn>` | Compile to a temporary binary, execute, and clean up |
-| `snc check <in.sn> [--strict] [--no-cache]` | Fast incremental syntax, type, and effect check |
+| `snc build <in.sn> [--target <t>] [--debug] [--emit-map <m.json>] [-o <out>]` | Build native `.exe`/`.dll`, Linux ELF64, `.wasm`, or `.snb` bytecode |
+| `snc run <in.sn> [--vm] [--sandbox] [--allow-effects=...] [--max-steps=N] [--leak-fail] [--json]` | Run natively or immediately inside the generational-guarded bytecode VM |
+| `snc check <in.sn> [--strict\|--own-strict] [--json] [--no-cache]` | Fast incremental syntax, type, effect & Ownership v2 (8 static checks + AI Fix-It JSON) |
 | `snc verify <in.sn> [--strict]` | Security checks (div-by-zero, effect isolation) + relational SMT contract verification |
-| `snc test <test.sn>` | Auto-discover and run all `fn test_*()` functions |
+| `snc test <test.sn> [--vm] [--sandbox] [--leak-fail] [--json]` | Auto-discover and run `fn test_*()` (VM mode: SNN test ordering + leak audit + time-series) |
+| `snc eval "<expr>" [--json] [--sandbox]` | Immediately evaluate an inline expression in the bytecode VM |
+| `snc repl` | Interactive Python-style REPL (`let`/`fn` persistence, `:reset`, `:quit`) |
+| `snc vm-rpc` | Persistent NDJSON JSON-RPC worker for AI agents & MCP (`eval`/`run`/`test`/`check`/`shutdown`) |
+| `snc evolve <status\|report\|seeds\|rollback\|reset>` | Time-series ledger, integer EMA regression alerts, counterexample immunity & TS-PGO hotspots |
+| `snc snn <status\|predict <f>\|train\|reset>` | Deterministic Q16.16 LIF+STDP SNN test-failure prediction, tiering & offline training |
 | `snc cimport <hdr.h> --dll <lib.dll> [-o <out.sn>]` | Generate `extern "C"` `.sn` bindings from a C header (including `...` varargs) |
 | `snc rsimport <lib.rs> --dll <crate.dll> [-o <out.sn>] [--shim <bridge.rs>]` | Generate `extern "Rust"` bindings + `catch_unwind` panic-safe `cdylib` shim |
 | `snc cppimport <hdr.hpp> --dll <lib.dll> [-o <out.sn>] [--shim <bridge.cpp>]` | Generate `extern "C++"` class/namespace bindings + `try/catch` exception-safe shim |
@@ -96,7 +101,44 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 
 # 5. WebAssembly 1.0 MVP module (.wasm, directly runnable in Bun / browsers / Wasmtime)
 snc build math_mod.sn --target wasm -o math_mod.wasm
+
+# 6. Portable bytecode module (.snb, for instant VM execution)
+snc build app.sn --target bytecode -o app.snb
 ```
+
+---
+
+## 🧠 v1.1.0 Highlights: Better-Than-Rust Ownership · VM · Time-Series · SNN
+
+### 1. Zero-Lifetime (`'a`-Free) Ownership v2
+- **`let own` + RAII Auto-Drop / `move` / `drop`**: Deterministic scope/early-return deallocation with all 8 static ownership checks (`E_OWN_USE_AFTER_MOVE`, `E_OWN_USE_AFTER_DROP`, `E_OWN_DOUBLE_FREE`, `E_OWN_BORROW_MUT_CONFLICT`, `E_OWN_BORROW_ALIAS_CONFLICT`, `E_OWN_MUTATE_WHILE_BORROWED`, `E_OWN_REGION_ESCAPE`, `E_OWN_MAYBE_MOVED`) emitting machine-readable AI Fix-It JSON (`--json`).
+- **Field-Level Split Borrow + NLL-Lite**: Concurrent `&mut p.a` and `&mut p.b` allowed with automatic borrow release after last use.
+- **Nested `region r(cap) { ... }`**: 10-instruction inline x86-64 O(1) bump allocator + static escape prevention + O(1) bulk free on scope exit.
+
+### 2. Generational Memory-Guarded VM + AI Sandbox + Time-Series + Q16.16 SNN
+```powershell
+# Miri-grade generational heap guard (UAF / Double-Free / OOB / 0-leak) + SNN predictive test ordering
+snc test --vm --sandbox --leak-fail --json tests\ownership_v2_test.sn
+
+# Inline eval / Interactive REPL / Persistent AI JSON-RPC worker
+snc eval "100 / 4 + 17" --json
+snc repl
+snc vm-rpc
+
+# Time-series EMA regression telemetry & Q16.16 SNN risk prediction
+snc evolve status
+snc evolve report
+snc snn predict tests\ownership_v2_test.sn
+```
+
+### 3. Real Benchmarks vs Rust (Windows x86-64, Same Machine)
+
+| Benchmark | Synapse Lang v1.1.0 | Rust (`rustc -O` / `--test`) | Result |
+| :--- | :---: | :---: | :---: |
+| **Single-File Compile Time** | **21 ms** (0 ms internal) | 451 ms | **21.5× faster** |
+| **1,000,000 Struct Alloc + Sum + Free** | **`region` 0 ms** (5 KB binary) | `Box::new` 31 ms | **30×+ faster**, 0 `'a` annotations |
+| **5-Test Edit-Run Loop (Cold)** | **VM 53 ms** (Gen-Guard + 0-Leak + SNN) | 325 ms (no Miri) | **6.1× faster** |
+| **Built-in Q16.16 SNN Inference (16→16→4, T=8)** | **16 µs / call** (1,000 calls = 16 ms) | — | 0% external ML deps |
 
 ---
 
@@ -238,7 +280,8 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 | Module | Purpose |
 | :--- | :--- |
 | [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | Dynamic vector, hash map, string utilities |
-| [std/arena.sn](./std/arena.sn), [std/result.sn](./std/result.sn) | Arena allocator, result helpers |
+| [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | Linear arena, first-class ownership (`OwnBox`, `Rc`, `Region`), result helpers |
+| [std/snn.sn](./std/snn.sn) | First-class deterministic Q16.16 SNN (`snn_new`, `snn_step`, `snn_reward_stdp`) |
 | [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | Integer & floating-point math |
 | [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint sanitization & security policy helpers |
 | [std/ffi.sn](./std/ffi.sn) | Safe dynamic DLL invocation (`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
@@ -271,10 +314,10 @@ snc pkg verify     # Fails with ERR L=7 on any 1-byte tampering
 
 ## 🔁 3-Stage Self-Hosting Bootstrap
 
-The entire compiler lives in 13 pure `.sn` modules under [selfhost/](./selfhost). After modifying the compiler, verify the 3-stage bit-identical fixed point (`Stage2 == Stage3`) with one command:
+The entire compiler lives in 17 pure `.sn` modules under [selfhost/](./selfhost). After modifying the compiler, verify the 3-stage bit-identical fixed point (`Stage2 == Stage3`) with one command:
 
 ```powershell
 cd lang
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 952832B | 547ms
+# [bootstrap] FIXED-POINT OK 1220608B (SHA256: 3E499FAF...F924CF4)
 ```

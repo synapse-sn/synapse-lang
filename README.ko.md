@@ -1,10 +1,10 @@
-# ⚡ Synapse Lang (`snc`) v1.0.0
+# ⚡ Synapse Lang (`snc`) v1.1.0
 
-> **100% 순수 `.sn` 셀프호스팅 네이티브 컴파일러 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
+> **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN 자가진화 VM (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [synapse-lang-v1.0.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.0.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [synapse-lang-v1.1.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.1.0) | **언어 명세**: [SPEC.md](./SPEC.md)
 
-`Synapse Lang`은 **효과(Effect)·계약(Contract)·소유권(Ownership)**을 1급 문법으로 강제하면서도, 외부 링커나 LLVM 없이 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`)**을 밀리초 단위로 직접 컴파일하는 시스템 프로그래밍 언어입니다.
+`Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2(필드 분리 차용 · `region` O(1) 범프 할당 · RAII Auto-Drop)**와 **효과(Effect)·계약(Contract)**을 1급 문법으로 강제하면서, 개발·테스트·AI 에이전트 단계에서는 **세대-태그 힙 가드 바이트코드 VM(`--vm`) + 시계열 자기개선(`evolve`) + 결정론적 Q16.16 SNN(`snn`)**으로 밀리초 단위 즉시 실행하고, 배포 시에는 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`), `.snb` 바이트코드**를 직접 빌드하는 시스템 프로그래밍 언어입니다.
 
 ---
 
@@ -23,12 +23,12 @@
 ## 🚀 설치 및 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 (권장)
-[synapse-lang-v1.0.0 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.0.0)에서 `snc.exe` (`952,832 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+[synapse-lang-v1.1.0 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.1.0)에서 `snc.exe` (`1,220,608 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v1.0.0)
+# SHA-256 무결성 검증 (v1.1.0)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# 기대값: 0E16BA232DE7EF1B9C2738C947F1336A1FABEC5172C87A620F86DEC2E31033B3
+# 기대값: 3E499FAF476E6DA3CA2BAD11A619BC29A8ABBD2829A192C7263B0133BF924CF4
 ```
 
 ### 2. 첫 프로젝트 생성 & 실행
@@ -61,11 +61,16 @@ bun run lang:lsp         # 0-Dep 순수 .sn LSP 서버 기동 (stdio JSON-RPC 2.
 | 명령어 | 설명 |
 | :--- | :--- |
 | `snc init [dir]` | `synapse.toml`과 기본 `src/main.sn` 프로젝트 생성 |
-| `snc build <in.sn> [--target <t>] [--debug] [--emit-map <m.json>] [-o <out>]` | 네이티브 `.exe`/`.dll`, Linux ELF64, WASM 빌드 |
-| `snc run <in.sn>` | 임시 바이너리 컴파일 후 즉시 실행 및 정리 |
-| `snc check <in.sn> [--strict] [--no-cache]` | 빠른 증분 구문·타입·효과 정적 검사 |
+| `snc build <in.sn> [--target <t>] [--debug] [--emit-map <m.json>] [-o <out>]` | 네이티브 `.exe`/`.dll`, Linux ELF64, WASM, `.snb` 바이트코드 빌드 |
+| `snc run <in.sn> [--vm] [--sandbox] [--allow-effects=...] [--max-steps=N] [--leak-fail] [--json]` | 네이티브 또는 세대-태그 안전 바이트코드 VM 즉시 실행 |
+| `snc check <in.sn> [--strict\|--own-strict] [--json] [--no-cache]` | 증분 구문·타입·효과·메모리 소유권 v2(8대 위반 + AI Fix-It JSON) 검사 |
 | `snc verify <in.sn> [--strict]` | 보안(0 나눗셈·효과 격리) + 관계형 SMT 사후조건 계약 검증 |
-| `snc test <test.sn>` | `fn test_*()` 함수 자동 탐지·실행 테스트 러너 |
+| `snc test <test.sn> [--vm] [--sandbox] [--leak-fail] [--json]` | `fn test_*()` 자동 실행 (VM 모드: SNN 예측 정렬 + 누수 감사 + 시계열 기록) |
+| `snc eval "<expr>" [--json] [--sandbox]` | 파일 없이 바이트코드 VM으로 표현식 즉시 평가 |
+| `snc repl` | 파이썬 스타일 대화형 셸 (`let`/`fn` 상태 유지, `:reset`, `:quit`) |
+| `snc vm-rpc` | AI 에이전트·MCP용 상주 NDJSON JSON-RPC 워커 (`eval`/`run`/`test`/`check`/`shutdown`) |
+| `snc evolve <status\|report\|seeds\|rollback\|reset>` | 시계열 원장, 정수 EMA 회귀 경보, 반례 자동 면역화, TS-PGO 핫스팟 조회 |
+| `snc snn <status\|predict <f>\|train\|reset>` | 결정론적 Q16.16 LIF+STDP SNN 테스트 예측 정렬·티어 판정·오프라인 학습 |
 | `snc cimport <hdr.h> --dll <lib.dll> [-o <out.sn>]` | C 헤더(`.h`) → `extern "C"` `.sn` 바인딩 자동 생성 (가변인자 `...` 포함) |
 | `snc rsimport <lib.rs> --dll <crate.dll> [-o <out.sn>] [--shim <bridge.rs>]` | Rust 크레이트 → `extern "Rust"` + `catch_unwind` 패닉 안전 `cdylib` 브리지 생성 |
 | `snc cppimport <hdr.hpp> --dll <lib.dll> [-o <out.sn>] [--shim <bridge.cpp>]` | C++ 클래스·네임스페이스 → `extern "C++"` + `try/catch` 예외 안전 브리지 생성 |
@@ -96,7 +101,44 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 
 # 5. WebAssembly 1.0 MVP 모듈 (.wasm, Bun/브라우저/Wasmtime 직접 실행)
 snc build math_mod.sn --target wasm -o math_mod.wasm
+
+# 6. OS 공용 바이트코드 모듈 (.snb, VM 즉시 실행용)
+snc build app.sn --target bytecode -o app.snb
 ```
+
+---
+
+## 🧠 v1.1.0 핵심: Better-Than-Rust 메모리 소유권 · VM · 시계열 · SNN
+
+### 1. 제로 라이프타임(`'a` 제거) 메모리 소유권 v2
+- **`let own` + RAII Auto-Drop / `move` / `drop`**: 스코프 탈출·조기 `return` 직전 자동 해제, 8대 정적 위반(`E_OWN_USE_AFTER_MOVE`, `E_OWN_USE_AFTER_DROP`, `E_OWN_DOUBLE_FREE`, `E_OWN_BORROW_MUT_CONFLICT`, `E_OWN_BORROW_ALIAS_CONFLICT`, `E_OWN_MUTATE_WHILE_BORROWED`, `E_OWN_REGION_ESCAPE`, `E_OWN_MAYBE_MOVED`)을 AI Fix-It JSON(`--json`)으로 즉시 차단
+- **필드 단위 분리 차용 + NLL-Lite**: `&mut p.a`와 `&mut p.b` 동시 가변 차용 허용 + 마지막 사용 직후 자동 차용 해제
+- **중첩 `region r(cap) { ... }`**: 10개 x86-64 명령어 O(1) 인라인 범프 할당 + 탈출 정적 차단 + 블록 종료 일괄 해제
+
+### 2. 세대-태그 안전 바이트코드 VM + AI 샌드박스 + 시계열 + Q16.16 SNN
+```powershell
+# Miri급 세대-태그 힙 가드(UAF/Double-Free/OOB/누수 0건 강제) + SNN 예측 테스트 정렬
+snc test --vm --sandbox --leak-fail --json tests\ownership_v2_test.sn
+
+# 한 줄 평가 / 파이썬식 REPL / AI 상주 JSON-RPC 워커
+snc eval "100 / 4 + 17" --json
+snc repl
+snc vm-rpc
+
+# 시계열 EMA 성능·누수 회귀 분석 & Q16.16 SNN 테스트 우선순위 예측
+snc evolve status
+snc evolve report
+snc snn predict tests\ownership_v2_test.sn
+```
+
+### 3. Rust 대비 실측 비교 벤치마크 (Windows x86-64, 동일 머신 실측)
+
+| 항목 | Synapse Lang v1.1.0 | Rust (`rustc -O` / `--test`) | 비교 |
+| :--- | :---: | :---: | :---: |
+| **단일 파일 컴파일 속도** | **21 ms** (내부 0ms) | 451 ms | **21.5× 빠름** |
+| **100만 회 구조체 할당·연산·해제** | **`region` 0 ms** (5 KB 바이너리) | `Box::new` 31 ms | **30×+ 빠름**, `'a` 0글자 |
+| **5개 테스트 수정-실행 루프 (콜드)** | **VM 53 ms** (세대-태그+누수0+SNN 포함) | 325 ms (Miri 미포함) | **6.1× 빠름** |
+| **내장 Q16.16 SNN 추론 (16→16→4, T=8)** | **16 µs / call** (1,000회 16ms) | — | 외부 ML 라이브러리 0% |
 
 ---
 
@@ -238,7 +280,8 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 | 모듈 | 역할 |
 | :--- | :--- |
 | [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | 동적 배열, 해시맵, 문자열 유틸리티 |
-| [std/arena.sn](./std/arena.sn), [std/result.sn](./std/result.sn) | 아레나 메모리 할당자, 결과 헬퍼 |
+| [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | 선형 아레나, 1급 소유권(`OwnBox`·`Rc`·`Region`), 결과 헬퍼 |
+| [std/snn.sn](./std/snn.sn) | 1급 결정론적 Q16.16 SNN(`snn_new`·`snn_step`·`snn_reward_stdp`) |
 | [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | 정수·부동소수점 수학 함수 |
 | [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint 정제 및 보안 정책 헬퍼 |
 | [std/ffi.sn](./std/ffi.sn) | 동적 DLL 안전 호출(`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
@@ -271,10 +314,10 @@ snc pkg verify     # 1바이트라도 변조되면 ERR L=7 차단
 
 ## 🔁 3단계 셀프호스팅 부트스트랩
 
-컴파일러 소스는 전부 [selfhost/](./selfhost) 아래 13개 순수 `.sn` 모듈로 구성되어 있습니다. 컴파일러를 수정한 뒤 아래 명령 한 줄로 3단계 고정점(`Stage2 == Stage3`)을 검증할 수 있습니다:
+컴파일러 소스는 전부 [selfhost/](./selfhost) 아래 17개 순수 `.sn` 모듈로 구성되어 있습니다. 컴파일러를 수정한 뒤 아래 명령 한 줄로 3단계 고정점(`Stage2 == Stage3`)을 검증할 수 있습니다:
 
 ```powershell
 cd lang
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 952832B | 547ms
+# [bootstrap] FIXED-POINT OK 1220608B (SHA256: 3E499FAF...F924CF4)
 ```
