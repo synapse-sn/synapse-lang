@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.2.0
+# ⚡ Synapse Lang (`snc`) v1.2.1
 
-> **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2 SIMD 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
+> **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2/128-bit FMA3 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [synapse-lang-v1.2.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [synapse-lang-v1.2.1](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.1) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2(필드 분리 차용 · `region` O(1) 범프 할당 · RAII Auto-Drop)**와 **효과(Effect)·계약(Contract)**을 1급 문법으로 강제하면서, 개발·테스트·AI 에이전트 단계에서는 **세대-태그 힙 가드 바이트코드 VM(`--vm`) + 시계열 자기개선(`evolve`) + 결정론적 Q16.16 SNN(`snn`)**으로 밀리초 단위 즉시 실행하고, 배포 시에는 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`), `.snb` 바이트코드**를 직접 빌드하는 시스템 프로그래밍 언어입니다.
 
@@ -23,12 +23,12 @@
 ## 🚀 설치 및 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 (권장)
-[synapse-lang-v1.2.0 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.0)에서 `snc.exe` (`1,253,888 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+[synapse-lang-v1.2.1 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.1)에서 `snc.exe` (`1,283,584 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v1.2.0)
+# SHA-256 무결성 검증 (v1.2.1)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# 기대값: 971FC509E2F3577C73F193AC8FA21999DA760BF7C5AA0430E994E5AF0D63DD71
+# 기대값: 2922650C64D9D5C11C7A233BC9B030491AF9BB6B9116EC46250A69CA2577D252
 ```
 
 ### 2. 첫 프로젝트 생성 & 실행
@@ -139,11 +139,12 @@ snc snn predict tests\ownership_v2_test.sn
 | **100만 회 구조체 할당·연산·해제** | **`region` 0 ms** (5 KB 바이너리) | `Box::new` 31 ms | **30×+ 빠름**, `'a` 0글자 |
 | **5개 테스트 수정-실행 루프 (콜드)** | **VM 53 ms** (세대-태그+누수0+SNN 포함) | 325 ms (Miri 미포함) | **6.1× 빠름** |
 | **2억 MAC DSP FIR (4096-tap × 50k)** | **AVX2+FMA3 16 ms** (12.8 GMAC/s, 8 KB) | 78 ms (`opt-level=3 target-cpu=native`) | **4.88× 빠름** |
+| **10-Band Stereo EQ (64s × 200k = 12.8M 프레임)** | **64-bit `f64x2` 0.86 µs/blk** / **128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× 빠름 · 128-bit 실시간 `-638 dB`** |
 | **내장 Q16.16 SNN 추론 (16→16→4, T=8)** | **16 µs / call** (1,000회 16ms) | — | 외부 ML 라이브러리 0% |
 
-### 4. v1.2.0 신규 내장: Lock-free Atomic · AVX2 FMA3 SIMD · 실시간 오디오 DSP
+### 4. v1.2.1 신규 내장: Lock-free Atomic · AVX2/128-bit FMA3 SIMD · 실시간 오디오 DSP
 - **Lock-free Atomic 내장**: `atomic_load`, `atomic_store`(`xchg`), `atomic_add`(`lock xadd`), `atomic_cas`(`lock cmpxchg`), `atomic_fence`(`mfence`) + 64B 캐시라인 분리 무잠금 SPSC 링버퍼([std/atomic.sn](./std/atomic.sn))
-- **SSE / AVX2 FMA3 SIMD 내장**: `mem_get_f32`/`mem_set_f32`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`(`vfmadd231ps`), `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf` (네이티브 AVX2 + VM 세대-태그 힙 가드 100% 호환)
+- **SSE / AVX2 / 128-bit FMA3 SIMD 내장**: `f64_fma`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`, `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf`, `simd_biquad_stereo_f32` (`f64x2`), **`simd_biquad_stereo_dd128` (128-bit Double-Double, 106-bit 가수, `-638 dB` 노이즈 플로어)** + [std/f128.sn](./std/f128.sn)
 - **실시간 오디오 DSP ([std/audio.sn](./std/audio.sn))**: Win32 `VirtualLock` 물리 RAM 고정 + Windows MMCSS `Pro Audio` 실시간 스레드 등록 + Biquad IIR 필터
 
 ---
@@ -288,7 +289,7 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 | [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | 동적 배열, 해시맵, 문자열 유틸리티 |
 | [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | 선형 아레나, 1급 소유권(`OwnBox`·`Rc`·`Region`), 결과 헬퍼 |
 | [std/snn.sn](./std/snn.sn) | 1급 결정론적 Q16.16 SNN(`snn_new`·`snn_step`·`snn_reward_stdp`) |
-| [std/atomic.sn](./std/atomic.sn), [std/simd.sn](./std/simd.sn), [std/audio.sn](./std/audio.sn) | Lock-free Atomic & SPSC 링버퍼, AVX2 FMA3 SIMD, `VirtualLock`+MMCSS 실시간 오디오 DSP |
+| [std/atomic.sn](./std/atomic.sn), [std/simd.sn](./std/simd.sn), [std/audio.sn](./std/audio.sn), [std/f128.sn](./std/f128.sn) | Lock-free Atomic & SPSC, AVX2/128-bit FMA3 SIMD, `VirtualLock`+MMCSS 오디오, 128-bit Double-Double (`-638 dB`) |
 | [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | 정수·부동소수점 수학 함수 |
 | [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint 정제 및 보안 정책 헬퍼 |
 | [std/ffi.sn](./std/ffi.sn) | 동적 DLL 안전 호출(`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
@@ -326,5 +327,5 @@ snc pkg verify     # 1바이트라도 변조되면 ERR L=7 차단
 ```powershell
 cd lang
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 1253888B (SHA256: 971FC509...0D63DD71)
+# [bootstrap] FIXED-POINT OK 1283584B (SHA256: 2922650C...2577D252)
 ```

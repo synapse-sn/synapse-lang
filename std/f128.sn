@@ -1,0 +1,166 @@
+// Synapse Lang 1급 128-bit Double-Double(dd128) 고정밀 연산 및 오디오 DSP 표준 라이브러리 (std/f128.sn)
+// - 표현: 16바이트 [0]=hi(f64), [1]=lo(f64) -> 106-bit 유효 가수 정밀도 (~32자리 십진, -638 dB 노이즈 플로어)
+// - 하드웨어 FMA3 (f64_fma: vfmadd213sd) 기반 에러-프리 TwoProd + Knuth TwoSum (외부 의존성 0%)
+
+pub fn dd128_new() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  let z = f64_from_i64(0);
+  mem_set_i64(p, 0, z);
+  mem_set_i64(p, 1, z);
+  return p;
+}
+
+pub fn dd128_set_f64(out: i64, x: i64) -> i64 effects { mem } {
+  mem_set_i64(out, 0, x);
+  mem_set_i64(out, 1, f64_from_i64(0));
+  return 0;
+}
+
+pub fn dd128_set_pair(out: i64, hi: i64, lo: i64) -> i64 effects { mem } {
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, lo);
+  return 0;
+}
+
+pub fn dd128_set_i64(out: i64, n: i64) -> i64 effects { mem } {
+  mem_set_i64(out, 0, f64_from_i64(n));
+  mem_set_i64(out, 1, f64_from_i64(0));
+  return 0;
+}
+
+pub fn dd128_hi(a: i64) -> i64 effects { mem } {
+  return mem_get_i64(a, 0);
+}
+
+pub fn dd128_lo(a: i64) -> i64 effects { mem } {
+  return mem_get_i64(a, 1);
+}
+
+// Knuth TwoSum + 재정규화: out = a + b (106-bit 정밀도)
+pub fn dd128_add(out: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let ah = mem_get_i64(a, 0);
+  let al = mem_get_i64(a, 1);
+  let bh = mem_get_i64(b, 0);
+  let bl = mem_get_i64(b, 1);
+
+  let s = f64_add(ah, bh);
+  let bb = f64_sub(s, ah);
+  let e = f64_add(f64_sub(ah, f64_sub(s, bb)), f64_sub(bh, bb));
+  let t = f64_add(f64_add(al, bl), e);
+
+  let hi = f64_add(s, t);
+  let lo = f64_add(f64_sub(s, hi), t);
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, lo);
+  return 0;
+}
+
+pub fn dd128_sub(out: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let ah = mem_get_i64(a, 0);
+  let al = mem_get_i64(a, 1);
+  let z = f64_from_i64(0);
+  let bh = f64_sub(z, mem_get_i64(b, 0));
+  let bl = f64_sub(z, mem_get_i64(b, 1));
+
+  let s = f64_add(ah, bh);
+  let bb = f64_sub(s, ah);
+  let e = f64_add(f64_sub(ah, f64_sub(s, bb)), f64_sub(bh, bb));
+  let t = f64_add(f64_add(al, bl), e);
+
+  let hi = f64_add(s, t);
+  let lo = f64_add(f64_sub(s, hi), t);
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, lo);
+  return 0;
+}
+
+// 하드웨어 FMA3 TwoProd: out = a * b (단일 반올림 FMA로 106-bit 정확 곱셈)
+pub fn dd128_mul(out: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let ah = mem_get_i64(a, 0);
+  let al = mem_get_i64(a, 1);
+  let bh = mem_get_i64(b, 0);
+  let bl = mem_get_i64(b, 1);
+  let z = f64_from_i64(0);
+
+  let p = f64_mul(ah, bh);
+  let err = f64_fma(ah, bh, f64_sub(z, p));
+  let t = f64_add(err, f64_add(f64_mul(ah, bl), f64_mul(al, bh)));
+
+  let hi = f64_add(p, t);
+  let lo = f64_add(f64_sub(p, hi), t);
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, lo);
+  return 0;
+}
+
+// 128-bit 고정밀 나눗셈: out = a / b (3-term 보정, 106-bit 정밀도)
+pub fn dd128_div(out: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let ah = mem_get_i64(a, 0);
+  let bh = mem_get_i64(b, 0);
+  let q1 = f64_div(ah, bh);
+
+  let own prod = mem_alloc(16);
+  let own rem = mem_alloc(16);
+  let own q1_dd = mem_alloc(16);
+  dd128_set_f64(q1_dd, q1);
+  dd128_mul(prod, q1_dd, b);
+  dd128_sub(rem, a, prod);
+
+  let q2 = f64_div(mem_get_i64(rem, 0), bh);
+  let own q2_dd = mem_alloc(16);
+  dd128_set_f64(q2_dd, q2);
+  dd128_mul(prod, q2_dd, b);
+  dd128_sub(rem, rem, prod);
+
+  let q3 = f64_div(mem_get_i64(rem, 0), bh);
+
+  // QuickTwoSum(q1, q2) + q3
+  let s1 = f64_add(q1, q2);
+  let e1 = f64_add(f64_sub(q1, s1), q2);
+  let e2 = f64_add(e1, q3);
+  let hi = f64_add(s1, e2);
+  let lo = f64_add(f64_sub(s1, hi), e2);
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, lo);
+  return 0;
+}
+
+// 128-bit 스테레오 Biquad 슬롯 (256B = 32 * f64) 초기화
+// 계수: [0..9] = (b0_hi,b0_lo, b1_hi,b1_lo, b2_hi,b2_lo, a1_hi,a1_lo, a2_hi,a2_lo)
+// 상태: [10..25] = x1/x2/y1/y2 (좌+우 인접 페어 128-bit)
+pub fn dd128_biquad_slot_new() -> i64 effects { mem } {
+  let s = mem_alloc(256);
+  let z = f64_from_i64(0);
+  let mut i = 0;
+  while i < 32 { mem_set_i64(s, i, z); i = i + 1; }
+  mem_set_i64(s, 0, f64_from_i64(1));
+  return s;
+}
+
+pub fn dd128_biquad_set_f64(slot: i64, b0: i64, b1: i64, b2: i64, a1: i64, a2: i64) -> i64 effects { mem } {
+  let z = f64_from_i64(0);
+  mem_set_i64(slot, 0, b0); mem_set_i64(slot, 1, z);
+  mem_set_i64(slot, 2, b1); mem_set_i64(slot, 3, z);
+  mem_set_i64(slot, 4, b2); mem_set_i64(slot, 5, z);
+  mem_set_i64(slot, 6, a1); mem_set_i64(slot, 7, z);
+  mem_set_i64(slot, 8, a2); mem_set_i64(slot, 9, z);
+  let mut i = 10;
+  while i < 26 { mem_set_i64(slot, i, z); i = i + 1; }
+  return 0;
+}
+
+pub fn dd128_biquad_set_dd(slot: i64, b0: i64, b1: i64, b2: i64, a1: i64, a2: i64) -> i64 effects { mem } {
+  let z = f64_from_i64(0);
+  mem_set_i64(slot, 0, mem_get_i64(b0, 0)); mem_set_i64(slot, 1, mem_get_i64(b0, 1));
+  mem_set_i64(slot, 2, mem_get_i64(b1, 0)); mem_set_i64(slot, 3, mem_get_i64(b1, 1));
+  mem_set_i64(slot, 4, mem_get_i64(b2, 0)); mem_set_i64(slot, 5, mem_get_i64(b2, 1));
+  mem_set_i64(slot, 6, mem_get_i64(a1, 0)); mem_set_i64(slot, 7, mem_get_i64(a1, 1));
+  mem_set_i64(slot, 8, mem_get_i64(a2, 0)); mem_set_i64(slot, 9, mem_get_i64(a2, 1));
+  let mut i = 10;
+  while i < 26 { mem_set_i64(slot, i, z); i = i + 1; }
+  return 0;
+}
+
+pub fn dd128_biquad_process_stereo(slot: i64, pcm_ptr: i64, frames: i64) -> i64 effects { mem } {
+  return simd_biquad_stereo_dd128(slot, pcm_ptr, frames);
+}

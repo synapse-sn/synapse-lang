@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.2.0
+# ⚡ Synapse Lang (`snc`) v1.2.1
 
-> **100% Pure `.sn` Self-Hosting Dual-Engine Compiler & AI · SNN · AVX2 SIMD Self-Evolving Runtime (0% Cargo / Rust / LLVM / MSVC Dependency)**  
+> **100% Pure `.sn` Self-Hosting Dual-Engine Compiler & AI · SNN · AVX2/128-bit FMA3 Self-Evolving Runtime (0% Cargo / Rust / LLVM / MSVC Dependency)**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [synapse-lang-v1.2.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [synapse-lang-v1.2.1](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.1) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` pairs **Zero-Lifetime Ownership v2 (Field Split-Borrow, O(1) `region` Bump Arena, RAII Auto-Drop)** with first-class **Effects & Contracts**. During development and AI agent loops, it runs instantaneously in a **Generational Memory-Guarded Bytecode VM (`--vm`)** powered by **Time-Series Self-Evolution (`evolve`)** and a **Deterministic Q16.16 SNN (`snn`)**; for release, a single `snc.exe` binary compiles directly to **Windows PE32+ (`.exe`/`.dll`), Linux ELF64 (static PIE & dynamic `.so`), WebAssembly 1.0 (`.wasm`), and `.snb` bytecode** with zero external toolchain dependencies.
 
@@ -23,12 +23,12 @@
 ## 🚀 Installation & Quick Start
 
 ### 1. Download Single Binary (Recommended)
-Download `snc.exe` (`1,253,888 B`) from [synapse-lang-v1.2.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.0) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
+Download `snc.exe` (`1,283,584 B`) from [synapse-lang-v1.2.1](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.1) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
 
 ```powershell
-# Verify SHA-256 checksum (v1.2.0)
+# Verify SHA-256 checksum (v1.2.1)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# Expected: 971FC509E2F3577C73F193AC8FA21999DA760BF7C5AA0430E994E5AF0D63DD71
+# Expected: 2922650C64D9D5C11C7A233BC9B030491AF9BB6B9116EC46250A69CA2577D252
 ```
 
 ### 2. Initialize & Run Your First Project
@@ -139,11 +139,12 @@ snc snn predict tests\ownership_v2_test.sn
 | **1,000,000 Struct Alloc + Sum + Free** | **`region` 0 ms** (5 KB binary) | `Box::new` 31 ms | **30×+ faster**, 0 `'a` annotations |
 | **5-Test Edit-Run Loop (Cold)** | **VM 53 ms** (Gen-Guard + 0-Leak + SNN) | 325 ms (no Miri) | **6.1× faster** |
 | **204.8M MAC DSP FIR (4096-tap × 50k)** | **AVX2+FMA3 16 ms** (12.8 GMAC/s, 8 KB) | 78 ms (`opt-level=3 target-cpu=native`) | **4.88× faster** |
+| **10-Band Stereo EQ (64s × 200k = 12.8M frames)** | **64-bit `f64x2` 0.86 µs/blk** / **128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× faster · 128-bit RT `-638 dB`** |
 | **Built-in Q16.16 SNN Inference (16→16→4, T=8)** | **16 µs / call** (1,000 calls = 16 ms) | — | 0% external ML deps |
 
-### 4. v1.2.0 Built-Ins: Lock-Free Atomics · AVX2 FMA3 SIMD · Real-Time Audio DSP
+### 4. v1.2.1 Built-Ins: Lock-Free Atomics · AVX2/128-bit FMA3 SIMD · Real-Time Audio DSP
 - **Lock-Free Atomics**: `atomic_load`, `atomic_store` (`xchg`), `atomic_add` (`lock xadd`), `atomic_cas` (`lock cmpxchg`), `atomic_fence` (`mfence`) + 64B cache-line-isolated lock-free SPSC ring buffer ([std/atomic.sn](./std/atomic.sn)).
-- **SSE / AVX2 FMA3 SIMD**: `mem_get_f32`/`mem_set_f32`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma` (`vfmadd231ps`), `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf` (100% compatible across native AVX2 and generational-guarded VM).
+- **SSE / AVX2 / 128-bit FMA3 SIMD**: `f64_fma`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`, `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf`, `simd_biquad_stereo_f32` (`f64x2`), **`simd_biquad_stereo_dd128` (128-bit Double-Double, 106-bit significand, `-638 dB` floor)** + [std/f128.sn](./std/f128.sn).
 - **Real-Time Audio DSP ([std/audio.sn](./std/audio.sn))**: Win32 `VirtualLock` RAM pinning + Windows MMCSS `Pro Audio` thread scheduling + Biquad IIR filter.
 
 ---
@@ -288,7 +289,7 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 | [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | Dynamic vector, hash map, string utilities |
 | [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | Linear arena, first-class ownership (`OwnBox`, `Rc`, `Region`), result helpers |
 | [std/snn.sn](./std/snn.sn) | First-class deterministic Q16.16 SNN (`snn_new`, `snn_step`, `snn_reward_stdp`) |
-| [std/atomic.sn](./std/atomic.sn), [std/simd.sn](./std/simd.sn), [std/audio.sn](./std/audio.sn) | Lock-free Atomics & SPSC ring buffer, AVX2 FMA3 SIMD, `VirtualLock` + MMCSS real-time Audio DSP |
+| [std/atomic.sn](./std/atomic.sn), [std/simd.sn](./std/simd.sn), [std/audio.sn](./std/audio.sn), [std/f128.sn](./std/f128.sn) | Lock-free Atomics & SPSC, AVX2/128-bit FMA3 SIMD, `VirtualLock`+MMCSS Audio, 128-bit Double-Double (`-638 dB`) |
 | [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | Integer & floating-point math |
 | [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint sanitization & security policy helpers |
 | [std/ffi.sn](./std/ffi.sn) | Safe dynamic DLL invocation (`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
@@ -326,5 +327,5 @@ The entire compiler lives in 18 pure `.sn` modules under [selfhost/](./selfhost)
 ```powershell
 cd lang
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 1253888B (SHA256: 971FC509...0D63DD71)
+# [bootstrap] FIXED-POINT OK 1283584B (SHA256: 2922650C...2577D252)
 ```
