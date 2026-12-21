@@ -446,7 +446,8 @@ fn expr_needs_rbp(
             true
         }
         MirExpr::Call(callee, args) => match (callee.as_str(), args.len()) {
-            ("abs", 1) | ("print_i64", 1) | ("print_i32", 1) | ("mem_alloc", 1) | ("mem_free", 1) => {
+            ("abs", 1) | ("print_i64", 1) | ("print_i32", 1) | ("mem_alloc", 1) | ("mem_free", 1)
+            | ("f64_from_i64", 1) | ("f64_to_i64", 1) | ("f64_sqrt", 1) => {
                 expr_needs_rbp(&args[0], var_locs, scratch_depth, has_spare, spare_in_use)
             }
             ("shl" | "shr", 2) if matches!(args[1], MirExpr::Int(k) if (0..64).contains(&k)) => {
@@ -462,7 +463,8 @@ fn expr_needs_rbp(
             }
             ("min" | "max" | "clamp" | "sanitize_i32" | "bit_and" | "bit_or" | "bit_xor" | "shl"
             | "shr" | "mem_get_u8" | "mem_get_i64" | "mem_set_u8" | "mem_set_i64"
-            | "fs_read_bytes" | "fs_write_bytes" | "cli_arg_copy" | "sys_write_buf", _) => true,
+            | "fs_read_bytes" | "fs_write_bytes" | "cli_arg_copy" | "sys_write_buf"
+            | "f64_add" | "f64_sub" | "f64_mul" | "f64_div" | "f64_lt" | "f64_eq", _) => true,
             (_, 1) => expr_needs_rbp(&args[0], var_locs, scratch_depth, has_spare, spare_in_use),
             _ => true,
         },
@@ -1445,6 +1447,45 @@ impl<'a> FnGen<'a> {
                     self.buf.mov_rr(r0, Reg::Rax);
                 }
                 self.buf.call_label(self.rt.mem_free);
+                return Ok(());
+            }
+            "f64_from_i64" if args.len() == 1 => {
+                self.emit_expr(&args[0])?;
+                self.buf.emit_raw(&[0xF2, 0x48, 0x0F, 0x2A, 0xC0, 0x66, 0x48, 0x0F, 0x7E, 0xC0]);
+                return Ok(());
+            }
+            "f64_to_i64" if args.len() == 1 => {
+                self.emit_expr(&args[0])?;
+                self.buf.emit_raw(&[0x66, 0x48, 0x0F, 0x6E, 0xC0, 0xF2, 0x48, 0x0F, 0x2C, 0xC0]);
+                return Ok(());
+            }
+            "f64_sqrt" if args.len() == 1 => {
+                self.emit_expr(&args[0])?;
+                self.buf.emit_raw(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0,
+                    0xF2, 0x0F, 0x51, 0xC0,
+                    0x66, 0x48, 0x0F, 0x7E, 0xC0,
+                ]);
+                return Ok(());
+            }
+            "f64_add" | "f64_sub" | "f64_mul" | "f64_div" | "f64_lt" | "f64_eq" if args.len() == 2 => {
+                self.emit_expr(&args[0])?;
+                let _d = self.push_temp(Reg::Rax);
+                self.emit_expr(&args[1])?;
+                self.buf.mov_rr(Reg::Rcx, Reg::Rax);
+                self.pop_temp(Reg::Rax);
+                self.buf.emit_raw(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
+                ]);
+                match callee {
+                    "f64_add" => self.buf.emit_raw(&[0xF2, 0x0F, 0x58, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    "f64_sub" => self.buf.emit_raw(&[0xF2, 0x0F, 0x5C, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    "f64_mul" => self.buf.emit_raw(&[0xF2, 0x0F, 0x59, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    "f64_div" => self.buf.emit_raw(&[0xF2, 0x0F, 0x5E, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    "f64_lt" => self.buf.emit_raw(&[0x31, 0xC0, 0x66, 0x0F, 0x2E, 0xC8, 0x0F, 0x97, 0xC0]),
+                    _ => self.buf.emit_raw(&[0x31, 0xC0, 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x94, 0xC0, 0x0F, 0x9B, 0xC2, 0x20, 0xD0]),
+                }
                 return Ok(());
             }
             "sys_write_buf" if args.len() == 2 => {

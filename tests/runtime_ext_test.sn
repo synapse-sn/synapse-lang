@@ -1,0 +1,59 @@
+// Phase 10 통합 테스트: IEEE-754 f64 SSE2 + std.sync + std.net (로컬 HTTP GET)
+use std.float;
+use std.sync;
+use std.net;
+
+pub fn buf_contains_synapse_ok(buf: i64, len: i64) -> i64 effects { pure } {
+  // "SYNAPSE_OK" (10 bytes)
+  let mut i: i64 = 0;
+  while i + 10 <= len {
+    if mem_get_u8(buf, i) == 'S'
+      && mem_get_u8(buf, i + 1) == 'Y'
+      && mem_get_u8(buf, i + 2) == 'N'
+      && mem_get_u8(buf, i + 3) == 'A'
+      && mem_get_u8(buf, i + 4) == 'P'
+      && mem_get_u8(buf, i + 5) == 'S'
+      && mem_get_u8(buf, i + 6) == 'E'
+      && mem_get_u8(buf, i + 7) == '_'
+      && mem_get_u8(buf, i + 8) == 'O'
+      && mem_get_u8(buf, i + 9) == 'K'
+    {
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn main() -> i32 effects { io, ffi } {
+  // 1. IEEE-754 f64 SSE2: sqrt(3^2 + 4^2) == 5, (7/2)*10 == 35, lt/eq/clamp
+  let f3 = f64_from_i64(3);
+  let f4 = f64_from_i64(4);
+  let f5 = f64_sqrt(f64_add(f64_mul(f3, f3), f64_mul(f4, f4)));
+  if f64_to_i64(f5) != 5 { return 1; }
+  if f64_eq(f5, f64_from_i64(5)) != 1 { return 2; }
+  let f35 = f64_mul(f64_div(f64_from_i64(7), f64_from_i64(2)), f64_from_i64(10));
+  if f64_to_i64(f35) != 35 { return 3; }
+  if f64_lt(f3, f4) != 1 || f64_lt(f4, f3) != 0 { return 4; }
+  let fc = f64_clamp(f35, f64_from_i64(0), f64_from_i64(20));
+  if f64_to_i64(fc) != 20 { return 5; }
+
+  // 2. std.sync: thread id + sleep timing
+  let tid = sync_thread_id();
+  if tid <= 0 { return 6; }
+  let t0 = sys_time_ms();
+  if sync_sleep_ms(25) != 0 { return 7; }
+  let dt = sys_time_ms() - t0;
+  if dt < 15 { return 8; }
+
+  // 3. std.net: HTTP GET 127.0.0.1:18923 -> "SYNAPSE_OK"
+  let resp = mem_alloc(4096);
+  let n = net_http_get_localhost(18923, resp, 4096);
+  if n <= 0 { mem_free(resp); return 9; }
+  let found = buf_contains_synapse_ok(resp, n);
+  mem_free(resp);
+  if found != 1 { return 10; }
+
+  print_i64(101010);
+  return 0;
+}

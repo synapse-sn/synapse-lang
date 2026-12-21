@@ -519,6 +519,10 @@ impl X64Buf {
         self.code.extend_from_slice(&[0x0F, 0x05]);
     }
 
+    pub fn emit_raw(&mut self, bytes: &[u8]) {
+        self.code.extend_from_slice(bytes);
+    }
+
     /// 미해결 라벨 오프셋을 모두 `rel32`로 패치한다.
     pub fn patch_labels(&mut self) -> Result<(), String> {
         for fx in &self.fixups {
