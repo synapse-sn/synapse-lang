@@ -153,6 +153,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 125, 0);                 // 125: lam_cnt
   mem_set_i64(c, 126, 0);                 // 126: rt_str_cat
   mem_set_i64(c, 127, 0);                 // 127: rt_str_i64
+  mem_set_i64(c, 128, 0);                 // 128: rt_cpu_features
   return c;
 }
 
@@ -865,6 +866,20 @@ fn e_call_iat(c: i64, sym_id: i64) -> i64 effects { mem } {
   return 0;
 }
 
+fn e_iat_mem_rax(c: i64, is_store: i64, sym_id: i64) -> i64 effects { mem } {
+  if is_store == 0 { e3(c, 0x48, 0x8B, 0x05); }
+  else { e3(c, 0x48, 0x89, 0x05); }
+  let p = cget(c, 9);
+  e_u32(c, 0);
+  let n = cget(c, 19);
+  if n >= 2040 { return fail_err(c, 63); }
+  mem_set_i64(cget(c, 16), n, p);
+  mem_set_i64(cget(c, 17), n, cget(c, 9));
+  mem_set_i64(cget(c, 18), n, sym_id);
+  cset(c, 19, n + 1);
+  return 0;
+}
+
 fn e_lea_rip(c: i64, lbl: i64) -> i64 effects { mem } {
   e3(c, 0x48, 0x8D, 0x05);
   let p = cget(c, 9);
@@ -1032,24 +1047,6 @@ fn e_rt_epi(c: i64) -> i64 effects { mem } {
 }
 
 fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
-  // DLL 모드(1): DllMain(return TRUE) + IAT 임포트 0개 스텁 바인딩
-  if cget(c, 56) == 1 {
-    e_mov_ri32(c, 0, 1);
-    e1(c, 0xC3);
-    bind_lbl(c, cget(c, 31)); bind_lbl(c, cget(c, 32)); bind_lbl(c, cget(c, 33));
-    bind_lbl(c, cget(c, 34)); bind_lbl(c, cget(c, 35)); bind_lbl(c, cget(c, 36));
-    bind_lbl(c, cget(c, 43)); bind_lbl(c, cget(c, 44)); bind_lbl(c, cget(c, 45));
-    bind_lbl(c, cget(c, 46)); bind_lbl(c, cget(c, 47)); bind_lbl(c, cget(c, 48));
-    bind_lbl(c, cget(c, 49)); bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51));
-    bind_lbl(c, cget(c, 52)); bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
-    bind_lbl(c, cget(c, 70));
-    bind_lbl(c, cget(c, 71));
-    bind_lbl(c, cget(c, 126));
-    bind_lbl(c, cget(c, 127));
-    e_xor_rr(c, 0, 0);
-    return e1(c, 0xC3);
-  }
-
   // Linux ELF64 모드(2=정적 PIE, 3=동적 .so PIE): syscall 직결 (내부 ABI는 Win64 레지스터 유지)
   if cget(c, 56) == 2 || cget(c, 56) == 3 {
     let l_main_elf = cget(c, 37);
@@ -1114,16 +1111,22 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
     bind_lbl(c, cget(c, 126));
     bind_lbl(c, cget(c, 127));
     e_xor_rr(c, 0, 0);
-    return e1(c, 0xC3);
+    e1(c, 0xC3);
+    return emit_rt_cpu_features(c, 0);
   }
 
-  // 0) _start
-  let l_main = cget(c, 37);
-  e_sub_rsp(c, 40);
-  e_call(c, l_main);
-  e_mov_rr(c, 1, 0);
-  e_call_iat(c, 0); // ExitProcess
-  e2(c, 0x0F, 0x0B);
+  // 0) _start (EXE) 또는 DllMain (DLL: return TRUE + 전체 Win64 런타임 보장)
+  if cget(c, 56) == 1 {
+    e_mov_ri32(c, 0, 1);
+    e1(c, 0xC3);
+  } else {
+    let l_main = cget(c, 37);
+    e_sub_rsp(c, 40);
+    e_call(c, l_main);
+    e_mov_rr(c, 1, 0);
+    e_call_iat(c, 0); // ExitProcess
+    e2(c, 0x0F, 0x0B);
+  }
 
   // 1) __sn_print_i64
   bind_lbl(c, cget(c, 31));
@@ -1650,7 +1653,10 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_jmp(c, si_cp);
   bind_lbl(c, si_dn);
   e_mov_rm_rbp(c, 0, -32);
-  return e_rt_epi(c);
+  e_rt_epi(c);
+
+  // 22) __sn_cpu_features() -> 캐시된 CPUID+XGETBV 비트마스크 반환
+  return emit_rt_cpu_features(c, 1);
 }
 
 // ===================== 함수 / 로컬 심볼 테이블 =====================
@@ -2225,7 +2231,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         cset(c, 92, 0);
         return emit_region_alloc_inline(c);
       }
-      if bid >= 70 && bid <= 87 {
+      if bid >= 70 && bid <= 89 {
         return emit_atomic_simd_builtin(c, bid);
       }
       if bid >= 38 && bid <= 43 { // f64_add/sub/mul/div/lt/eq
@@ -4367,22 +4373,15 @@ fn idata_put_sym(buf: i64, pos: i64, idata_rva: i64, ilt_off: i64, iat_off: i64,
   return np;
 }
 
-fn build_pe64_exe(c: i64) -> i64 effects { mem } {
-  let code = cget(c, 8);
-  let clen = cget(c, 9);
-  let text_rsize = align_up(clen, 0x200);
-  let idata_rva = 0x1000 + align_up(clen, 0x1000);
-  let pe = cget(c, 41);
-
-  // .idata 섹션 (KERNEL32.dll 19개 + extern "C" 다중 DLL 정적 임포트)
-  let idata = mem_alloc(65536);
+// 공용 PE32+ .idata 빌더: KERNEL32.dll(19개 기본 런타임) + extern "C" 다중 DLL + cpu_feat_cache(8B)
+// out_meta: [0]=idata_vsize, [1]=iat_block_start, [2]=iat_block_size, [3]=cpu_cache_off
+fn build_pe64_idata(c: i64, idata: i64, idata_rva: i64, sym_iat_off: i64, out_meta: i64) -> i64 effects { mem } {
   let ext_dcnt = cget(c, 78);
   let ext_fcnt = cget(c, 86);
   let total_dlls = 1 + ext_dcnt;
   let dll_scnt = mem_alloc(512);
   let dll_ilt_arr = mem_alloc(512);
   let dll_iat_arr = mem_alloc(512);
-  let sym_iat_off = mem_alloc(8192);
 
   mem_set_i64(dll_scnt, 0, 19);
   let mut di = 0;
@@ -4549,7 +4548,6 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(idata, 12, dll_rva);
   buf_u32(idata, 16, idata_rva + iat_off);
 
-  // 외부 extern "C" DLL 임포트 디렉터리 및 Hint/Name 방출
   let src_i = cget(c, 0);
   let esbuf = mem_alloc(512);
   let mut ed = 0;
@@ -4584,7 +4582,30 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
     ed = ed + 1;
   }
 
-  let idata_vsize = cur;
+  let cpu_cache_off = align_up(cur, 8);
+  cur = cpu_cache_off + 8;
+  mem_set_i64(out_meta, 0, cur);
+  mem_set_i64(out_meta, 1, iat_block_start);
+  mem_set_i64(out_meta, 2, iat_block_size);
+  mem_set_i64(out_meta, 3, cpu_cache_off);
+  return cur;
+}
+
+fn build_pe64_exe(c: i64) -> i64 effects { mem } {
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let text_rsize = align_up(clen, 0x200);
+  let idata_rva = 0x1000 + align_up(clen, 0x1000);
+  let pe = cget(c, 41);
+
+  let idata = mem_alloc(65536);
+  let sym_iat_off = mem_alloc(8192);
+  let imeta = mem_alloc(32);
+  let idata_vsize = build_pe64_idata(c, idata, idata_rva, sym_iat_off, imeta);
+  let iat_block_start = mem_get_i64(imeta, 1);
+  let iat_block_size = mem_get_i64(imeta, 2);
+  let cpu_cache_off = mem_get_i64(imeta, 3);
+
   let idata_rsize = align_up(idata_vsize, 0x200);
   let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
   let reloc_vsize = 12;
@@ -4593,14 +4614,15 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   if total_exe > 3145728 { return -1; }
   let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
 
-  // IAT 재배치 패치 (KERNEL32 + 외부 extern "C" DLL 통합)
+  // IAT + CPUID 캐시 슬롯 재배치 패치 (sid == -1 -> cpu_feat_cache)
   let ni = cget(c, 19);
   let mut ri = 0;
   while ri < ni {
     let ppos = mem_get_i64(cget(c, 16), ri);
     let nrip = mem_get_i64(cget(c, 17), ri);
     let sid = mem_get_i64(cget(c, 18), ri);
-    let target_rva = idata_rva + mem_get_i64(sym_iat_off, sid);
+    let mut target_rva = idata_rva + cpu_cache_off;
+    if sid >= 0 { target_rva = idata_rva + mem_get_i64(sym_iat_off, sid); }
     buf_u32(code, ppos, target_rva - (0x1000 + nrip));
     ri = ri + 1;
   }
@@ -4851,198 +4873,50 @@ fn build_pe64_dll(c: i64, dll_name: i64) -> i64 effects { mem } {
 
   let edata_vsize = cur;
   let edata_rsize = align_up(edata_vsize, 0x200);
-  let ext_dcnt_d = cget(c, 78);
-  let ext_fcnt_d = cget(c, 86);
-  let has_dll_imp = (ext_dcnt_d > 0 && ext_fcnt_d > 0);
 
-  if has_dll_imp {
-    // 4섹션 PE32+ DLL (.text + .edata + .idata + .reloc): DLL 내부에서 외부 C/Rust/C++ DLL 정적 임포트 지원
-    let idata_rva = edata_rva + align_up(edata_vsize, 0x1000);
-    let idata = mem_alloc(65536);
-    let dll_scnt = mem_alloc(512);
-    let dll_ilt_arr = mem_alloc(512);
-    let dll_iat_arr = mem_alloc(512);
-    let sym_iat_off = mem_alloc(8192);
-    let mut di2 = 0;
-    while di2 < ext_dcnt_d {
-      let mut sc = 0;
-      let mut fi2 = 0;
-      while fi2 < ext_fcnt_d {
-        if mem_get_i64(cget(c, 83), fi2) == di2 { sc = sc + 1; }
-        fi2 = fi2 + 1;
-      }
-      mem_set_i64(dll_scnt, di2, sc);
-      di2 = di2 + 1;
-    }
-    let mut icur = align_up((ext_dcnt_d + 1) * 20, 8);
-    let mut d0 = 0;
-    while d0 < ext_dcnt_d {
-      mem_set_i64(dll_ilt_arr, d0, icur);
-      icur = icur + (mem_get_i64(dll_scnt, d0) + 1) * 8;
-      d0 = d0 + 1;
-    }
-    let iat_bstart = icur;
-    let mut d1 = 0;
-    while d1 < ext_dcnt_d {
-      mem_set_i64(dll_iat_arr, d1, icur);
-      let mut lk = 0;
-      let mut fi3 = 0;
-      while fi3 < ext_fcnt_d {
-        if mem_get_i64(cget(c, 83), fi3) == d1 {
-          mem_set_i64(sym_iat_off, 19 + fi3, icur + lk * 8);
-          lk = lk + 1;
-        }
-        fi3 = fi3 + 1;
-      }
-      icur = icur + (mem_get_i64(dll_scnt, d1) + 1) * 8;
-      d1 = d1 + 1;
-    }
-    let iat_bsize = icur - iat_bstart;
-    let esbuf = mem_alloc(512);
-    let mut ed = 0;
-    while ed < ext_dcnt_d {
-      let ed_rva = idata_rva + icur;
-      icur = put_cstr(idata, icur, mem_get_i64(cget(c, 76), ed), src, mem_get_i64(cget(c, 77), ed));
-      if (icur % 2) != 0 { icur = icur + 1; }
-      let e_ilt = mem_get_i64(dll_ilt_arr, ed);
-      let e_iat = mem_get_i64(dll_iat_arr, ed);
-      let mut lk = 0;
-      let mut fi4 = 0;
-      while fi4 < ext_fcnt_d {
-        if mem_get_i64(cget(c, 83), fi4) == ed {
-          let sp = mem_get_i64(cget(c, 81), fi4);
-          let sl = mem_get_i64(cget(c, 82), fi4);
-          let mut ci = 0;
-          while ci < sl && ci < 500 {
-            mem_set_u8(esbuf, ci, mem_get_u8(src, sp + ci));
-            ci = ci + 1;
-          }
-          icur = idata_put_sym(idata, icur, idata_rva, e_ilt, e_iat, lk, esbuf, ci);
-          lk = lk + 1;
-        }
-        fi4 = fi4 + 1;
-      }
-      let doff = ed * 20;
-      buf_u32(idata, doff, idata_rva + e_ilt);
-      buf_u32(idata, doff + 12, ed_rva);
-      buf_u32(idata, doff + 16, idata_rva + e_iat);
-      ed = ed + 1;
-    }
-    let idata_vsize = icur;
-    let idata_rsize = align_up(idata_vsize, 0x200);
-    let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
-    let reloc_vsize = 12;
-    let reloc_rsize = 0x200;
-    let hdr_sz = 0x400;
-    let total_dll = hdr_sz + text_rsize + edata_rsize + idata_rsize + reloc_rsize;
-    if total_dll > 3145728 { return -1; }
-    let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
-
-    // IAT 재배치 패치
-    let ni = cget(c, 19);
-    let mut ri = 0;
-    while ri < ni {
-      let ppos = mem_get_i64(cget(c, 16), ri);
-      let nrip = mem_get_i64(cget(c, 17), ri);
-      let sid = mem_get_i64(cget(c, 18), ri);
-      let target_rva = idata_rva + mem_get_i64(sym_iat_off, sid);
-      buf_u32(code, ppos, target_rva - (0x1000 + nrip));
-      ri = ri + 1;
-    }
-
-    mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
-    buf_u32(pe, 0x3C, 0x80);
-    mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
-    buf_u16(pe, 0x84, 0x8664);
-    buf_u16(pe, 0x86, 4);
-    buf_u16(pe, 0x94, 240);
-    buf_u16(pe, 0x96, 0x2022);
-    let opt = 0x98;
-    buf_u16(pe, opt, 0x020B);
-    mem_set_u8(pe, opt + 2, 1);
-    buf_u32(pe, opt + 4, text_rsize);
-    buf_u32(pe, opt + 8, edata_rsize + idata_rsize + reloc_rsize);
-    buf_u32(pe, opt + 16, 0x1000);
-    buf_u32(pe, opt + 20, 0x1000);
-    buf_u64(pe, opt + 24, 0x180000000);
-    buf_u32(pe, opt + 32, 0x1000);
-    buf_u32(pe, opt + 36, 0x200);
-    buf_u16(pe, opt + 40, 6);
-    buf_u16(pe, opt + 48, 6);
-    buf_u32(pe, opt + 56, size_of_image);
-    buf_u32(pe, opt + 60, hdr_sz);
-    buf_u16(pe, opt + 68, 3);
-    buf_u16(pe, opt + 70, 0x0160);
-    buf_u64(pe, opt + 72, 0x100000);
-    buf_u64(pe, opt + 80, 0x10000);
-    buf_u64(pe, opt + 88, 0x100000);
-    buf_u64(pe, opt + 96, 0x10000);
-    buf_u32(pe, opt + 108, 16);
-    buf_u32(pe, opt + 112, edata_rva);
-    buf_u32(pe, opt + 116, edata_vsize);
-    buf_u32(pe, opt + 120, idata_rva);
-    buf_u32(pe, opt + 124, idata_vsize);
-    buf_u32(pe, opt + 152, reloc_rva);
-    buf_u32(pe, opt + 156, reloc_vsize);
-    buf_u32(pe, opt + 208, idata_rva + iat_bstart);
-    buf_u32(pe, opt + 212, iat_bsize);
-
-    let s1 = 0x188;
-    mem_set_u8(pe, s1, '.'); mem_set_u8(pe, s1 + 1, 't'); mem_set_u8(pe, s1 + 2, 'e');
-    mem_set_u8(pe, s1 + 3, 'x'); mem_set_u8(pe, s1 + 4, 't');
-    buf_u32(pe, s1 + 8, clen); buf_u32(pe, s1 + 12, 0x1000);
-    buf_u32(pe, s1 + 16, text_rsize); buf_u32(pe, s1 + 20, hdr_sz); buf_u32(pe, s1 + 36, 0x60000020);
-
-    let s2 = 0x1B0;
-    mem_set_u8(pe, s2, '.'); mem_set_u8(pe, s2 + 1, 'e'); mem_set_u8(pe, s2 + 2, 'd');
-    mem_set_u8(pe, s2 + 3, 'a'); mem_set_u8(pe, s2 + 4, 't'); mem_set_u8(pe, s2 + 5, 'a');
-    buf_u32(pe, s2 + 8, edata_vsize); buf_u32(pe, s2 + 12, edata_rva);
-    buf_u32(pe, s2 + 16, edata_rsize); buf_u32(pe, s2 + 20, hdr_sz + text_rsize); buf_u32(pe, s2 + 36, 0x40000040);
-
-    let s3 = 0x1D8;
-    mem_set_u8(pe, s3, '.'); mem_set_u8(pe, s3 + 1, 'i'); mem_set_u8(pe, s3 + 2, 'd');
-    mem_set_u8(pe, s3 + 3, 'a'); mem_set_u8(pe, s3 + 4, 't'); mem_set_u8(pe, s3 + 5, 'a');
-    buf_u32(pe, s3 + 8, idata_vsize); buf_u32(pe, s3 + 12, idata_rva);
-    buf_u32(pe, s3 + 16, idata_rsize); buf_u32(pe, s3 + 20, hdr_sz + text_rsize + edata_rsize); buf_u32(pe, s3 + 36, 0xC0000040);
-
-    let s4 = 0x200;
-    mem_set_u8(pe, s4, '.'); mem_set_u8(pe, s4 + 1, 'r'); mem_set_u8(pe, s4 + 2, 'e');
-    mem_set_u8(pe, s4 + 3, 'l'); mem_set_u8(pe, s4 + 4, 'o'); mem_set_u8(pe, s4 + 5, 'c');
-    buf_u32(pe, s4 + 8, reloc_vsize); buf_u32(pe, s4 + 12, reloc_rva);
-    buf_u32(pe, s4 + 16, reloc_rsize); buf_u32(pe, s4 + 20, hdr_sz + text_rsize + edata_rsize + idata_rsize); buf_u32(pe, s4 + 36, 0x42000040);
-
-    let mut bi = 0;
-    while bi < clen { mem_set_u8(pe, hdr_sz + bi, mem_get_u8(code, bi)); bi = bi + 1; }
-    let mut di = 0;
-    while di < edata_vsize { mem_set_u8(pe, hdr_sz + text_rsize + di, mem_get_u8(edata, di)); di = di + 1; }
-    let mut ii = 0;
-    while ii < idata_vsize { mem_set_u8(pe, hdr_sz + text_rsize + edata_rsize + ii, mem_get_u8(idata, ii)); ii = ii + 1; }
-    let roff = hdr_sz + text_rsize + edata_rsize + idata_rsize;
-    buf_u32(pe, roff, 0x1000); buf_u32(pe, roff + 4, 12); buf_u16(pe, roff + 8, 0); buf_u16(pe, roff + 10, 0);
-    return total_dll;
-  }
-
-  let reloc_rva = edata_rva + align_up(edata_vsize, 0x1000);
+  // 항상 4섹션 PE32+ DLL (.text + .edata + .idata + .reloc): KERNEL32 기본 런타임(HeapAlloc/HeapFree 등) + extern "C" + cpu_feat_cache 100% 보장
+  let idata_rva = edata_rva + align_up(edata_vsize, 0x1000);
+  let idata = mem_alloc(65536);
+  let sym_iat_off = mem_alloc(8192);
+  let imeta = mem_alloc(32);
+  let idata_vsize = build_pe64_idata(c, idata, idata_rva, sym_iat_off, imeta);
+  let iat_bstart = mem_get_i64(imeta, 1);
+  let iat_bsize = mem_get_i64(imeta, 2);
+  let cpu_cache_off = mem_get_i64(imeta, 3);
+  let idata_rsize = align_up(idata_vsize, 0x200);
+  let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
   let reloc_vsize = 12;
   let reloc_rsize = 0x200;
-  let total_dll = 0x200 + text_rsize + edata_rsize + reloc_rsize;
+  let hdr_sz = 0x400;
+  let total_dll = hdr_sz + text_rsize + edata_rsize + idata_rsize + reloc_rsize;
   if total_dll > 3145728 { return -1; }
   let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
 
-  // PE32+ DLL 헤더 (DEP + ASLR + HighEntropyVA, Characteristics=0x2022)
+  // IAT + CPUID 캐시 슬롯 재배치 패치 (KERNEL32 0..18 + extern "C" 19.. + sid=-1)
+  let ni = cget(c, 19);
+  let mut ri = 0;
+  while ri < ni {
+    let ppos = mem_get_i64(cget(c, 16), ri);
+    let nrip = mem_get_i64(cget(c, 17), ri);
+    let sid = mem_get_i64(cget(c, 18), ri);
+    let mut target_rva = idata_rva + cpu_cache_off;
+    if sid >= 0 { target_rva = idata_rva + mem_get_i64(sym_iat_off, sid); }
+    buf_u32(code, ppos, target_rva - (0x1000 + nrip));
+    ri = ri + 1;
+  }
+
   mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
   buf_u32(pe, 0x3C, 0x80);
   mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
   buf_u16(pe, 0x84, 0x8664);
-  buf_u16(pe, 0x86, 3);
+  buf_u16(pe, 0x86, 4);
   buf_u16(pe, 0x94, 240);
   buf_u16(pe, 0x96, 0x2022);
-
   let opt = 0x98;
   buf_u16(pe, opt, 0x020B);
   mem_set_u8(pe, opt + 2, 1);
   buf_u32(pe, opt + 4, text_rsize);
-  buf_u32(pe, opt + 8, edata_rsize + reloc_rsize);
+  buf_u32(pe, opt + 8, edata_rsize + idata_rsize + reloc_rsize);
   buf_u32(pe, opt + 16, 0x1000);
   buf_u32(pe, opt + 20, 0x1000);
   buf_u64(pe, opt + 24, 0x180000000);
@@ -5051,7 +4925,7 @@ fn build_pe64_dll(c: i64, dll_name: i64) -> i64 effects { mem } {
   buf_u16(pe, opt + 40, 6);
   buf_u16(pe, opt + 48, 6);
   buf_u32(pe, opt + 56, size_of_image);
-  buf_u32(pe, opt + 60, 0x200);
+  buf_u32(pe, opt + 60, hdr_sz);
   buf_u16(pe, opt + 68, 3);
   buf_u16(pe, opt + 70, 0x0160);
   buf_u64(pe, opt + 72, 0x100000);
@@ -5059,53 +4933,47 @@ fn build_pe64_dll(c: i64, dll_name: i64) -> i64 effects { mem } {
   buf_u64(pe, opt + 88, 0x100000);
   buf_u64(pe, opt + 96, 0x10000);
   buf_u32(pe, opt + 108, 16);
-  buf_u32(pe, opt + 112, edata_rva); // DataDirectory[0] Export
+  buf_u32(pe, opt + 112, edata_rva);
   buf_u32(pe, opt + 116, edata_vsize);
-  buf_u32(pe, opt + 152, reloc_rva); // DataDirectory[5] BaseReloc
+  buf_u32(pe, opt + 120, idata_rva);
+  buf_u32(pe, opt + 124, idata_vsize);
+  buf_u32(pe, opt + 152, reloc_rva);
   buf_u32(pe, opt + 156, reloc_vsize);
+  buf_u32(pe, opt + 208, idata_rva + iat_bstart);
+  buf_u32(pe, opt + 212, iat_bsize);
 
   let s1 = 0x188;
   mem_set_u8(pe, s1, '.'); mem_set_u8(pe, s1 + 1, 't'); mem_set_u8(pe, s1 + 2, 'e');
   mem_set_u8(pe, s1 + 3, 'x'); mem_set_u8(pe, s1 + 4, 't');
-  buf_u32(pe, s1 + 8, clen);
-  buf_u32(pe, s1 + 12, 0x1000);
-  buf_u32(pe, s1 + 16, text_rsize);
-  buf_u32(pe, s1 + 20, 0x200);
-  buf_u32(pe, s1 + 36, 0x60000020);
+  buf_u32(pe, s1 + 8, clen); buf_u32(pe, s1 + 12, 0x1000);
+  buf_u32(pe, s1 + 16, text_rsize); buf_u32(pe, s1 + 20, hdr_sz); buf_u32(pe, s1 + 36, 0x60000020);
 
   let s2 = 0x1B0;
   mem_set_u8(pe, s2, '.'); mem_set_u8(pe, s2 + 1, 'e'); mem_set_u8(pe, s2 + 2, 'd');
   mem_set_u8(pe, s2 + 3, 'a'); mem_set_u8(pe, s2 + 4, 't'); mem_set_u8(pe, s2 + 5, 'a');
-  buf_u32(pe, s2 + 8, edata_vsize);
-  buf_u32(pe, s2 + 12, edata_rva);
-  buf_u32(pe, s2 + 16, edata_rsize);
-  buf_u32(pe, s2 + 20, 0x200 + text_rsize);
-  buf_u32(pe, s2 + 36, 0x40000040);
+  buf_u32(pe, s2 + 8, edata_vsize); buf_u32(pe, s2 + 12, edata_rva);
+  buf_u32(pe, s2 + 16, edata_rsize); buf_u32(pe, s2 + 20, hdr_sz + text_rsize); buf_u32(pe, s2 + 36, 0x40000040);
 
   let s3 = 0x1D8;
-  mem_set_u8(pe, s3, '.'); mem_set_u8(pe, s3 + 1, 'r'); mem_set_u8(pe, s3 + 2, 'e');
-  mem_set_u8(pe, s3 + 3, 'l'); mem_set_u8(pe, s3 + 4, 'o'); mem_set_u8(pe, s3 + 5, 'c');
-  buf_u32(pe, s3 + 8, reloc_vsize);
-  buf_u32(pe, s3 + 12, reloc_rva);
-  buf_u32(pe, s3 + 16, reloc_rsize);
-  buf_u32(pe, s3 + 20, 0x200 + text_rsize + edata_rsize);
-  buf_u32(pe, s3 + 36, 0x42000040);
+  mem_set_u8(pe, s3, '.'); mem_set_u8(pe, s3 + 1, 'i'); mem_set_u8(pe, s3 + 2, 'd');
+  mem_set_u8(pe, s3 + 3, 'a'); mem_set_u8(pe, s3 + 4, 't'); mem_set_u8(pe, s3 + 5, 'a');
+  buf_u32(pe, s3 + 8, idata_vsize); buf_u32(pe, s3 + 12, idata_rva);
+  buf_u32(pe, s3 + 16, idata_rsize); buf_u32(pe, s3 + 20, hdr_sz + text_rsize + edata_rsize); buf_u32(pe, s3 + 36, 0xC0000040);
+
+  let s4 = 0x200;
+  mem_set_u8(pe, s4, '.'); mem_set_u8(pe, s4 + 1, 'r'); mem_set_u8(pe, s4 + 2, 'e');
+  mem_set_u8(pe, s4 + 3, 'l'); mem_set_u8(pe, s4 + 4, 'o'); mem_set_u8(pe, s4 + 5, 'c');
+  buf_u32(pe, s4 + 8, reloc_vsize); buf_u32(pe, s4 + 12, reloc_rva);
+  buf_u32(pe, s4 + 16, reloc_rsize); buf_u32(pe, s4 + 20, hdr_sz + text_rsize + edata_rsize + idata_rsize); buf_u32(pe, s4 + 36, 0x42000040);
 
   let mut bi = 0;
-  while bi < clen {
-    mem_set_u8(pe, 0x200 + bi, mem_get_u8(code, bi));
-    bi = bi + 1;
-  }
+  while bi < clen { mem_set_u8(pe, hdr_sz + bi, mem_get_u8(code, bi)); bi = bi + 1; }
   let mut di = 0;
-  while di < edata_vsize {
-    mem_set_u8(pe, 0x200 + text_rsize + di, mem_get_u8(edata, di));
-    di = di + 1;
-  }
-  let roff = 0x200 + text_rsize + edata_rsize;
-  buf_u32(pe, roff, 0x1000);
-  buf_u32(pe, roff + 4, 12);
-  buf_u16(pe, roff + 8, 0);
-  buf_u16(pe, roff + 10, 0);
+  while di < edata_vsize { mem_set_u8(pe, hdr_sz + text_rsize + di, mem_get_u8(edata, di)); di = di + 1; }
+  let mut ii = 0;
+  while ii < idata_vsize { mem_set_u8(pe, hdr_sz + text_rsize + edata_rsize + ii, mem_get_u8(idata, ii)); ii = ii + 1; }
+  let roff = hdr_sz + text_rsize + edata_rsize + idata_rsize;
+  buf_u32(pe, roff, 0x1000); buf_u32(pe, roff + 4, 12); buf_u16(pe, roff + 8, 0); buf_u16(pe, roff + 10, 0);
   return total_dll;
 }
 
@@ -5520,6 +5388,7 @@ fn init_rt_labels(c: i64) -> i64 effects { mem } {
   cset(c, 71, new_lbl(c));
   cset(c, 126, new_lbl(c));
   cset(c, 127, new_lbl(c));
+  cset(c, 128, new_lbl(c));
   return 0;
 }
 
@@ -5830,6 +5699,7 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   cset(c, 71, new_lbl(c));
   cset(c, 126, new_lbl(c));
   cset(c, 127, new_lbl(c));
+  cset(c, 128, new_lbl(c));
 
   scan_functions(c);
   if strict != 0 && cget(c, 23) == 0 {

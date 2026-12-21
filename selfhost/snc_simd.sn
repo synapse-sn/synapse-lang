@@ -1,8 +1,131 @@
-// Synapse Lang v1.2.1 Lock-free Atomic & x86-64 SSE/AVX2/FMA3/128-bit Double-Double 백엔드 (selfhost/snc_simd.sn)
-// - 외부 의존성 0% · 순수 x86-64 하드웨어 기계어 직접 방출
+// Synapse Lang v1.2.2 Lock-free Atomic & x86-64 SSE2/AVX2/FMA3/128-bit Double-Double 백엔드 (selfhost/snc_simd.sn)
+// - 외부 의존성 0% · 순수 x86-64 하드웨어 기계어 직접 방출 + CPUID 런타임 자동 SSE2 폴백
 // - Atomic(70..74): atomic_load / atomic_store / atomic_add / atomic_cas / atomic_fence
 // - f32 & SIMD(75..85): mem_get|set_f32 / simd_f32x4_* / simd_f32x8_* / simd_f32_dot|gain|mac_buf / simd_biquad_stereo_f32
 // - 128-bit FMA3(86..87): f64_fma(a,b,c) / simd_biquad_stereo_dd128(slot, pcm, frames) (106-bit 가수, -638 dB)
+// - CPUID(88..89): cpu_features() [bit0=SSE2, bit1=AVX, bit2=FMA3, bit3=AVX2] / cpu_set_features(mask)
+
+// 프로세스당 1회 CPUID + XGETBV 프로브 런타임 헬퍼 (rax만 변경, 모든 레지스터 보존)
+pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
+  bind_lbl(c, cget(c, 128));
+  let l_ret = new_lbl(c);
+  if use_pe_cache != 0 {
+    e_iat_mem_rax(c, 0, -1); // mov rax, [rip + cpu_feat_cache]
+    e_test_rr(c, 0, 0);
+    e_jcc(c, 0x5, l_ret);    // 캐시 히트 시 즉시 반환 (~1ns)
+  }
+  e1(c, 0x53); e1(c, 0x51); e1(c, 0x52); // push rbx, rcx, rdx
+  e2(c, 0x41, 0x50); e2(c, 0x41, 0x51);  // push r8, r9
+  e2(c, 0x41, 0xB8); e_u32(c, 1);        // mov r8d, 1 (bit0 = SSE2)
+  e1(c, 0xB8); e_u32(c, 1);              // mov eax, 1
+  e2(c, 0x31, 0xC9);                     // xor ecx, ecx
+  e2(c, 0x0F, 0xA2);                     // cpuid
+  e3(c, 0x41, 0x89, 0xC9);               // mov r9d, ecx (CPUID.1:ECX)
+  e2(c, 0x89, 0xC8);                     // mov eax, ecx
+  e1(c, 0x25); e_u32(c, 0x18000000);     // and eax, OSXSAVE|AVX
+  e1(c, 0x3D); e_u32(c, 0x18000000);     // cmp eax, OSXSAVE|AVX
+  let l_done = new_lbl(c);
+  e_jcc(c, 0x5, l_done);                 // jne l_done
+  e2(c, 0x31, 0xC9);                     // xor ecx, ecx
+  e3(c, 0x0F, 0x01, 0xD0);               // xgetbv
+  e3(c, 0x83, 0xE0, 6);                  // and eax, 6 (XMM+YMM)
+  e3(c, 0x83, 0xF8, 6);                  // cmp eax, 6
+  e_jcc(c, 0x5, l_done);
+  e4(c, 0x41, 0x83, 0xC8, 2);            // or r8d, 2 (bit1 = AVX)
+  let l_nofma = new_lbl(c);
+  e3(c, 0x41, 0xF7, 0xC1); e_u32(c, 0x1000); // test r9d, bit12 (FMA3)
+  e_jcc(c, 0x4, l_nofma);
+  e4(c, 0x41, 0x83, 0xC8, 4);            // or r8d, 4 (bit2 = FMA3)
+  bind_lbl(c, l_nofma);
+  e1(c, 0xB8); e_u32(c, 7);              // mov eax, 7
+  e2(c, 0x31, 0xC9);                     // xor ecx, ecx
+  e2(c, 0x0F, 0xA2);                     // cpuid
+  e2(c, 0xF7, 0xC3); e_u32(c, 0x20);     // test ebx, bit5 (AVX2)
+  e_jcc(c, 0x4, l_done);
+  e4(c, 0x41, 0x83, 0xC8, 8);            // or r8d, 8 (bit3 = AVX2)
+  bind_lbl(c, l_done);
+  e3(c, 0x4C, 0x89, 0xC0);               // mov rax, r8
+  e2(c, 0x41, 0x59); e2(c, 0x41, 0x58);  // pop r9, r8
+  e1(c, 0x5A); e1(c, 0x59); e1(c, 0x5B); // pop rdx, rcx, rbx
+  if use_pe_cache != 0 {
+    e_iat_mem_rax(c, 1, -1);             // mov [rip + cpu_feat_cache], rax
+    bind_lbl(c, l_ret);
+  }
+  return e1(c, 0xC3);
+}
+
+// 런타임 CPU 기능 비트 체크 (rax/rcx/rdx/r8/r9/r10 전부 보존, r11 임시 사용)
+pub fn emit_check_feat_keep_rax(c: i64, mask: i64, lbl_fb: i64) -> i64 effects { mem } {
+  e_mov_rr(c, 11, 0);        // mov r11, rax
+  e_call(c, cget(c, 128));   // rax = cpu_features()
+  e2(c, 0x24, mask);         // and al, mask
+  e2(c, 0x3C, mask);         // cmp al, mask
+  e_mov_rr(c, 0, 11);        // mov rax, r11 (플래그 불변)
+  return e_jcc(c, 0x5, lbl_fb);
+}
+
+// 순수 SSE2 인코더 (구형 x86-64 100% 호환 폴백용, VEX/SSE3 미사용)
+pub fn sse2_pd_rr(c: i64, op: i64, dst: i64, src: i64) -> i64 effects { mem } {
+  e1(c, 0x66);
+  let rex = bit_or(shl(shr(dst, 3), 2), shr(src, 3));
+  if rex != 0 { e1(c, bit_or(0x40, rex)); }
+  let modrm = bit_or(0xC0, bit_or(shl(bit_and(dst, 7), 3), bit_and(src, 7)));
+  return e3(c, 0x0F, op, modrm);
+}
+
+pub fn sse2_sd_rr(c: i64, op: i64, dst: i64, src: i64) -> i64 effects { mem } {
+  e1(c, 0xF2);
+  let rex = bit_or(shl(shr(dst, 3), 2), shr(src, 3));
+  if rex != 0 { e1(c, bit_or(0x40, rex)); }
+  let modrm = bit_or(0xC0, bit_or(shl(bit_and(dst, 7), 3), bit_and(src, 7)));
+  return e3(c, 0x0F, op, modrm);
+}
+
+pub fn sse2_movupd_mem(c: i64, op: i64, reg: i64, base_rsp: i64, disp: i64) -> i64 effects { mem } {
+  e1(c, 0x66);
+  if reg >= 8 { e1(c, 0x44); }
+  if base_rsp != 0 {
+    if disp < 128 {
+      let modrm = bit_or(0x44, shl(bit_and(reg, 7), 3));
+      return e4(c, 0x0F, op, modrm, 0x24) + e1(c, disp);
+    }
+    let modrm = bit_or(0x84, shl(bit_and(reg, 7), 3));
+    return e4(c, 0x0F, op, modrm, 0x24) + e_u32(c, disp);
+  }
+  if disp < 128 {
+    let modrm = bit_or(0x40, shl(bit_and(reg, 7), 3));
+    return e4(c, 0x0F, op, modrm, disp);
+  }
+  let modrm = bit_or(0x80, shl(bit_and(reg, 7), 3));
+  return e3(c, 0x0F, op, modrm) + e_u32(c, disp);
+}
+
+pub fn sse2_movsd_rax(c: i64, op: i64, reg: i64, disp: i64) -> i64 effects { mem } {
+  e1(c, 0xF2);
+  if reg >= 8 { e1(c, 0x44); }
+  if disp < 128 {
+    let modrm = bit_or(0x40, shl(bit_and(reg, 7), 3));
+    return e4(c, 0x0F, op, modrm, disp);
+  }
+  let modrm = bit_or(0x80, shl(bit_and(reg, 7), 3));
+  return e3(c, 0x0F, op, modrm) + e_u32(c, disp);
+}
+
+pub fn sse2_movhpd_rax(c: i64, op: i64, reg: i64, disp: i64) -> i64 effects { mem } {
+  e1(c, 0x66);
+  if reg >= 8 { e1(c, 0x44); }
+  if disp < 128 {
+    let modrm = bit_or(0x40, shl(bit_and(reg, 7), 3));
+    return e4(c, 0x0F, op, modrm, disp);
+  }
+  let modrm = bit_or(0x80, shl(bit_and(reg, 7), 3));
+  return e3(c, 0x0F, op, modrm) + e_u32(c, disp);
+}
+
+pub fn sse2_bcast_rax(c: i64, reg: i64, disp: i64) -> i64 effects { mem } {
+  sse2_movsd_rax(c, 0x10, reg, disp);
+  return sse2_pd_rr(c, 0x14, reg, reg); // unpcklpd reg, reg
+}
 
 // 범용 3-byte VEX packed-double (66 0F op, L=0, W=0): dst = op(src1, src2)
 pub fn vex_pd_rr(c: i64, op: i64, dst: i64, src1: i64, src2: i64) -> i64 effects { mem } {
@@ -195,7 +318,7 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 92, 0);
     return 0;
   }
-  // 79/80: simd_f32x8_add / simd_f32x8_mul (dst, a, b) -> AVX2 256-bit 8-lane
+  // 79/80: simd_f32x8_add / simd_f32x8_mul (dst, a, b) -> AVX 256-bit + 자동 SSE2 폴백
   if bid == 79 || bid == 80 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -205,17 +328,30 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 1, d1); // rcx = a
     e_mov_rm_rbp(c, 0, d0); // rax = dst
     cset(c, 28, cget(c, 28) - 2);
+    let lfb = new_lbl(c);
+    let ldn = new_lbl(c);
+    emit_check_feat_keep_rax(c, 2, lfb); // bit1 = AVX
     e4(c, 0xC5, 0xFC, 0x10, 0x01); // vmovups ymm0, [rcx]
     e4(c, 0xC5, 0xFC, 0x10, 0x0A); // vmovups ymm1, [rdx]
     if bid == 79 { e4(c, 0xC5, 0xFC, 0x58, 0xC1); } // vaddps ymm0, ymm0, ymm1
     else { e4(c, 0xC5, 0xFC, 0x59, 0xC1); }         // vmulps ymm0, ymm0, ymm1
     e4(c, 0xC5, 0xFC, 0x11, 0x00); // vmovups [rax], ymm0
     e3(c, 0xC5, 0xF8, 0x77);       // vzeroupper
+    e_jmp(c, ldn);
+    // 순수 SSE2 폴백 (4+4 레인)
+    bind_lbl(c, lfb);
+    e3(c, 0x0F, 0x10, 0x01); e3(c, 0x0F, 0x10, 0x0A);
+    if bid == 79 { e3(c, 0x0F, 0x58, 0xC1); } else { e3(c, 0x0F, 0x59, 0xC1); }
+    e3(c, 0x0F, 0x11, 0x00);
+    e4(c, 0x0F, 0x10, 0x41, 16); e4(c, 0x0F, 0x10, 0x4A, 16);
+    if bid == 79 { e3(c, 0x0F, 0x58, 0xC1); } else { e3(c, 0x0F, 0x59, 0xC1); }
+    e4(c, 0x0F, 0x11, 0x40, 16);
+    bind_lbl(c, ldn);
     e_xor_rr(c, 0, 0);
     cset(c, 92, 0);
     return 0;
   }
-  // 81: simd_f32x8_fma(dst, a, b, c) -> dst = a*b + c (AVX2+FMA3 8-lane)
+  // 81: simd_f32x8_fma(dst, a, b, c) -> dst = a*b + c (AVX+FMA3 + 자동 SSE2 폴백)
   if bid == 81 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -227,17 +363,34 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 1, d1); // rcx = a
     e_mov_rm_rbp(c, 0, d0); // rax = dst
     cset(c, 28, cget(c, 28) - 3);
+    let lfb = new_lbl(c);
+    let ldn = new_lbl(c);
+    emit_check_feat_keep_rax(c, 6, lfb); // bit1(AVX)+bit2(FMA3)
     e4(c, 0xC5, 0xFC, 0x10, 0x01);       // vmovups ymm0, [rcx]
     e4(c, 0xC5, 0xFC, 0x10, 0x0A);       // vmovups ymm1, [rdx]
     e4(c, 0xC4, 0xC1, 0x7C, 0x10); e1(c, 0x10); // vmovups ymm2, [r8]
     e4(c, 0xC4, 0xE2, 0x7D, 0xB8); e1(c, 0xD1); // vfmadd231ps ymm2, ymm0, ymm1
     e4(c, 0xC5, 0xFC, 0x11, 0x10);       // vmovups [rax], ymm2
     e3(c, 0xC5, 0xF8, 0x77);             // vzeroupper
+    e_jmp(c, ldn);
+    // 순수 SSE2 폴백 (4+4 레인)
+    bind_lbl(c, lfb);
+    e3(c, 0x0F, 0x10, 0x01); e3(c, 0x0F, 0x10, 0x0A);
+    e3(c, 0x0F, 0x59, 0xC1); // mulps xmm0, xmm1
+    e4(c, 0x41, 0x0F, 0x10, 0x10); // movups xmm2, [r8]
+    e3(c, 0x0F, 0x58, 0xC2); // addps xmm0, xmm2
+    e3(c, 0x0F, 0x11, 0x00);
+    e4(c, 0x0F, 0x10, 0x41, 16); e4(c, 0x0F, 0x10, 0x4A, 16);
+    e3(c, 0x0F, 0x59, 0xC1);
+    e4(c, 0x41, 0x0F, 0x10, 0x50); e1(c, 16); // movups xmm2, [r8+16]
+    e3(c, 0x0F, 0x58, 0xC2);
+    e4(c, 0x0F, 0x11, 0x40, 16);
+    bind_lbl(c, ldn);
     e_xor_rr(c, 0, 0);
     cset(c, 92, 0);
     return 0;
   }
-  // 82: simd_f32_dot(a, b, len) -> AVX2+FMA3 8-lane 내적 커널 (반환: f64 비트)
+  // 82: simd_f32_dot(a, b, len) -> AVX+FMA3 8-lane 내적 + 자동 SSE2 폴백 (반환: f64 비트)
   if bid == 82 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -248,9 +401,12 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 1, d0); // rcx = a
     cset(c, 28, cget(c, 28) - 2);
 
+    let lfb = new_lbl(c);
     let lloop8 = new_lbl(c);
     let ltail = new_lbl(c);
     let ldone = new_lbl(c);
+    let lret = new_lbl(c);
+    emit_check_feat_keep_rax(c, 6, lfb); // bit1(AVX)+bit2(FMA3)
     e4(c, 0xC5, 0xFC, 0x57, 0xC0); // vxorps ymm0, ymm0, ymm0
     e3(c, 0x4D, 0x31, 0xC9);       // xor r9, r9
     bind_lbl(c, lloop8);
@@ -264,7 +420,6 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_jmp(c, lloop8);
 
     bind_lbl(c, ltail);
-    // ymm0 8-lane -> xmm0[0] 수평 합산
     e4(c, 0xC4, 0xE3, 0x7D, 0x19); e2(c, 0xC1, 0x01); // vextractf128 xmm1, ymm0, 1
     e4(c, 0xC5, 0xF8, 0x58, 0xC1); // vaddps xmm0, xmm0, xmm1
     e4(c, 0xC5, 0xFB, 0x7C, 0xC0); // vhaddps xmm0, xmm0, xmm0
@@ -282,10 +437,31 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     bind_lbl(c, ldone);
     e4(c, 0xC5, 0xFA, 0x5A, 0xC0); // vcvtss2sd xmm0, xmm0, xmm0
     e3(c, 0xC5, 0xF8, 0x77);       // vzeroupper
+    e_jmp(c, lret);
+
+    // 순수 SSE2 스칼라 폴백
+    bind_lbl(c, lfb);
+    e3(c, 0x0F, 0x57, 0xC0);       // xorps xmm0, xmm0
+    e3(c, 0x4D, 0x31, 0xC9);       // xor r9, r9
+    let lfb_lp = new_lbl(c);
+    let lfb_dn = new_lbl(c);
+    bind_lbl(c, lfb_lp);
+    e3(c, 0x4D, 0x39, 0xC1);       // cmp r9, r8
+    e_jcc(c, 0xD, lfb_dn);         // jge lfb_dn
+    e4(c, 0xF3, 0x42, 0x0F, 0x10); e2(c, 0x0C, 0x89); // movss xmm1, [rcx + r9*4]
+    e4(c, 0xF3, 0x42, 0x0F, 0x10); e2(c, 0x14, 0x8A); // movss xmm2, [rdx + r9*4]
+    e4(c, 0xF3, 0x0F, 0x59, 0xCA); // mulss xmm1, xmm2
+    e4(c, 0xF3, 0x0F, 0x58, 0xC1); // addss xmm0, xmm1
+    e4(c, 0x49, 0x83, 0xC1, 1);
+    e_jmp(c, lfb_lp);
+    bind_lbl(c, lfb_dn);
+    e4(c, 0xF3, 0x0F, 0x5A, 0xC0); // cvtss2sd xmm0, xmm0
+
+    bind_lbl(c, lret);
     cset(c, 92, 1);                // 반환 타입 = f64
     return e_movq_rax_xmm0(c);
   }
-  // 83/84: simd_f32_gain(dst, src, gain_f32_bits, len) / simd_f32_mac_buf(acc, src, gain_f32_bits, len)
+  // 83/84: simd_f32_gain / simd_f32_mac_buf (AVX2+FMA3 + 자동 SSE2 폴백)
   if bid == 83 || bid == 84 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -298,9 +474,12 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 0, d0); // rax = dst/acc
     cset(c, 28, cget(c, 28) - 3);
 
+    let lfb = new_lbl(c);
     let lloop8 = new_lbl(c);
     let ltail = new_lbl(c);
     let ldone = new_lbl(c);
+    let lret = new_lbl(c);
+    emit_check_feat_keep_rax(c, 14, lfb); // AVX(2)+FMA3(4)+AVX2(8)
     e4(c, 0xC5, 0xF9, 0x6E, 0xCA);       // vmovd xmm1, edx
     e4(c, 0xC4, 0xE2, 0x7D, 0x18); e1(c, 0xC9); // vbroadcastss ymm1, xmm1
     e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
@@ -337,11 +516,31 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
 
     bind_lbl(c, ldone);
     e3(c, 0xC5, 0xF8, 0x77); // vzeroupper
+    e_jmp(c, lret);
+
+    // 순수 SSE2 스칼라 폴백
+    bind_lbl(c, lfb);
+    e4(c, 0x66, 0x0F, 0x6E, 0xCA); // movd xmm1, edx
+    e3(c, 0x4D, 0x31, 0xC9);       // xor r9, r9
+    let lfb_lp = new_lbl(c);
+    bind_lbl(c, lfb_lp);
+    e3(c, 0x4D, 0x39, 0xC1);       // cmp r9, r8
+    e_jcc(c, 0xD, lret);           // jge lret
+    e4(c, 0xF3, 0x42, 0x0F, 0x10); e2(c, 0x04, 0x89); // movss xmm0, [rcx + r9*4]
+    e4(c, 0xF3, 0x0F, 0x59, 0xC1);                    // mulss xmm0, xmm1
+    if bid == 84 {
+      e4(c, 0xF3, 0x42, 0x0F, 0x58); e2(c, 0x04, 0x88); // addss xmm0, [rax + r9*4]
+    }
+    e4(c, 0xF3, 0x42, 0x0F, 0x11); e2(c, 0x04, 0x88); // movss [rax + r9*4], xmm0
+    e4(c, 0x49, 0x83, 0xC1, 1);
+    e_jmp(c, lfb_lp);
+
+    bind_lbl(c, lret);
     e_xor_rr(c, 0, 0);
     cset(c, 92, 0);
     return 0;
   }
-  // 85: simd_biquad_stereo_f32(slot_ptr, pcm_ptr, frames) -> f64x2(좌+우 동시) FMA3 레지스터 상주 Biquad 커널
+  // 85: simd_biquad_stereo_f32(slot_ptr, pcm_ptr, frames) -> f64x2 FMA3 + 자동 순수 SSE2 f64x2 폴백
   if bid == 85 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -352,10 +551,12 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 0, d0); // rax = slot_ptr
     cset(c, 28, cget(c, 28) - 2);
 
+    let lfb = new_lbl(c);
     let lloop = new_lbl(c);
     let ldone = new_lbl(c);
     e_test_rr(c, 2, 2);
     e_jcc(c, 0xE, ldone); // jle ldone
+    emit_check_feat_keep_rax(c, 6, lfb); // AVX(2)+FMA3(4)
 
     // Windows x64 ABI callee-saved xmm6..xmm10 백업 (96B)
     e4(c, 0x48, 0x83, 0xEC, 96);
@@ -418,13 +619,57 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e4(c, 0xC4, 0x61, 0x78, 0x10); e3(c, 0x54, 0x24, 64);
     e4(c, 0x48, 0x83, 0xC4, 96);
     e3(c, 0xC5, 0xF8, 0x77); // vzeroupper
+    e_jmp(c, ldone);
+
+    // 순수 SSE2 f64x2 스테레오 폴백 (VEX/FMA3/SSE3 0% 사용)
+    bind_lbl(c, lfb);
+    e4(c, 0x48, 0x83, 0xEC, 96);
+    sse2_movupd_mem(c, 0x11, 6, 1, 0);
+    sse2_movupd_mem(c, 0x11, 7, 1, 16);
+    sse2_movupd_mem(c, 0x11, 8, 1, 32);
+    sse2_movupd_mem(c, 0x11, 9, 1, 48);
+    sse2_movupd_mem(c, 0x11, 10, 1, 64);
+    sse2_movupd_mem(c, 0x11, 11, 1, 80);
+    sse2_bcast_rax(c, 6, 0); sse2_bcast_rax(c, 7, 8);
+    sse2_bcast_rax(c, 8, 16); sse2_bcast_rax(c, 9, 24); sse2_bcast_rax(c, 10, 32);
+    sse2_movsd_rax(c, 0x10, 2, 40); sse2_movhpd_rax(c, 0x16, 2, 72);
+    sse2_movsd_rax(c, 0x10, 3, 48); sse2_movhpd_rax(c, 0x16, 3, 80);
+    sse2_movsd_rax(c, 0x10, 4, 56); sse2_movhpd_rax(c, 0x16, 4, 88);
+    sse2_movsd_rax(c, 0x10, 5, 64); sse2_movhpd_rax(c, 0x16, 5, 96);
+    let lfb_lp = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xC0); // xor r8, r8
+    bind_lbl(c, lfb_lp);
+    e4(c, 0x42, 0x0F, 0x5A, 0x04); e1(c, 0xC1); // cvtps2pd xmm0, [rcx + r8*8]
+    sse2_pd_rr(c, 0x28, 1, 0); sse2_pd_rr(c, 0x59, 1, 6);    // y = x * b0
+    sse2_pd_rr(c, 0x28, 11, 2); sse2_pd_rr(c, 0x59, 11, 7); sse2_pd_rr(c, 0x58, 1, 11); // + x1*b1
+    sse2_pd_rr(c, 0x28, 11, 3); sse2_pd_rr(c, 0x59, 11, 8); sse2_pd_rr(c, 0x58, 1, 11); // + x2*b2
+    sse2_pd_rr(c, 0x28, 11, 4); sse2_pd_rr(c, 0x59, 11, 9); sse2_pd_rr(c, 0x5C, 1, 11); // - y1*a1
+    sse2_pd_rr(c, 0x28, 11, 5); sse2_pd_rr(c, 0x59, 11, 10); sse2_pd_rr(c, 0x5C, 1, 11); // - y2*a2
+    sse2_pd_rr(c, 0x28, 3, 2); sse2_pd_rr(c, 0x28, 2, 0);
+    sse2_pd_rr(c, 0x28, 5, 4); sse2_pd_rr(c, 0x28, 4, 1);
+    sse2_pd_rr(c, 0x5A, 0, 1);                               // cvtpd2ps xmm0, xmm1
+    e4(c, 0x66, 0x42, 0x0F, 0xD6); e2(c, 0x04, 0xC1);        // movq [rcx + r8*8], xmm0
+    e4(c, 0x49, 0x83, 0xC0, 1);
+    e3(c, 0x49, 0x39, 0xD0);
+    e_jcc(c, 0xC, lfb_lp);
+    sse2_movsd_rax(c, 0x11, 2, 40); sse2_movhpd_rax(c, 0x17, 2, 72);
+    sse2_movsd_rax(c, 0x11, 3, 48); sse2_movhpd_rax(c, 0x17, 3, 80);
+    sse2_movsd_rax(c, 0x11, 4, 56); sse2_movhpd_rax(c, 0x17, 4, 88);
+    sse2_movsd_rax(c, 0x11, 5, 64); sse2_movhpd_rax(c, 0x17, 5, 96);
+    sse2_movupd_mem(c, 0x10, 6, 1, 0);
+    sse2_movupd_mem(c, 0x10, 7, 1, 16);
+    sse2_movupd_mem(c, 0x10, 8, 1, 32);
+    sse2_movupd_mem(c, 0x10, 9, 1, 48);
+    sse2_movupd_mem(c, 0x10, 10, 1, 64);
+    sse2_movupd_mem(c, 0x10, 11, 1, 80);
+    e4(c, 0x48, 0x83, 0xC4, 96);
 
     bind_lbl(c, ldone);
     e_xor_rr(c, 0, 0);
     cset(c, 92, 0);
     return 0;
   }
-  // 86: f64_fma(a, b, c) -> 단일 반올림 IEEE-754 하드웨어 FMA3 (a * b + c)
+  // 86: f64_fma(a, b, c) -> FMA3 + 자동 Dekker/Veltkamp 무오차 SSE2 폴백
   if bid == 86 {
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
     parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
@@ -433,14 +678,54 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 1, d1); // rcx = b
     e_mov_rm_rbp(c, 0, d0); // rax = a
     cset(c, 28, cget(c, 28) - 2);
+    let lfb = new_lbl(c);
+    let ldn = new_lbl(c);
+    emit_check_feat_keep_rax(c, 4, lfb); // bit2 = FMA3
     e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax (a)
     e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9); // movq xmm1, rcx (b)
     e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD2); // movq xmm2, rdx (c)
-    e4(c, 0xC4, 0xE2, 0xF1, 0xA9); e1(c, 0xC2); // vfmadd213sd xmm0, xmm1, xmm2 (a*b + c)
+    e4(c, 0xC4, 0xE2, 0xF1, 0xA9); e1(c, 0xC2); // vfmadd213sd xmm0, xmm1, xmm2
+    e_jmp(c, ldn);
+    // 순수 SSE2 Dekker TwoProd + Knuth TwoSum 무오차 폴백
+    bind_lbl(c, lfb);
+    e4(c, 0x48, 0x83, 0xEC, 32);
+    sse2_movupd_mem(c, 0x11, 6, 1, 0);
+    sse2_movupd_mem(c, 0x11, 7, 1, 16);
+    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // xmm0 = a
+    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9); // xmm1 = b
+    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD2); // xmm2 = c
+    e_mov_ri64(c, 10, 0x41A0000002000000);       // r10 = 134217729.0 (2^27 + 1)
+    e4(c, 0x66, 0x49, 0x0F, 0x6E); e1(c, 0xDA); // movq xmm3, r10 (split)
+    sse2_pd_rr(c, 0x28, 4, 0); sse2_sd_rr(c, 0x59, 4, 1); // xmm4 = p = a * b
+    sse2_pd_rr(c, 0x28, 5, 0); sse2_sd_rr(c, 0x59, 5, 3); // xmm5 = a * split
+    sse2_pd_rr(c, 0x28, 6, 5); sse2_sd_rr(c, 0x5C, 6, 0); // xmm6 = ca - a
+    sse2_sd_rr(c, 0x5C, 5, 6);                            // xmm5 = ah = ca - (ca - a)
+    sse2_pd_rr(c, 0x28, 6, 0); sse2_sd_rr(c, 0x5C, 6, 5); // xmm6 = al = a - ah
+    sse2_pd_rr(c, 0x28, 7, 1); sse2_sd_rr(c, 0x59, 7, 3); // xmm7 = b * split
+    sse2_pd_rr(c, 0x28, 3, 7); sse2_sd_rr(c, 0x5C, 3, 1); // xmm3 = cb - b
+    sse2_sd_rr(c, 0x5C, 7, 3);                            // xmm7 = bh = cb - (cb - b)
+    sse2_pd_rr(c, 0x28, 3, 1); sse2_sd_rr(c, 0x5C, 3, 7); // xmm3 = bl = b - bh
+    sse2_pd_rr(c, 0x28, 0, 5); sse2_sd_rr(c, 0x59, 0, 7); sse2_sd_rr(c, 0x5C, 0, 4); // ah*bh - p
+    sse2_pd_rr(c, 0x28, 1, 5); sse2_sd_rr(c, 0x59, 1, 3); sse2_sd_rr(c, 0x58, 0, 1); // + ah*bl
+    sse2_pd_rr(c, 0x28, 1, 6); sse2_sd_rr(c, 0x59, 1, 7); sse2_sd_rr(c, 0x58, 0, 1); // + al*bh
+    sse2_pd_rr(c, 0x28, 1, 6); sse2_sd_rr(c, 0x59, 1, 3); sse2_sd_rr(c, 0x58, 0, 1); // + al*bl = err
+    // Knuth TwoSum(p, c) + err
+    sse2_pd_rr(c, 0x28, 1, 4); sse2_sd_rr(c, 0x58, 1, 2); // xmm1 = s = p + c
+    sse2_pd_rr(c, 0x28, 5, 1); sse2_sd_rr(c, 0x5C, 5, 4); // xmm5 = bb = s - p
+    sse2_pd_rr(c, 0x28, 6, 1); sse2_sd_rr(c, 0x5C, 6, 5); // s - bb
+    sse2_pd_rr(c, 0x28, 7, 4); sse2_sd_rr(c, 0x5C, 7, 6); // p - (s - bb)
+    sse2_pd_rr(c, 0x28, 6, 2); sse2_sd_rr(c, 0x5C, 6, 5); // c - bb
+    sse2_sd_rr(c, 0x58, 7, 6);                            // e = (p-(s-bb)) + (c-bb)
+    sse2_sd_rr(c, 0x58, 0, 7);                            // err + e
+    sse2_sd_rr(c, 0x58, 0, 1);                            // s + (err + e)
+    sse2_movupd_mem(c, 0x10, 6, 1, 0);
+    sse2_movupd_mem(c, 0x10, 7, 1, 16);
+    e4(c, 0x48, 0x83, 0xC4, 32);
+    bind_lbl(c, ldn);
     cset(c, 92, 1);
     return e_movq_rax_xmm0(c);
   }
-  // 87: simd_biquad_stereo_dd128(slot_ptr, pcm_ptr, frames) -> 128-bit Double-Double 좌+우 동시 FMA3 Biquad 커널
+  // 87: simd_biquad_stereo_dd128(slot_ptr, pcm_ptr, frames) -> 128-bit FMA3 + 자동 순수 SSE2 f64x2 폴백
   if bid == 87 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -451,10 +736,12 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 0, d0); // rax = slot_ptr (256B)
     cset(c, 28, cget(c, 28) - 2);
 
+    let lfb = new_lbl(c);
     let lloop = new_lbl(c);
     let ldone = new_lbl(c);
     e_test_rr(c, 2, 2);
     e_jcc(c, 0xE, ldone);
+    emit_check_feat_keep_rax(c, 6, lfb); // AVX(2)+FMA3(4)
 
     // Windows x64 ABI callee-saved xmm6..xmm15 백업 (160B)
     e3(c, 0x48, 0x81, 0xEC); e_u32(c, 160);
@@ -476,34 +763,28 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
 
     e3(c, 0x4D, 0x31, 0xC0); // xor r8, r8
     bind_lbl(c, lloop);
-    // 1) 좌+우 f32 -> f64x2 (xmm0 = x_hi, x_lo = 0)
     e4(c, 0xC4, 0xA1, 0x78, 0x5A); e2(c, 0x04, 0xC1); // vcvtps2pd xmm0, [rcx + r8*8]
-    // 2) acc = (0, 0)
     vex_pd_rr(c, 0x57, 6, 6, 6);
     vex_pd_rr(c, 0x57, 7, 7, 7);
-    // 3) 5개 128-bit 항 누적: +b0*x + b1*x1 + b2*x2 - a1*y1 - a2*y2
     emit_dd_term_acc(c, 0, 8, 0, -1, 0);    // + b0 * x
     emit_dd_term_acc(c, 16, 24, 8, 9, 0);   // + b1 * x1
     emit_dd_term_acc(c, 32, 40, 10, 11, 0); // + b2 * x2
     emit_dd_term_acc(c, 48, 56, 12, 13, 1); // - a1 * y1
     emit_dd_term_acc(c, 64, 72, 14, 15, 1); // - a2 * y2
-    // 4) 128-bit 지연선 시프트
-    vex_pd_rr(c, 0x28, 10, 0, 8);  // x2_hi = x1_hi
-    vex_pd_rr(c, 0x28, 11, 0, 9);  // x2_lo = x1_lo
-    vex_pd_rr(c, 0x28, 8, 0, 0);   // x1_hi = x_hi
-    vex_pd_rr(c, 0x57, 9, 9, 9);   // x1_lo = 0
-    vex_pd_rr(c, 0x28, 14, 0, 12); // y2_hi = y1_hi
-    vex_pd_rr(c, 0x28, 15, 0, 13); // y2_lo = y1_lo
-    vex_pd_rr(c, 0x28, 12, 0, 6);  // y1_hi = acc_hi
-    vex_pd_rr(c, 0x28, 13, 0, 7);  // y1_lo = acc_lo
-    // 5) f64x2 -> f32x2 출력
+    vex_pd_rr(c, 0x28, 10, 0, 8);
+    vex_pd_rr(c, 0x28, 11, 0, 9);
+    vex_pd_rr(c, 0x28, 8, 0, 0);
+    vex_pd_rr(c, 0x57, 9, 9, 9);
+    vex_pd_rr(c, 0x28, 14, 0, 12);
+    vex_pd_rr(c, 0x28, 15, 0, 13);
+    vex_pd_rr(c, 0x28, 12, 0, 6);
+    vex_pd_rr(c, 0x28, 13, 0, 7);
     e4(c, 0xC5, 0xF9, 0x5A, 0xC6);                   // vcvtpd2ps xmm0, xmm6
     e4(c, 0xC4, 0xA1, 0x79, 0xD6); e2(c, 0x04, 0xC1); // vmovq [rcx + r8*8], xmm0
     e4(c, 0x49, 0x83, 0xC0, 1);
     e3(c, 0x49, 0x39, 0xD0);
     e_jcc(c, 0xC, lloop);
 
-    // 128-bit 상태 저장
     vex_vmovupd_mem(c, 0x11, 8, 0, 80);
     vex_vmovupd_mem(c, 0x11, 9, 0, 96);
     vex_vmovupd_mem(c, 0x11, 10, 0, 112);
@@ -513,7 +794,6 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     vex_vmovupd_mem(c, 0x11, 14, 0, 176);
     vex_vmovupd_mem(c, 0x11, 15, 0, 192);
 
-    // xmm6..xmm15 복원
     sr = 6;
     while sr < 16 {
       vex_vmovupd_mem(c, 0x10, sr, 1, (sr - 6) * 16);
@@ -521,9 +801,74 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     }
     e3(c, 0x48, 0x81, 0xC4); e_u32(c, 160);
     e3(c, 0xC5, 0xF8, 0x77); // vzeroupper
+    e_jmp(c, ldone);
+
+    // 순수 SSE2 f64x2 안전 폴백 (256B dd128 슬롯의 hi 레인 처리 + lo 클리어)
+    bind_lbl(c, lfb);
+    e4(c, 0x48, 0x83, 0xEC, 96);
+    sse2_movupd_mem(c, 0x11, 6, 1, 0);
+    sse2_movupd_mem(c, 0x11, 7, 1, 16);
+    sse2_movupd_mem(c, 0x11, 8, 1, 32);
+    sse2_movupd_mem(c, 0x11, 9, 1, 48);
+    sse2_movupd_mem(c, 0x11, 10, 1, 64);
+    sse2_movupd_mem(c, 0x11, 11, 1, 80);
+    sse2_bcast_rax(c, 6, 0); sse2_bcast_rax(c, 7, 16);
+    sse2_bcast_rax(c, 8, 32); sse2_bcast_rax(c, 9, 48); sse2_bcast_rax(c, 10, 64);
+    sse2_movupd_mem(c, 0x10, 2, 0, 80);  // x1_hi
+    sse2_movupd_mem(c, 0x10, 3, 0, 112); // x2_hi
+    sse2_movupd_mem(c, 0x10, 4, 0, 144); // y1_hi
+    sse2_movupd_mem(c, 0x10, 5, 0, 176); // y2_hi
+    let lfb_lp = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xC0); // xor r8, r8
+    bind_lbl(c, lfb_lp);
+    e4(c, 0x42, 0x0F, 0x5A, 0x04); e1(c, 0xC1); // cvtps2pd xmm0, [rcx + r8*8]
+    sse2_pd_rr(c, 0x28, 1, 0); sse2_pd_rr(c, 0x59, 1, 6);
+    sse2_pd_rr(c, 0x28, 11, 2); sse2_pd_rr(c, 0x59, 11, 7); sse2_pd_rr(c, 0x58, 1, 11);
+    sse2_pd_rr(c, 0x28, 11, 3); sse2_pd_rr(c, 0x59, 11, 8); sse2_pd_rr(c, 0x58, 1, 11);
+    sse2_pd_rr(c, 0x28, 11, 4); sse2_pd_rr(c, 0x59, 11, 9); sse2_pd_rr(c, 0x5C, 1, 11);
+    sse2_pd_rr(c, 0x28, 11, 5); sse2_pd_rr(c, 0x59, 11, 10); sse2_pd_rr(c, 0x5C, 1, 11);
+    sse2_pd_rr(c, 0x28, 3, 2); sse2_pd_rr(c, 0x28, 2, 0);
+    sse2_pd_rr(c, 0x28, 5, 4); sse2_pd_rr(c, 0x28, 4, 1);
+    sse2_pd_rr(c, 0x5A, 0, 1);
+    e4(c, 0x66, 0x42, 0x0F, 0xD6); e2(c, 0x04, 0xC1);
+    e4(c, 0x49, 0x83, 0xC0, 1);
+    e3(c, 0x49, 0x39, 0xD0);
+    e_jcc(c, 0xC, lfb_lp);
+    sse2_movupd_mem(c, 0x11, 2, 0, 80);
+    sse2_movupd_mem(c, 0x11, 3, 0, 112);
+    sse2_movupd_mem(c, 0x11, 4, 0, 144);
+    sse2_movupd_mem(c, 0x11, 5, 0, 176);
+    sse2_pd_rr(c, 0x57, 11, 11);
+    sse2_movupd_mem(c, 0x11, 11, 0, 96);
+    sse2_movupd_mem(c, 0x11, 11, 0, 128);
+    sse2_movupd_mem(c, 0x11, 11, 0, 160);
+    sse2_movupd_mem(c, 0x11, 11, 0, 192);
+    sse2_movupd_mem(c, 0x10, 6, 1, 0);
+    sse2_movupd_mem(c, 0x10, 7, 1, 16);
+    sse2_movupd_mem(c, 0x10, 8, 1, 32);
+    sse2_movupd_mem(c, 0x10, 9, 1, 48);
+    sse2_movupd_mem(c, 0x10, 10, 1, 64);
+    sse2_movupd_mem(c, 0x10, 11, 1, 80);
+    e4(c, 0x48, 0x83, 0xC4, 96);
 
     bind_lbl(c, ldone);
     e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 88: cpu_features() -> 런타임 CPUID 비트마스크 (1=SSE2, 2=AVX, 4=FMA3, 8=AVX2)
+  if bid == 88 {
+    expect_sym(c, ')');
+    e_call(c, cget(c, 128));
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 89: cpu_set_features(mask) -> 테스트·폴백 검증용 런타임 기능 캐시 덮어쓰기 (0=재탐지)
+  if bid == 89 {
+    parse_expr(c); expect_sym(c, ')');
+    if cget(c, 56) == 0 || cget(c, 56) == 1 {
+      e_iat_mem_rax(c, 1, -1);
+    }
     cset(c, 92, 0);
     return 0;
   }
@@ -555,6 +900,7 @@ pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } 
       if eq5(s, p + 7, 5, 'f', 'e', 'n', 'c', 'e') { return 74; }
     }
     if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq3(s, p + 9, 3, 'd', 'o', 't') { return 82; }
+    if eq3(s, p, 3, 'c', 'p', 'u') && ch_at(s, p + 3) == '_' && eq4(s, p + 4, 4, 'f', 'e', 'a', 't') && eq4(s, p + 8, 4, 'u', 'r', 'e', 's') { return 88; }
     return 0;
   }
   if l == 13 {
@@ -575,6 +921,7 @@ pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } 
   }
   if l == 16 {
     if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq7(s, p + 9, 7, 'm', 'a', 'c', '_', 'b', 'u', 'f') { return 84; }
+    if eq4(s, p, 4, 'c', 'p', 'u', '_') && eq4(s, p + 4, 4, 's', 'e', 't', '_') && eq4(s, p + 8, 4, 'f', 'e', 'a', 't') && eq4(s, p + 12, 4, 'u', 'r', 'e', 's') { return 89; }
     return 0;
   }
   if l == 22 {

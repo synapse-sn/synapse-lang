@@ -1,0 +1,413 @@
+// Synapse Lang v1.2.2 프로덕션 안정성 하드닝 · CPUID SSE2 폴백 · 엣지케이스 · 결정론적 퍼징 통합 스위트
+use std.simd;
+use std.f128;
+use std.atomic;
+
+struct Pair {
+  a: i64,
+  b: f64,
+}
+
+impl Pair {
+  pub fn new(a: i64, b: f64) -> Pair effects { mem } {
+    return Pair { a: a, b: b };
+  }
+  pub fn score(self) -> f64 effects { mem } {
+    return f64_add(f64_from_i64(self.a), self.b);
+  }
+  pub fn drop(self) -> i64 effects { mem } {
+    mem_free(self);
+    return 0;
+  }
+}
+
+enum Op {
+  Add(i64, i64),
+  Sub(i64, i64),
+  Mul(i64, i64),
+}
+
+fn id_generic<T>(v: T) -> T effects { pure } {
+  return v;
+}
+
+fn abs_f64(x: f64) -> f64 effects { pure } {
+  let z = f64_from_i64(0);
+  if f64_lt(x, z) != 0 { return f64_sub(z, x); }
+  return x;
+}
+
+fn fib_rec(n: i64) -> i64 effects { pure } {
+  if n <= 1 { return n; }
+  return fib_rec(n - 1) + fib_rec(n - 2);
+}
+
+fn xorshift64(st: i64) -> i64 effects { mem } {
+  let mut x = mem_get_i64(st, 0);
+  x = bit_xor(x, shl(x, 13));
+  x = bit_xor(x, shr(x, 7));
+  x = bit_xor(x, shl(x, 17));
+  mem_set_i64(st, 0, x);
+  return x;
+}
+
+fn side_effect_bump(cell: i64) -> i64 effects { mem } {
+  mem_set_i64(cell, 0, mem_get_i64(cell, 0) + 1);
+  return 1;
+}
+
+fn defer_early_helper(log: i64) -> i64 effects { mem } {
+  defer { mem_set_i64(log, 0, mem_get_i64(log, 0) * 10 + 1); }
+  defer { mem_set_i64(log, 0, mem_get_i64(log, 0) * 10 + 2); }
+  if 1 == 1 {
+    return 77;
+  }
+  return 0;
+}
+
+// 1) CPUID 탐지 + AVX2/FMA3 vs 순수 SSE2 폴백 전체 커널 동등성 검증
+pub fn test_cpuid_and_sse2_fallback_parity() -> i64 effects { io, mem } {
+  let hw = cpu_features();
+  if bit_and(hw, 1) == 0 { return 1; } // SSE2는 x86-64 필수
+
+  let a = f32_buf_new(72);
+  let b = f32_buf_new(72);
+  let c = f32_buf_new(72);
+  let d_hw = f32_buf_new(72);
+  let d_fb = f32_buf_new(72);
+  let g_hw = f32_buf_new(72);
+  let g_fb = f32_buf_new(72);
+  let m_hw = f32_buf_new(72);
+  let m_fb = f32_buf_new(72);
+  let mut i = 0;
+  while i < 72 {
+    let va = f64_mul(f64_from_i64((i % 13) - 6), 0.125);
+    let vb = f64_mul(f64_from_i64((i % 7) - 3), 0.25);
+    let vc = f64_mul(f64_from_i64(i % 5), 0.5);
+    f32_buf_set(a, i, va);
+    f32_buf_set(b, i, vb);
+    f32_buf_set(c, i, vc);
+    f32_buf_set(m_hw, i, vc);
+    f32_buf_set(m_fb, i, vc);
+    i = i + 1;
+  }
+
+  // (A) 하드웨어 경로 (AVX2+FMA3)
+  simd_f32x8_add(d_hw, a, b);
+  simd_f32x8_mul(d_hw + 32, a + 32, b + 32);
+  simd_f32x8_fma(d_hw + 64, a + 64, b + 64, c + 64);
+  let dot1_hw = simd_f32_dot(a, b, 1);
+  let dot7_hw = simd_f32_dot(a, b, 7);
+  let dot65_hw = simd_f32_dot(a, b, 65);
+  simd_apply_gain(g_hw, a, 0.375, 65);
+  simd_mix_add(m_hw, b, 0.625, 65);
+
+  let bq_hw = mem_alloc(128);
+  let bq_fb = mem_alloc(128);
+  let pcm_hw = f32_buf_new(64);
+  let pcm_fb = f32_buf_new(64);
+  let cb0 = f64_div(f64_from_i64(1), f64_from_i64(4));
+  let cb1 = f64_div(f64_from_i64(1), f64_from_i64(2));
+  let ca1 = f64_div(f64_from_i64(-1), f64_from_i64(5));
+  let ca2 = f64_div(f64_from_i64(1), f64_from_i64(10));
+  mem_set_i64(bq_hw, 0, cb0); mem_set_i64(bq_hw, 1, cb1); mem_set_i64(bq_hw, 2, cb0);
+  mem_set_i64(bq_hw, 3, ca1); mem_set_i64(bq_hw, 4, ca2);
+  mem_set_i64(bq_fb, 0, cb0); mem_set_i64(bq_fb, 1, cb1); mem_set_i64(bq_fb, 2, cb0);
+  mem_set_i64(bq_fb, 3, ca1); mem_set_i64(bq_fb, 4, ca2);
+
+  let dd_hw = dd128_biquad_slot_new();
+  let dd_fb = dd128_biquad_slot_new();
+  dd128_biquad_set_f64(dd_hw, cb0, cb1, cb0, ca1, ca2);
+  dd128_biquad_set_f64(dd_fb, cb0, cb1, cb0, ca1, ca2);
+  let pcm_dd_hw = f32_buf_new(64);
+  let pcm_dd_fb = f32_buf_new(64);
+
+  let mut k = 0;
+  while k < 64 {
+    let s = f64_mul(f64_from_i64((k % 9) - 4), 0.125);
+    f32_buf_set(pcm_hw, k, s);
+    f32_buf_set(pcm_fb, k, s);
+    f32_buf_set(pcm_dd_hw, k, s);
+    f32_buf_set(pcm_dd_fb, k, s);
+    k = k + 1;
+  }
+  simd_biquad_stereo_f32(bq_hw, pcm_hw, 32);
+  dd128_biquad_process_stereo(dd_hw, pcm_dd_hw, 32);
+  let fx = f64_div(f64_from_i64(11234567), f64_from_i64(10000000));
+  let fy = f64_div(f64_from_i64(29876543), f64_from_i64(10000000));
+  let fz = f64_sub(f64_from_i64(0), f64_mul(fx, fy));
+  let fma_hw = f64_fma(fx, fy, fz);
+
+  // (B) 강제 순수 SSE2 폴백 모드 (AVX/AVX2/FMA3 전부 비활성화)
+  cpu_set_features(1);
+  if cpu_features() != 1 { cpu_set_features(0); return 2; }
+  if cpu_has_avx() != 0 || cpu_has_fma3() != 0 || cpu_has_avx2() != 0 {
+    cpu_set_features(0);
+    return 3;
+  }
+
+  simd_f32x8_add(d_fb, a, b);
+  simd_f32x8_mul(d_fb + 32, a + 32, b + 32);
+  simd_f32x8_fma(d_fb + 64, a + 64, b + 64, c + 64);
+  let dot1_fb = simd_f32_dot(a, b, 1);
+  let dot7_fb = simd_f32_dot(a, b, 7);
+  let dot65_fb = simd_f32_dot(a, b, 65);
+  simd_apply_gain(g_fb, a, 0.375, 65);
+  simd_mix_add(m_fb, b, 0.625, 65);
+  simd_biquad_stereo_f32(bq_fb, pcm_fb, 32);
+  dd128_biquad_process_stereo(dd_fb, pcm_dd_fb, 32);
+  let fma_fb = f64_fma(fx, fy, fz);
+
+  // 순수 SSE2 Dekker 폴백에서도 128-bit Double-Double (1/3)*3 == 1 (오차 < 1e-28) 유지 확인
+  let d1 = dd128_new();
+  let d3 = dd128_new();
+  let dq = dd128_new();
+  let dp = dd128_new();
+  let dr = dd128_new();
+  dd128_set_i64(d1, 1);
+  dd128_set_i64(d3, 3);
+  dd128_div(dq, d1, d3);
+  dd128_mul(dp, dq, d3);
+  dd128_sub(dr, dp, d1);
+  let e14 = f64_from_i64(100000000000000);
+  let e28 = f64_mul(e14, e14);
+  let dd_scaled = abs_f64(f64_mul(dd128_hi(dr), e28));
+
+  // 하드웨어 CPUID 재탐지 복구
+  cpu_set_features(0);
+  let hw2 = cpu_features();
+  if hw2 != hw { return 4; }
+
+  // 정밀 동등성 검증
+  let mut ok = 1;
+  let eps4 = f64_div(f64_from_i64(1), f64_from_i64(10000));
+  let eps12 = f64_div(f64_from_i64(1), f64_from_i64(1000000000000));
+  if f64_lt(abs_f64(f64_sub(dot1_hw, dot1_fb)), eps4) == 0 { ok = 0; }
+  if f64_lt(abs_f64(f64_sub(dot7_hw, dot7_fb)), eps4) == 0 { ok = 0; }
+  if f64_lt(abs_f64(f64_sub(dot65_hw, dot65_fb)), eps4) == 0 { ok = 0; }
+  if f64_lt(abs_f64(f64_sub(fma_hw, fma_fb)), eps12) == 0 { ok = 0; }
+  if f64_lt(dd_scaled, f64_from_i64(1)) == 0 { ok = 0; }
+
+  let mut j = 0;
+  while j < 24 {
+    if f64_lt(abs_f64(f64_sub(f32_buf_get(d_hw, j), f32_buf_get(d_fb, j))), eps4) == 0 { ok = 0; }
+    j = j + 1;
+  }
+  j = 0;
+  while j < 65 {
+    if f64_lt(abs_f64(f64_sub(f32_buf_get(g_hw, j), f32_buf_get(g_fb, j))), eps4) == 0 { ok = 0; }
+    if f64_lt(abs_f64(f64_sub(f32_buf_get(m_hw, j), f32_buf_get(m_fb, j))), eps4) == 0 { ok = 0; }
+    j = j + 1;
+  }
+  j = 0;
+  while j < 64 {
+    if f64_lt(abs_f64(f64_sub(f32_buf_get(pcm_hw, j), f32_buf_get(pcm_fb, j))), eps4) == 0 { ok = 0; }
+    if f64_lt(abs_f64(f64_sub(f32_buf_get(pcm_dd_hw, j), f32_buf_get(pcm_dd_fb, j))), eps4) == 0 { ok = 0; }
+    j = j + 1;
+  }
+
+  mem_free(a); mem_free(b); mem_free(c);
+  mem_free(d_hw); mem_free(d_fb);
+  mem_free(g_hw); mem_free(g_fb);
+  mem_free(m_hw); mem_free(m_fb);
+  mem_free(bq_hw); mem_free(bq_fb);
+  mem_free(pcm_hw); mem_free(pcm_fb);
+  mem_free(dd_hw); mem_free(dd_fb);
+  mem_free(pcm_dd_hw); mem_free(pcm_dd_fb);
+  mem_free(d1); mem_free(d3); mem_free(dq); mem_free(dp); mem_free(dr);
+
+  if ok == 0 { return 5; }
+  return 0;
+}
+
+// 2) 정수·비트·단락 평가(Short-Circuit)·오버플로 경계 엣지케이스
+pub fn test_compiler_arithmetic_bitwise_edges() -> i64 effects { mem } {
+  if (-100 / 7) != -14 { return 1; }
+  if (-100 % 7) != -2 { return 2; }
+  if (100 / -7) != -14 { return 3; }
+  if shl(1, 40) != 1099511627776 { return 4; }
+  if shr(1099511627776, 40) != 1 { return 5; }
+  if bit_xor(0x55AA55AA, 0xAA55AA55) != 0xFFFFFFFF { return 6; }
+
+  let cell = mem_alloc(8);
+  mem_set_i64(cell, 0, 0);
+  if (1 == 2) && (side_effect_bump(cell) == 1) { mem_free(cell); return 7; }
+  if (1 == 1) || (side_effect_bump(cell) == 1) {
+    let cnt = mem_get_i64(cell, 0);
+    mem_free(cell);
+    if cnt != 0 { return 8; }
+    return 0;
+  }
+  mem_free(cell);
+  return 9;
+}
+
+// 3) 제어 흐름 · 중첩 루프 break/continue · 재귀 · defer LIFO 조기 반환
+pub fn test_control_flow_recursion_defer() -> i64 effects { mem } {
+  if fib_rec(15) != 610 { return 1; }
+
+  let mut acc = 0;
+  for i in 1..=10 {
+    if i == 5 { continue; }
+    if i > 8 { break; }
+    let mut j = 0;
+    while j < 4 {
+      j = j + 1;
+      if j == 2 { continue; }
+      if j == 4 { break; }
+      acc = acc + i * j;
+    }
+  }
+  if acc != 124 { return 2; }
+
+  let log = mem_alloc(8);
+  mem_set_i64(log, 0, 0);
+  let r = defer_early_helper(log);
+  let v = mem_get_i64(log, 0);
+  mem_free(log);
+  if r != 77 || v != 21 { return 3; }
+  return 0;
+}
+
+// 4) 구조체 · 열거형 · 제네릭 · 중첩 region O(1) 할당 · RAII Auto-Drop 스트레스
+pub fn test_structs_enums_region_stress() -> i64 effects { mem } {
+  owned let p = Pair::new(40, 2.5);
+  if f64_to_i64(p.score()) != 42 { return 1; }
+
+  let own op = Op::Mul(id_generic(6), id_generic(7));
+  let mut res = 0;
+  match op {
+    Op::Add(x, y) => { res = x + y; },
+    Op::Sub(x, y) => { res = x - y; },
+    Op::Mul(x, y) => { res = x * y; },
+  }
+  if res != 42 { return 2; }
+
+  let mut total = 0;
+  region r_outer(65536) {
+    let mut k = 0;
+    while k < 1000 {
+      let ptr = region_alloc(r_outer, 16);
+      mem_set_i64(ptr, 0, k);
+      total = total + mem_get_i64(ptr, 0);
+      k = k + 1;
+    }
+  }
+  if total != 499500 { return 3; }
+
+  let mut h = 0;
+  while h < 500 {
+    let b = mem_alloc(64);
+    mem_set_i64(b, 0, h);
+    if mem_get_i64(b, 0) != h { mem_free(b); return 4; }
+    mem_free(b);
+    h = h + 1;
+  }
+  return 0;
+}
+
+// 5) 무잠금 원자 연산(CAS/XADD/Fence) + SPSC 링버퍼 2,048회 랩어라운드 스트레스
+pub fn test_atomic_spsc_stress() -> i64 effects { mem } {
+  let rb = spsc_new(64);
+  if rb == 0 { return 1; }
+  let out = mem_alloc(8);
+  let mut round = 0;
+  let mut seq = 1;
+  while round < 64 {
+    let mut k = 0;
+    while k < 32 {
+      if spsc_push(rb, seq) == 0 { mem_free(out); spsc_free(rb); return 2; }
+      seq = seq + 1;
+      k = k + 1;
+    }
+    k = 0;
+    while k < 32 {
+      if spsc_pop(rb, out) == 0 { mem_free(out); spsc_free(rb); return 3; }
+      let got = mem_get_i64(out, 0);
+      let expect = seq - 32 + k;
+      if got != expect { mem_free(out); spsc_free(rb); return 4; }
+      k = k + 1;
+    }
+    round = round + 1;
+  }
+
+  let ctr = mem_alloc(8);
+  atomic_store(ctr, 0);
+  let mut i = 0;
+  while i < 500 {
+    let cur = atomic_load(ctr);
+    if atomic_cas(ctr, cur, cur + 3) != 1 { mem_free(ctr); mem_free(out); spsc_free(rb); return 5; }
+    i = i + 1;
+  }
+  let fin = atomic_load(ctr);
+  mem_free(ctr);
+  mem_free(out);
+  spsc_free(rb);
+  if fin != 1500 { return 6; }
+  return 0;
+}
+
+// 6) 결정론적 PRNG 퍼징: AVX2 vs SSE2 내적 + 128-bit 대수 항등식 100회
+pub fn test_deterministic_fuzz_100() -> i64 effects { mem } {
+  let st = mem_alloc(8);
+  mem_set_i64(st, 0, 0x123456789ABCDEF);
+  let a = f32_buf_new(80);
+  let b = f32_buf_new(80);
+  let da = dd128_new();
+  let db = dd128_new();
+  let ds = dd128_new();
+  let dr = dd128_new();
+
+  let e10 = f64_from_i64(10000000000);
+  let e20 = f64_mul(e10, e10);
+  let inv128 = f64_div(f64_from_i64(1), f64_from_i64(128));
+  let inv1000 = f64_div(f64_from_i64(1), f64_from_i64(1000));
+  let eps3 = f64_div(f64_from_i64(1), f64_from_i64(1000));
+
+  let mut ok = 1;
+  let mut iter = 0;
+  while iter < 100 {
+    let rlen = (bit_and(xorshift64(st), 63)) + 1;
+    let mut i = 0;
+    while i < rlen {
+      let r1 = bit_and(xorshift64(st), 255) - 128;
+      let r2 = bit_and(xorshift64(st), 255) - 128;
+      f32_buf_set(a, i, f64_mul(f64_from_i64(r1), inv128));
+      f32_buf_set(b, i, f64_mul(f64_from_i64(r2), inv128));
+      i = i + 1;
+    }
+    cpu_set_features(0);
+    let d_hw = simd_f32_dot(a, b, rlen);
+    cpu_set_features(1);
+    let d_fb = simd_f32_dot(a, b, rlen);
+    if f64_lt(abs_f64(f64_sub(d_hw, d_fb)), eps3) == 0 { ok = 0; }
+
+    // SSE2 Dekker 폴백에서 (da + db) - da == db (1e-20 스케일 106-bit 항등식) 검증
+    let x1 = f64_add(f64_from_i64(1), f64_mul(f64_from_i64(bit_and(xorshift64(st), 1023)), inv1000));
+    let k2 = (bit_and(xorshift64(st), 1023)) + 1;
+    let x2 = f64_div(f64_from_i64(k2), e20);
+    dd128_set_f64(da, x1);
+    dd128_set_f64(db, x2);
+    dd128_add(ds, da, db);
+    dd128_sub(dr, ds, da);
+    let rec = f64_mul(dd128_hi(dr), e20);
+    if f64_lt(abs_f64(f64_sub(rec, f64_from_i64(k2))), inv1000) == 0 { ok = 0; }
+
+    iter = iter + 1;
+  }
+  cpu_set_features(0);
+  mem_free(st); mem_free(a); mem_free(b);
+  mem_free(da); mem_free(db); mem_free(ds); mem_free(dr);
+  if ok == 0 { return 1; }
+  return 0;
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  if test_cpuid_and_sse2_fallback_parity() != 0 { return 1; }
+  if test_compiler_arithmetic_bitwise_edges() != 0 { return 2; }
+  if test_control_flow_recursion_defer() != 0 { return 3; }
+  if test_structs_enums_region_stress() != 0 { return 4; }
+  if test_atomic_spsc_stress() != 0 { return 5; }
+  if test_deterministic_fuzz_100() != 0 { return 6; }
+  return 0;
+}

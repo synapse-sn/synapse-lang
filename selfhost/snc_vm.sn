@@ -78,6 +78,9 @@ pub fn vp_new(c: i64) -> i64 effects { mem } {
   mem_set_i64(vp, 33, mem_alloc(8192)); // 33: fn_tok_body (1024*8)
   mem_set_i64(vp, 34, mem_alloc(8192)); // 34: fn_name_p_src (1024*8)
   mem_set_i64(vp, 35, mem_alloc(4096)); // 35: im_fn_vidx (512*8)
+  mem_set_i64(vp, 36, mem_alloc(8192)); // 36: fn_self_ty (1024*8)
+  mem_set_i64(vp, 37, mem_alloc(256));  // 37: loop_cont_cnt (32*8)
+  mem_set_i64(vp, 38, mem_alloc(4096)); // 38: loop_cont_pcs (32*16*8)
   return vp;
 }
 
@@ -307,10 +310,25 @@ pub fn vp_parse_primary(vp: i64) -> i64 effects { mem } {
     let np = cur_p(c);
     let nl = cur_l(c);
     let op_col2 = ':' * 256 + ':';
-    // Enum::Variant[(args)]
+    // Type::method(...) 정적 impl 메서드 또는 Enum::Variant[(args)]
     if tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == op_col2 {
       adv(c); adv(c);
       let vp_n = cur_p(c); let vl_n = cur_l(c); adv(c);
+      let mfidx = find_impl_method(c, np, nl, vp_n, vl_n);
+      if mfidx >= 0 && is_sym(c, '(') {
+        let vm_fid = mem_get_i64(mem_get_i64(vp, 35), mfidx);
+        adv(c);
+        let mut ac = 0;
+        while !is_sym(c, ')') && cur_k(c) != 5 {
+          vp_parse_expr(vp);
+          ac = ac + 1;
+          if is_sym(c, ',') { adv(c); }
+        }
+        expect_sym(c, ')');
+        vp_emit(vp, 40, ac, vm_fid);
+        mem_set_i64(vp, 24, mem_get_i64(mem_get_i64(vp, 10), vm_fid));
+        return 0;
+      }
       let eid = find_enum_idx(c, np, nl);
       let vidx = find_enum_variant(c, eid, vp_n, vl_n);
       if eid < 0 || vidx < 0 { mem_set_i64(vp, 17, 112); return 0; }
@@ -799,10 +817,17 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     let jz = vp_emit(vp, 38, 0, 0);
     let ld = mem_get_i64(vp, 28);
     mem_set_i64(mem_get_i64(vp, 29), ld, 0);
-    let jstep_fix = -1;
-    mem_set_i64(mem_get_i64(vp, 31), ld, lcond);
+    mem_set_i64(mem_get_i64(vp, 37), ld, 0);
+    mem_set_i64(mem_get_i64(vp, 31), ld, -1); // for 루프 continue는 lstep으로 전방 패치
     mem_set_i64(vp, 28, ld + 1);
     vp_parse_block(vp);
+    let lstep = mem_get_i64(vp, 2);
+    let cc = mem_get_i64(mem_get_i64(vp, 37), ld);
+    let mut ci = 0;
+    while ci < cc {
+      vp_patch_imm(vp, mem_get_i64(mem_get_i64(vp, 38), ld * 16 + ci), lstep);
+      ci = ci + 1;
+    }
     vp_emit(vp, 5, 0, iv);
     vp_emit(vp, 1, 0, 1);
     vp_emit(vp, 10, 0, 0);
@@ -836,7 +861,15 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     adv(c); expect_sym(c, ';');
     let ld = mem_get_i64(vp, 28) - 1;
     if ld < 0 { mem_set_i64(vp, 17, 112); return 0; }
-    return vp_emit(vp, 37, 0, mem_get_i64(mem_get_i64(vp, 31), ld));
+    let cpc = mem_get_i64(mem_get_i64(vp, 31), ld);
+    if cpc >= 0 { return vp_emit(vp, 37, 0, cpc); }
+    let cc = mem_get_i64(mem_get_i64(vp, 37), ld);
+    let jpc = vp_emit(vp, 37, 0, 0);
+    if cc < 16 {
+      mem_set_i64(mem_get_i64(vp, 38), ld * 16 + cc, jpc);
+      mem_set_i64(mem_get_i64(vp, 37), ld, cc + 1);
+    }
+    return 0;
   }
   if is_kw5(c, 'm', 'a', 't', 'c', 'h') {
     adv(c);
@@ -987,7 +1020,9 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
       while cur_k(c) != 5 && !is_sym(c, '{') { adv(c); }
       skip_braces(c);
     } else if is_kw4(c, 'i', 'm', 'p', 'l') {
-      adv(c); adv(c); // impl T
+      adv(c);
+      let imp_tp = cur_p(c); let imp_tl = cur_l(c); adv(c); // impl T
+      let imp_sid = find_struct_idx(c, imp_tp, imp_tl);
       expect_sym(c, '{');
       while !is_sym(c, '}') && cur_k(c) != 5 {
         if is_kw3(c, 'p', 'u', 'b') { adv(c); }
@@ -1001,6 +1036,7 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
           mem_set_i64(mem_get_i64(vp, 3), fid, noff);
           mem_set_i64(mem_get_i64(vp, 4), fid, ml);
           mem_set_i64(mem_get_i64(vp, 33), fid, fn_start);
+          if imp_sid >= 0 { mem_set_i64(mem_get_i64(vp, 36), fid, 100 + imp_sid); }
           if im_ord < 512 {
             let c_fidx = mem_get_i64(cget(c, 115), im_ord);
             mem_set_i64(mem_get_i64(vp, 35), c_fidx, fid);
@@ -1113,6 +1149,7 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
       let pp = cur_p(c); let pl = cur_l(c); adv(c);
       let mut pty = 0;
       if is_sym(c, ':') { adv(c); pty = parse_type_code(c); }
+      else if eq4(s, pp, pl, 's', 'e', 'l', 'f') { pty = mem_get_i64(mem_get_i64(vp, 36), fi); }
       vp_add_loc(vp, pp, pl, pty);
       if is_sym(c, ',') { adv(c); }
     }
@@ -1186,7 +1223,7 @@ pub fn vp_save_snb(vp: i64, path: i64) -> i64 effects { fs_write, mem } {
   let buf = mem_alloc(total + 64);
   let mut p = 0;
   p = b_ch(buf, p, 'S'); p = b_ch(buf, p, 'N'); p = b_ch(buf, p, 'B'); p = b_ch(buf, p, 'C');
-  p = b_ch(buf, p, 2); p = b_ch(buf, p, 0); p = b_ch(buf, p, 0); p = b_ch(buf, p, 0);
+  p = b_ch(buf, p, 3); p = b_ch(buf, p, 0); p = b_ch(buf, p, 0); p = b_ch(buf, p, 0);
   p = snb_put_i64(buf, p, mem_get_i64(vp, 15));
   p = snb_put_i64(buf, p, mem_get_i64(vp, 16));
   p = snb_put_i64(buf, p, fcnt);
@@ -1229,7 +1266,7 @@ pub fn vp_load_snb(path: i64, expect_h1: i64, expect_h2: i64) -> i64 effects { f
   let buf = mem_alloc(2097152);
   let n = fs_read_bytes(path, buf, 2090000);
   if n < 64 { mem_free(buf); return 0; }
-  if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'B' || mem_get_u8(buf, 3) != 'C' || mem_get_u8(buf, 4) != 2 {
+  if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'B' || mem_get_u8(buf, 3) != 'C' || mem_get_u8(buf, 4) != 3 {
     mem_free(buf); return 0;
   }
   let h1 = snb_get_i64(buf, 8);
@@ -1865,6 +1902,14 @@ pub fn vm_exec_intrinsic(vm: i64, bid: i64, argc: i64, args: i64, line: i64, fid
     if vm_heap_check(vm, a0, 0, 208, line, fid) != 0 { return 0; }
     if vm_heap_check(vm, a1, 0, a2 * 8, line, fid) != 0 { return 0; }
     return simd_biquad_stereo_dd128(a0, a1, a2);
+  }
+  // 88: cpu_features() -> VM 런타임 CPUID 직결 (bit0=SSE2, bit1=AVX, bit2=FMA3, bit3=AVX2)
+  if bid == 88 {
+    return cpu_features();
+  }
+  // 89: cpu_set_features(mask) -> VM 런타임 CPUID 캐시 덮어쓰기 (0=재탐지)
+  if bid == 89 {
+    return cpu_set_features(a0);
   }
   vm_trap(vm, 105, line, 0, 0, fid);
   return 0;

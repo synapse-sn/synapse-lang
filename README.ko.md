@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.2.1
+# ⚡ Synapse Lang (`snc`) v1.2.2
 
-> **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2/128-bit FMA3 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
+> **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2/128-bit FMA3(자동 SSE2 폴백) 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [synapse-lang-v1.2.1](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.1) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [synapse-lang-v1.2.2](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.2) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2(필드 분리 차용 · `region` O(1) 범프 할당 · RAII Auto-Drop)**와 **효과(Effect)·계약(Contract)**을 1급 문법으로 강제하면서, 개발·테스트·AI 에이전트 단계에서는 **세대-태그 힙 가드 바이트코드 VM(`--vm`) + 시계열 자기개선(`evolve`) + 결정론적 Q16.16 SNN(`snn`)**으로 밀리초 단위 즉시 실행하고, 배포 시에는 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`), `.snb` 바이트코드**를 직접 빌드하는 시스템 프로그래밍 언어입니다.
 
@@ -23,12 +23,12 @@
 ## 🚀 설치 및 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 (권장)
-[synapse-lang-v1.2.1 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.1)에서 `snc.exe` (`1,283,584 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+[synapse-lang-v1.2.2 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.2)에서 `snc.exe` (`1,309,696 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v1.2.1)
+# SHA-256 무결성 검증 (v1.2.2)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# 기대값: 2922650C64D9D5C11C7A233BC9B030491AF9BB6B9116EC46250A69CA2577D252
+# 기대값: 09D4609180C8A1237B8137F7A5E8A194A2BD7718BBF9C69E14CCCB60CBC60C1A
 ```
 
 ### 2. 첫 프로젝트 생성 & 실행
@@ -142,10 +142,13 @@ snc snn predict tests\ownership_v2_test.sn
 | **10-Band Stereo EQ (64s × 200k = 12.8M 프레임)** | **64-bit `f64x2` 0.86 µs/blk** / **128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× 빠름 · 128-bit 실시간 `-638 dB`** |
 | **내장 Q16.16 SNN 추론 (16→16→4, T=8)** | **16 µs / call** (1,000회 16ms) | — | 외부 ML 라이브러리 0% |
 
-### 4. v1.2.1 신규 내장: Lock-free Atomic · AVX2/128-bit FMA3 SIMD · 실시간 오디오 DSP
+### 4. v1.2.2 프로덕션 하드닝 · Lock-free Atomic · AVX2/128-bit FMA3 SIMD · 자동 SSE2 폴백
+- **CPUID 런타임 자동 감지 + 순수 SSE2 폴백**: `cpu_features()`(프로세스당 1회 CPUID+XGETBV 프로브, `.idata` ~1ns 캐시) 및 `cpu_set_features(mask)` 내장. AVX2/FMA3 미지원 구형 x86-64 CPU에서도 9종 SIMD·128-bit 커널이 크래시 없이 순수 SSE2(Dekker/Veltkamp 무오차 `TwoProd` + Knuth `TwoSum` 포함)로 자동 폴백됩니다.
+- **PE32+ DLL 기본 런타임 100% 보장**: `--target native-dll` 빌드가 `extern "C"` 유무와 무관하게 항상 `KERNEL32.dll` 19개 기본 런타임(`HeapAlloc`/`HeapFree`/`region`/`str_cat`/CPUID 캐시)을 포함한 4섹션 PE32+ DLL을 생성합니다.
 - **Lock-free Atomic 내장**: `atomic_load`, `atomic_store`(`xchg`), `atomic_add`(`lock xadd`), `atomic_cas`(`lock cmpxchg`), `atomic_fence`(`mfence`) + 64B 캐시라인 분리 무잠금 SPSC 링버퍼([std/atomic.sn](./std/atomic.sn))
-- **SSE / AVX2 / 128-bit FMA3 SIMD 내장**: `f64_fma`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`, `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf`, `simd_biquad_stereo_f32` (`f64x2`), **`simd_biquad_stereo_dd128` (128-bit Double-Double, 106-bit 가수, `-638 dB` 노이즈 플로어)** + [std/f128.sn](./std/f128.sn)
+- **SSE2 / AVX2 / 128-bit FMA3 SIMD 내장**: `f64_fma`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`, `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf`, `simd_biquad_stereo_f32` (`f64x2`), **`simd_biquad_stereo_dd128` (128-bit Double-Double, 106-bit 가수, `-638 dB` 노이즈 플로어)** + [std/f128.sn](./std/f128.sn)
 - **실시간 오디오 DSP ([std/audio.sn](./std/audio.sn))**: Win32 `VirtualLock` 물리 RAM 고정 + Windows MMCSS `Pro Audio` 실시간 스레드 등록 + Biquad IIR 필터
+- **7-Suite 통합 회귀·퍼징 검증**: [tests/hardening_suite_test.sn](./tests/hardening_suite_test.sn)(CPUID SSE2 폴백 동등성·결정론적 퍼징 100회·스트레스) 및 [tests/dll_runtime_host_test.sn](./tests/dll_runtime_host_test.sn) 포함 VM+Native 전 항목 통과.
 
 ---
 
