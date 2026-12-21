@@ -174,6 +174,8 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("dll_call_f64_3", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call_f64_4", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("fn_addr", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("f32_from_f64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("f32_to_f64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
     ] {
         fn_sigs.insert(
             name.to_string(),

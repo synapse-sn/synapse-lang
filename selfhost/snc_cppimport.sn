@@ -1,0 +1,768 @@
+// Synapse Lang 순수 .sn C++ 헤더(.hpp) 클래스·네임스페이스 자동 바인딩 & 예외 안전 브리지 생성기 (selfhost/snc_cppimport.sn)
+// CLI: snc cppimport <header.hpp> --dll <shim.dll> [-o <out.sn>] [--shim <bridge.cpp>] [--include <hdr>]
+// 기능:
+//  - C++ namespace / class / struct / public: / private: / protected: 스코프 추적
+//  - 클래스 생성자 -> `<Cls>_new`, 소멸자 자동 생성 -> `<Cls>_delete`, 공개 멤버 메서드 -> `<Cls>_<method>(self_ptr, ...)`
+//  - static 메서드 & namespace 자유 함수 -> `<Cls>_<method>(...)` / `<ns>_<fn>(...)`
+//  - 모든 C++ 브리지 함수에 `try { ... } catch (...)` 예외 방화벽 자동 삽입
+
+pub fn cpp_strip_comments_pp(src: i64, slen: i64, dst: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  let mut p = 0;
+  while i < slen {
+    let ch = mem_get_u8(src, i);
+    if ch == '/' && i + 1 < slen && mem_get_u8(src, i + 1) == '/' {
+      i = i + 2;
+      while i < slen && mem_get_u8(src, i) != '\n' { i = i + 1; }
+    } else if ch == '/' && i + 1 < slen && mem_get_u8(src, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < slen && !(mem_get_u8(src, i) == '*' && mem_get_u8(src, i + 1) == '/') { i = i + 1; }
+      if i + 1 < slen { i = i + 2; }
+    } else if ch == '#' {
+      let mut pp_done = 0;
+      while i < slen && pp_done == 0 {
+        if mem_get_u8(src, i) == '\\' && i + 1 < slen {
+          if mem_get_u8(src, i + 1) == '\n' { i = i + 2; }
+          else if mem_get_u8(src, i + 1) == '\r' && i + 2 < slen && mem_get_u8(src, i + 2) == '\n' { i = i + 3; }
+          else { i = i + 1; }
+        } else if mem_get_u8(src, i) == '\n' {
+          i = i + 1;
+          pp_done = 1;
+        } else {
+          i = i + 1;
+        }
+      }
+    } else if ch == '\r' || ch == '\n' || ch == '\t' {
+      p = b_ch(dst, p, ' ');
+      i = i + 1;
+    } else {
+      p = b_ch(dst, p, ch);
+      i = i + 1;
+    }
+  }
+  mem_set_u8(dst, p, 0);
+  return p;
+}
+
+pub fn cpp_is_void_ret(buf: i64, s: i64, e: i64) -> i64 effects { mem } {
+  if ci_has_char(buf, s, e, '*') != 0 { return 0; }
+  let w = mem_alloc(8);
+  mem_set_u8(w, 0, 'v'); mem_set_u8(w, 1, 'o'); mem_set_u8(w, 2, 'i'); mem_set_u8(w, 3, 'd');
+  return ci_contains_word(buf, s, e, w, 4);
+}
+
+pub fn cpp_is_static_decl(buf: i64, s: i64, e: i64) -> i64 effects { mem } {
+  let w = mem_alloc(8);
+  mem_set_u8(w, 0, 's'); mem_set_u8(w, 1, 't'); mem_set_u8(w, 2, 'a');
+  mem_set_u8(w, 3, 't'); mem_set_u8(w, 4, 'i'); mem_set_u8(w, 5, 'c');
+  return ci_contains_word(buf, s, e, w, 6);
+}
+
+pub fn cpp_has_skip_kw(buf: i64, s: i64, e: i64) -> i64 effects { mem } {
+  let w = mem_alloc(16);
+  // template / operator / friend / typedef / using
+  mem_set_u8(w, 0, 't'); mem_set_u8(w, 1, 'e'); mem_set_u8(w, 2, 'm'); mem_set_u8(w, 3, 'p');
+  mem_set_u8(w, 4, 'l'); mem_set_u8(w, 5, 'a'); mem_set_u8(w, 6, 't'); mem_set_u8(w, 7, 'e');
+  if ci_contains_word(buf, s, e, w, 8) != 0 { return 1; }
+  mem_set_u8(w, 0, 'o'); mem_set_u8(w, 1, 'p'); mem_set_u8(w, 2, 'e'); mem_set_u8(w, 3, 'r');
+  mem_set_u8(w, 4, 'a'); mem_set_u8(w, 5, 't'); mem_set_u8(w, 6, 'o'); mem_set_u8(w, 7, 'r');
+  if ci_contains_word(buf, s, e, w, 8) != 0 { return 1; }
+  mem_set_u8(w, 0, 'f'); mem_set_u8(w, 1, 'r'); mem_set_u8(w, 2, 'i'); mem_set_u8(w, 3, 'e');
+  mem_set_u8(w, 4, 'n'); mem_set_u8(w, 5, 'd');
+  if ci_contains_word(buf, s, e, w, 6) != 0 { return 1; }
+  mem_set_u8(w, 0, 't'); mem_set_u8(w, 1, 'y'); mem_set_u8(w, 2, 'p'); mem_set_u8(w, 3, 'e');
+  mem_set_u8(w, 4, 'd'); mem_set_u8(w, 5, 'e'); mem_set_u8(w, 6, 'f');
+  if ci_contains_word(buf, s, e, w, 7) != 0 { return 1; }
+  mem_set_u8(w, 0, 'u'); mem_set_u8(w, 1, 's'); mem_set_u8(w, 2, 'i'); mem_set_u8(w, 3, 'n');
+  mem_set_u8(w, 4, 'g');
+  if ci_contains_word(buf, s, e, w, 5) != 0 { return 1; }
+  return 0;
+}
+
+// static / virtual / inline / explicit / extern 접두어 제거 후 순수 C++ 반환 타입 복사
+pub fn cpp_append_clean_ret(dst: i64, p: i64, buf: i64, s: i64, e: i64) -> i64 effects { mem } {
+  let mut out_p = p;
+  let mut i = s;
+  let mut first = 1;
+  while i < e {
+    while i < e && mem_get_u8(buf, i) == ' ' { i = i + 1; }
+    if i < e {
+      let ts = i;
+      if is_alnum(mem_get_u8(buf, i)) {
+        while i < e && is_alnum(mem_get_u8(buf, i)) { i = i + 1; }
+        let tl = i - ts;
+        let is_skip = eq6(buf, ts, tl, 's', 't', 'a', 't', 'i', 'c')
+          || eq7(buf, ts, tl, 'v', 'i', 'r', 't', 'u', 'a', 'l')
+          || eq6(buf, ts, tl, 'i', 'n', 'l', 'i', 'n', 'e')
+          || eq6(buf, ts, tl, 'e', 'x', 't', 'e', 'r', 'n')
+          || (tl == 8 && mem_get_u8(buf, ts) == 'e' && mem_get_u8(buf, ts + 1) == 'x' && mem_get_u8(buf, ts + 7) == 't');
+        if !is_skip {
+          if first == 0 { out_p = b_ch(dst, out_p, ' '); }
+          out_p = b_append_slice(dst, out_p, buf, ts, tl);
+          first = 0;
+        }
+      } else {
+        out_p = b_ch(dst, out_p, mem_get_u8(buf, i));
+        first = 0;
+        i = i + 1;
+      }
+    }
+  }
+  return out_p;
+}
+
+// 현재 스코프 스택의 정규화 이름 조합 (sep=0이면 `_`, sep=1이면 `::`)
+pub fn cpp_append_scope_prefix(dst: i64, p: i64, buf: i64, sk_arr: i64, sn_s: i64, sn_l: i64, depth: i64, sep: i64) -> i64 effects { mem } {
+  let mut k = p;
+  let mut d = 0;
+  let mut emitted = 0;
+  while d < depth {
+    let kind = mem_get_i64(sk_arr, d);
+    let nl = mem_get_i64(sn_l, d);
+    if (kind == 1 || kind == 2 || kind == 3) && nl > 0 {
+      if emitted != 0 {
+        if sep != 0 { k = b_ch(dst, k, ':'); k = b_ch(dst, k, ':'); }
+        else { k = b_ch(dst, k, '_'); }
+      }
+      k = b_append_slice(dst, k, buf, mem_get_i64(sn_s, d), nl);
+      emitted = 1;
+    }
+    d = d + 1;
+  }
+  return k;
+}
+
+pub fn cmd_cppimport() -> i64 effects { io, fs_read, fs_write, mem } {
+  let t0 = sys_time_ms();
+  let hdr_p = mem_alloc(1024);
+  let dll_p = mem_alloc(256);
+  let out_p = mem_alloc(1024);
+  let shim_p = mem_alloc(1024);
+  let inc_p = mem_alloc(512);
+  let arg = mem_alloc(1024);
+  let mut has_hdr = 0;
+  let mut has_dll = 0;
+  let mut has_out = 0;
+  let mut has_shim = 0;
+  let mut has_inc = 0;
+
+  let mut idx = 2;
+  while idx < 18 {
+    let al = cli_arg_copy(idx, arg, 1020);
+    if al <= 0 {
+      idx = 18;
+    } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq3(arg, 2, 3, 'd', 'l', 'l') {
+      idx = idx + 1;
+      if cli_arg_copy(idx, dll_p, 250) > 0 { has_dll = 1; }
+      idx = idx + 1;
+    } else if al == 2 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == 'o' {
+      idx = idx + 1;
+      if cli_arg_copy(idx, out_p, 1020) > 0 { has_out = 1; }
+      idx = idx + 1;
+    } else if al == 6 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 's', 'h', 'i', 'm') {
+      idx = idx + 1;
+      if cli_arg_copy(idx, shim_p, 1020) > 0 { has_shim = 1; }
+      idx = idx + 1;
+    } else if al == 9 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'i', 'n', 'c', 'l', 'u', 'd', 'e') {
+      idx = idx + 1;
+      if cli_arg_copy(idx, inc_p, 500) > 0 { has_inc = 1; }
+      idx = idx + 1;
+    } else if mem_get_u8(arg, 0) == '-' {
+      idx = idx + 1;
+    } else {
+      cstr_copy(hdr_p, arg);
+      has_hdr = 1;
+      idx = idx + 1;
+    }
+  }
+
+  if has_hdr == 0 || has_dll == 0 {
+    say_err_code('X', 1);
+    return 2;
+  }
+  if is_safe_dll_name(dll_p, cstr_len(dll_p)) == 0 {
+    say_err_code('X', 2);
+    return 2;
+  }
+  if has_inc == 0 {
+    path_basename(hdr_p, inc_p);
+  }
+
+  let src = mem_alloc(1048576);
+  let slen = fs_read_bytes(hdr_p, src, 1040000);
+  if slen <= 0 {
+    say_err_code('X', 4);
+    return 1;
+  }
+
+  let clean = mem_alloc(1048576);
+  let clen = cpp_strip_comments_pp(src, slen, clean);
+
+  let out = mem_alloc(1048576);
+  let mut op = 0;
+  let shim = mem_alloc(1048576);
+  let mut sp = 0;
+
+  // .sn 헤더
+  op = b_ch(out, op, '/'); op = b_ch(out, op, '/'); op = b_ch(out, op, ' ');
+  op = b_ch(out, op, 's'); op = b_ch(out, op, 'n'); op = b_ch(out, op, 'c'); op = b_ch(out, op, ' ');
+  op = b_ch(out, op, 'c'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 'i');
+  op = b_ch(out, op, 'm'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 'o'); op = b_ch(out, op, 'r');
+  op = b_ch(out, op, 't'); op = b_ch(out, op, ':'); op = b_ch(out, op, ' ');
+  op = b_append_cstr(out, op, hdr_p);
+  op = b_ch(out, op, ' '); op = b_ch(out, op, '-'); op = b_ch(out, op, '>'); op = b_ch(out, op, ' ');
+  op = b_append_cstr(out, op, dll_p);
+  op = b_ch(out, op, '\n');
+
+  op = b_ch(out, op, 'e'); op = b_ch(out, op, 'x'); op = b_ch(out, op, 't'); op = b_ch(out, op, 'e');
+  op = b_ch(out, op, 'r'); op = b_ch(out, op, 'n'); op = b_ch(out, op, ' ');
+  op = b_ch(out, op, '"'); op = b_ch(out, op, 'C'); op = b_ch(out, op, '+'); op = b_ch(out, op, '+');
+  op = b_ch(out, op, '"'); op = b_ch(out, op, ' ');
+  op = b_ch(out, op, 'f'); op = b_ch(out, op, 'r'); op = b_ch(out, op, 'o'); op = b_ch(out, op, 'm');
+  op = b_ch(out, op, ' '); op = b_ch(out, op, '"');
+  op = b_append_cstr(out, op, dll_p);
+  op = b_ch(out, op, '"'); op = b_ch(out, op, ' '); op = b_ch(out, op, '{'); op = b_ch(out, op, '\n');
+
+  // .cpp 브리지 헤더 (#include "<inc>" + SN_EXPORT 매크로 + extern "C" {)
+  sp = b_ch(shim, sp, '#'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'c');
+  sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'u'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'e');
+  sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '"');
+  sp = b_append_cstr(shim, sp, inc_p);
+  sp = b_ch(shim, sp, '"'); sp = b_ch(shim, sp, '\n');
+
+  sp = b_ch(shim, sp, '#'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'c');
+  sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'u'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'e');
+  sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '<'); sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, 's');
+  sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n');
+  sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, '>'); sp = b_ch(shim, sp, '\n');
+
+  sp = b_ch(shim, sp, '#'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'f');
+  sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, ' ');
+  sp = b_ch(shim, sp, 'S'); sp = b_ch(shim, sp, 'N'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'E');
+  sp = b_ch(shim, sp, 'X'); sp = b_ch(shim, sp, 'P'); sp = b_ch(shim, sp, 'O'); sp = b_ch(shim, sp, 'R');
+  sp = b_ch(shim, sp, 'T'); sp = b_ch(shim, sp, ' ');
+  sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'e');
+  sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'p');
+  sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, '('); sp = b_ch(shim, sp, 'd');
+  sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'x');
+  sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 't');
+  sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, '\n');
+
+  sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'x'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'e');
+  sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, ' ');
+  sp = b_ch(shim, sp, '"'); sp = b_ch(shim, sp, 'C'); sp = b_ch(shim, sp, '"'); sp = b_ch(shim, sp, ' ');
+  sp = b_ch(shim, sp, '{'); sp = b_ch(shim, sp, '\n');
+
+  // 스코프 스택 (최대 16): kind(0=body, 1=namespace, 2=class, 3=struct, 4=externC), name_s, name_l, vis(0=priv,1=pub)
+  let sk_arr = mem_alloc(128);
+  let sn_s = mem_alloc(128);
+  let sn_l = mem_alloc(128);
+  let sv_arr = mem_alloc(128);
+  let mut sdepth = 0;
+  let mut body_depth = 0;
+
+  let mut fn_cnt = 0;
+  let mut cls_cnt = 0;
+  let mut skip_cnt = 0;
+  let mut pos = 0;
+
+  while pos < clen {
+    // 본문(함수 구현부) 내부면 중괄호 매칭만 수행
+    if body_depth > 0 {
+      let bc = mem_get_u8(clean, pos);
+      if bc == '{' { body_depth = body_depth + 1; }
+      else if bc == '}' { body_depth = body_depth - 1; }
+      pos = pos + 1;
+    } else {
+      // 공백 스킵
+      while pos < clen && mem_get_u8(clean, pos) == ' ' { pos = pos + 1; }
+      if pos < clen {
+        let ch = mem_get_u8(clean, pos);
+        if ch == '}' {
+          if sdepth > 0 { sdepth = sdepth - 1; }
+          pos = pos + 1;
+          // 클래스/구조체 닫는 '}' 뒤 ';' 스킵
+          while pos < clen && mem_get_u8(clean, pos) == ' ' { pos = pos + 1; }
+          if pos < clen && mem_get_u8(clean, pos) == ';' { pos = pos + 1; }
+        } else if ch == ';' {
+          pos = pos + 1;
+        } else {
+          // 접근 지정자 `public:` / `private:` / `protected:` 감지
+          let mut handled_acc = 0;
+          if sdepth > 0 && (mem_get_i64(sk_arr, sdepth - 1) == 2 || mem_get_i64(sk_arr, sdepth - 1) == 3) {
+            let mut ak = pos;
+            while ak < clen && is_alnum(mem_get_u8(clean, ak)) { ak = ak + 1; }
+            let mut ac = ak;
+            while ac < clen && mem_get_u8(clean, ac) == ' ' { ac = ac + 1; }
+            if ac < clen && mem_get_u8(clean, ac) == ':' && !(ac + 1 < clen && mem_get_u8(clean, ac + 1) == ':') {
+              if eq6(clean, pos, ak - pos, 'p', 'u', 'b', 'l', 'i', 'c') {
+                mem_set_i64(sv_arr, sdepth - 1, 1);
+                pos = ac + 1;
+                handled_acc = 1;
+              } else if eq7(clean, pos, ak - pos, 'p', 'r', 'i', 'v', 'a', 't', 'e') {
+                mem_set_i64(sv_arr, sdepth - 1, 0);
+                pos = ac + 1;
+                handled_acc = 1;
+              } else if ak - pos == 9 && eq6(clean, pos, 6, 'p', 'r', 'o', 't', 'e', 'c') {
+                mem_set_i64(sv_arr, sdepth - 1, 0);
+                pos = ac + 1;
+                handled_acc = 1;
+              }
+            }
+          }
+
+          if handled_acc == 0 {
+            // 다음 `;` 또는 `{` 또는 `}`까지 선언 세그먼트 수집 (괄호 중첩 유지)
+            let seg_s = pos;
+            let mut pd = 0;
+            let mut term = 0;
+            while pos < clen && term == 0 {
+              let sc = mem_get_u8(clean, pos);
+              if sc == '(' { pd = pd + 1; pos = pos + 1; }
+              else if sc == ')' { if pd > 0 { pd = pd - 1; } pos = pos + 1; }
+              else if pd == 0 && (sc == ';' || sc == '{' || sc == '}') { term = sc; }
+              else { pos = pos + 1; }
+            }
+            let seg_e = pos;
+            if term == ';' || term == '{' { pos = pos + 1; }
+
+            let mut s = seg_s;
+            let mut e = seg_e;
+            while s < e && mem_get_u8(clean, s) == ' ' { s = s + 1; }
+            while e > s && mem_get_u8(clean, e - 1) == ' ' { e = e - 1; }
+
+            // 첫 키워드 확인
+            let mut kw_e = s;
+            while kw_e < e && is_alnum(mem_get_u8(clean, kw_e)) { kw_e = kw_e + 1; }
+            let kw_l = kw_e - s;
+
+            if term == '{' && kw_l == 9 && eq6(clean, s, 6, 'n', 'a', 'm', 'e', 's', 'p') {
+              // namespace <name> {
+              let mut ns = kw_e;
+              while ns < e && mem_get_u8(clean, ns) == ' ' { ns = ns + 1; }
+              let mut ne = ns;
+              while ne < e && is_alnum(mem_get_u8(clean, ne)) { ne = ne + 1; }
+              if sdepth < 16 {
+                mem_set_i64(sk_arr, sdepth, 1);
+                mem_set_i64(sn_s, sdepth, ns);
+                mem_set_i64(sn_l, sdepth, ne - ns);
+                mem_set_i64(sv_arr, sdepth, 1);
+                sdepth = sdepth + 1;
+              }
+            } else if term == '{' && (eq5(clean, s, kw_l, 'c', 'l', 'a', 's', 's') || eq6(clean, s, kw_l, 's', 't', 'r', 'u', 'c', 't')) {
+              // class / struct <Name> {
+              let is_cls = eq5(clean, s, kw_l, 'c', 'l', 'a', 's', 's');
+              let mut cs = kw_e;
+              while cs < e && mem_get_u8(clean, cs) == ' ' { cs = cs + 1; }
+              let mut ce = cs;
+              while ce < e && is_alnum(mem_get_u8(clean, ce)) { ce = ce + 1; }
+              if ce > cs && sdepth < 16 {
+                mem_set_i64(sk_arr, sdepth, 3 - is_cls); // 2=class, 3=struct
+                mem_set_i64(sn_s, sdepth, cs);
+                mem_set_i64(sn_l, sdepth, ce - cs);
+                mem_set_i64(sv_arr, sdepth, 1 - is_cls); // class=private(0), struct=public(1)
+                sdepth = sdepth + 1;
+                cls_cnt = cls_cnt + 1;
+
+                // 클래스별 자동 소멸자 바인딩 `<Prefix>_delete(self_ptr: i64) -> i64` 방출
+                op = b_ch(out, op, ' '); op = b_ch(out, op, ' ');
+                op = b_ch(out, op, 'p'); op = b_ch(out, op, 'u'); op = b_ch(out, op, 'b'); op = b_ch(out, op, ' ');
+                op = b_ch(out, op, 'f'); op = b_ch(out, op, 'n'); op = b_ch(out, op, ' ');
+                op = cpp_append_scope_prefix(out, op, clean, sk_arr, sn_s, sn_l, sdepth, 0);
+                op = b_ch(out, op, '_'); op = b_ch(out, op, 'd'); op = b_ch(out, op, 'e'); op = b_ch(out, op, 'l');
+                op = b_ch(out, op, 'e'); op = b_ch(out, op, 't'); op = b_ch(out, op, 'e'); op = b_ch(out, op, '(');
+                op = b_ch(out, op, 's'); op = b_ch(out, op, 'e'); op = b_ch(out, op, 'l'); op = b_ch(out, op, 'f');
+                op = b_ch(out, op, '_'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 't'); op = b_ch(out, op, 'r');
+                op = b_ch(out, op, ':'); op = b_ch(out, op, ' '); op = b_ch(out, op, 'i'); op = b_ch(out, op, '6');
+                op = b_ch(out, op, '4'); op = b_ch(out, op, ')'); op = b_ch(out, op, ' '); op = b_ch(out, op, '-');
+                op = b_ch(out, op, '>'); op = b_ch(out, op, ' '); op = b_ch(out, op, 'i'); op = b_ch(out, op, '6');
+                op = b_ch(out, op, '4'); op = b_ch(out, op, ' '); op = b_ch(out, op, 'a'); op = b_ch(out, op, 's');
+                op = b_ch(out, op, ' '); op = b_ch(out, op, '"'); op = b_ch(out, op, 's'); op = b_ch(out, op, 'n');
+                op = b_ch(out, op, '_'); op = b_ch(out, op, 'c'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 'p');
+                op = b_ch(out, op, '_');
+                op = cpp_append_scope_prefix(out, op, clean, sk_arr, sn_s, sn_l, sdepth, 0);
+                op = b_ch(out, op, '_'); op = b_ch(out, op, 'd'); op = b_ch(out, op, 'e'); op = b_ch(out, op, 'l');
+                op = b_ch(out, op, 'e'); op = b_ch(out, op, 't'); op = b_ch(out, op, 'e'); op = b_ch(out, op, '"');
+                op = b_ch(out, op, ';'); op = b_ch(out, op, '\n');
+
+                sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, 'S'); sp = b_ch(shim, sp, 'N'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'E');
+                sp = b_ch(shim, sp, 'X'); sp = b_ch(shim, sp, 'P'); sp = b_ch(shim, sp, 'O'); sp = b_ch(shim, sp, 'R');
+                sp = b_ch(shim, sp, 'T'); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, '6');
+                sp = b_ch(shim, sp, '4'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'c');
+                sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, '_');
+                sp = cpp_append_scope_prefix(shim, sp, clean, sk_arr, sn_s, sn_l, sdepth, 0);
+                sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'l');
+                sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, '(');
+                sp = b_ch(shim, sp, 'v'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'd');
+                sp = b_ch(shim, sp, '*'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'e');
+                sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'p');
+                sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, '{'); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'e');
+                sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 't');
+                sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'c');
+                sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, '<');
+                sp = cpp_append_scope_prefix(shim, sp, clean, sk_arr, sn_s, sn_l, sdepth, 1);
+                sp = b_ch(shim, sp, '*'); sp = b_ch(shim, sp, '>'); sp = b_ch(shim, sp, '(');
+                sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'f');
+                sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r');
+                sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ';'); sp = b_ch(shim, sp, ' ');
+                sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'u');
+                sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '0');
+                sp = b_ch(shim, sp, ';'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '}'); sp = b_ch(shim, sp, '\n');
+                fn_cnt = fn_cnt + 1;
+              } else {
+                body_depth = 1;
+              }
+            } else if term == '{' && eq6(clean, s, kw_l, 'e', 'x', 't', 'e', 'r', 'n') {
+              // extern "C" {
+              if sdepth < 16 {
+                mem_set_i64(sk_arr, sdepth, 4);
+                mem_set_i64(sn_s, sdepth, 0);
+                mem_set_i64(sn_l, sdepth, 0);
+                mem_set_i64(sv_arr, sdepth, 1);
+                sdepth = sdepth + 1;
+              }
+            } else {
+              // 함수/생성자/메서드 선언 판별 (인라인 본문 `{ ... }`가 붙은 경우 body_depth=1 설정)
+              let cur_vis = 1;
+              let mut is_pub_scope = 1;
+              let mut in_cls = 0;
+              if sdepth > 0 {
+                let top_k = mem_get_i64(sk_arr, sdepth - 1);
+                if top_k == 2 || top_k == 3 {
+                  in_cls = 1;
+                  is_pub_scope = mem_get_i64(sv_arr, sdepth - 1);
+                }
+              }
+              let _cv = cur_vis;
+
+              if is_pub_scope != 0 && s < e && cpp_has_skip_kw(clean, s, e) == 0 {
+                // 생성자 초기화 리스트(`) : x(a)`) 앞의 `(` `)` 찾기
+                let mut lp = -1;
+                let mut rp = -1;
+                let mut fscan = s;
+                while fscan < e && lp < 0 {
+                  if mem_get_u8(clean, fscan) == '(' { lp = fscan; }
+                  fscan = fscan + 1;
+                }
+                if lp >= s {
+                  let mut dd = 1;
+                  let mut rscan = lp + 1;
+                  while rscan < e && dd > 0 {
+                    if mem_get_u8(clean, rscan) == '(' { dd = dd + 1; }
+                    else if mem_get_u8(clean, rscan) == ')' { dd = dd - 1; }
+                    if dd == 0 { rp = rscan; }
+                    rscan = rscan + 1;
+                  }
+                }
+
+                if lp > s && rp > lp {
+                  let mut fe = lp;
+                  while fe > s && mem_get_u8(clean, fe - 1) == ' ' { fe = fe - 1; }
+                  let mut fs = fe;
+                  while fs > s && is_alnum(mem_get_u8(clean, fs - 1)) { fs = fs - 1; }
+                  let fl = fe - fs;
+
+                  // 소멸자 `~Cls()` 는 자동 생성했으므로 스킵
+                  let is_dtor = (fs > s && mem_get_u8(clean, fs - 1) == '~');
+                  let has_eq_before = ci_has_char(clean, s, fs, '=');
+
+                  if fl > 0 && is_alpha(mem_get_u8(clean, fs)) && !is_dtor && has_eq_before == 0 {
+                    // 생성자 판별: 클래스 내부이며 이름이 클래스명과 일치
+                    let mut is_ctor = 0;
+                    if in_cls != 0 && eq_slice(clean, fs, fl, mem_get_i64(sn_s, sdepth - 1), mem_get_i64(sn_l, sdepth - 1)) {
+                      is_ctor = 1;
+                    }
+                    let is_stat = cpp_is_static_decl(clean, s, fs);
+                    let need_self = (in_cls != 0 && is_ctor == 0 && is_stat == 0);
+
+                    let mut ps = lp + 1;
+                    let mut pe = rp;
+                    while ps < pe && mem_get_u8(clean, ps) == ' ' { ps = ps + 1; }
+                    while pe > ps && mem_get_u8(clean, pe - 1) == ' ' { pe = pe - 1; }
+                    let is_void_p = (pe - ps == 4 && eq4(clean, ps, 4, 'v', 'o', 'i', 'd'));
+                    let has_dots = ci_has_dots(clean, ps, pe);
+
+                    // 파라미터 분할
+                    let p_s = mem_alloc(256);
+                    let p_e = mem_alloc(256);
+                    let mut pcnt = 0;
+                    if ps < pe && !is_void_p && has_dots == 0 {
+                      let mut cur_ps = ps;
+                      let mut pd2 = 0;
+                      let mut q = ps;
+                      while q <= pe {
+                        if q == pe || (mem_get_u8(clean, q) == ',' && pd2 == 0) {
+                          if pcnt < 16 {
+                            mem_set_i64(p_s, pcnt, cur_ps);
+                            mem_set_i64(p_e, pcnt, q);
+                          }
+                          pcnt = pcnt + 1;
+                          cur_ps = q + 1;
+                        } else if mem_get_u8(clean, q) == '(' { pd2 = pd2 + 1; }
+                        else if mem_get_u8(clean, q) == ')' { pd2 = pd2 - 1; }
+                        q = q + 1;
+                      }
+                    }
+
+                    let total_args = pcnt + need_self;
+                    if has_dots != 0 || total_args > 12 || (is_ctor == 0 && fs == s) {
+                      skip_cnt = skip_cnt + 1;
+                    } else {
+                      let is_void_r = (is_ctor == 0 && cpp_is_void_ret(clean, s, fs) != 0);
+                      let mut ret_sn_tc = 2;
+                      if is_ctor == 0 { ret_sn_tc = ci_map_c_type(clean, s, fs, 1); }
+
+                      // 1) .sn 선언 방출
+                      let has_scope_pfx = (sdepth > 0 && (mem_get_i64(sk_arr, 0) == 1 || mem_get_i64(sk_arr, 0) == 2 || mem_get_i64(sk_arr, 0) == 3));
+                      let need_c_alias = (!has_scope_pfx && ci_is_sn_reserved(clean, fs, fl) != 0);
+                      op = b_ch(out, op, ' '); op = b_ch(out, op, ' ');
+                      op = b_ch(out, op, 'p'); op = b_ch(out, op, 'u'); op = b_ch(out, op, 'b'); op = b_ch(out, op, ' ');
+                      op = b_ch(out, op, 'f'); op = b_ch(out, op, 'n'); op = b_ch(out, op, ' ');
+                      if has_scope_pfx {
+                        op = cpp_append_scope_prefix(out, op, clean, sk_arr, sn_s, sn_l, sdepth, 0);
+                        op = b_ch(out, op, '_');
+                      } else if need_c_alias {
+                        op = b_ch(out, op, 'c'); op = b_ch(out, op, '_');
+                      }
+                      if is_ctor != 0 {
+                        op = b_ch(out, op, 'n'); op = b_ch(out, op, 'e'); op = b_ch(out, op, 'w');
+                      } else {
+                        op = b_append_slice(out, op, clean, fs, fl);
+                      }
+                      op = b_ch(out, op, '(');
+
+                      let mut arg_emitted = 0;
+                      if need_self != 0 {
+                        op = b_ch(out, op, 's'); op = b_ch(out, op, 'e'); op = b_ch(out, op, 'l'); op = b_ch(out, op, 'f');
+                        op = b_ch(out, op, '_'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 't'); op = b_ch(out, op, 'r');
+                        op = b_ch(out, op, ':'); op = b_ch(out, op, ' '); op = b_ch(out, op, 'i'); op = b_ch(out, op, '6');
+                        op = b_ch(out, op, '4');
+                        arg_emitted = 1;
+                      }
+
+                      // 파라미터 이름/타입 배열 저장 (.cpp 브리지 재사용)
+                      let pn_s = mem_alloc(128);
+                      let pn_l = mem_alloc(128);
+                      let pt_s = mem_alloc(128);
+                      let pt_l = mem_alloc(128);
+                      let mut pi = 0;
+                      while pi < pcnt {
+                        if arg_emitted != 0 { op = b_ch(out, op, ','); op = b_ch(out, op, ' '); }
+                        let mut as_p = mem_get_i64(p_s, pi);
+                        let mut ae_p = mem_get_i64(p_e, pi);
+                        // 기본값 `= ...` 제거
+                        let mut eq_scan = as_p;
+                        while eq_scan < ae_p {
+                          if mem_get_u8(clean, eq_scan) == '=' { ae_p = eq_scan; }
+                          eq_scan = eq_scan + 1;
+                        }
+                        while as_p < ae_p && mem_get_u8(clean, as_p) == ' ' { as_p = as_p + 1; }
+                        while ae_p > as_p && mem_get_u8(clean, ae_p - 1) == ' ' { ae_p = ae_p - 1; }
+
+                        let mut ns = ae_p;
+                        while ns > as_p && is_alnum(mem_get_u8(clean, ns - 1)) { ns = ns - 1; }
+                        let nl = ae_p - ns;
+                        let has_nm = (nl > 0 && is_alpha(mem_get_u8(clean, ns)) && ns > as_p && ci_is_c_type_kw(clean, ns, nl) == 0);
+                        let ptc = ci_map_c_type(clean, as_p, ae_p, 0);
+
+                        if has_nm {
+                          mem_set_i64(pn_s, pi, ns);
+                          mem_set_i64(pn_l, pi, nl);
+                          let mut te = ns;
+                          while te > as_p && mem_get_u8(clean, te - 1) == ' ' { te = te - 1; }
+                          mem_set_i64(pt_s, pi, as_p);
+                          mem_set_i64(pt_l, pi, te - as_p);
+                          if ci_is_sn_reserved(clean, ns, nl) != 0 {
+                            op = b_ch(out, op, 'a'); op = b_ch(out, op, '_');
+                          }
+                          op = b_append_slice(out, op, clean, ns, nl);
+                        } else {
+                          mem_set_i64(pn_s, pi, -1);
+                          mem_set_i64(pn_l, pi, 0);
+                          mem_set_i64(pt_s, pi, as_p);
+                          mem_set_i64(pt_l, pi, ae_p - as_p);
+                          op = b_ch(out, op, 'p');
+                          op = b_append_u64(out, op, pi);
+                        }
+                        op = b_ch(out, op, ':'); op = b_ch(out, op, ' ');
+                        op = ci_append_sn_type(out, op, ptc);
+                        arg_emitted = 1;
+                        pi = pi + 1;
+                      }
+
+                      op = b_ch(out, op, ')'); op = b_ch(out, op, ' ');
+                      op = b_ch(out, op, '-'); op = b_ch(out, op, '>'); op = b_ch(out, op, ' ');
+                      op = ci_append_sn_type(out, op, ret_sn_tc);
+                      op = b_ch(out, op, ' '); op = b_ch(out, op, 'a'); op = b_ch(out, op, 's'); op = b_ch(out, op, ' ');
+                      op = b_ch(out, op, '"'); op = b_ch(out, op, 's'); op = b_ch(out, op, 'n'); op = b_ch(out, op, '_');
+                      op = b_ch(out, op, 'c'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 'p'); op = b_ch(out, op, '_');
+                      if has_scope_pfx {
+                        op = cpp_append_scope_prefix(out, op, clean, sk_arr, sn_s, sn_l, sdepth, 0);
+                        op = b_ch(out, op, '_');
+                      }
+                      if is_ctor != 0 {
+                        op = b_ch(out, op, 'n'); op = b_ch(out, op, 'e'); op = b_ch(out, op, 'w');
+                      } else {
+                        op = b_append_slice(out, op, clean, fs, fl);
+                      }
+                      op = b_ch(out, op, '"'); op = b_ch(out, op, ';'); op = b_ch(out, op, '\n');
+
+                      // 2) .cpp 예외 안전 extern "C" 브리지 방출
+                      sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, 'S'); sp = b_ch(shim, sp, 'N'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'E');
+                      sp = b_ch(shim, sp, 'X'); sp = b_ch(shim, sp, 'P'); sp = b_ch(shim, sp, 'O'); sp = b_ch(shim, sp, 'R');
+                      sp = b_ch(shim, sp, 'T'); sp = b_ch(shim, sp, ' ');
+                      if is_ctor != 0 {
+                        sp = b_ch(shim, sp, 'v'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, '*');
+                      } else if is_void_r {
+                        sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, '6');
+                        sp = b_ch(shim, sp, '4'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 't');
+                      } else {
+                        sp = cpp_append_clean_ret(shim, sp, clean, s, fs);
+                      }
+                      sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, '_');
+                      sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, '_');
+                      if has_scope_pfx {
+                        sp = cpp_append_scope_prefix(shim, sp, clean, sk_arr, sn_s, sn_l, sdepth, 0);
+                        sp = b_ch(shim, sp, '_');
+                      }
+                      if is_ctor != 0 {
+                        sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'w');
+                      } else {
+                        sp = b_append_slice(shim, sp, clean, fs, fl);
+                      }
+                      sp = b_ch(shim, sp, '(');
+                      let mut s_ae = 0;
+                      if need_self != 0 {
+                        sp = b_ch(shim, sp, 'v'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'd');
+                        sp = b_ch(shim, sp, '*'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'e');
+                        sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'p');
+                        sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r');
+                        s_ae = 1;
+                      }
+                      let mut si = 0;
+                      while si < pcnt {
+                        if s_ae != 0 { sp = b_ch(shim, sp, ','); sp = b_ch(shim, sp, ' '); }
+                        sp = b_append_slice(shim, sp, clean, mem_get_i64(pt_s, si), mem_get_i64(pt_l, si));
+                        sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, 'a'); sp = b_append_u64(shim, sp, si);
+                        s_ae = 1;
+                        si = si + 1;
+                      }
+                      sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '{'); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'y'); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, '{'); sp = b_ch(shim, sp, ' ');
+
+                      if is_ctor != 0 {
+                        sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'u');
+                        sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, ' ');
+                        sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'w'); sp = b_ch(shim, sp, ' ');
+                        sp = cpp_append_scope_prefix(shim, sp, clean, sk_arr, sn_s, sn_l, sdepth, 1);
+                      } else {
+                        if !is_void_r {
+                          sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'u');
+                          sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, ' ');
+                        }
+                        if need_self != 0 {
+                          sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 't');
+                          sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'c');
+                          sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, '<');
+                          sp = cpp_append_scope_prefix(shim, sp, clean, sk_arr, sn_s, sn_l, sdepth, 1);
+                          sp = b_ch(shim, sp, '*'); sp = b_ch(shim, sp, '>'); sp = b_ch(shim, sp, '(');
+                          sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'l'); sp = b_ch(shim, sp, 'f');
+                          sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r');
+                          sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, '-'); sp = b_ch(shim, sp, '>');
+                        } else if has_scope_pfx {
+                          sp = cpp_append_scope_prefix(shim, sp, clean, sk_arr, sn_s, sn_l, sdepth, 1);
+                          sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, ':');
+                        }
+                        sp = b_append_slice(shim, sp, clean, fs, fl);
+                      }
+                      sp = b_ch(shim, sp, '(');
+                      let mut ci = 0;
+                      while ci < pcnt {
+                        if ci > 0 { sp = b_ch(shim, sp, ','); sp = b_ch(shim, sp, ' '); }
+                        sp = b_ch(shim, sp, 'a'); sp = b_append_u64(shim, sp, ci);
+                        ci = ci + 1;
+                      }
+                      sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ';'); sp = b_ch(shim, sp, ' ');
+                      if is_void_r {
+                        sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'u');
+                        sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '0');
+                        sp = b_ch(shim, sp, ';'); sp = b_ch(shim, sp, ' ');
+                      }
+                      sp = b_ch(shim, sp, '}'); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, 'c'); sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'c');
+                      sp = b_ch(shim, sp, 'h'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '('); sp = b_ch(shim, sp, '.');
+                      sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, '{'); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'u');
+                      sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '0');
+                      sp = b_ch(shim, sp, ';'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '}'); sp = b_ch(shim, sp, ' ');
+                      sp = b_ch(shim, sp, '}'); sp = b_ch(shim, sp, '\n');
+                      fn_cnt = fn_cnt + 1;
+                    }
+                  }
+                }
+              }
+
+              // 인라인 본문 `{ ... }`가 있었으면 본문 스킵 모드 진입
+              if term == '{' {
+                body_depth = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  op = b_ch(out, op, '}'); op = b_ch(out, op, '\n');
+  sp = b_ch(shim, sp, '}'); sp = b_ch(shim, sp, '\n');
+
+  if has_shim != 0 {
+    if fs_write_bytes(shim_p, shim, sp) != sp {
+      say_err_code('X', 9);
+      return 1;
+    }
+  }
+  if has_out != 0 {
+    if fs_write_bytes(out_p, out, op) != op {
+      say_err_code('X', 9);
+      return 1;
+    }
+    let dt = sys_time_ms() - t0;
+    let msg = mem_alloc(512);
+    let mut mp = 0;
+    mp = b_ch(msg, mp, '['); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, 'n'); mp = b_ch(msg, mp, 'c');
+    mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, 'c'); mp = b_ch(msg, mp, 'p'); mp = b_ch(msg, mp, 'p');
+    mp = b_ch(msg, mp, 'i'); mp = b_ch(msg, mp, 'm'); mp = b_ch(msg, mp, 'p'); mp = b_ch(msg, mp, 'o');
+    mp = b_ch(msg, mp, 'r'); mp = b_ch(msg, mp, 't'); mp = b_ch(msg, mp, ']'); mp = b_ch(msg, mp, ' ');
+    mp = b_ch(msg, mp, 'O'); mp = b_ch(msg, mp, 'K'); mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|');
+    mp = b_ch(msg, mp, ' ');
+    mp = b_append_cstr(msg, mp, out_p);
+    mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+    mp = b_ch(msg, mp, 'c'); mp = b_ch(msg, mp, 'l'); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, '=');
+    mp = b_append_u64(msg, mp, cls_cnt);
+    mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+    mp = b_ch(msg, mp, 'f'); mp = b_ch(msg, mp, 'n'); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, '=');
+    mp = b_append_u64(msg, mp, fn_cnt);
+    mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+    mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, 'k'); mp = b_ch(msg, mp, 'i'); mp = b_ch(msg, mp, 'p');
+    mp = b_ch(msg, mp, '=');
+    mp = b_append_u64(msg, mp, skip_cnt);
+    mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+    mp = b_append_u64(msg, mp, dt);
+    mp = b_ch(msg, mp, 'm'); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, '\n');
+    say_buf(msg, mp);
+  } else {
+    say_buf(out, op);
+  }
+  return 0;
+}
