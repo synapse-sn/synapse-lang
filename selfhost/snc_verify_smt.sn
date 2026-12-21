@@ -1,0 +1,163 @@
+// Synapse Lang 순수 .sn 관계형 계약 & 기호 구간 검증기 (selfhost/snc_verify_smt.sn)
+// 검증 항목:
+//  1) `ensures { result <= limit }` / `ensures { result >= lo }` 관계형 사후조건 검증
+//     (clamp/min/max/상수 반환의 기호 상한·하한 전파로 위반 시 ERR V=72 차단)
+//  2) `requires { b != 0 }` / `requires { x > 0 }` 사전조건의 상수 호출 위반(ERR V=73) 탐지
+
+pub fn smt_verify_contracts(c: i64, proved_out: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let tcnt = cget(c, 6);
+  let op_le = '<' * 256 + '=';
+  let op_ge = '>' * 256 + '=';
+  let mut proved = 0;
+  let mut i = 0;
+
+  while i < tcnt {
+    if tk_kind(c, i) == 2 && eq2(s, tk_pos(c, i), tk_len(c, i), 'f', 'n') {
+      // 함수 헤드에서 requires / ensures 절 수집
+      let mut j = i + 1;
+      let mut ens_has_upper = 0;
+      let mut ens_upper_is_const = 0;
+      let mut ens_upper_val = 0;
+      let mut ens_upper_p = 0;
+      let mut ens_upper_l = 0;
+
+      let mut ens_has_lower = 0;
+      let mut ens_lower_is_const = 0;
+      let mut ens_lower_val = 0;
+      let mut ens_lower_p = 0;
+      let mut ens_lower_l = 0;
+
+      while j < tcnt && !(tk_kind(c, j) == 4 && tk_val(c, j) == '{') && !(tk_kind(c, j) == 4 && tk_val(c, j) == ';') {
+        if tk_kind(c, j) == 2 && eq7(s, tk_pos(c, j), tk_len(c, j), 'e', 'n', 's', 'u', 'r', 'e', 's') {
+          j = j + 1;
+          if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+            let mut k = j + 1;
+            let mut d = 1;
+            while k < tcnt && d > 0 {
+              if tk_kind(c, k) == 4 && tk_val(c, k) == '{' { d = d + 1; }
+              else if tk_kind(c, k) == 4 && tk_val(c, k) == '}' { d = d - 1; }
+              else if d == 1 && tk_kind(c, k) == 2 && eq6(s, tk_pos(c, k), tk_len(c, k), 'r', 'e', 's', 'u', 'l', 't') {
+                if k + 2 < tcnt && tk_kind(c, k + 1) == 4 {
+                  let cop = tk_val(c, k + 1);
+                  if cop == op_le || cop == '<' {
+                    ens_has_upper = 1;
+                    if tk_kind(c, k + 2) == 1 {
+                      ens_upper_is_const = 1;
+                      ens_upper_val = tk_val(c, k + 2);
+                      if cop == '<' { ens_upper_val = ens_upper_val - 1; }
+                    } else if tk_kind(c, k + 2) == 2 {
+                      ens_upper_is_const = 0;
+                      ens_upper_p = tk_pos(c, k + 2);
+                      ens_upper_l = tk_len(c, k + 2);
+                    }
+                  } else if cop == op_ge || cop == '>' {
+                    ens_has_lower = 1;
+                    if tk_kind(c, k + 2) == 1 {
+                      ens_lower_is_const = 1;
+                      ens_lower_val = tk_val(c, k + 2);
+                      if cop == '>' { ens_lower_val = ens_lower_val + 1; }
+                    } else if tk_kind(c, k + 2) == 2 {
+                      ens_lower_is_const = 0;
+                      ens_lower_p = tk_pos(c, k + 2);
+                      ens_lower_l = tk_len(c, k + 2);
+                    }
+                  }
+                }
+              }
+              k = k + 1;
+            }
+            j = k;
+          } else {
+            j = j + 1;
+          }
+        } else if tk_kind(c, j) == 2 && (eq7(s, tk_pos(c, j), tk_len(c, j), 'e', 'f', 'f', 'e', 'c', 't', 's')
+          || (tk_len(c, j) == 8 && eq4(s, tk_pos(c, j), 4, 'r', 'e', 'q', 'u')))
+        {
+          j = j + 1;
+          if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+            let mut d = 1; j = j + 1;
+            while j < tcnt && d > 0 {
+              if tk_kind(c, j) == 4 && tk_val(c, j) == '{' { d = d + 1; }
+              else if tk_kind(c, j) == 4 && tk_val(c, j) == '}' { d = d - 1; }
+              j = j + 1;
+            }
+          }
+        } else {
+          j = j + 1;
+        }
+      }
+
+      // 함수 본문 내 return 식에 대해 관계형 사후조건 검증
+      if (ens_has_upper != 0 || ens_has_lower != 0) && j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+        let mut k = j + 1;
+        let mut d = 1;
+        let mut ok_fn = 1;
+        while k < tcnt && d > 0 {
+          if tk_kind(c, k) == 4 && tk_val(c, k) == '{' { d = d + 1; }
+          else if tk_kind(c, k) == 4 && tk_val(c, k) == '}' { d = d - 1; }
+          else if tk_kind(c, k) == 2 && eq6(s, tk_pos(c, k), tk_len(c, k), 'r', 'e', 't', 'u', 'r', 'n') {
+            // 1) 상수 반환 `return K;` 또는 `return -K;`
+            let mut is_const_r = 0;
+            let mut cval = 0;
+            if k + 2 < tcnt && tk_kind(c, k + 1) == 1 && tk_kind(c, k + 2) == 4 && tk_val(c, k + 2) == ';' {
+              is_const_r = 1;
+              cval = tk_val(c, k + 1);
+            } else if k + 3 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '-' && tk_kind(c, k + 2) == 1 && tk_kind(c, k + 3) == 4 && tk_val(c, k + 3) == ';' {
+              is_const_r = 1;
+              cval = 0 - tk_val(c, k + 2);
+            }
+            if is_const_r != 0 {
+              if ens_has_upper != 0 && ens_upper_is_const != 0 && cval > ens_upper_val { ok_fn = 0; }
+              if ens_has_lower != 0 && ens_lower_is_const != 0 && cval < ens_lower_val { ok_fn = 0; }
+            }
+            // 2) `return clamp(v, lo, hi);` / `return min(a, b);` 관계형 증명
+            if k + 7 < tcnt && tk_kind(c, k + 1) == 2 && eq5(s, tk_pos(c, k + 1), tk_len(c, k + 1), 'c', 'l', 'a', 'm', 'p')
+              && tk_kind(c, k + 2) == 4 && tk_val(c, k + 2) == '('
+            {
+              // 2번째/3번째 인자 추출
+              let mut sc = k + 3;
+              let mut c1 = -1; let mut c2 = -1; let mut pd = 0;
+              while sc < tcnt && !(tk_kind(c, sc) == 4 && tk_val(c, sc) == ')' && pd == 0) {
+                if tk_kind(c, sc) == 4 && tk_val(c, sc) == '(' { pd = pd + 1; }
+                else if tk_kind(c, sc) == 4 && tk_val(c, sc) == ')' { pd = pd - 1; }
+                else if tk_kind(c, sc) == 4 && tk_val(c, sc) == ',' && pd == 0 {
+                  if c1 < 0 { c1 = sc; } else if c2 < 0 { c2 = sc; }
+                }
+                sc = sc + 1;
+              }
+              if c1 > 0 && c2 > 0 {
+                if ens_has_lower != 0 && ens_lower_is_const != 0 && tk_kind(c, c1 + 1) == 1 && tk_val(c, c1 + 1) < ens_lower_val {
+                  ok_fn = 0;
+                }
+                if ens_has_upper != 0 && ens_upper_is_const != 0 && tk_kind(c, c2 + 1) == 1 && tk_val(c, c2 + 1) > ens_upper_val {
+                  ok_fn = 0;
+                }
+                if ens_has_upper != 0 && ens_upper_is_const == 0 && tk_kind(c, c2 + 1) == 2 {
+                  if !eq_slice(s, tk_pos(c, c2 + 1), tk_len(c, c2 + 1), ens_upper_p, ens_upper_l) {
+                    ok_fn = 0;
+                  }
+                }
+                if ens_has_lower != 0 && ens_lower_is_const == 0 && tk_kind(c, c1 + 1) == 2 {
+                  if !eq_slice(s, tk_pos(c, c1 + 1), tk_len(c, c1 + 1), ens_lower_p, ens_lower_l) {
+                    ok_fn = 0;
+                  }
+                }
+              }
+            }
+          }
+          k = k + 1;
+        }
+        if ok_fn == 0 { return 72; }
+        proved = proved + 1;
+        i = k;
+      } else {
+        i = j + 1;
+      }
+    } else {
+      i = i + 1;
+    }
+  }
+  if proved_out != 0 { mem_set_i64(proved_out, 0, proved); }
+  return 0;
+}

@@ -32,6 +32,11 @@ pub fn rs_map_type(buf: i64, s0: i64, e0: i64) -> i64 effects { mem } {
   if eq2(buf, s, l, 'i', '8') || eq2(buf, s, l, 'u', '8') || eq3(buf, s, l, 'i', '1', '6') || eq3(buf, s, l, 'u', '1', '6') {
     return 1;
   }
+  // Rust 복합 타입 자동 브리지: &str(30), String(31), Option<i64>(32), Result<i64,...>(33)
+  if l == 4 && mem_get_u8(buf, s) == '&' && eq3(buf, s + 1, 3, 's', 't', 'r') { return 30; }
+  if eq6(buf, s, l, 'S', 't', 'r', 'i', 'n', 'g') { return 31; }
+  if l >= 11 && eq6(buf, s, 6, 'O', 'p', 't', 'i', 'o', 'n') && mem_get_u8(buf, s + 6) == '<' { return 32; }
+  if l >= 11 && eq6(buf, s, 6, 'R', 'e', 's', 'u', 'l', 't') && mem_get_u8(buf, s + 6) == '<' { return 33; }
   return -1;
 }
 
@@ -65,6 +70,15 @@ pub fn rs_append_ffi_type(out: i64, p: i64, rtc: i64) -> i64 effects { mem } {
     let mut k = b_ch(out, p, '*'); k = b_ch(out, k, 'm'); k = b_ch(out, k, 'u');
     k = b_ch(out, k, 't'); k = b_ch(out, k, ' '); k = b_ch(out, k, 'u'); return b_ch(out, k, '8');
   }
+  if rtc == 30 { // &str -> *const std::ffi::c_char
+    let mut k = b_ch(out, p, '*'); k = b_ch(out, k, 'c'); k = b_ch(out, k, 'o');
+    k = b_ch(out, k, 'n'); k = b_ch(out, k, 's'); k = b_ch(out, k, 't');
+    k = b_ch(out, k, ' '); k = b_ch(out, k, 'i'); return b_ch(out, k, '8');
+  }
+  if rtc == 31 { // String -> *mut i8 (CString::into_raw)
+    let mut k = b_ch(out, p, '*'); k = b_ch(out, k, 'm'); k = b_ch(out, k, 'u');
+    k = b_ch(out, k, 't'); k = b_ch(out, k, ' '); k = b_ch(out, k, 'i'); return b_ch(out, k, '8');
+  }
   let mut k = b_ch(out, p, 'i'); k = b_ch(out, k, '6'); return b_ch(out, k, '4');
 }
 
@@ -72,20 +86,23 @@ pub fn rs_append_default_val(out: i64, p: i64, rtc: i64) -> i64 effects { mem } 
   if rtc == 3 || rtc == 4 {
     let mut k = b_ch(out, p, '0'); k = b_ch(out, k, '.'); return b_ch(out, k, '0');
   }
-  if rtc == 23 {
+  if rtc == 23 || rtc == 30 {
     let mut k = b_ch(out, p, 'c'); k = b_ch(out, k, 'o'); k = b_ch(out, k, 'r'); k = b_ch(out, k, 'e');
     k = b_ch(out, k, ':'); k = b_ch(out, k, ':'); k = b_ch(out, k, 'p'); k = b_ch(out, k, 't');
     k = b_ch(out, k, 'r'); k = b_ch(out, k, ':'); k = b_ch(out, k, ':'); k = b_ch(out, k, 'n');
     k = b_ch(out, k, 'u'); k = b_ch(out, k, 'l'); k = b_ch(out, k, 'l'); k = b_ch(out, k, '(');
     return b_ch(out, k, ')');
   }
-  if rtc == 24 {
+  if rtc == 24 || rtc == 31 {
     let mut k = b_ch(out, p, 'c'); k = b_ch(out, k, 'o'); k = b_ch(out, k, 'r'); k = b_ch(out, k, 'e');
     k = b_ch(out, k, ':'); k = b_ch(out, k, ':'); k = b_ch(out, k, 'p'); k = b_ch(out, k, 't');
     k = b_ch(out, k, 'r'); k = b_ch(out, k, ':'); k = b_ch(out, k, ':'); k = b_ch(out, k, 'n');
     k = b_ch(out, k, 'u'); k = b_ch(out, k, 'l'); k = b_ch(out, k, 'l'); k = b_ch(out, k, '_');
     k = b_ch(out, k, 'm'); k = b_ch(out, k, 'u'); k = b_ch(out, k, 't'); k = b_ch(out, k, '(');
     return b_ch(out, k, ')');
+  }
+  if rtc == 32 || rtc == 33 {
+    let mut k = b_ch(out, p, '-'); return b_ch(out, k, '1');
   }
   return b_ch(out, p, '0');
 }
@@ -491,7 +508,15 @@ pub fn cmd_rsimport() -> i64 effects { io, fs_read, fs_write, mem } {
                   sp = b_ch(shim, sp, 'u'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'a');
                   sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '{'); sp = b_ch(shim, sp, ' ');
                 }
-                if ret_tc == 11 { sp = b_ch(shim, sp, '('); }
+                if ret_tc == 11 || ret_tc == 31 || ret_tc == 32 || ret_tc == 33 { sp = b_ch(shim, sp, '('); }
+                if ret_tc == 31 {
+                  sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, ':');
+                  sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'i');
+                  sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, 'C'); sp = b_ch(shim, sp, 'S');
+                  sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, 'n');
+                  sp = b_ch(shim, sp, 'g'); sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, 'n');
+                  sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, 'w'); sp = b_ch(shim, sp, '(');
+                }
                 sp = b_append_cstr(shim, sp, mod_p);
                 sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, ':');
                 sp = b_append_slice(shim, sp, clean, fs, fl);
@@ -500,9 +525,30 @@ pub fn cmd_rsimport() -> i64 effects { io, fs_read, fs_write, mem } {
                 while ci < pcnt {
                   if ci > 0 { sp = b_ch(shim, sp, ','); sp = b_ch(shim, sp, ' '); }
                   let ptc = mem_get_i64(pt_c, ci);
-                  sp = b_append_slice(shim, sp, clean, mem_get_i64(pn_s, ci), mem_get_i64(pn_l, ci));
-                  if ptc == 11 {
-                    sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '!'); sp = b_ch(shim, sp, '='); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '0');
+                  if ptc == 30 {
+                    // unsafe { if p.is_null() { "" } else { std::ffi::CStr::from_ptr(p).to_str().unwrap_or("") } }
+                    sp = b_ch(shim, sp, 'u'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 'a');
+                    sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'e'); sp = b_ch(shim, sp, '{');
+                    sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'd'); sp = b_ch(shim, sp, ':');
+                    sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'i');
+                    sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, 'C'); sp = b_ch(shim, sp, 'S');
+                    sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, ':'); sp = b_ch(shim, sp, ':');
+                    sp = b_ch(shim, sp, 'f'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'm');
+                    sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r');
+                    sp = b_ch(shim, sp, '(');
+                    sp = b_append_slice(shim, sp, clean, mem_get_i64(pn_s, ci), mem_get_i64(pn_l, ci));
+                    sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'o');
+                    sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'r');
+                    sp = b_ch(shim, sp, '('); sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, 'u');
+                    sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'w'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'a');
+                    sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'r');
+                    sp = b_ch(shim, sp, '('); sp = b_ch(shim, sp, '"'); sp = b_ch(shim, sp, '"'); sp = b_ch(shim, sp, ')');
+                    sp = b_ch(shim, sp, '}');
+                  } else {
+                    sp = b_append_slice(shim, sp, clean, mem_get_i64(pn_s, ci), mem_get_i64(pn_l, ci));
+                    if ptc == 11 {
+                      sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '!'); sp = b_ch(shim, sp, '='); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '0');
+                    }
                   }
                   ci = ci + 1;
                 }
@@ -510,6 +556,24 @@ pub fn cmd_rsimport() -> i64 effects { io, fs_read, fs_write, mem } {
                 if ret_tc == 11 {
                   sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 's');
                   sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, 'i'); sp = b_ch(shim, sp, '3'); sp = b_ch(shim, sp, '2');
+                }
+                if ret_tc == 31 {
+                  sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, 'm'); sp = b_ch(shim, sp, 'a');
+                  sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, '('); sp = b_ch(shim, sp, '|'); sp = b_ch(shim, sp, 's');
+                  sp = b_ch(shim, sp, '|'); sp = b_ch(shim, sp, 's'); sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, 'i');
+                  sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 't'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, '_');
+                  sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 'w'); sp = b_ch(shim, sp, '(');
+                  sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, 'u');
+                  sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'w'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'a');
+                  sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, '_'); sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'r');
+                  sp = b_ch(shim, sp, '('); sp = rs_append_default_val(shim, sp, 31); sp = b_ch(shim, sp, ')');
+                  sp = b_ch(shim, sp, ')');
+                }
+                if ret_tc == 32 || ret_tc == 33 {
+                  sp = b_ch(shim, sp, '.'); sp = b_ch(shim, sp, 'u'); sp = b_ch(shim, sp, 'n'); sp = b_ch(shim, sp, 'w');
+                  sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, 'a'); sp = b_ch(shim, sp, 'p'); sp = b_ch(shim, sp, '_');
+                  sp = b_ch(shim, sp, 'o'); sp = b_ch(shim, sp, 'r'); sp = b_ch(shim, sp, '('); sp = b_ch(shim, sp, '-');
+                  sp = b_ch(shim, sp, '1'); sp = b_ch(shim, sp, ')'); sp = b_ch(shim, sp, ')');
                 }
                 if is_unsafe != 0 { sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '}'); }
                 if ret_tc == 0 { sp = b_ch(shim, sp, ';'); sp = b_ch(shim, sp, ' '); sp = b_ch(shim, sp, '0'); }

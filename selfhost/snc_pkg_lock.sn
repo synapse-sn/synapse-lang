@@ -1,0 +1,204 @@
+// Synapse Lang 순수 .sn 원격 패키지 동기화 & 결정론적 SHA-256 락파일(synapse.lock) 관리 (selfhost/snc_pkg_lock.sn)
+// CLI:
+//  - snc pkg lock   : synapse.toml [dependencies]의 모든 의존성 파일 SHA-256 해시를 synapse.lock에 기록
+//  - snc pkg verify : synapse.lock과 실제 의존성 파일의 SHA-256 무결성 검증 (변조 시 rc=1 차단)
+//  - snc pkg sync   : https:// 원격 Git 저장소 의존성을 .synapse_deps/<name>로 안전 동기화
+
+pub fn fill_lock_path(p: i64) -> i64 effects { mem } {
+  let mut k = 0;
+  k = b_ch(p, k, 's'); k = b_ch(p, k, 'y'); k = b_ch(p, k, 'n'); k = b_ch(p, k, 'a');
+  k = b_ch(p, k, 'p'); k = b_ch(p, k, 's'); k = b_ch(p, k, 'e'); k = b_ch(p, k, '.');
+  k = b_ch(p, k, 'l'); k = b_ch(p, k, 'o'); k = b_ch(p, k, 'c'); k = b_ch(p, k, 'k');
+  mem_set_u8(p, k, 0);
+  return k;
+}
+
+pub fn is_safe_git_url(buf: i64, len: i64) -> i64 effects { mem } {
+  if len < 10 || len > 256 { return 0; }
+  if !(mem_get_u8(buf, 0) == 'h' && mem_get_u8(buf, 1) == 't' && mem_get_u8(buf, 2) == 't'
+    && mem_get_u8(buf, 3) == 'p' && mem_get_u8(buf, 4) == 's' && mem_get_u8(buf, 5) == ':'
+    && mem_get_u8(buf, 6) == '/' && mem_get_u8(buf, 7) == '/')
+  {
+    return 0;
+  }
+  let mut i = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    // 셸 메타문자 전면 차단
+    if ch <= 32 || ch == '"' || ch == '\'' || ch == ';' || ch == '|' || ch == '&' || ch == '$' || ch == '`' || ch == '>' || ch == '<' {
+      return 0;
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+
+pub fn pkg_resolve_entry_file(dep_val: i64, dlen: i64, name: i64, nlen: i64, out_f: i64) -> i64 effects { fs_read, mem } {
+  let probe = mem_alloc(64);
+  // 1) 직접 .sn 파일 경로인 경우
+  let mut p = 0;
+  p = b_append_slice(out_f, 0, dep_val, 0, dlen);
+  mem_set_u8(out_f, p, 0);
+  if fs_read_bytes(out_f, probe, 16) > 0 { return p; }
+  // 2) <dir>/<name>.sn
+  p = b_append_slice(out_f, 0, dep_val, 0, dlen);
+  p = b_ch(out_f, p, '/');
+  p = b_append_slice(out_f, p, name, 0, nlen);
+  p = b_ch(out_f, p, '.'); p = b_ch(out_f, p, 's'); p = b_ch(out_f, p, 'n');
+  mem_set_u8(out_f, p, 0);
+  if fs_read_bytes(out_f, probe, 16) > 0 { return p; }
+  // 3) <dir>/lib.sn
+  p = b_append_slice(out_f, 0, dep_val, 0, dlen);
+  p = b_ch(out_f, p, '/'); p = b_ch(out_f, p, 'l'); p = b_ch(out_f, p, 'i');
+  p = b_ch(out_f, p, 'b'); p = b_ch(out_f, p, '.'); p = b_ch(out_f, p, 's'); p = b_ch(out_f, p, 'n');
+  mem_set_u8(out_f, p, 0);
+  if fs_read_bytes(out_f, probe, 16) > 0 { return p; }
+  return 0;
+}
+
+pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write, shell, mem } {
+  // mode: 0 = lock, 1 = verify, 2 = sync
+  let toml_p = mem_alloc(32);
+  fill_toml_path(toml_p);
+  let tbuf = mem_alloc(32768);
+  let tn = fs_read_bytes(toml_p, tbuf, 32000);
+  if tn <= 0 { say_err_code('L', 4); return 1; }
+
+  let lock_p = mem_alloc(32);
+  fill_lock_path(lock_p);
+  let lbuf = mem_alloc(65536);
+  let mut ln = 0;
+  if mode == 1 {
+    ln = fs_read_bytes(lock_p, lbuf, 64000);
+    if ln <= 0 { say_err_code('L', 5); return 1; }
+  }
+
+  let out = mem_alloc(65536);
+  let mut op = 0;
+  if mode == 0 {
+    op = b_ch(out, op, '#'); op = b_ch(out, op, ' '); op = b_ch(out, op, 's'); op = b_ch(out, op, 'y');
+    op = b_ch(out, op, 'n'); op = b_ch(out, op, 'a'); op = b_ch(out, op, 'p'); op = b_ch(out, op, 's');
+    op = b_ch(out, op, 'e'); op = b_ch(out, op, '.'); op = b_ch(out, op, 'l'); op = b_ch(out, op, 'o');
+    op = b_ch(out, op, 'c'); op = b_ch(out, op, 'k'); op = b_ch(out, op, ' '); op = b_ch(out, op, 'v');
+    op = b_ch(out, op, '1'); op = b_ch(out, op, '\n');
+    op = b_ch(out, op, '['); op = b_ch(out, op, 'l'); op = b_ch(out, op, 'o'); op = b_ch(out, op, 'c');
+    op = b_ch(out, op, 'k'); op = b_ch(out, op, ']'); op = b_ch(out, op, '\n');
+  }
+
+  let fbuf = mem_alloc(524288);
+  let hex = mem_alloc(128);
+  let entry_f = mem_alloc(1024);
+  let mut dep_cnt = 0;
+  let mut in_deps = 0;
+  let mut i = 0;
+
+  while i < tn {
+    let ls = i;
+    while i < tn && mem_get_u8(tbuf, i) != '\n' && mem_get_u8(tbuf, i) != '\r' { i = i + 1; }
+    let le = i;
+    while i < tn && (mem_get_u8(tbuf, i) == '\n' || mem_get_u8(tbuf, i) == '\r') { i = i + 1; }
+    let mut s = ls;
+    while s < le && (mem_get_u8(tbuf, s) == ' ' || mem_get_u8(tbuf, s) == '\t') { s = s + 1; }
+    if s < le && mem_get_u8(tbuf, s) == '[' {
+      if s + 14 <= le && mem_get_u8(tbuf, s + 1) == 'd' && mem_get_u8(tbuf, s + 2) == 'e' && mem_get_u8(tbuf, s + 3) == 'p' && mem_get_u8(tbuf, s + 13) == ']' {
+        in_deps = 1;
+      } else {
+        in_deps = 0;
+      }
+    } else if in_deps != 0 && s < le && mem_get_u8(tbuf, s) != '#' {
+      let ks = s;
+      let mut ke = ks;
+      while ke < le && (is_alnum(mem_get_u8(tbuf, ke)) || mem_get_u8(tbuf, ke) == '-') { ke = ke + 1; }
+      let kl = ke - ks;
+      let mut eqp = ke;
+      while eqp < le && (mem_get_u8(tbuf, eqp) == ' ' || mem_get_u8(tbuf, eqp) == '\t') { eqp = eqp + 1; }
+      if kl > 0 && eqp < le && mem_get_u8(tbuf, eqp) == '=' {
+        let mut vp = eqp + 1;
+        while vp < le && (mem_get_u8(tbuf, vp) == ' ' || mem_get_u8(tbuf, vp) == '\t') { vp = vp + 1; }
+        if vp < le && mem_get_u8(tbuf, vp) == '"' {
+          let vs = vp + 1;
+          let mut ve = vs;
+          while ve < le && mem_get_u8(tbuf, ve) != '"' { ve = ve + 1; }
+          let vl = ve - vs;
+          if vl > 0 {
+            let name_b = mem_alloc(128);
+            let val_b = mem_alloc(1024);
+            b_append_slice(name_b, 0, tbuf, ks, kl);
+            b_append_slice(val_b, 0, tbuf, vs, vl);
+
+            if mode == 2 && is_safe_git_url(val_b, vl) != 0 {
+              // .synapse_deps/<name> 안전 클론
+              let ddir = mem_alloc(64);
+              let mut dp = 0;
+              dp = b_ch(ddir, dp, '.'); dp = b_ch(ddir, dp, 's'); dp = b_ch(ddir, dp, 'y'); dp = b_ch(ddir, dp, 'n');
+              dp = b_ch(ddir, dp, 'a'); dp = b_ch(ddir, dp, 'p'); dp = b_ch(ddir, dp, 's'); dp = b_ch(ddir, dp, 'e');
+              dp = b_ch(ddir, dp, '_'); dp = b_ch(ddir, dp, 'd'); dp = b_ch(ddir, dp, 'e'); dp = b_ch(ddir, dp, 'p');
+              dp = b_ch(ddir, dp, 's'); mem_set_u8(ddir, dp, 0);
+              fs_mkdir(ddir);
+              let cmd = mem_alloc(1024);
+              let mut cp = 0;
+              cp = b_ch(cmd, cp, 'g'); cp = b_ch(cmd, cp, 'i'); cp = b_ch(cmd, cp, 't'); cp = b_ch(cmd, cp, ' ');
+              cp = b_ch(cmd, cp, 'c'); cp = b_ch(cmd, cp, 'l'); cp = b_ch(cmd, cp, 'o'); cp = b_ch(cmd, cp, 'n');
+              cp = b_ch(cmd, cp, 'e'); cp = b_ch(cmd, cp, ' '); cp = b_ch(cmd, cp, '-'); cp = b_ch(cmd, cp, '-');
+              cp = b_ch(cmd, cp, 'd'); cp = b_ch(cmd, cp, 'e'); cp = b_ch(cmd, cp, 'p'); cp = b_ch(cmd, cp, 't');
+              cp = b_ch(cmd, cp, 'h'); cp = b_ch(cmd, cp, ' '); cp = b_ch(cmd, cp, '1'); cp = b_ch(cmd, cp, ' ');
+              cp = b_append_slice(cmd, cp, val_b, 0, vl); cp = b_ch(cmd, cp, ' ');
+              cp = b_append_cstr(cmd, cp, ddir); cp = b_ch(cmd, cp, '/');
+              cp = b_append_slice(cmd, cp, name_b, 0, kl); mem_set_u8(cmd, cp, 0);
+              proc_run(cmd);
+              dep_cnt = dep_cnt + 1;
+            } else if mode == 0 || mode == 1 {
+              let elen = pkg_resolve_entry_file(val_b, vl, name_b, kl, entry_f);
+              if elen <= 0 { say_err_code('L', 6); return 1; }
+              let fn_sz = fs_read_bytes(entry_f, fbuf, 520000);
+              if fn_sz <= 0 { say_err_code('L', 6); return 1; }
+              sha256_hex_buf(fbuf, fn_sz, hex);
+
+              if mode == 0 {
+                op = b_append_slice(out, op, name_b, 0, kl);
+                op = b_ch(out, op, ' '); op = b_ch(out, op, '='); op = b_ch(out, op, ' '); op = b_ch(out, op, '"');
+                op = b_append_cstr(out, op, hex);
+                op = b_ch(out, op, '"'); op = b_ch(out, op, '\n');
+              } else {
+                // synapse.lock에서 `name = "<hex>"` 검증
+                let needle = mem_alloc(256);
+                let mut np = 0;
+                np = b_append_slice(needle, np, name_b, 0, kl);
+                np = b_ch(needle, np, ' '); np = b_ch(needle, np, '='); np = b_ch(needle, np, ' '); np = b_ch(needle, np, '"');
+                np = b_append_cstr(needle, np, hex); np = b_ch(needle, np, '"');
+                let mut found = 0;
+                let mut si = 0;
+                while si + np <= ln && found == 0 {
+                  let mut ok = 1;
+                  let mut k = 0;
+                  while k < np {
+                    if mem_get_u8(lbuf, si + k) != mem_get_u8(needle, k) { ok = 0; k = np; }
+                    else { k = k + 1; }
+                  }
+                  if ok != 0 { found = 1; }
+                  si = si + 1;
+                }
+                if found == 0 { say_err_code('L', 7); return 1; }
+              }
+              dep_cnt = dep_cnt + 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if mode == 0 {
+    if fs_write_bytes(lock_p, out, op) != op { say_err_code('L', 9); return 1; }
+  }
+  let msg = mem_alloc(256);
+  let mut mp = 0;
+  mp = b_ch(msg, mp, '['); mp = b_ch(msg, mp, 's'); mp = b_ch(msg, mp, 'n'); mp = b_ch(msg, mp, 'c');
+  mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, 'p'); mp = b_ch(msg, mp, 'k'); mp = b_ch(msg, mp, 'g');
+  mp = b_ch(msg, mp, ']'); mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, 'O'); mp = b_ch(msg, mp, 'K');
+  mp = b_ch(msg, mp, ' '); mp = b_ch(msg, mp, '|'); mp = b_ch(msg, mp, ' ');
+  mp = b_ch(msg, mp, 'd'); mp = b_ch(msg, mp, 'e'); mp = b_ch(msg, mp, 'p'); mp = b_ch(msg, mp, 's');
+  mp = b_ch(msg, mp, '='); mp = b_append_u64(msg, mp, dep_cnt); mp = b_ch(msg, mp, '\n');
+  say_buf(msg, mp);
+  return 0;
+}

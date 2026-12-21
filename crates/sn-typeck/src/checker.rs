@@ -176,6 +176,12 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("fn_addr", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("f32_from_f64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("f32_to_f64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("move", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("str_from_i64", vec![MirType::I64], MirType::I64, EffectKind::Mem),
+        ("pack_u8_4", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
+        ("pack_u32_2", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
+        ("unpack_lo32", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("unpack_hi32", vec![MirType::I64], MirType::I64, EffectKind::Pure),
     ] {
         fn_sigs.insert(
             name.to_string(),

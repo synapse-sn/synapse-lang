@@ -1,0 +1,506 @@
+// Synapse Lang 순수 .sn WebAssembly 1.0 MVP 바이너리 백엔드 (selfhost/snc_wasm.sn)
+// 타깃: snc build app.sn --target wasm -o app.wasm (Cargo/LLVM/wasm-ld 0%)
+
+pub fn w_put(buf: i64, pos: i64, b: i64) -> i64 effects { mem } {
+  mem_set_u8(buf, pos, bit_and(b, 0xFF));
+  return pos + 1;
+}
+
+pub fn w_uleb(buf: i64, pos: i64, v0: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut v = v0;
+  let mut more = 1;
+  while more != 0 {
+    let mut b = bit_and(v, 0x7F);
+    v = shr(v, 7);
+    if v != 0 { b = bit_or(b, 0x80); } else { more = 0; }
+    p = w_put(buf, p, b);
+  }
+  return p;
+}
+
+pub fn w_sleb(buf: i64, pos: i64, v0: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut v = v0;
+  let mut more = 1;
+  while more != 0 {
+    let mut b = bit_and(v, 0x7F);
+    // 산술 우시프트 7비트
+    let mut next_v = 0;
+    if v < 0 {
+      next_v = bit_or(shr(v, 7), shl(-1, 57));
+    } else {
+      next_v = shr(v, 7);
+    }
+    let sign = bit_and(b, 0x40);
+    if (next_v == 0 && sign == 0) || (next_v == -1 && sign != 0) {
+      more = 0;
+    } else {
+      b = bit_or(b, 0x80);
+    }
+    p = w_put(buf, p, b);
+    v = next_v;
+  }
+  return p;
+}
+
+// WASM 컨텍스트 wc (16 * 8 = 128B):
+// 0: c (compiler ctx), 1: body_buf, 2: body_len, 3: loc_p, 4: loc_l, 5: loc_cnt, 6: param_cnt, 7: err
+pub fn w_find_loc(wc: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  let s = cget(c, 0);
+  let n = mem_get_i64(wc, 5);
+  let lp = mem_get_i64(wc, 3);
+  let ll = mem_get_i64(wc, 4);
+  let mut i = n - 1;
+  while i >= 0 {
+    if eq_slice(s, mem_get_i64(lp, i), mem_get_i64(ll, i), p, l) { return i; }
+    i = i - 1;
+  }
+  return -1;
+}
+
+pub fn w_add_loc(wc: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let n = mem_get_i64(wc, 5);
+  if n >= 64 { mem_set_i64(wc, 7, 1); return 0; }
+  mem_set_i64(mem_get_i64(wc, 3), n, p);
+  mem_set_i64(mem_get_i64(wc, 4), n, l);
+  mem_set_i64(wc, 5, n + 1);
+  return n;
+}
+
+pub fn w_op(wc: i64, op: i64) -> i64 effects { mem } {
+  let p = w_put(mem_get_i64(wc, 1), mem_get_i64(wc, 2), op);
+  mem_set_i64(wc, 2, p);
+  return 0;
+}
+
+pub fn w_op_u(wc: i64, op: i64, u: i64) -> i64 effects { mem } {
+  w_op(wc, op);
+  let p = w_uleb(mem_get_i64(wc, 1), mem_get_i64(wc, 2), u);
+  mem_set_i64(wc, 2, p);
+  return 0;
+}
+
+pub fn w_op_s(wc: i64, op: i64, sv: i64) -> i64 effects { mem } {
+  w_op(wc, op);
+  let p = w_sleb(mem_get_i64(wc, 1), mem_get_i64(wc, 2), sv);
+  mem_set_i64(wc, 2, p);
+  return 0;
+}
+
+pub fn w_expr(wc: i64) -> i64 effects { mem } {
+  return w_or(wc);
+}
+
+pub fn w_prim(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  let k = cur_k(c);
+  if k == 1 {
+    let v = cur_v(c); adv(c);
+    return w_op_s(wc, 0x42, v); // i64.const
+  }
+  if is_kw4(c, 't', 'r', 'u', 'e') { adv(c); return w_op_s(wc, 0x42, 1); }
+  if is_kw5(c, 'f', 'a', 'l', 's', 'e') { adv(c); return w_op_s(wc, 0x42, 0); }
+  if is_sym(c, '(') {
+    adv(c);
+    w_expr(wc);
+    expect_sym(c, ')');
+    return 0;
+  }
+  if k == 2 {
+    let np = cur_p(c); let nl = cur_l(c); adv(c);
+    if is_sym(c, '(') {
+      adv(c);
+      let bid = match_builtin(cget(c, 0), np, nl);
+      if bid == 1 { // abs(x)
+        w_expr(wc); expect_sym(c, ')');
+        let tmp = w_add_loc(wc, 0, 0);
+        w_op_u(wc, 0x22, tmp); // local.tee
+        w_op_s(wc, 0x42, 0);
+        w_op(wc, 0x53);        // i64.lt_s
+        w_op(wc, 0x04); w_op(wc, 0x7E); // if (result i64)
+        w_op_s(wc, 0x42, 0);
+        w_op_u(wc, 0x20, tmp);
+        w_op(wc, 0x7D);        // i64.sub
+        w_op(wc, 0x05);        // else
+        w_op_u(wc, 0x20, tmp);
+        w_op(wc, 0x0B);        // end
+        return 0;
+      }
+      if bid == 2 || bid == 3 { // min / max
+        w_expr(wc); expect_sym(c, ',');
+        let t0 = w_add_loc(wc, 0, 0);
+        w_op_u(wc, 0x21, t0);
+        w_expr(wc); expect_sym(c, ')');
+        let t1 = w_add_loc(wc, 0, 0);
+        w_op_u(wc, 0x21, t1);
+        w_op_u(wc, 0x20, t0); w_op_u(wc, 0x20, t1);
+        if bid == 2 { w_op(wc, 0x53); } else { w_op(wc, 0x55); }
+        w_op(wc, 0x04); w_op(wc, 0x7E);
+        w_op_u(wc, 0x20, t0); w_op(wc, 0x05); w_op_u(wc, 0x20, t1); w_op(wc, 0x0B);
+        return 0;
+      }
+      if bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 {
+        w_expr(wc); expect_sym(c, ','); w_expr(wc); expect_sym(c, ')');
+        if bid == 4 { return w_op(wc, 0x86); } // i64.shl
+        if bid == 5 { return w_op(wc, 0x88); } // i64.shr_u
+        if bid == 7 { return w_op(wc, 0x83); } // i64.and
+        if bid == 8 { return w_op(wc, 0x85); } // i64.xor
+        return w_op(wc, 0x84);                 // i64.or
+      }
+      // 사용자 함수 호출
+      let fidx = find_fn_idx(c, np, nl);
+      if fidx < 0 { mem_set_i64(wc, 7, 40); return 0; }
+      if !is_sym(c, ')') {
+        w_expr(wc);
+        while is_sym(c, ',') { adv(c); w_expr(wc); }
+      }
+      expect_sym(c, ')');
+      return w_op_u(wc, 0x10, fidx); // call fidx
+    }
+    let li = w_find_loc(wc, np, nl);
+    if li < 0 { mem_set_i64(wc, 7, 41); return 0; }
+    return w_op_u(wc, 0x20, li); // local.get
+  }
+  mem_set_i64(wc, 7, 42);
+  return 0;
+}
+
+pub fn w_unary(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  if is_sym(c, '-') {
+    adv(c);
+    w_op_s(wc, 0x42, 0);
+    w_unary(wc);
+    return w_op(wc, 0x7D); // 0 - x
+  }
+  if is_sym(c, '!') {
+    adv(c);
+    w_unary(wc);
+    w_op(wc, 0x50); // i64.eqz -> i32
+    return w_op(wc, 0xAD); // i64.extend_i32_u
+  }
+  return w_prim(wc);
+}
+
+pub fn w_mul(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  w_unary(wc);
+  while is_sym(c, '*') || is_sym(c, '/') || is_sym(c, '%') {
+    let op = cur_v(c); adv(c);
+    w_unary(wc);
+    if op == '*' { w_op(wc, 0x7E); }      // i64.mul
+    else if op == '/' { w_op(wc, 0x7F); } // i64.div_s
+    else { w_op(wc, 0x81); }              // i64.rem_s
+  }
+  return 0;
+}
+
+pub fn w_add(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  w_mul(wc);
+  while is_sym(c, '+') || is_sym(c, '-') {
+    let op = cur_v(c); adv(c);
+    w_mul(wc);
+    if op == '+' { w_op(wc, 0x7C); } else { w_op(wc, 0x7D); }
+  }
+  return 0;
+}
+
+pub fn w_cmp(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  w_add(wc);
+  let op_eq = '=' * 256 + '=';
+  let op_ne = '!' * 256 + '=';
+  let op_le = '<' * 256 + '=';
+  let op_ge = '>' * 256 + '=';
+  while is_sym(c, op_eq) || is_sym(c, op_ne) || is_sym(c, '<') || is_sym(c, op_le) || is_sym(c, '>') || is_sym(c, op_ge) {
+    let op = cur_v(c); adv(c);
+    w_add(wc);
+    if op == op_eq { w_op(wc, 0x51); }
+    else if op == op_ne { w_op(wc, 0x52); }
+    else if op == '<' { w_op(wc, 0x53); }
+    else if op == op_le { w_op(wc, 0x57); }
+    else if op == '>' { w_op(wc, 0x55); }
+    else { w_op(wc, 0x59); }
+    w_op(wc, 0xAD); // i64.extend_i32_u
+  }
+  return 0;
+}
+
+pub fn w_and(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  w_cmp(wc);
+  while is_sym(c, '&' * 256 + '&') {
+    adv(c);
+    w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // != 0 (i32)
+    w_cmp(wc);
+    w_op_s(wc, 0x42, 0); w_op(wc, 0x52);
+    w_op(wc, 0x71); // i32.and
+    w_op(wc, 0xAD);
+  }
+  return 0;
+}
+
+pub fn w_or(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  w_and(wc);
+  while is_sym(c, '|' * 256 + '|') {
+    adv(c);
+    w_op_s(wc, 0x42, 0); w_op(wc, 0x52);
+    w_and(wc);
+    w_op_s(wc, 0x42, 0); w_op(wc, 0x52);
+    w_op(wc, 0x72); // i32.or
+    w_op(wc, 0xAD);
+  }
+  return 0;
+}
+
+pub fn w_block(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  expect_sym(c, '{');
+  while !is_sym(c, '}') && cur_k(c) != 5 && mem_get_i64(wc, 7) == 0 {
+    w_stmt(wc);
+  }
+  return expect_sym(c, '}');
+}
+
+pub fn w_stmt(wc: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(wc, 0);
+  if is_kw3(c, 'l', 'e', 't') {
+    adv(c);
+    if is_kw3(c, 'm', 'u', 't') { adv(c); }
+    let np = cur_p(c); let nl = cur_l(c); adv(c);
+    if is_sym(c, ':') { adv(c); skip_type(c); }
+    expect_sym(c, '=');
+    w_expr(wc);
+    expect_sym(c, ';');
+    let li = w_add_loc(wc, np, nl);
+    return w_op_u(wc, 0x21, li); // local.set
+  }
+  if is_kw2(c, 'i', 'f') {
+    adv(c);
+    w_expr(wc);
+    w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // != 0 (i32)
+    w_op(wc, 0x04); w_op(wc, 0x40);      // if (void)
+    w_block(wc);
+    if is_kw4(c, 'e', 'l', 's', 'e') {
+      adv(c);
+      w_op(wc, 0x05);
+      if is_kw2(c, 'i', 'f') { w_stmt(wc); } else { w_block(wc); }
+    }
+    return w_op(wc, 0x0B);
+  }
+  if is_kw5(c, 'w', 'h', 'i', 'l', 'e') {
+    adv(c);
+    w_op(wc, 0x02); w_op(wc, 0x40); // block $exit
+    w_op(wc, 0x03); w_op(wc, 0x40); // loop $top
+    w_expr(wc);
+    w_op(wc, 0x50);                 // i64.eqz
+    w_op_u(wc, 0x0D, 1);            // br_if $exit
+    w_block(wc);
+    w_op_u(wc, 0x0C, 0);            // br $top
+    w_op(wc, 0x0B);
+    return w_op(wc, 0x0B);
+  }
+  if is_kw3(c, 'f', 'o', 'r') {
+    adv(c);
+    let vp = cur_p(c); let vl = cur_l(c); adv(c);
+    if is_kw2(c, 'i', 'n') { adv(c); }
+    w_expr(wc);
+    let li = w_add_loc(wc, vp, vl);
+    w_op_u(wc, 0x21, li);
+    let mut incl = 0;
+    if is_sym(c, '.' * 256 + '=') { incl = 1; adv(c); } else { expect_sym(c, '.' * 256 + '.'); }
+    w_expr(wc);
+    let el = w_add_loc(wc, 0, 0);
+    w_op_u(wc, 0x21, el);
+    w_op(wc, 0x02); w_op(wc, 0x40); // block
+    w_op(wc, 0x03); w_op(wc, 0x40); // loop
+    w_op_u(wc, 0x20, li); w_op_u(wc, 0x20, el);
+    if incl != 0 { w_op(wc, 0x55); } else { w_op(wc, 0x59); } // gt_s / ge_s
+    w_op_u(wc, 0x0D, 1);
+    w_block(wc);
+    w_op_u(wc, 0x20, li); w_op_s(wc, 0x42, 1); w_op(wc, 0x7C); w_op_u(wc, 0x21, li);
+    w_op_u(wc, 0x0C, 0);
+    w_op(wc, 0x0B);
+    return w_op(wc, 0x0B);
+  }
+  if is_kw6(c, 'r', 'e', 't', 'u', 'r', 'n') {
+    adv(c);
+    if is_sym(c, ';') { w_op_s(wc, 0x42, 0); } else { w_expr(wc); }
+    expect_sym(c, ';');
+    return w_op(wc, 0x0F); // return
+  }
+  if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '=' {
+    let li = w_find_loc(wc, cur_p(c), cur_l(c));
+    adv(c); adv(c);
+    w_expr(wc);
+    expect_sym(c, ';');
+    if li < 0 { mem_set_i64(wc, 7, 43); return 0; }
+    return w_op_u(wc, 0x21, li);
+  }
+  w_expr(wc);
+  if is_sym(c, ';') { adv(c); }
+  return w_op(wc, 0x1A); // drop
+}
+
+pub fn w_emit_section(out: i64, pos: i64, id: i64, sec: i64, slen: i64) -> i64 effects { mem } {
+  let mut p = w_put(out, pos, id);
+  p = w_uleb(out, p, slen);
+  let mut i = 0;
+  while i < slen {
+    mem_set_u8(out, p + i, mem_get_u8(sec, i));
+    i = i + 1;
+  }
+  return p + slen;
+}
+
+pub fn build_wasm_module(c: i64) -> i64 effects { mem } {
+  let fn_cnt = cget(c, 23);
+  if fn_cnt <= 0 { return -1; }
+  let src = cget(c, 0);
+
+  // 1) Type 섹션: 각 함수마다 고유 시그니처 (arity * i64) -> i64
+  let tsec = mem_alloc(32768);
+  let mut tp = w_uleb(tsec, 0, fn_cnt);
+  let mut fi = 0;
+  while fi < fn_cnt {
+    let ar = mem_get_i64(cget(c, 57), fi);
+    tp = w_put(tsec, tp, 0x60);
+    tp = w_uleb(tsec, tp, ar);
+    let mut ai = 0;
+    while ai < ar { tp = w_put(tsec, tp, 0x7E); ai = ai + 1; }
+    tp = w_put(tsec, tp, 1);
+    tp = w_put(tsec, tp, 0x7E);
+    fi = fi + 1;
+  }
+
+  // 2) Function 섹션
+  let fsec = mem_alloc(8192);
+  let mut fp = w_uleb(fsec, 0, fn_cnt);
+  fi = 0;
+  while fi < fn_cnt { fp = w_uleb(fsec, fp, fi); fi = fi + 1; }
+
+  // 3) Memory 섹션 (1 페이지 = 64KB)
+  let msec = mem_alloc(32);
+  let mut mp = w_put(msec, 0, 1);
+  mp = w_put(msec, mp, 0);
+  mp = w_put(msec, mp, 1);
+
+  // 4) Export 섹션 ("memory" + 모든 pub fn)
+  let esec = mem_alloc(32768);
+  let mut pub_cnt = 1; // "memory" 포함
+  fi = 0;
+  while fi < fn_cnt {
+    if mem_get_i64(cget(c, 55), fi) != 0 && mem_get_i64(cget(c, 21), fi) > 0 { pub_cnt = pub_cnt + 1; }
+    fi = fi + 1;
+  }
+  let mut ep = w_uleb(esec, 0, pub_cnt);
+  ep = w_uleb(esec, ep, 6);
+  ep = w_put(esec, ep, 'm'); ep = w_put(esec, ep, 'e'); ep = w_put(esec, ep, 'm');
+  ep = w_put(esec, ep, 'o'); ep = w_put(esec, ep, 'r'); ep = w_put(esec, ep, 'y');
+  ep = w_put(esec, ep, 2); ep = w_put(esec, ep, 0);
+  fi = 0;
+  while fi < fn_cnt {
+    let fl = mem_get_i64(cget(c, 21), fi);
+    if mem_get_i64(cget(c, 55), fi) != 0 && fl > 0 {
+      let fnp = mem_get_i64(cget(c, 20), fi);
+      ep = w_uleb(esec, ep, fl);
+      let mut ci = 0;
+      while ci < fl { ep = w_put(esec, ep, mem_get_u8(src, fnp + ci)); ci = ci + 1; }
+      ep = w_put(esec, ep, 0);
+      ep = w_uleb(esec, ep, fi);
+    }
+    fi = fi + 1;
+  }
+
+  // 5) Code 섹션: 전체 함수 WASM 바이트코드 컴파일
+  let csec = mem_alloc(524288);
+  let mut cp = w_uleb(csec, 0, fn_cnt);
+  let wc = mem_alloc(128);
+  mem_set_i64(wc, 0, c);
+  mem_set_i64(wc, 1, mem_alloc(65536));
+  mem_set_i64(wc, 3, mem_alloc(1024));
+  mem_set_i64(wc, 4, mem_alloc(1024));
+  mem_set_i64(wc, 7, 0);
+
+  let op_arrow = '-' * 256 + '>';
+  cset(c, 7, 0);
+  while cur_k(c) != 5 && mem_get_i64(wc, 7) == 0 {
+    if is_kw3(c, 'p', 'u', 'b') { adv(c); }
+    if is_kw2(c, 'f', 'n') {
+      adv(c);
+      adv(c); // fn name
+      if is_sym(c, '<') {
+        let mut gd = 1; adv(c);
+        while gd > 0 && cur_k(c) != 5 {
+          if is_sym(c, '<') { gd = gd + 1; } else if is_sym(c, '>') { gd = gd - 1; }
+          adv(c);
+        }
+      }
+      mem_set_i64(wc, 2, 0);
+      mem_set_i64(wc, 5, 0);
+      expect_sym(c, '(');
+      let mut pcnt = 0;
+      if !is_sym(c, ')') {
+        let mut more = 1;
+        while more != 0 {
+          w_add_loc(wc, cur_p(c), cur_l(c));
+          adv(c);
+          expect_sym(c, ':');
+          skip_type(c);
+          pcnt = pcnt + 1;
+          if is_sym(c, ',') { adv(c); } else { more = 0; }
+        }
+      }
+      expect_sym(c, ')');
+      mem_set_i64(wc, 6, pcnt);
+      if is_sym(c, op_arrow) { adv(c); skip_type(c); }
+      while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+        adv(c); skip_braces(c);
+      }
+      w_block(wc);
+      w_op_s(wc, 0x42, 0); // 기본 반환 0
+      w_op(wc, 0x0B);      // end fn
+
+      let extra_locs = mem_get_i64(wc, 5) - pcnt;
+      let hdr = mem_alloc(32);
+      let mut hp = 0;
+      if extra_locs > 0 {
+        hp = w_put(hdr, hp, 1);
+        hp = w_uleb(hdr, hp, extra_locs);
+        hp = w_put(hdr, hp, 0x7E); // i64
+      } else {
+        hp = w_put(hdr, hp, 0);
+      }
+      let blen = mem_get_i64(wc, 2);
+      cp = w_uleb(csec, cp, hp + blen);
+      let mut hi = 0;
+      while hi < hp { cp = w_put(csec, cp, mem_get_u8(hdr, hi)); hi = hi + 1; }
+      let bbuf = mem_get_i64(wc, 1);
+      let mut bi = 0;
+      while bi < blen { cp = w_put(csec, cp, mem_get_u8(bbuf, bi)); bi = bi + 1; }
+    } else if is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') || is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw4(c, 'e', 'n', 'u', 'm') || is_kw4(c, 'i', 'm', 'p', 'l') {
+      adv(c);
+      while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
+      skip_braces(c);
+    } else {
+      adv(c);
+    }
+  }
+  if mem_get_i64(wc, 7) != 0 { return -1; }
+
+  // 6) 최종 WASM 1.0 바이너리 조립
+  let out = cget(c, 41);
+  let mut p = 0;
+  p = w_put(out, p, 0x00); p = w_put(out, p, 0x61); p = w_put(out, p, 0x73); p = w_put(out, p, 0x6D);
+  p = w_put(out, p, 0x01); p = w_put(out, p, 0x00); p = w_put(out, p, 0x00); p = w_put(out, p, 0x00);
+  p = w_emit_section(out, p, 1, tsec, tp);
+  p = w_emit_section(out, p, 3, fsec, fp);
+  p = w_emit_section(out, p, 5, msec, mp);
+  p = w_emit_section(out, p, 7, esec, ep);
+  p = w_emit_section(out, p, 10, csec, cp);
+  return p;
+}
