@@ -6,6 +6,7 @@
 use snc_sha256;
 use snc_dx;
 use snc_lsp;
+use snc_cimport;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -83,6 +84,21 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 69, 0);                  // 69: unroll_r11_busy (1이면 r11을 언롤 상한으로 예약)
   mem_set_i64(c, 70, 0);                  // 70: rt_mem_free
   mem_set_i64(c, 71, 0);                  // 71: rt_sread (sys_read_stdin)
+  mem_set_i64(c, 72, mem_alloc(16384));   // 72: str_pos (2048 * 8)
+  mem_set_i64(c, 73, mem_alloc(16384));   // 73: str_len (2048 * 8)
+  mem_set_i64(c, 74, mem_alloc(16384));   // 74: str_lbl (2048 * 8)
+  mem_set_i64(c, 75, 0);                  // 75: str_count
+  mem_set_i64(c, 76, mem_alloc(512));     // 76: ext_dll_pos (64 * 8)
+  mem_set_i64(c, 77, mem_alloc(512));     // 77: ext_dll_len (64 * 8)
+  mem_set_i64(c, 78, 0);                  // 78: ext_dll_cnt
+  mem_set_i64(c, 79, mem_alloc(4096));    // 79: ext_fn_pos (512 * 8)
+  mem_set_i64(c, 80, mem_alloc(4096));    // 80: ext_fn_len (512 * 8)
+  mem_set_i64(c, 81, mem_alloc(4096));    // 81: ext_sym_pos (512 * 8)
+  mem_set_i64(c, 82, mem_alloc(4096));    // 82: ext_sym_len (512 * 8)
+  mem_set_i64(c, 83, mem_alloc(4096));    // 83: ext_dll_idx (512 * 8)
+  mem_set_i64(c, 84, mem_alloc(4096));    // 84: ext_arity (512 * 8)
+  mem_set_i64(c, 85, mem_alloc(4096));    // 85: ext_f64_mask (512 * 8)
+  mem_set_i64(c, 86, 0);                  // 86: ext_fn_cnt
   return c;
 }
 
@@ -770,6 +786,132 @@ fn e_call_iat(c: i64, sym_id: i64) -> i64 effects { mem } {
   mem_set_i64(cget(c, 17), n, cget(c, 9));
   mem_set_i64(cget(c, 18), n, sym_id);
   cset(c, 19, n + 1);
+  return 0;
+}
+
+fn e_lea_rip(c: i64, lbl: i64) -> i64 effects { mem } {
+  e3(c, 0x48, 0x8D, 0x05);
+  let p = cget(c, 9);
+  e_u32(c, 0);
+  return add_fix(c, p, cget(c, 9), lbl);
+}
+
+fn e_movq_xmm_arg(c: i64, idx: i64) -> i64 effects { mem } {
+  if idx == 0 { e4(c, 0x66, 0x48, 0x0F, 0x6E); return e1(c, 0xC1); }
+  if idx == 1 { e4(c, 0x66, 0x48, 0x0F, 0x6E); return e1(c, 0xCA); }
+  if idx == 2 { e4(c, 0x66, 0x49, 0x0F, 0x6E); return e1(c, 0xD0); }
+  e4(c, 0x66, 0x49, 0x0F, 0x6E);
+  return e1(c, 0xD9);
+}
+
+fn e_movq_rax_xmm0(c: i64) -> i64 effects { mem } {
+  e4(c, 0x66, 0x48, 0x0F, 0x7E);
+  return e1(c, 0xC0);
+}
+
+fn add_str_lit(c: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let n = cget(c, 75);
+  if n >= 2040 { fail_err(c, 65); return 0; }
+  let lbl = new_lbl(c);
+  mem_set_i64(cget(c, 72), n, p);
+  mem_set_i64(cget(c, 73), n, l);
+  mem_set_i64(cget(c, 74), n, lbl);
+  cset(c, 75, n + 1);
+  return lbl;
+}
+
+fn emit_string_pool(c: i64) -> i64 effects { mem } {
+  let n = cget(c, 75);
+  let s = cget(c, 0);
+  let mut i = 0;
+  while i < n {
+    bind_lbl(c, mem_get_i64(cget(c, 74), i));
+    let p = mem_get_i64(cget(c, 72), i);
+    let l = mem_get_i64(cget(c, 73), i);
+    let mut k = 0;
+    while k < l {
+      let ch = ch_at(s, p + k);
+      if ch == '\\' && k + 1 < l {
+        let ec = ch_at(s, p + k + 1);
+        if ec == 'n' { e1(c, 10); }
+        else if ec == 'r' { e1(c, 13); }
+        else if ec == 't' { e1(c, 9); }
+        else if ec == '0' { e1(c, 0); }
+        else { e1(c, ec); }
+        k = k + 2;
+      } else {
+        e1(c, ch);
+        k = k + 1;
+      }
+    }
+    e1(c, 0);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn is_safe_ext_dll_slice(s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  if l < 5 || l > 128 { return 0; }
+  let d0 = ch_at(s, p + l - 4);
+  let d1 = ch_at(s, p + l - 3);
+  let d2 = ch_at(s, p + l - 2);
+  let d3 = ch_at(s, p + l - 1);
+  if d0 != '.' || (d1 != 'd' && d1 != 'D') || (d2 != 'l' && d2 != 'L') || (d3 != 'l' && d3 != 'L') {
+    return 0;
+  }
+  let mut i = 0;
+  while i < l {
+    let ch = ch_at(s, p + i);
+    if ch < 32 || ch == '/' || ch == '\\' || ch == ':' || ch == '"' { return 0; }
+    if i + 1 < l && ch == '.' && ch_at(s, p + i + 1) == '.' { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn reg_ext_dll(c: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  if is_safe_ext_dll_slice(s, p, l) == 0 { return -1; }
+  let cnt = cget(c, 78);
+  let dp = cget(c, 76);
+  let dl = cget(c, 77);
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(dp, i), mem_get_i64(dl, i), p, l) { return i; }
+    i = i + 1;
+  }
+  if cnt >= 60 { return -1; }
+  mem_set_i64(dp, cnt, p);
+  mem_set_i64(dl, cnt, l);
+  cset(c, 78, cnt + 1);
+  return cnt;
+}
+
+fn find_ext_fn_idx(c: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let cnt = cget(c, 86);
+  let fp = cget(c, 79);
+  let fl = cget(c, 80);
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(fp, i), mem_get_i64(fl, i), p, l) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn reg_ext_fn(c: i64, dll_idx: i64, fp: i64, fl: i64, sp: i64, sl: i64, arity: i64, f64_mask: i64) -> i64 effects { mem } {
+  if find_ext_fn_idx(c, fp, fl) >= 0 { return 0; }
+  let cnt = cget(c, 86);
+  if cnt >= 500 { return fail_err(c, 67); }
+  mem_set_i64(cget(c, 79), cnt, fp);
+  mem_set_i64(cget(c, 80), cnt, fl);
+  mem_set_i64(cget(c, 81), cnt, sp);
+  mem_set_i64(cget(c, 82), cnt, sl);
+  mem_set_i64(cget(c, 83), cnt, dll_idx);
+  mem_set_i64(cget(c, 84), cnt, arity);
+  mem_set_i64(cget(c, 85), cnt, f64_mask);
+  cset(c, 86, cnt + 1);
   return 0;
 }
 
@@ -1538,6 +1680,7 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
     if eq7(s, p, l, 'f', '6', '4', '_', 's', 'u', 'b') { return 39; }
     if eq7(s, p, l, 'f', '6', '4', '_', 'm', 'u', 'l') { return 40; }
     if eq7(s, p, l, 'f', '6', '4', '_', 'd', 'i', 'v') { return 41; }
+    if eq7(s, p, l, 'f', 'n', '_', 'a', 'd', 'd', 'r') { return 53; }
     return 0;
   }
   if l == 8 {
@@ -1561,6 +1704,10 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
       if dc == '2' { return 31; }
       if dc == '3' { return 32; }
       if dc == '4' { return 33; }
+      if dc == '5' { return 45; }
+      if dc == '6' { return 46; }
+      if dc == '7' { return 47; }
+      if dc == '8' { return 48; }
     }
     return 0;
   }
@@ -1590,6 +1737,13 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
   if l == 14 {
     if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'w' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'b' && ch_at(s, p + 13) == 's' { return 21; } // fs_write_bytes
     if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 'a' && ch_at(s, p + 7) == 'd' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 's' && ch_at(s, p + 10) == 't' && ch_at(s, p + 11) == 'd' && ch_at(s, p + 12) == 'i' && ch_at(s, p + 13) == 'n' { return 44; } // sys_read_stdin
+    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'l' && ch_at(s, p + 7) == 'l' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'f' && ch_at(s, p + 10) == '6' && ch_at(s, p + 11) == '4' && ch_at(s, p + 12) == '_' {
+      let fc = ch_at(s, p + 13);
+      if fc == '1' { return 49; }
+      if fc == '2' { return 50; }
+      if fc == '3' { return 51; }
+      if fc == '4' { return 52; }
+    }
   }
   return 0;
 }
@@ -1602,6 +1756,11 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
     let v = cur_v(c);
     adv(c);
     return e_mov_imm(c, 0, v);
+  }
+  if k == 3 {
+    let slbl = add_str_lit(c, cur_p(c), cur_l(c));
+    adv(c);
+    return e_lea_rip(c, slbl);
   }
   if is_kw4(c, 't', 'r', 'u', 'e') {
     adv(c);
@@ -1888,15 +2047,120 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         cset(c, 28, cget(c, 28) - 5);
         return e_call(c, cget(c, 54));
       }
+      if bid >= 45 && bid <= 48 { // dll_call5..dll_call8 (Win64 C ABI 인라인 호출)
+        require_eff(c, 32);
+        let n_args = bid - 40;
+        parse_expr(c);
+        let d_fn = push_tmp(c, 0);
+        let disps = mem_alloc(128);
+        let mut ai = 0;
+        while ai < n_args {
+          expect_sym(c, ',');
+          parse_expr(c);
+          mem_set_i64(disps, ai, push_tmp(c, 0));
+          ai = ai + 1;
+        }
+        expect_sym(c, ')');
+        let mut j = 0;
+        while j < n_args {
+          let dp = mem_get_i64(disps, j);
+          if j < 4 {
+            e_mov_rm_rbp(c, arg_reg_of(j), dp);
+          } else {
+            e_mov_rm_rbp(c, 0, dp);
+            e_mov_mr_rsp(c, 32 + (j - 4) * 8, 0);
+          }
+          j = j + 1;
+        }
+        e_mov_rm_rbp(c, 10, d_fn);
+        cset(c, 28, cget(c, 28) - (1 + n_args));
+        return e_call_r(c, 10);
+      }
+      if bid >= 49 && bid <= 52 { // dll_call_f64_1..4 (Win64 XMM C ABI 호출)
+        require_eff(c, 32);
+        let n_args = bid - 48;
+        parse_expr(c);
+        let d_fn = push_tmp(c, 0);
+        let disps = mem_alloc(64);
+        let mut ai = 0;
+        while ai < n_args {
+          expect_sym(c, ',');
+          parse_expr(c);
+          mem_set_i64(disps, ai, push_tmp(c, 0));
+          ai = ai + 1;
+        }
+        expect_sym(c, ')');
+        let mut j = 0;
+        while j < n_args {
+          e_mov_rm_rbp(c, arg_reg_of(j), mem_get_i64(disps, j));
+          e_movq_xmm_arg(c, j);
+          j = j + 1;
+        }
+        e_mov_rm_rbp(c, 10, d_fn);
+        cset(c, 28, cget(c, 28) - (1 + n_args));
+        e_call_r(c, 10);
+        return e_movq_rax_xmm0(c);
+      }
+      if bid == 53 { // fn_addr(callback_fn) -> RIP-relative PIC 함수 포인터
+        if cur_k(c) != 2 { fail_err(c, 40); return 0; }
+        let cfp = cur_p(c);
+        let cfl = cur_l(c);
+        adv(c);
+        expect_sym(c, ')');
+        let cflbl = find_fn(c, cfp, cfl);
+        if cflbl < 0 { fail_err(c, 40); return 0; }
+        return e_lea_rip(c, cflbl);
+      }
       if eq2(cget(c, 0), np, nl, 'O', 'k') {
         parse_expr(c);
         expect_sym(c, ')');
         return 0;
       }
 
-      // 일반 사용자 함수 호출 (1인자 무스필 패스트패스 + SN-ARITY-001 검사)
+      // 일반 사용자 함수 또는 extern "C" 정적 IAT 함수 호출
       let fidx = find_fn_idx(c, np, nl);
-      if fidx < 0 { fail_err(c, 40); return 0; }
+      if fidx < 0 {
+        let eidx = find_ext_fn_idx(c, np, nl);
+        if eidx < 0 { fail_err(c, 40); return 0; }
+        require_eff(c, 32);
+        let earity = mem_get_i64(cget(c, 84), eidx);
+        let f64m = mem_get_i64(cget(c, 85), eidx);
+        let edisps = mem_alloc(128);
+        let mut eargc = 0;
+        if !is_sym(c, ')') {
+          parse_expr(c);
+          mem_set_i64(edisps, eargc, push_tmp(c, 0));
+          eargc = eargc + 1;
+          while is_sym(c, ',') {
+            adv(c);
+            parse_expr(c);
+            mem_set_i64(edisps, eargc, push_tmp(c, 0));
+            eargc = eargc + 1;
+          }
+        }
+        expect_sym(c, ')');
+        if eargc != earity { fail_err(c, 44); return 0; }
+        let mut ej = 0;
+        while ej < eargc {
+          let dp = mem_get_i64(edisps, ej);
+          if ej < 4 {
+            e_mov_rm_rbp(c, arg_reg_of(ej), dp);
+            if bit_and(f64m, shl(1, ej)) != 0 {
+              e_movq_xmm_arg(c, ej);
+            }
+          } else {
+            e_mov_rm_rbp(c, 0, dp);
+            e_mov_mr_rsp(c, 32 + (ej - 4) * 8, 0);
+          }
+          ej = ej + 1;
+        }
+        cset(c, 28, cget(c, 28) - eargc);
+        e_call_iat(c, 19 + eidx);
+        if bit_and(f64m, 65536) != 0 {
+          e_movq_rax_xmm0(c);
+        }
+        return 0;
+      }
       let target = mem_get_i64(cget(c, 22), fidx);
       let expect_arity = mem_get_i64(cget(c, 57), fidx);
       if expect_arity == 1 && !is_sym(c, ')') {
@@ -2800,6 +3064,63 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
       }
       while !is_sym(c, '{') && !is_sym(c, ';') && cur_k(c) != 5 { adv(c); }
       if is_sym(c, '{') { skip_braces(c); } else if is_sym(c, ';') { adv(c); }
+    } else if is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') {
+      adv(c);
+      if cur_k(c) == 3 { adv(c); } // 선택적 "C" ABI 지정
+      if is_kw4(c, 'f', 'r', 'o', 'm') { adv(c); }
+      if cur_k(c) != 3 { fail_err(c, 66); return 0; }
+      let dll_idx = reg_ext_dll(c, cur_p(c), cur_l(c));
+      adv(c);
+      if dll_idx < 0 { fail_err(c, 66); return 0; }
+      expect_sym(c, '{');
+      let op_arr_e = '-' * 256 + '>';
+      while !is_sym(c, '}') && cur_k(c) != 5 {
+        if is_kw3(c, 'p', 'u', 'b') { adv(c); }
+        if is_kw2(c, 'f', 'n') {
+          adv(c);
+          let efp = cur_p(c);
+          let efl = cur_l(c);
+          adv(c);
+          let mut esp = efp;
+          let mut esl = efl;
+          let mut earity = 0;
+          let mut ef64 = 0;
+          expect_sym(c, '(');
+          while !is_sym(c, ')') && cur_k(c) != 5 {
+            adv(c);
+            if is_sym(c, ':') { adv(c); }
+            if is_kw3(c, 'f', '6', '4') && earity < 4 {
+              ef64 = bit_or(ef64, shl(1, earity));
+            }
+            skip_type(c);
+            earity = earity + 1;
+            if is_sym(c, ',') { adv(c); }
+          }
+          expect_sym(c, ')');
+          if is_sym(c, op_arr_e) {
+            adv(c);
+            if is_kw3(c, 'f', '6', '4') { ef64 = bit_or(ef64, 65536); }
+            skip_type(c);
+          }
+          if is_kw2(c, 'a', 's') {
+            adv(c);
+            if cur_k(c) == 3 {
+              esp = cur_p(c);
+              esl = cur_l(c);
+              adv(c);
+            }
+          }
+          if is_sym(c, ';') { adv(c); }
+          if earity > 8 {
+            fail_err(c, 67);
+          } else {
+            reg_ext_fn(c, dll_idx, efp, efl, esp, esl, earity, ef64);
+          }
+        } else {
+          adv(c);
+        }
+      }
+      expect_sym(c, '}');
     } else if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
       adv(c);
       while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
@@ -3067,7 +3388,7 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
         e_pop(c, 5);
         e1(c, 0xC3);
       }
-    } else if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
+    } else if is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') || is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
       adv(c);
       while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
       skip_braces(c);
@@ -3075,6 +3396,7 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
       adv(c);
     }
   }
+  emit_string_pool(c);
   return cget(c, 30);
 }
 
@@ -3138,11 +3460,63 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   let idata_rva = 0x1000 + align_up(clen, 0x1000);
   let pe = cget(c, 41);
 
-  // .idata 섹션 (19개 심볼 -> ILT 160B + IAT 160B)
-  let idata = mem_alloc(8192);
-  let ilt_off = 40;
-  let iat_off = 200;
-  let mut cur = 360;
+  // .idata 섹션 (KERNEL32.dll 19개 + extern "C" 다중 DLL 정적 임포트)
+  let idata = mem_alloc(65536);
+  let ext_dcnt = cget(c, 78);
+  let ext_fcnt = cget(c, 86);
+  let total_dlls = 1 + ext_dcnt;
+  let dll_scnt = mem_alloc(512);
+  let dll_ilt_arr = mem_alloc(512);
+  let dll_iat_arr = mem_alloc(512);
+  let sym_iat_off = mem_alloc(8192);
+
+  mem_set_i64(dll_scnt, 0, 19);
+  let mut di = 0;
+  while di < ext_dcnt {
+    let mut sc = 0;
+    let mut fi = 0;
+    while fi < ext_fcnt {
+      if mem_get_i64(cget(c, 83), fi) == di { sc = sc + 1; }
+      fi = fi + 1;
+    }
+    mem_set_i64(dll_scnt, 1 + di, sc);
+    di = di + 1;
+  }
+
+  let mut cur = align_up((total_dlls + 1) * 20, 8);
+  let mut d0 = 0;
+  while d0 < total_dlls {
+    mem_set_i64(dll_ilt_arr, d0, cur);
+    cur = cur + (mem_get_i64(dll_scnt, d0) + 1) * 8;
+    d0 = d0 + 1;
+  }
+  let iat_block_start = cur;
+  let mut d1 = 0;
+  while d1 < total_dlls {
+    mem_set_i64(dll_iat_arr, d1, cur);
+    if d1 == 0 {
+      let mut ks = 0;
+      while ks < 19 {
+        mem_set_i64(sym_iat_off, ks, cur + ks * 8);
+        ks = ks + 1;
+      }
+    } else {
+      let mut loc_k = 0;
+      let mut fi = 0;
+      while fi < ext_fcnt {
+        if mem_get_i64(cget(c, 83), fi) == d1 - 1 {
+          mem_set_i64(sym_iat_off, 19 + fi, cur + loc_k * 8);
+          loc_k = loc_k + 1;
+        }
+        fi = fi + 1;
+      }
+    }
+    cur = cur + (mem_get_i64(dll_scnt, d1) + 1) * 8;
+    d1 = d1 + 1;
+  }
+  let iat_block_size = cur - iat_block_start;
+  let ilt_off = mem_get_i64(dll_ilt_arr, 0);
+  let iat_off = mem_get_i64(dll_iat_arr, 0);
 
   let dll_rva = idata_rva + cur;
   let kname = mem_alloc(16);
@@ -3261,6 +3635,41 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(idata, 12, dll_rva);
   buf_u32(idata, 16, idata_rva + iat_off);
 
+  // 외부 extern "C" DLL 임포트 디렉터리 및 Hint/Name 방출
+  let src_i = cget(c, 0);
+  let esbuf = mem_alloc(512);
+  let mut ed = 0;
+  while ed < ext_dcnt {
+    let ed_rva = idata_rva + cur;
+    let dp_off = mem_get_i64(cget(c, 76), ed);
+    let dl_len = mem_get_i64(cget(c, 77), ed);
+    cur = put_cstr(idata, cur, dp_off, src_i, dl_len);
+    if (cur % 2) != 0 { cur = cur + 1; }
+    let e_ilt = mem_get_i64(dll_ilt_arr, 1 + ed);
+    let e_iat = mem_get_i64(dll_iat_arr, 1 + ed);
+    let mut loc_k = 0;
+    let mut fi = 0;
+    while fi < ext_fcnt {
+      if mem_get_i64(cget(c, 83), fi) == ed {
+        let sp = mem_get_i64(cget(c, 81), fi);
+        let sl = mem_get_i64(cget(c, 82), fi);
+        let mut ci = 0;
+        while ci < sl && ci < 500 {
+          mem_set_u8(esbuf, ci, mem_get_u8(src_i, sp + ci));
+          ci = ci + 1;
+        }
+        cur = idata_put_sym(idata, cur, idata_rva, e_ilt, e_iat, loc_k, esbuf, ci);
+        loc_k = loc_k + 1;
+      }
+      fi = fi + 1;
+    }
+    let dir_off = (1 + ed) * 20;
+    buf_u32(idata, dir_off, idata_rva + e_ilt);
+    buf_u32(idata, dir_off + 12, ed_rva);
+    buf_u32(idata, dir_off + 16, idata_rva + e_iat);
+    ed = ed + 1;
+  }
+
   let idata_vsize = cur;
   let idata_rsize = align_up(idata_vsize, 0x200);
   let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
@@ -3270,14 +3679,14 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   if total_exe > 1572864 { return -1; }
   let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
 
-  // IAT 재배치 패치
+  // IAT 재배치 패치 (KERNEL32 + 외부 extern "C" DLL 통합)
   let ni = cget(c, 19);
   let mut ri = 0;
   while ri < ni {
     let ppos = mem_get_i64(cget(c, 16), ri);
     let nrip = mem_get_i64(cget(c, 17), ri);
     let sid = mem_get_i64(cget(c, 18), ri);
-    let target_rva = idata_rva + iat_off + sid * 8;
+    let target_rva = idata_rva + mem_get_i64(sym_iat_off, sid);
     buf_u32(code, ppos, target_rva - (0x1000 + nrip));
     ri = ri + 1;
   }
@@ -3316,8 +3725,8 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(pe, opt + 124, idata_vsize);
   buf_u32(pe, opt + 152, reloc_rva);   // DataDirectory[5] BaseReloc
   buf_u32(pe, opt + 156, reloc_vsize);
-  buf_u32(pe, opt + 208, idata_rva + iat_off); // DataDirectory[12] IAT
-  buf_u32(pe, opt + 212, 152);
+  buf_u32(pe, opt + 208, idata_rva + iat_block_start); // DataDirectory[12] IAT
+  buf_u32(pe, opt + 212, iat_block_size);
 
   // .text 섹션 헤더
   let s1 = 0x188;
@@ -3372,6 +3781,7 @@ fn build_pe64_exe(c: i64) -> i64 effects { mem } {
 // ===================== Linux ELF64 (x86-64) 정적 PIE (ASLR) 실행 파일 조립 =====================
 
 fn build_elf64_exe(c: i64) -> i64 effects { mem } {
+  if cget(c, 86) > 0 { return -1; }
   let code = cget(c, 8);
   let clen = cget(c, 9);
   let elf = cget(c, 41);
@@ -4881,6 +5291,9 @@ pub fn main() -> i32
   }
   if eq7(a1, 0, n1, 'b', 'i', 'n', 'd', 'g', 'e', 'n') {
     return cmd_bindgen();
+  }
+  if eq7(a1, 0, n1, 'c', 'i', 'm', 'p', 'o', 'r', 't') {
+    return cmd_cimport();
   }
   if eq3(a1, 0, n1, 'p', 'k', 'g') {
     return cmd_pkg();

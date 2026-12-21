@@ -165,6 +165,15 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("dll_call2", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call3", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call4", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call5", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call6", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call7", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call8", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call_f64_1", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call_f64_2", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call_f64_3", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call_f64_4", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("fn_addr", vec![MirType::I64], MirType::I64, EffectKind::Pure),
     ] {
         fn_sigs.insert(
             name.to_string(),
