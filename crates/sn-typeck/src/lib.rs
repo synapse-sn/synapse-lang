@@ -181,4 +181,52 @@ pub fn bad_calls(x: i32) -> i32 effects { pure } {
         assert!(codes.contains(&"SN-MUT-001"), "SN-MUT-001 누락: {codes:?}");
         assert!(codes.contains(&"SN-ARITY-001"), "SN-ARITY-001 누락: {codes:?}");
     }
+
+    #[test]
+    fn blocks_raw_mem_in_pure_function() {
+        let src = r#"
+pub fn bad_pure_mem() -> i64 effects { pure } {
+  let p = mem_alloc(16);
+  return mem_get_i64(p, 0);
+}
+"#;
+        let prog = parse_source(src).unwrap();
+        let errs = check_and_lower("bad_mem", src, &prog).unwrap_err();
+        let codes: Vec<&str> = errs.iter().map(|e| e.code.as_str()).collect();
+        assert!(codes.contains(&"SN-EFF-001"), "pure 함수의 원시 메모리 접근이 차단되어야 함: {codes:?}");
+    }
+
+    #[test]
+    fn blocks_secret_taint_bypass_vectors() {
+        let src = r#"
+struct Cfg {
+  key: i32,
+}
+pub fn sanitize_fake(x: i32) -> i32 effects { pure } {
+  return x;
+}
+pub fn bypass_arith(s: Secret<i32>) -> i32 effects { io } {
+  let leaked = s + 0;
+  print_i64(leaked);
+  return 0;
+}
+pub fn bypass_cmp(s: Secret<i32>) -> bool effects { pure } {
+  return s == 42;
+}
+pub fn bypass_field(c: Secret<Cfg>, t: Tainted<Cfg>) -> i32 effects { io } {
+  print_i64(c.key);
+  return t.key;
+}
+pub fn bypass_fake_sanitizer(raw: Tainted<i32>) -> i32 effects { pure } {
+  return sanitize_fake(raw);
+}
+"#;
+        let prog = parse_source(src).unwrap();
+        let errs = check_and_lower("sec_bypass", src, &prog).unwrap_err();
+        let codes: Vec<&str> = errs.iter().map(|e| e.code.as_str()).collect();
+        let sec_cnt = codes.iter().filter(|&&c| c == "SN-SECRET-001").count();
+        let taint_cnt = codes.iter().filter(|&&c| c == "SN-TAINT-001").count();
+        assert!(sec_cnt >= 3, "Secret 우회(산술·비교·필드) 차단 부족: {errs:?}");
+        assert!(taint_cnt >= 2, "Tainted 우회(필드·가짜 sanitize_*) 차단 부족: {errs:?}");
+    }
 }

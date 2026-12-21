@@ -38,6 +38,19 @@ impl Interval {
         self.min <= 0 && self.max >= 0
     }
 
+    pub fn contains(&self, v: i128) -> bool {
+        self.min <= v && v <= self.max
+    }
+
+    /// 64비트 부호 있는 정수 범위를 벗어나는지 판별해 2의 보수 래핑 건전성을 보장한다.
+    fn checked_i64_range(lo: i128, hi: i128) -> Self {
+        if lo < i64::MIN as i128 || hi > i64::MAX as i128 {
+            Self::TOP
+        } else {
+            Self::range(lo, hi)
+        }
+    }
+
     pub fn intersect(&self, other: Self) -> Self {
         Self {
             min: self.min.max(other.min),
@@ -59,15 +72,15 @@ impl Interval {
     }
 
     pub fn add(self, rhs: Self) -> Self {
-        Self::range(self.min.saturating_add(rhs.min), self.max.saturating_add(rhs.max))
+        Self::checked_i64_range(self.min.saturating_add(rhs.min), self.max.saturating_add(rhs.max))
     }
 
     pub fn sub(self, rhs: Self) -> Self {
-        Self::range(self.min.saturating_sub(rhs.max), self.max.saturating_sub(rhs.min))
+        Self::checked_i64_range(self.min.saturating_sub(rhs.max), self.max.saturating_sub(rhs.min))
     }
 
     pub fn neg(self) -> Self {
-        Self::range(self.max.saturating_neg(), self.min.saturating_neg())
+        Self::checked_i64_range(self.max.saturating_neg(), self.min.saturating_neg())
     }
 
     pub fn mul(self, rhs: Self) -> Self {
@@ -75,29 +88,39 @@ impl Interval {
         let c2 = self.min.saturating_mul(rhs.max);
         let c3 = self.max.saturating_mul(rhs.min);
         let c4 = self.max.saturating_mul(rhs.max);
-        Self::range(c1.min(c2).min(c3.min(c4)), c1.max(c2).max(c3.max(c4)))
+        Self::checked_i64_range(c1.min(c2).min(c3.min(c4)), c1.max(c2).max(c3.max(c4)))
     }
 
-    pub fn div(self, rhs: Self) -> Option<Self> {
+    pub fn div(self, rhs: Self) -> Result<Self, &'static str> {
         if rhs.contains_zero() {
-            return None;
+            return Err("0 나눗셈 가능성이 정적으로 배제되지 않았습니다.");
+        }
+        // x86-64 idiv 하드웨어 예외(#DE): i64::MIN / -1 차단
+        if self.min <= INTERVAL_MIN && rhs.contains(-1) {
+            return Err("정수 나눗셈 오버플로우(i64::MIN / -1) 가능성이 정적으로 배제되지 않았습니다.");
         }
         let c1 = self.min / rhs.min;
         let c2 = self.min / rhs.max;
         let c3 = self.max / rhs.min;
         let c4 = self.max / rhs.max;
-        Some(Self::range(c1.min(c2).min(c3.min(c4)), c1.max(c2).max(c3.max(c4))))
+        Ok(Self::checked_i64_range(
+            c1.min(c2).min(c3.min(c4)),
+            c1.max(c2).max(c3.max(c4)),
+        ))
     }
 
-    pub fn rem(self, rhs: Self) -> Option<Self> {
+    pub fn rem(self, rhs: Self) -> Result<Self, &'static str> {
         if rhs.contains_zero() {
-            return None;
+            return Err("0 나머지(%) 연산 가능성이 정적으로 배제되지 않았습니다.");
+        }
+        if self.min <= INTERVAL_MIN && rhs.contains(-1) {
+            return Err("정수 나머지 오버플로우(i64::MIN % -1) 가능성이 정적으로 배제되지 않았습니다.");
         }
         let max_abs = rhs.min.abs().max(rhs.max.abs()).saturating_sub(1);
         if self.min >= 0 {
-            Some(Self::range(0, self.max.min(max_abs)))
+            Ok(Self::range(0, self.max.min(max_abs)))
         } else {
-            Some(Self::range(-max_abs, max_abs))
+            Ok(Self::range(-max_abs, max_abs))
         }
     }
 }
@@ -327,16 +350,16 @@ pub fn eval_interval(expr: &MirExpr, env: &AbsEnv, div_zero_risks: &mut Vec<Stri
                 MirBinOp::Sub => lv.sub(rv),
                 MirBinOp::Mul => lv.mul(rv),
                 MirBinOp::Div => match lv.div(rv) {
-                    Some(res) => res,
-                    None => {
-                        div_zero_risks.push("0 나눗셈 가능성이 정적으로 배제되지 않았습니다.".to_string());
+                    Ok(res) => res,
+                    Err(msg) => {
+                        div_zero_risks.push(msg.to_string());
                         Interval::TOP
                     }
                 },
                 MirBinOp::Rem => match lv.rem(rv) {
-                    Some(res) => res,
-                    None => {
-                        div_zero_risks.push("0 나머지(%) 연산 가능성이 정적으로 배제되지 않았습니다.".to_string());
+                    Ok(res) => res,
+                    Err(msg) => {
+                        div_zero_risks.push(msg.to_string());
                         Interval::TOP
                     }
                 },

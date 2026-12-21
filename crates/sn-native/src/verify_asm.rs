@@ -55,6 +55,10 @@ pub fn verify_pe64_artifact(bytes: &[u8], expect_dll: bool) -> Result<(), String
     if sec_align != PE_SECTION_ALIGNMENT || file_align != PE_FILE_ALIGNMENT {
         return Err("PE32+ 검증 실패: 섹션/파일 정렬 값 불일치".to_string());
     }
+    let dll_chars = read_u16(bytes, opt + 0x46).ok_or("PE32+ 검증 실패: DllCharacteristics 누락")?;
+    if (dll_chars & 0x0140) != 0x0140 {
+        return Err(format!("PE32+ 검증 실패: DEP/ASLR 플래그 누락(0x{dll_chars:04x})"));
+    }
 
     // 섹션 범위 비중복 검증
     let sec_tbl = opt + opt_size;

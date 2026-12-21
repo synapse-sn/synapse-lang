@@ -127,8 +127,21 @@ pub fn parse_manifest_str(text: &str) -> Result<SynapseManifest, String> {
 
 /// `synapse.toml`의 `[dependencies]` 섹션에 로컬 패키지 경로를 추가하거나 갱신한다.
 pub fn add_dependency(dir: &Path, name: &str, dep_path: &str) -> Result<(), String> {
-    if name.trim().is_empty() || name.contains([' ', '=', '[', ']']) {
+    if name.trim().is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
         return Err(format!("유효하지 않은 패키지 이름입니다: '{name}'"));
+    }
+    if dep_path.trim().is_empty()
+        || dep_path
+            .chars()
+            .any(|c| matches!(c, '"' | '\n' | '\r' | '\0' | '#') || c.is_control())
+    {
+        return Err(format!(
+            "유효하지 않은 패키지 경로입니다(따옴표·개행·주석·제어문자 금지): '{dep_path}'"
+        ));
     }
     let path = dir.join("synapse.toml");
     let raw = if path.is_file() {
@@ -256,5 +269,16 @@ mathlib = "../packages/mathlib"
         assert!(m.strict);
         assert_eq!(m.dependencies.len(), 1);
         assert_eq!(m.dependencies[0], ("mathlib".to_string(), "../packages/mathlib".to_string()));
+    }
+
+    #[test]
+    fn rejects_toml_injection_in_add_dependency() {
+        let dir = std::env::temp_dir();
+        let err1 = add_dependency(&dir, "bad", "../ok\"\nstrict = false\n#")
+            .expect_err("TOML 개행/따옴표 주입 차단 필수");
+        assert!(err1.contains("유효하지 않은 패키지 경로"));
+        let err2 = add_dependency(&dir, "bad[sec]", "../ok")
+            .expect_err("잘못된 패키지 이름 차단 필수");
+        assert!(err2.contains("유효하지 않은 패키지 이름"));
     }
 }

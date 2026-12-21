@@ -314,19 +314,22 @@ fn exec_stmts(
                 if let Some(ref inv) = invariant {
                     assume_constraint(&mut loop_env, inv, true);
                 }
-                // 자동 단조 루프 불변식: `while i < n { ... i = i + 1; }` (초기 i <= n, n 불변)
-                let mono_bound: Option<(String, String)> = match cond {
-                    MirExpr::Binary(sn_mir::MirBinOp::Lt | sn_mir::MirBinOp::Le, l, r) => {
+                // 자동 단조 루프 불변식:
+                // - `while i < n { ... i = i + 1; }` (초기 i <= n) => 불변/종료 상한 `i - n <= 0`
+                // - `while i <= n { ... i = i + 1; }` (초기 i <= n + 1) => 불변/종료 상한 `i - n <= 1`
+                let mono_bound: Option<(String, String, i128)> = match cond {
+                    MirExpr::Binary(op @ (sn_mir::MirBinOp::Lt | sn_mir::MirBinOp::Le), l, r) => {
+                        let bound_c: i128 = if *op == sn_mir::MirBinOp::Lt { 0 } else { 1 };
                         match (expr_as_key(l), expr_as_key(r)) {
                             (Some(lk), Some(rk)) if lk != rk => {
-                                let i_init_le_n = env
+                                let init_ok = env
                                     .diffs
                                     .get(&(lk.clone(), rk.clone()))
-                                    .map(|&c| c <= 0)
+                                    .map(|&c| c <= bound_c)
                                     .unwrap_or(false)
-                                    || env.get(&lk).max <= env.get(&rk).min;
-                                if i_init_le_n && loop_has_unit_inc_only(body, &lk, &rk) {
-                                    Some((lk, rk))
+                                    || env.get(&lk).max <= env.get(&rk).min.saturating_add(bound_c);
+                                if init_ok && loop_has_unit_inc_only(body, &lk, &rk) {
+                                    Some((lk, rk, bound_c))
                                 } else {
                                     None
                                 }
@@ -341,8 +344,8 @@ fn exec_stmts(
                     let mut body_env = loop_env.clone();
                     assume_constraint(&mut body_env, cond, true);
                     exec_stmts(body, &mut body_env, returns, div_zero_risks, struct_checks, struct_map);
-                    if let Some((ref ik, ref nk)) = mono_bound {
-                        body_env.add_diff(ik, nk, 0); // i < n에서 +1 => i <= n
+                    if let Some((ref ik, ref nk, bc)) = mono_bound {
+                        body_env.add_diff(ik, nk, bc);
                     }
                     let next = loop_env.join(&body_env);
                     if next.vars == prev.vars && next.diffs == prev.diffs {
@@ -351,8 +354,8 @@ fn exec_stmts(
                     loop_env = next;
                 }
                 assume_constraint(&mut loop_env, cond, false);
-                if let Some((ref ik, ref nk)) = mono_bound {
-                    loop_env.add_diff(ik, nk, 0);
+                if let Some((ref ik, ref nk, bc)) = mono_bound {
+                    loop_env.add_diff(ik, nk, bc);
                 }
                 *env = loop_env;
             }
@@ -651,5 +654,110 @@ mod tests {
         let v = verify_module(&m, true);
         assert!(v.ok, "단조 while 루프 불변식 증명 실패: {:?}", v.issues);
         assert_eq!(v.proved_clauses, 1);
+    }
+
+    #[test]
+    fn does_not_falsely_prove_after_le_loop() {
+        // while i <= n { i = i + 1; } 종료 후 실제 i == n + 1 이므로 거짓 계약 `result <= n`을 반드시 거부해야 함
+        let f = MirFunction {
+            name: "le_loop_soundness".into(),
+            is_pub: true,
+            params: vec![MirParam { name: "n".into(), ty: MirType::I64 }],
+            ret_type: MirType::I64,
+            effects: vec![EffectKind::Pure],
+            requires: vec![MirExpr::Binary(
+                MirBinOp::Ge,
+                Box::new(MirExpr::Var("n".into())),
+                Box::new(MirExpr::Int(0)),
+            )],
+            ensures: vec![MirContractClause {
+                kind: MirContractKind::Ensures { ok_binder: None },
+                expr: MirExpr::Binary(
+                    MirBinOp::Le,
+                    Box::new(MirExpr::Var("result".into())),
+                    Box::new(MirExpr::Var("n".into())),
+                ),
+            }],
+            body: vec![
+                MirStmt::Let {
+                    name: "i".into(),
+                    mutable: true,
+                    ty: Some(MirType::I64),
+                    value: MirExpr::Int(0),
+                },
+                MirStmt::While {
+                    cond: MirExpr::Binary(
+                        MirBinOp::Le,
+                        Box::new(MirExpr::Var("i".into())),
+                        Box::new(MirExpr::Var("n".into())),
+                    ),
+                    invariant: None,
+                    body: vec![MirStmt::Assign {
+                        name: "i".into(),
+                        value: MirExpr::Binary(
+                            MirBinOp::Add,
+                            Box::new(MirExpr::Var("i".into())),
+                            Box::new(MirExpr::Int(1)),
+                        ),
+                    }],
+                },
+                MirStmt::Return(Some(MirExpr::Var("i".into()))),
+            ],
+            transport: MirTransport::Wasm,
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+        };
+        let m = MirModule {
+            name: "le_sound".into(),
+            uses: vec![],
+            policies: vec![],
+            structs: vec![],
+            functions: vec![f],
+            invariants: vec![],
+            wires: vec![],
+            assumptions: vec![],
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+            module_sha256: String::new(),
+        };
+        let v = verify_module(&m, true);
+        assert!(!v.ok, "while i <= n 이후 거짓 계약 result <= n 이 통과해서는 안 됨");
+        assert_eq!(v.refuted_clauses, 1);
+    }
+
+    #[test]
+    fn detects_signed_division_overflow_min_div_neg1() {
+        let f = MirFunction {
+            name: "div_neg1".into(),
+            is_pub: true,
+            params: vec![MirParam { name: "x".into(), ty: MirType::I64 }],
+            ret_type: MirType::I64,
+            effects: vec![EffectKind::Pure],
+            requires: vec![],
+            ensures: vec![],
+            body: vec![MirStmt::Return(Some(MirExpr::Binary(
+                MirBinOp::Div,
+                Box::new(MirExpr::Var("x".into())),
+                Box::new(MirExpr::Int(-1)),
+            )))],
+            transport: MirTransport::Wasm,
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+        };
+        let m = MirModule {
+            name: "div_ovf".into(),
+            uses: vec![],
+            policies: vec![],
+            structs: vec![],
+            functions: vec![f],
+            invariants: vec![],
+            wires: vec![],
+            assumptions: vec![],
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+            module_sha256: String::new(),
+        };
+        let v = verify_module(&m, true);
+        assert!(!v.ok, "i64::MIN / -1 나눗셈 오버플로우 위험이 감지되어야 함");
     }
 }

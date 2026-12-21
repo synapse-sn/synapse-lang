@@ -13,6 +13,11 @@ use sn_syntax::{parse_source, Program};
 use sn_typeck::check_and_lower;
 use sn_verify::verify_module;
 
+/// LSP DoS 방어 상수 (프레임 최대 16 MiB, JSON 중첩 최대 128, 열린 문서 최대 256)
+const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
+const MAX_OPEN_DOCS: usize = 256;
+
 #[derive(Debug, Clone)]
 enum Json {
     Null,
@@ -82,6 +87,7 @@ impl Json {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -89,6 +95,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -209,11 +216,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON 중첩 깊이 제한({MAX_JSON_DEPTH})을 초과했습니다."));
+        }
+        self.depth += 1;
         self.pos += 1; // '['
         let mut items = Vec::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Arr(items));
         }
         loop {
@@ -223,6 +235,7 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Arr(items));
                 }
                 _ => return Err("JSON 배열 구분자(',') 또는 ']'가 필요합니다.".to_string()),
@@ -231,11 +244,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON 중첩 깊이 제한({MAX_JSON_DEPTH})을 초과했습니다."));
+        }
+        self.depth += 1;
         self.pos += 1; // '{'
         let mut map = BTreeMap::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(Json::Obj(map));
         }
         loop {
@@ -256,6 +274,7 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(Json::Obj(map));
                 }
                 _ => return Err("JSON 객체 구분자(',') 또는 '}'가 필요합니다.".to_string()),
@@ -569,6 +588,12 @@ impl LspState {
                         td.get("uri").and_then(Json::as_str),
                         td.get("text").and_then(Json::as_str),
                     ) {
+                        if !self.docs.contains_key(uri) && self.docs.len() >= MAX_OPEN_DOCS {
+                            if let Some(evict) = self.docs.keys().next().cloned() {
+                                self.docs.remove(&evict);
+                                self.asts.remove(&evict);
+                            }
+                        }
                         self.docs.insert(uri.to_string(), text.to_string());
                         let (diags, ast) = analyze_document(uri, text);
                         if let Some(p) = ast {
@@ -742,6 +767,12 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
             "Content-Length 헤더가 누락되었습니다.",
         ));
     };
+    if len > MAX_LSP_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LSP 프레임 크기가 상한({MAX_LSP_FRAME_BYTES}B)을 초과했습니다: {len}B"),
+        ));
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body)?;
     String::from_utf8(body).map(Some).map_err(|e| {
@@ -833,5 +864,16 @@ mod tests {
         );
         let (bad_rep, _) = st.handle_message(&bad_msg);
         assert!(bad_rep[0].contains("\"severity\":1"));
+    }
+
+    #[test]
+    fn lsp_blocks_oversized_frame_and_deep_json_dos() {
+        let mut oversized = io::Cursor::new(b"Content-Length: 999999999\r\n\r\n{}".as_slice());
+        let err = read_lsp_frame(&mut oversized).expect_err("초대형 Content-Length 거부 필수");
+        assert!(err.to_string().contains("상한"));
+
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let jerr = parse_json(&deep).expect_err("깊은 중첩 JSON 거부 필수");
+        assert!(jerr.contains("깊이"));
     }
 }

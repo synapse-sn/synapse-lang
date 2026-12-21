@@ -8,10 +8,10 @@ use crate::codegen::{compile_module, OutputKind};
 use crate::config::{
     KERNEL32_DLL_NAME, KERNEL32_IMPORTS, PE_CHAR_DLL, PE_CHAR_EXE, PE_DEFAULT_HEAP_COMMIT,
     PE_DEFAULT_HEAP_RESERVE, PE_DEFAULT_STACK_COMMIT, PE_DEFAULT_STACK_RESERVE,
-    PE_DLL_CHAR_NX_COMPAT, PE_DLL_IMAGE_BASE, PE_DOS_STUB_SIZE, PE_EXE_IMAGE_BASE,
+    PE_DLL_CHAR_HARDENED, PE_DLL_IMAGE_BASE, PE_DOS_STUB_SIZE, PE_EXE_IMAGE_BASE,
     PE_FILE_ALIGNMENT, PE_HEADERS_SIZE, PE_MACHINE_AMD64, PE_OPT_MAGIC_PE32_PLUS,
-    PE_SCN_CODE_RX, PE_SCN_EDATA_R, PE_SCN_IDATA_RW, PE_SECTION_ALIGNMENT, PE_SUBSYSTEM_CONSOLE,
-    PE_TEXT_RVA,
+    PE_SCN_CODE_RX, PE_SCN_EDATA_R, PE_SCN_IDATA_RW, PE_SCN_RELOC_R, PE_SECTION_ALIGNMENT,
+    PE_SUBSYSTEM_CONSOLE, PE_TEXT_RVA,
 };
 use crate::verify_asm::verify_pe64_artifact;
 use crate::NativeArtifact;
@@ -80,21 +80,24 @@ fn build_pe64_headers(
     // PE 시그니처 + COFF FileHeader (20바이트)
     h.extend_from_slice(b"PE\0\0");
     push_u16(&mut h, PE_MACHINE_AMD64);
-    push_u16(&mut h, 2); // .text + (.idata 또는 .edata)
+    push_u16(&mut h, 3); // .text + (.idata 또는 .edata) + .reloc (ASLR)
     push_u32(&mut h, 0); // TimeDateStamp
     push_u32(&mut h, 0); // PointerToSymbolTable
     push_u32(&mut h, 0); // NumberOfSymbols
     push_u16(&mut h, 240); // SizeOfOptionalHeader (PE32+)
     push_u16(&mut h, characteristics);
 
-    let size_of_image = align_up(data_rva + data_vsize.max(1), PE_SECTION_ALIGNMENT);
+    let reloc_rva = data_rva + align_up(data_vsize.max(1), PE_SECTION_ALIGNMENT);
+    let reloc_vsize = 12u32;
+    let reloc_rsize = PE_FILE_ALIGNMENT;
+    let size_of_image = align_up(reloc_rva + reloc_vsize, PE_SECTION_ALIGNMENT);
 
     // OptionalHeader64 (240바이트)
     push_u16(&mut h, PE_OPT_MAGIC_PE32_PLUS);
     h.push(1); // MajorLinkerVersion
     h.push(0); // MinorLinkerVersion
     push_u32(&mut h, text_rsize);
-    push_u32(&mut h, data_rsize);
+    push_u32(&mut h, data_rsize + reloc_rsize);
     push_u32(&mut h, 0); // SizeOfUninitializedData
     push_u32(&mut h, PE_TEXT_RVA); // AddressOfEntryPoint (오프셋 0)
     push_u32(&mut h, PE_TEXT_RVA); // BaseOfCode
@@ -112,7 +115,7 @@ fn build_pe64_headers(
     push_u32(&mut h, PE_HEADERS_SIZE);
     push_u32(&mut h, 0); // CheckSum
     push_u16(&mut h, PE_SUBSYSTEM_CONSOLE);
-    push_u16(&mut h, PE_DLL_CHAR_NX_COMPAT);
+    push_u16(&mut h, PE_DLL_CHAR_HARDENED);
     push_u64(&mut h, PE_DEFAULT_STACK_RESERVE);
     push_u64(&mut h, PE_DEFAULT_STACK_COMMIT);
     push_u64(&mut h, PE_DEFAULT_HEAP_RESERVE);
@@ -124,6 +127,7 @@ fn build_pe64_headers(
         let (rva, size) = match idx {
             0 => export_dir,
             1 => import_dir,
+            5 => (reloc_rva, reloc_vsize),
             12 => iat_dir,
             _ => (0, 0),
         };
@@ -131,7 +135,7 @@ fn build_pe64_headers(
         push_u32(&mut h, size);
     }
 
-    // 섹션 헤더 2개
+    // 섹션 헤더 3개 (.text + .idata/.edata + .reloc)
     push_section_header(
         &mut h,
         b".text\0\0\0",
@@ -150,9 +154,28 @@ fn build_pe64_headers(
         PE_HEADERS_SIZE + text_rsize,
         data_char,
     );
+    push_section_header(
+        &mut h,
+        b".reloc\0\0",
+        reloc_vsize,
+        reloc_rva,
+        reloc_rsize,
+        PE_HEADERS_SIZE + text_rsize + data_rsize,
+        PE_SCN_RELOC_R,
+    );
 
     h.resize(PE_HEADERS_SIZE as usize, 0);
     h
+}
+
+fn build_empty_reloc_section() -> Vec<u8> {
+    let mut r = Vec::with_capacity(PE_FILE_ALIGNMENT as usize);
+    push_u32(&mut r, PE_TEXT_RVA); // VirtualAddress
+    push_u32(&mut r, 12); // SizeOfBlock (8B 헤더 + 2 * 2B IMAGE_REL_BASED_ABSOLUTE)
+    push_u16(&mut r, 0);
+    push_u16(&mut r, 0);
+    r.resize(PE_FILE_ALIGNMENT as usize, 0);
+    r
 }
 
 /// Windows PE32+ 실행 파일(`.exe`)을 생성한다 (`KERNEL32.dll` 임포트만 사용).
@@ -240,6 +263,7 @@ pub fn emit_pe64_exe(module: &MirModule) -> Result<NativeArtifact, String> {
     idata.resize(idata_rsize as usize, 0);
     out.extend_from_slice(&compiled.bytes);
     out.extend_from_slice(&idata);
+    out.extend_from_slice(&build_empty_reloc_section());
 
     verify_pe64_artifact(&out, false)?;
     Ok(NativeArtifact {
@@ -320,6 +344,7 @@ pub fn emit_pe64_dll(module: &MirModule) -> Result<NativeArtifact, String> {
     edata.resize(edata_rsize as usize, 0);
     out.extend_from_slice(&compiled.bytes);
     out.extend_from_slice(&edata);
+    out.extend_from_slice(&build_empty_reloc_section());
 
     verify_pe64_artifact(&out, true)?;
     Ok(NativeArtifact {

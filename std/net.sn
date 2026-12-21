@@ -1,20 +1,41 @@
 // Synapse Lang 표준 라이브러리 — Win32 ws2_32.dll TCP/HTTP 클라이언트 (std/net.sn)
-// 추가 IAT 없이 기존 dll_open / dll_sym / dll_call0..4 FFI를 재사용합니다.
+// System32 전용 로드(`LoadLibraryExA` + `LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800`)로 DLL 하이재킹 차단
 
-pub fn net_ws2_open() -> i64 effects { ffi } {
+pub fn net_ws2_open() -> i64 effects { ffi, mem } {
+  let kname = mem_alloc(16);
+  if kname == 0 { return 0; }
+  mem_set_u8(kname, 0, 'k'); mem_set_u8(kname, 1, 'e'); mem_set_u8(kname, 2, 'r'); mem_set_u8(kname, 3, 'n');
+  mem_set_u8(kname, 4, 'e'); mem_set_u8(kname, 5, 'l'); mem_set_u8(kname, 6, '3'); mem_set_u8(kname, 7, '2');
+  mem_set_u8(kname, 8, '.'); mem_set_u8(kname, 9, 'd'); mem_set_u8(kname, 10, 'l'); mem_set_u8(kname, 11, 'l');
+  let hk32 = dll_open(kname);
+  mem_free(kname);
+  if hk32 == 0 { return 0; }
+
+  let s_lle = mem_alloc(24);
+  if s_lle == 0 { return 0; }
+  mem_set_u8(s_lle, 0, 'L'); mem_set_u8(s_lle, 1, 'o'); mem_set_u8(s_lle, 2, 'a'); mem_set_u8(s_lle, 3, 'd');
+  mem_set_u8(s_lle, 4, 'L'); mem_set_u8(s_lle, 5, 'i'); mem_set_u8(s_lle, 6, 'b'); mem_set_u8(s_lle, 7, 'r');
+  mem_set_u8(s_lle, 8, 'a'); mem_set_u8(s_lle, 9, 'r'); mem_set_u8(s_lle, 10, 'y'); mem_set_u8(s_lle, 11, 'E');
+  mem_set_u8(s_lle, 12, 'x'); mem_set_u8(s_lle, 13, 'A');
+  let fp_lle = dll_sym(hk32, s_lle);
+  mem_free(s_lle);
+  if fp_lle == 0 { return 0; }
+
   let name = mem_alloc(16);
+  if name == 0 { return 0; }
   mem_set_u8(name, 0, 'w'); mem_set_u8(name, 1, 's'); mem_set_u8(name, 2, '2'); mem_set_u8(name, 3, '_');
   mem_set_u8(name, 4, '3'); mem_set_u8(name, 5, '2'); mem_set_u8(name, 6, '.'); mem_set_u8(name, 7, 'd');
   mem_set_u8(name, 8, 'l'); mem_set_u8(name, 9, 'l');
-  let h = dll_open(name);
+  let h = dll_call3(fp_lle, name, 0, 0x0800); // LOAD_LIBRARY_SEARCH_SYSTEM32
   mem_free(name);
   return h;
 }
 
-pub fn net_init() -> i64 effects { ffi } {
+pub fn net_init() -> i64 effects { ffi, mem } {
   let h = net_ws2_open();
   if h == 0 { return -1; }
   let s = mem_alloc(16);
+  if s == 0 { return -1; }
   mem_set_u8(s, 0, 'W'); mem_set_u8(s, 1, 'S'); mem_set_u8(s, 2, 'A'); mem_set_u8(s, 3, 'S');
   mem_set_u8(s, 4, 't'); mem_set_u8(s, 5, 'a'); mem_set_u8(s, 6, 'r'); mem_set_u8(s, 7, 't');
   mem_set_u8(s, 8, 'u'); mem_set_u8(s, 9, 'p');
@@ -22,15 +43,17 @@ pub fn net_init() -> i64 effects { ffi } {
   mem_free(s);
   if fp == 0 { return -2; }
   let wsa = mem_alloc(512);
+  if wsa == 0 { return -3; }
   let rc = dll_call2(fp, 0x0202, wsa);
   mem_free(wsa);
   return rc;
 }
 
-pub fn net_cleanup() -> i64 effects { ffi } {
+pub fn net_cleanup() -> i64 effects { ffi, mem } {
   let h = net_ws2_open();
   if h == 0 { return -1; }
   let s = mem_alloc(16);
+  if s == 0 { return -1; }
   mem_set_u8(s, 0, 'W'); mem_set_u8(s, 1, 'S'); mem_set_u8(s, 2, 'A'); mem_set_u8(s, 3, 'C');
   mem_set_u8(s, 4, 'l'); mem_set_u8(s, 5, 'e'); mem_set_u8(s, 6, 'a'); mem_set_u8(s, 7, 'n');
   mem_set_u8(s, 8, 'u'); mem_set_u8(s, 9, 'p');
@@ -40,10 +63,17 @@ pub fn net_cleanup() -> i64 effects { ffi } {
   return dll_call0(fp);
 }
 
-pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi } {
+pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } {
+  if a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 {
+    return -1;
+  }
+  if port < 1 || port > 65535 {
+    return -1;
+  }
   let h = net_ws2_open();
   if h == 0 { return -1; }
   let s_sock = mem_alloc(8);
+  if s_sock == 0 { return -1; }
   mem_set_u8(s_sock, 0, 's'); mem_set_u8(s_sock, 1, 'o'); mem_set_u8(s_sock, 2, 'c'); mem_set_u8(s_sock, 3, 'k');
   mem_set_u8(s_sock, 4, 'e'); mem_set_u8(s_sock, 5, 't');
   let fp_sock = dll_sym(h, s_sock);
@@ -53,6 +83,10 @@ pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 ef
   if sock < 0 { return -1; }
 
   let s_conn = mem_alloc(16);
+  if s_conn == 0 {
+    net_close(sock);
+    return -1;
+  }
   mem_set_u8(s_conn, 0, 'c'); mem_set_u8(s_conn, 1, 'o'); mem_set_u8(s_conn, 2, 'n'); mem_set_u8(s_conn, 3, 'n');
   mem_set_u8(s_conn, 4, 'e'); mem_set_u8(s_conn, 5, 'c'); mem_set_u8(s_conn, 6, 't');
   let fp_conn = dll_sym(h, s_conn);
@@ -62,6 +96,10 @@ pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 ef
     return -1;
   }
   let addr = mem_alloc(16);
+  if addr == 0 {
+    net_close(sock);
+    return -1;
+  }
   mem_set_u8(addr, 0, 2); // AF_INET
   mem_set_u8(addr, 1, 0);
   mem_set_u8(addr, 2, shr(port, 8));
@@ -79,10 +117,12 @@ pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 ef
   return sock;
 }
 
-pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi } {
+pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 || buf == 0 || len <= 0 || len > 16777216 { return -1; }
   let h = net_ws2_open();
   if h == 0 { return -1; }
   let s = mem_alloc(8);
+  if s == 0 { return -1; }
   mem_set_u8(s, 0, 's'); mem_set_u8(s, 1, 'e'); mem_set_u8(s, 2, 'n'); mem_set_u8(s, 3, 'd');
   let fp = dll_sym(h, s);
   mem_free(s);
@@ -90,10 +130,12 @@ pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi } {
   return dll_call4(fp, sock, buf, len, 0);
 }
 
-pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi } {
+pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 || buf == 0 || max_len <= 0 || max_len > 16777216 { return -1; }
   let h = net_ws2_open();
   if h == 0 { return -1; }
   let s = mem_alloc(8);
+  if s == 0 { return -1; }
   mem_set_u8(s, 0, 'r'); mem_set_u8(s, 1, 'e'); mem_set_u8(s, 2, 'c'); mem_set_u8(s, 3, 'v');
   let fp = dll_sym(h, s);
   mem_free(s);
@@ -101,10 +143,12 @@ pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi } {
   return dll_call4(fp, sock, buf, max_len, 0);
 }
 
-pub fn net_close(sock: i64) -> i64 effects { ffi } {
+pub fn net_close(sock: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 { return -1; }
   let h = net_ws2_open();
   if h == 0 { return -1; }
   let s = mem_alloc(16);
+  if s == 0 { return -1; }
   mem_set_u8(s, 0, 'c'); mem_set_u8(s, 1, 'l'); mem_set_u8(s, 2, 'o'); mem_set_u8(s, 3, 's');
   mem_set_u8(s, 4, 'e'); mem_set_u8(s, 5, 's'); mem_set_u8(s, 6, 'o'); mem_set_u8(s, 7, 'c');
   mem_set_u8(s, 8, 'k'); mem_set_u8(s, 9, 'e'); mem_set_u8(s, 10, 't');
@@ -114,7 +158,10 @@ pub fn net_close(sock: i64) -> i64 effects { ffi } {
   return dll_call1(fp, sock);
 }
 
-pub fn net_http_get_localhost(port: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi } {
+pub fn net_http_get_localhost(port: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 || out_buf == 0 || max_len < 2 || max_len > 16777216 {
+    return -4;
+  }
   if net_init() != 0 { return -1; }
   let sock = net_tcp_connect_ipv4(127, 0, 0, 1, port);
   if sock < 0 {
@@ -122,6 +169,11 @@ pub fn net_http_get_localhost(port: i64, out_buf: i64, max_len: i64) -> i64 effe
     return -2;
   }
   let req = mem_alloc(64);
+  if req == 0 {
+    net_close(sock);
+    net_cleanup();
+    return -5;
+  }
   // "GET / HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" (54 bytes)
   mem_set_u8(req, 0, 'G'); mem_set_u8(req, 1, 'E'); mem_set_u8(req, 2, 'T'); mem_set_u8(req, 3, ' ');
   mem_set_u8(req, 4, '/'); mem_set_u8(req, 5, ' '); mem_set_u8(req, 6, 'H'); mem_set_u8(req, 7, 'T');

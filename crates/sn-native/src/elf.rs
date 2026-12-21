@@ -5,7 +5,7 @@ use sn_mir::MirModule;
 use crate::codegen::{compile_module, OutputKind};
 use crate::config::{
     ELF64_HEADER_SIZE, ELF64_MACHINE_X86_64, ELF64_PAGE_ALIGN, ELF64_PF_RX, ELF64_PHDR_SIZE,
-    ELF64_PT_LOAD, ELF64_VADDR_BASE,
+    ELF64_PT_LOAD, ELF64_TYPE_DYN, ELF64_VADDR_BASE,
 };
 use crate::verify_asm::verify_elf64_artifact;
 use crate::NativeArtifact;
@@ -28,7 +28,7 @@ pub fn emit_elf64_exe(module: &MirModule) -> Result<NativeArtifact, String> {
         0, // ELFOSABI_SYSV
         0, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    out.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out.extend_from_slice(&ELF64_TYPE_DYN.to_le_bytes()); // ET_DYN (정적 PIE / ASLR)
     out.extend_from_slice(&ELF64_MACHINE_X86_64.to_le_bytes());
     out.extend_from_slice(&1u32.to_le_bytes()); // e_version
     out.extend_from_slice(&entry_vaddr.to_le_bytes());

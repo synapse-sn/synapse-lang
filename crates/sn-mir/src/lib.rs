@@ -118,6 +118,7 @@ pub enum EffectKind {
     Ffi,
     Bus,
     Io,
+    Mem,
 }
 
 impl EffectKind {
@@ -132,6 +133,7 @@ impl EffectKind {
             EffectKind::Ffi => "ffi",
             EffectKind::Bus => "bus",
             EffectKind::Io => "io",
+            EffectKind::Mem => "mem",
         }
     }
 
@@ -146,6 +148,7 @@ impl EffectKind {
             "ffi" => Some(EffectKind::Ffi),
             "bus" => Some(EffectKind::Bus),
             "io" => Some(EffectKind::Io),
+            "mem" => Some(EffectKind::Mem),
             _ => None,
         }
     }

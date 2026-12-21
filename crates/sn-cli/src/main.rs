@@ -26,7 +26,10 @@ use std::time::Instant;
 
 use loader::load_with_deps;
 use manifest::{add_dependency, load_manifest, write_lockfile};
-use project::{build_with_selfhost, cmd_bootstrap, cmd_clean, cmd_init, cmd_test};
+use project::{
+    alloc_secure_temp_path, build_with_selfhost, cmd_bootstrap, cmd_clean, cmd_init, cmd_test,
+    write_secure_temp_file,
+};
 use sn_core::recheck_mir_text;
 use sn_mir::{escape_json, serialize_mir, sha256_hex};
 use sn_native::{emit_elf64_exe, emit_pe64_dll, emit_pe64_exe};
@@ -38,7 +41,7 @@ use sn_typeck::{
 use sn_verify::verify_module;
 use sn_wasm::{
     emit_rust_ffi_stub, emit_svelte_ts_client, emit_tauri_capabilities_json,
-    emit_tauri_rust_bridge, emit_wasm_module,
+    emit_tauri_rust_bridge_with_hash, emit_wasm_module,
 };
 
 fn module_name_of(path: &Path) -> String {
@@ -925,6 +928,16 @@ fn cmd_bindgen(args: &[String]) -> ExitCode {
     }
 
     let dll_name = dll_override.unwrap_or_else(|| format!("{}.dll", loaded.module_name));
+    if dll_name.is_empty()
+        || dll_name.contains(['/', '\\', ':', '\0'])
+        || dll_name.contains("..")
+        || !dll_name.ends_with(".dll")
+    {
+        eprintln!(
+            "오류: 유효하지 않은 DLL 파일명입니다(경로 구분자/'..' 금지, .dll 확장자 필수): '{dll_name}'"
+        );
+        return ExitCode::from(2);
+    }
     let dll_art = match emit_pe64_dll(&module) {
         Ok(a) => a,
         Err(e) => {
@@ -932,7 +945,8 @@ fn cmd_bindgen(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let rust_bridge = emit_tauri_rust_bridge(&module, &dll_name);
+    let dll_sha256 = sha256_hex(&dll_art.bytes);
+    let rust_bridge = emit_tauri_rust_bridge_with_hash(&module, &dll_name, &dll_sha256);
     let ts_client = emit_svelte_ts_client(&module);
     let caps_json = emit_tauri_capabilities_json(&module);
 
@@ -1014,18 +1028,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
         }
     }
 
-    let tmp_path = env::temp_dir().join(format!(
-        "snc_run_{}_{}{}",
-        std::process::id(),
-        loaded.module_name,
-        if cfg!(windows) { ".exe" } else { "" }
-    ));
-
-    if selfhost_flag {
-        if let Err(e) = build_with_selfhost(path, &tmp_path) {
+    let tmp_ext = if cfg!(windows) { ".exe" } else { "" };
+    let tmp_path = if selfhost_flag {
+        let p = alloc_secure_temp_path(&format!("snc_run_{}", loaded.module_name), tmp_ext);
+        if let Err(e) = build_with_selfhost(path, &p) {
             eprintln!("[snc run][selfhost] {e}");
             return ExitCode::from(1);
         }
+        p
     } else {
         #[cfg(windows)]
         let art_res = emit_pe64_exe(&module);
@@ -1038,11 +1048,14 @@ fn cmd_run(args: &[String]) -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        if let Err(e) = fs::write(&tmp_path, &art.bytes) {
-            eprintln!("오류: 임시 실행 파일 생성 실패 ({}): {e}", tmp_path.display());
-            return ExitCode::from(2);
+        match write_secure_temp_file(&format!("snc_run_{}", loaded.module_name), tmp_ext, &art.bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("오류: {e}");
+                return ExitCode::from(2);
+            }
         }
-    }
+    };
 
     let status = Command::new(&tmp_path).status();
     let _ = fs::remove_file(&tmp_path);

@@ -126,10 +126,10 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
             effects: [EffectKind::Pure].into_iter().collect(),
         },
     );
-    // 시스템·메모리·비트·파일·CLI 내장 함수 (셀프호스팅 컴파일러용)
+    // 시스템·메모리·비트·파일·CLI 내장 함수 (원시 메모리는 별도 `mem` 효과 강제)
     for (name, params, ret, eff) in [
-        ("mem_alloc", vec![MirType::I64], MirType::I64, EffectKind::Pure),
-        ("mem_free", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("mem_alloc", vec![MirType::I64], MirType::I64, EffectKind::Mem),
+        ("mem_free", vec![MirType::I64], MirType::I64, EffectKind::Mem),
         ("f64_from_i64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("f64_to_i64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("f64_sqrt", vec![MirType::I64], MirType::I64, EffectKind::Pure),
@@ -139,10 +139,10 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("f64_div", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
         ("f64_lt", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
         ("f64_eq", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
-        ("mem_get_u8", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
-        ("mem_set_u8", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
-        ("mem_get_i64", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
-        ("mem_set_i64", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
+        ("mem_get_u8", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("mem_set_u8", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("mem_get_i64", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("mem_set_i64", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
         ("bit_and", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
         ("bit_or", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
         ("bit_xor", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
@@ -539,38 +539,66 @@ impl<'a> BodyChecker<'a> {
             Expr::Ident { name, .. } => env.get(name).map(|x| x.0.clone()).unwrap_or(MirType::I32),
             Expr::Field { obj, field, .. } => {
                 let obj_ty = self.check_expr(obj, env);
-                if let MirType::Struct(sname) = obj_ty.unwrap_security() {
-                    if let Some(fields) = self.struct_defs.get(sname) {
-                        if let Some(fty) = fields.get(field) {
-                            return fty.clone();
-                        }
-                    }
+                let field_ty = if let MirType::Struct(sname) = obj_ty.unwrap_security() {
+                    self.struct_defs
+                        .get(sname)
+                        .and_then(|fields| fields.get(field))
+                        .cloned()
+                        .unwrap_or(MirType::I32)
+                } else {
+                    MirType::I32
+                };
+                // 상위 구조체의 Secret / Tainted 보안 래퍼를 필드 접근 결과에도 보존
+                if obj_ty.is_secret() && !field_ty.is_secret() {
+                    MirType::Secret(Box::new(field_ty))
+                } else if obj_ty.is_tainted() && !field_ty.is_tainted() {
+                    MirType::Tainted(Box::new(field_ty))
+                } else {
+                    field_ty
                 }
-                MirType::I32
             }
             Expr::Unary { op, operand, .. } => {
                 let t = self.check_expr(operand, env);
                 match op {
                     UnaryOp::Neg => t,
-                    UnaryOp::Not => MirType::Bool,
+                    UnaryOp::Not => {
+                        if t.is_secret() {
+                            MirType::Secret(Box::new(MirType::Bool))
+                        } else if t.is_tainted() {
+                            MirType::Tainted(Box::new(MirType::Bool))
+                        } else {
+                            MirType::Bool
+                        }
+                    }
                 }
             }
             Expr::Binary { op, left, right, .. } => {
                 let lt = self.check_expr(left, env);
                 let rt = self.check_expr(right, env);
-                match op {
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
-                        MirType::Bool
-                    }
+                let base_ty = match op {
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or => MirType::Bool,
                     _ => {
-                        if lt.is_tainted() || rt.is_tainted() {
-                            MirType::Tainted(Box::new(MirType::I32))
-                        } else if lt == MirType::I64 || rt == MirType::I64 {
+                        if *lt.unwrap_security() == MirType::I64 || *rt.unwrap_security() == MirType::I64 {
                             MirType::I64
                         } else {
                             MirType::I32
                         }
                     }
+                };
+                // Secret(최우선) 및 Tainted 래퍼를 산술·비교·논리 연산 결과 전체에 전파
+                if lt.is_secret() || rt.is_secret() {
+                    MirType::Secret(Box::new(base_ty))
+                } else if lt.is_tainted() || rt.is_tainted() {
+                    MirType::Tainted(Box::new(base_ty))
+                } else {
+                    base_ty
                 }
             }
             Expr::Call { callee, args, span } => {
@@ -638,11 +666,10 @@ impl<'a> BodyChecker<'a> {
                             }
                         }
                     }
-                    // 매개변수 Taint 호환성 확인 (sanitize_* 함수는 Tainted를 의도적으로 수신)
-                    if !callee.starts_with("sanitize") {
-                        for (at, pt) in arg_types.iter().zip(sig.params.iter()) {
-                            self.check_assignable(at, pt, *span, &format!("'{callee}' 호출 인자"));
-                        }
+                    // 매개변수 Taint/Secret 호환성 엄격 검사 (이름 접두사 기반 우회 금지;
+                    // sanitize_i32 등은 시그니처 자체가 Tainted<i32>를 선언하므로 자연 통과)
+                    for (at, pt) in arg_types.iter().zip(sig.params.iter()) {
+                        self.check_assignable(at, pt, *span, &format!("'{callee}' 호출 인자"));
                     }
                     sig.ret_type.clone()
                 } else {

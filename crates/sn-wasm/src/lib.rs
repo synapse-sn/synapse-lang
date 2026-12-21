@@ -7,6 +7,7 @@ pub mod wasm;
 pub use rust_ffi::emit_rust_ffi_stub;
 pub use tauri_bridge::{
     emit_svelte_ts_client, emit_tauri_capabilities_json, emit_tauri_rust_bridge,
+    emit_tauri_rust_bridge_with_hash,
 };
 pub use wasm::emit_wasm_module;
 
@@ -103,10 +104,13 @@ mod tests {
             module_sha256: "mod_hash".into(),
         };
 
-        let rs = emit_tauri_rust_bridge(&m, "dash_core.dll");
+        let rs = emit_tauri_rust_bridge_with_hash(&m, "dash_core.dll", "deadbeef0123");
         assert!(rs.contains("pub fn sn_score_calc(a: i32, b: i32) -> Result<i32, String>"));
         assert!(rs.contains("load_sn_symbol(\"score_calc\")"));
         assert!(rs.contains("SN_DLL_NAME: &str = \"dash_core.dll\""));
+        assert!(rs.contains("SN_DLL_SHA256: &str = \"deadbeef0123\""));
+        assert!(rs.contains("LoadLibraryExA"));
+        assert!(rs.contains("sn_sha256_hex"));
 
         let ts = emit_svelte_ts_client(&m);
         assert!(ts.contains("createSnBridgeClient"));

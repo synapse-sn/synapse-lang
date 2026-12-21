@@ -1,10 +1,48 @@
 //! Cargo 대체 Synapse 프로젝트 관리 명령: `init`, `test`, `bootstrap`, `clean`, `--selfhost`
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 예측 불가능한 고유 임시 파일을 `create_new(true)`로 안전하게 생성·기록한다 (TOCTOU 방지).
+pub fn write_secure_temp_file(prefix: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = env::temp_dir().join(format!("{prefix}_{pid}_{nanos:x}_{seq}{ext}"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut f) => {
+                f.write_all(bytes)
+                    .map_err(|e| format!("임시 파일 기록 실패 ({}): {e}", candidate.display()))?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("임시 파일 생성 실패 ({}): {e}", candidate.display())),
+        }
+    }
+    Err("고유 임시 파일 생성 재시도 한도를 초과했습니다.".to_string())
+}
+
+/// 예측 불가능한 고유 임시 파일 경로만 선점 없이 산출한다(외부 바이너리 출력용).
+pub fn alloc_secure_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("{prefix}_{pid}_{nanos:x}_{seq}{ext}"))
+}
 
 use sn_core::recheck_mir_text;
 use sn_mir::{serialize_mir, sha256_hex};
@@ -195,26 +233,34 @@ pub fn cmd_test(args: &[String]) -> ExitCode {
                 continue;
             }
         };
-        let test_names: Vec<String> = loaded
+        let test_specs: Vec<(String, Vec<String>)> = loaded
             .program
             .functions
             .iter()
             .filter(|f| f.name.starts_with("test_") && f.params.is_empty())
-            .map(|f| f.name.clone())
+            .map(|f| {
+                let effs = f
+                    .effects
+                    .clone()
+                    .filter(|e| !e.is_empty())
+                    .unwrap_or_else(|| vec!["pure".to_string()]);
+                (f.name.clone(), effs)
+            })
             .collect();
 
-        if test_names.is_empty() {
+        if test_specs.is_empty() {
             continue;
         }
 
-        for tname in test_names {
+        for (tname, teffs) in test_specs {
             total += 1;
             let mut synth_src = loaded.combined_source.clone();
-            // 기존 main이 있으면 제외하고 각 test_* 전용 main 래퍼를 합성
+            // 기존 main이 있으면 제외하고 각 test_*의 선언 효과에 맞춘 main 래퍼를 합성
             let mut synth_prog = loaded.program.clone();
             synth_prog.functions.retain(|f| f.name != "main");
+            let eff_clause = teffs.join(", ");
             let wrapper_src = format!(
-                "\npub fn main() -> i32 effects {{ pure }} {{ return {tname}(); }}\n"
+                "\npub fn main() -> i32 effects {{ {eff_clause} }} {{ return {tname}(); }}\n"
             );
             synth_src.push_str(&wrapper_src);
             let wrapper_prog = match parse_source(&wrapper_src) {
@@ -258,15 +304,13 @@ pub fn cmd_test(args: &[String]) -> ExitCode {
                     continue;
                 }
             };
-            let tmp_exe = env::temp_dir().join(format!(
-                "snc_test_{}_{}.exe",
-                std::process::id(),
-                tname
-            ));
-            if let Err(e) = fs::write(&tmp_exe, &art.bytes) {
-                eprintln!("[FAIL][{tname}] 임시 실행 파일 쓰기 실패: {e}");
-                continue;
-            }
+            let tmp_exe = match write_secure_temp_file(&format!("snc_test_{tname}"), ".exe", &art.bytes) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("[FAIL][{tname}] {e}");
+                    continue;
+                }
+            };
             let status = Command::new(&tmp_exe).status();
             let _ = fs::remove_file(&tmp_exe);
 
