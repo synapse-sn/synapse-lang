@@ -85,6 +85,7 @@ pub const KERNEL32_IMPORTS: &[&str] = &[
     "GetTickCount64",
     "LoadLibraryA",
     "GetProcAddress",
+    "HeapFree",
 ];
 
 /// 내장 64비트 정수 출력 루틴 심볼명

@@ -108,6 +108,8 @@ pub struct AbsEnv {
     pub vars: HashMap<String, Interval>,
     /// 변수 동등성(Symbolic equality): `s.guild_id == guild` 등 간단한 동등 관계 추적
     pub aliases: HashMap<String, String>,
+    /// 차분 제약(Difference-Bound): `(a, b) -> c`는 `a - b <= c`를 의미한다.
+    pub diffs: HashMap<(String, String), i128>,
     pub unreachable: bool,
 }
 
@@ -121,6 +123,76 @@ impl AbsEnv {
             self.unreachable = true;
         }
         self.vars.insert(key, val);
+    }
+
+    pub fn kill_var(&mut self, var: &str) {
+        self.aliases.retain(|k, v| k != var && v != var);
+        self.diffs.retain(|(a, b), _| a != var && b != var);
+    }
+
+    /// 차분 제약 `a - b <= c`를 추가하고 1-hop 추이 폐포를 유지한다.
+    pub fn add_diff(&mut self, a: &str, b: &str, c: i128) {
+        if self.unreachable {
+            return;
+        }
+        if a == b {
+            if c < 0 {
+                self.unreachable = true;
+            }
+            return;
+        }
+        let key = (a.to_string(), b.to_string());
+        if let Some(&prev) = self.diffs.get(&key) {
+            if prev <= c {
+                return;
+            }
+        }
+        if self.diffs.len() >= 256 && !self.diffs.contains_key(&key) {
+            return;
+        }
+        self.diffs.insert(key, c);
+
+        // 역방향 모순 검사: (a - b <= c) && (b - a <= rc) => 0 <= c + rc
+        if let Some(&rc) = self.diffs.get(&(b.to_string(), a.to_string())) {
+            if c.saturating_add(rc) < 0 {
+                self.unreachable = true;
+                return;
+            }
+        }
+
+        // 1-hop 추이 폐포: x - a <= d => x - b <= d + c, b - y <= d => a - y <= c + d
+        let mut derived = Vec::new();
+        for ((x, y), &d) in &self.diffs {
+            if y == a && x != b {
+                derived.push((x.clone(), b.to_string(), d.saturating_add(c)));
+            }
+            if x == b && y != a {
+                derived.push((a.to_string(), y.clone(), c.saturating_add(d)));
+            }
+        }
+        for (x, y, bound) in derived {
+            if x == y {
+                if bound < 0 {
+                    self.unreachable = true;
+                    return;
+                }
+                continue;
+            }
+            let dk = (x, y);
+            let tighter = match self.diffs.get(&dk) {
+                Some(&old) => bound < old,
+                None => self.diffs.len() < 256,
+            };
+            if tighter {
+                if let Some(&rc) = self.diffs.get(&(dk.1.clone(), dk.0.clone())) {
+                    if bound.saturating_add(rc) < 0 {
+                        self.unreachable = true;
+                        return;
+                    }
+                }
+                self.diffs.insert(dk, bound);
+            }
+        }
     }
 
     pub fn join(&self, other: &Self) -> Self {
@@ -146,11 +218,79 @@ impl AbsEnv {
                 aliases.insert(k.clone(), a1.clone());
             }
         }
+        let mut diffs = HashMap::new();
+        for (k, &c1) in &self.diffs {
+            if let Some(&c2) = other.diffs.get(k) {
+                diffs.insert(k.clone(), c1.max(c2));
+            }
+        }
         Self {
             vars,
             aliases,
+            diffs,
             unreachable: false,
         }
+    }
+}
+
+/// 대입식 `dst = expr`에서 도출되는 변수 간 관계형 제약을 `env.diffs`에 기록한다.
+pub fn bind_expr_relations(env: &mut AbsEnv, dst: &str, expr: &MirExpr) {
+    match expr {
+        MirExpr::Var(_) | MirExpr::Field(_, _) => {
+            if let Some(src) = expr_as_key(expr) {
+                if src != dst {
+                    env.add_diff(dst, &src, 0);
+                    env.add_diff(&src, dst, 0);
+                }
+            }
+        }
+        MirExpr::Call(name, args) if (name == "clamp" || name == "sanitize_i32") && args.len() == 3 => {
+            if let Some(lo) = expr_as_key(&args[1]) {
+                env.add_diff(&lo, dst, 0); // lo <= dst
+            }
+            if let Some(hi) = expr_as_key(&args[2]) {
+                env.add_diff(dst, &hi, 0); // dst <= hi
+            }
+        }
+        MirExpr::Call(name, args) if name == "min" && args.len() == 2 => {
+            if let Some(a) = expr_as_key(&args[0]) {
+                env.add_diff(dst, &a, 0);
+            }
+            if let Some(b) = expr_as_key(&args[1]) {
+                env.add_diff(dst, &b, 0);
+            }
+        }
+        MirExpr::Call(name, args) if name == "max" && args.len() == 2 => {
+            if let Some(a) = expr_as_key(&args[0]) {
+                env.add_diff(&a, dst, 0);
+            }
+            if let Some(b) = expr_as_key(&args[1]) {
+                env.add_diff(&b, dst, 0);
+            }
+        }
+        MirExpr::Binary(MirBinOp::Add, l, r) => {
+            if let (Some(y), MirExpr::Int(k)) = (expr_as_key(l), r.as_ref()) {
+                if y != dst {
+                    env.add_diff(dst, &y, *k as i128);
+                    env.add_diff(&y, dst, -(*k as i128));
+                }
+            } else if let (MirExpr::Int(k), Some(y)) = (l.as_ref(), expr_as_key(r)) {
+                if y != dst {
+                    env.add_diff(dst, &y, *k as i128);
+                    env.add_diff(&y, dst, -(*k as i128));
+                }
+            }
+        }
+        MirExpr::Binary(MirBinOp::Sub, l, r) => {
+            if let (Some(y), MirExpr::Int(k)) = (expr_as_key(l), r.as_ref()) {
+                if y != dst {
+                    env.add_diff(dst, &y, -(*k as i128));
+                    env.add_diff(&y, dst, *k as i128);
+                }
+            }
+        }
+        MirExpr::OkVal(inner) | MirExpr::Try(inner) => bind_expr_relations(env, dst, inner),
+        _ => {}
     }
 }
 
@@ -267,8 +407,17 @@ pub fn assume_constraint(env: &mut AbsEnv, expr: &MirExpr, truth: bool) {
             let rv = eval_interval(r, env, &mut dummy);
 
             if let (Some(lk), Some(rk)) = (expr_as_key(l), expr_as_key(r)) {
-                if eff_op == MirBinOp::Eq {
-                    env.aliases.insert(lk.clone(), rk.clone());
+                match eff_op {
+                    MirBinOp::Eq => {
+                        env.aliases.insert(lk.clone(), rk.clone());
+                        env.add_diff(&lk, &rk, 0);
+                        env.add_diff(&rk, &lk, 0);
+                    }
+                    MirBinOp::Le => env.add_diff(&lk, &rk, 0),
+                    MirBinOp::Lt => env.add_diff(&lk, &rk, -1),
+                    MirBinOp::Ge => env.add_diff(&rk, &lk, 0),
+                    MirBinOp::Gt => env.add_diff(&rk, &lk, -1),
+                    _ => {}
                 }
             }
             if let Some(lk) = expr_as_key(l) {
@@ -377,15 +526,81 @@ pub fn check_predicate(expr: &MirExpr, env: &AbsEnv) -> TriBool {
             }
         }
         MirExpr::Binary(op, l, r) => {
-            // 동등성 심볼릭 별칭 체크 (`s.guild_id == guild`)
-            if *op == MirBinOp::Eq {
-                if let (Some(lk), Some(rk)) = (expr_as_key(l), expr_as_key(r)) {
-                    if lk == rk
-                        || env.aliases.get(&lk) == Some(&rk)
-                        || env.aliases.get(&rk) == Some(&lk)
-                    {
-                        return TriBool::Proved;
+            // 관계형 차분 제약(`env.diffs`) 기반 우선 판정
+            if let (Some(lk), Some(rk)) = (expr_as_key(l), expr_as_key(r)) {
+                if lk == rk {
+                    return match op {
+                        MirBinOp::Le | MirBinOp::Ge | MirBinOp::Eq => TriBool::Proved,
+                        MirBinOp::Lt | MirBinOp::Gt | MirBinOp::Ne => {
+                            TriBool::Refuted(format!("자기 비교 '{lk}' 위반"))
+                        }
+                        _ => TriBool::Unknown("비교 연산자가 아닙니다.".to_string()),
+                    };
+                }
+                let fwd = env.diffs.get(&(lk.clone(), rk.clone())).copied(); // lk - rk <= fwd
+                let rev = env.diffs.get(&(rk.clone(), lk.clone())).copied(); // rk - lk <= rev
+                match op {
+                    MirBinOp::Le => {
+                        if let Some(c) = fwd {
+                            if c <= 0 { return TriBool::Proved; }
+                        }
+                        if let Some(r) = rev {
+                            if r < 0 { return TriBool::Refuted(format!("관계 제약 {rk} < {lk} 위반")); }
+                        }
                     }
+                    MirBinOp::Lt => {
+                        if let Some(c) = fwd {
+                            if c < 0 { return TriBool::Proved; }
+                        }
+                        if let Some(r) = rev {
+                            if r <= 0 { return TriBool::Refuted(format!("관계 제약 {rk} <= {lk} 위반")); }
+                        }
+                    }
+                    MirBinOp::Ge => {
+                        if let Some(r) = rev {
+                            if r <= 0 { return TriBool::Proved; }
+                        }
+                        if let Some(c) = fwd {
+                            if c < 0 { return TriBool::Refuted(format!("관계 제약 {lk} < {rk} 위반")); }
+                        }
+                    }
+                    MirBinOp::Gt => {
+                        if let Some(r) = rev {
+                            if r < 0 { return TriBool::Proved; }
+                        }
+                        if let Some(c) = fwd {
+                            if c <= 0 { return TriBool::Refuted(format!("관계 제약 {lk} <= {rk} 위반")); }
+                        }
+                    }
+                    MirBinOp::Eq => {
+                        if env.aliases.get(&lk) == Some(&rk)
+                            || env.aliases.get(&rk) == Some(&lk)
+                            || (fwd.map(|c| c <= 0).unwrap_or(false)
+                                && rev.map(|r| r <= 0).unwrap_or(false))
+                        {
+                            return TriBool::Proved;
+                        }
+                        if fwd.map(|c| c < 0).unwrap_or(false)
+                            || rev.map(|r| r < 0).unwrap_or(false)
+                        {
+                            return TriBool::Refuted(format!("관계 제약 {lk} != {rk}"));
+                        }
+                    }
+                    MirBinOp::Ne => {
+                        if fwd.map(|c| c < 0).unwrap_or(false)
+                            || rev.map(|r| r < 0).unwrap_or(false)
+                        {
+                            return TriBool::Proved;
+                        }
+                        if env.aliases.get(&lk) == Some(&rk)
+                            || env.aliases.get(&rk) == Some(&lk)
+                            || (fwd.map(|c| c <= 0).unwrap_or(false)
+                                && rev.map(|r| r <= 0).unwrap_or(false))
+                        {
+                            return TriBool::Refuted(format!("관계 제약 {lk} == {rk}"));
+                        }
+                    }
+                    _ => {}
                 }
             }
             let mut dummy = Vec::new();

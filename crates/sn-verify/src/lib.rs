@@ -13,7 +13,10 @@ use sn_mir::{
 };
 
 use config::MAX_LOOP_WIDEN_ITERS;
-use interval::{assume_constraint, check_predicate, eval_interval, expr_as_key, AbsEnv, Interval, TriBool};
+use interval::{
+    assume_constraint, bind_expr_relations, check_predicate, eval_interval, expr_as_key, AbsEnv,
+    Interval, TriBool,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationIssue {
@@ -170,6 +173,7 @@ fn verify_function(
             let mut dummy = Vec::new();
             let rv = eval_interval(ret_expr, ret_env, &mut dummy);
             check_env.set("result".to_string(), rv);
+            bind_expr_relations(&mut check_env, "result", ret_expr);
 
             // ok(s) => ... 바인더 지원 (`Ok(ClipScore { guild_id: guild, value: clean })`)
             if let Some(binder) = ok_binder {
@@ -253,16 +257,48 @@ fn exec_stmts(
             MirStmt::Let { name, value, .. } => {
                 collect_struct_inits(value, env, struct_checks);
                 let val_iv = eval_interval(value, env, div_zero_risks);
+                env.kill_var(name);
                 env.set(name.clone(), val_iv);
                 if let Some(src_key) = expr_as_key(value) {
                     env.aliases.insert(name.clone(), src_key);
                 }
+                bind_expr_relations(env, name, value);
             }
             MirStmt::Assign { name, value } => {
                 collect_struct_inits(value, env, struct_checks);
+                let prev_iv = env.get(name);
                 let val_iv = eval_interval(value, env, div_zero_risks);
-                env.set(name.clone(), val_iv);
-                env.aliases.remove(name);
+                let is_mono_inc = matches!(
+                    value,
+                    sn_mir::MirExpr::Binary(sn_mir::MirBinOp::Add, l, r)
+                        if matches!(l.as_ref(), sn_mir::MirExpr::Var(v) if v == name)
+                            && matches!(r.as_ref(), sn_mir::MirExpr::Int(k) if *k > 0)
+                );
+                let prev_lower_diffs: Vec<(String, i128)> = if is_mono_inc {
+                    // y - name <= c (c <= 0 => name >= y) 보존
+                    env.diffs
+                        .iter()
+                        .filter_map(|((a, b), &c)| {
+                            if b == name && a != name && c <= 0 {
+                                Some((a.clone(), c))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                env.kill_var(name);
+                if is_mono_inc {
+                    env.set(name.clone(), Interval::range(prev_iv.min, val_iv.max));
+                    for (a, c) in prev_lower_diffs {
+                        env.add_diff(&a, name, c);
+                    }
+                } else {
+                    env.set(name.clone(), val_iv);
+                    bind_expr_relations(env, name, value);
+                }
             }
             MirStmt::If { cond, then_body, else_body } => {
                 let mut t_env = env.clone();
@@ -278,18 +314,46 @@ fn exec_stmts(
                 if let Some(ref inv) = invariant {
                     assume_constraint(&mut loop_env, inv, true);
                 }
+                // 자동 단조 루프 불변식: `while i < n { ... i = i + 1; }` (초기 i <= n, n 불변)
+                let mono_bound: Option<(String, String)> = match cond {
+                    MirExpr::Binary(sn_mir::MirBinOp::Lt | sn_mir::MirBinOp::Le, l, r) => {
+                        match (expr_as_key(l), expr_as_key(r)) {
+                            (Some(lk), Some(rk)) if lk != rk => {
+                                let i_init_le_n = env
+                                    .diffs
+                                    .get(&(lk.clone(), rk.clone()))
+                                    .map(|&c| c <= 0)
+                                    .unwrap_or(false)
+                                    || env.get(&lk).max <= env.get(&rk).min;
+                                if i_init_le_n && loop_has_unit_inc_only(body, &lk, &rk) {
+                                    Some((lk, rk))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
                 for _ in 0..MAX_LOOP_WIDEN_ITERS {
                     let prev = loop_env.clone();
                     let mut body_env = loop_env.clone();
                     assume_constraint(&mut body_env, cond, true);
                     exec_stmts(body, &mut body_env, returns, div_zero_risks, struct_checks, struct_map);
+                    if let Some((ref ik, ref nk)) = mono_bound {
+                        body_env.add_diff(ik, nk, 0); // i < n에서 +1 => i <= n
+                    }
                     let next = loop_env.join(&body_env);
-                    if next.vars == prev.vars {
+                    if next.vars == prev.vars && next.diffs == prev.diffs {
                         break;
                     }
                     loop_env = next;
                 }
                 assume_constraint(&mut loop_env, cond, false);
+                if let Some((ref ik, ref nk)) = mono_bound {
+                    loop_env.add_diff(ik, nk, 0);
+                }
                 *env = loop_env;
             }
             MirStmt::Return(Some(expr)) => {
@@ -307,6 +371,35 @@ fn exec_stmts(
             }
         }
     }
+}
+
+fn loop_has_unit_inc_only(stmts: &[MirStmt], idx: &str, bound: &str) -> bool {
+    let mut incs = 0usize;
+    for st in stmts {
+        match st {
+            MirStmt::Assign { name, value } if name == bound => return false,
+            MirStmt::Assign { name, value } if name == idx => {
+                let ok = matches!(
+                    value,
+                    MirExpr::Binary(sn_mir::MirBinOp::Add, l, r)
+                        if matches!(l.as_ref(), MirExpr::Var(v) if v == idx)
+                            && matches!(r.as_ref(), MirExpr::Int(1))
+                );
+                if !ok {
+                    return false;
+                }
+                incs += 1;
+            }
+            MirStmt::If { then_body, else_body, .. } => {
+                if !then_body.is_empty() || !else_body.is_empty() {
+                    return false;
+                }
+            }
+            MirStmt::While { .. } => return false,
+            _ => {}
+        }
+    }
+    incs == 1
 }
 
 fn collect_struct_inits(
@@ -428,5 +521,135 @@ mod tests {
         let v = verify_module(&m, true);
         assert!(!v.ok);
         assert!(v.issues.iter().any(|i| i.message.contains("0 나눗셈")));
+    }
+
+    #[test]
+    fn proves_relational_clamp_and_min_max() {
+        let f = MirFunction {
+            name: "clamp_quota".into(),
+            is_pub: true,
+            params: vec![
+                MirParam { name: "used".into(), ty: MirType::I64 },
+                MirParam { name: "limit".into(), ty: MirType::I64 },
+            ],
+            ret_type: MirType::I64,
+            effects: vec![EffectKind::Pure],
+            requires: vec![MirExpr::Binary(
+                MirBinOp::Ge,
+                Box::new(MirExpr::Var("limit".into())),
+                Box::new(MirExpr::Int(0)),
+            )],
+            ensures: vec![MirContractClause {
+                kind: MirContractKind::Ensures { ok_binder: None },
+                expr: MirExpr::Binary(
+                    MirBinOp::And,
+                    Box::new(MirExpr::Binary(
+                        MirBinOp::Ge,
+                        Box::new(MirExpr::Var("result".into())),
+                        Box::new(MirExpr::Int(0)),
+                    )),
+                    Box::new(MirExpr::Binary(
+                        MirBinOp::Le,
+                        Box::new(MirExpr::Var("result".into())),
+                        Box::new(MirExpr::Var("limit".into())),
+                    )),
+                ),
+            }],
+            body: vec![MirStmt::Return(Some(MirExpr::Call(
+                "clamp".into(),
+                vec![
+                    MirExpr::Var("used".into()),
+                    MirExpr::Int(0),
+                    MirExpr::Var("limit".into()),
+                ],
+            )))],
+            transport: MirTransport::Wasm,
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+        };
+        let m = MirModule {
+            name: "rel".into(),
+            uses: vec![],
+            policies: vec![],
+            structs: vec![],
+            functions: vec![f],
+            invariants: vec![],
+            wires: vec![],
+            assumptions: vec![],
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+            module_sha256: String::new(),
+        };
+        let v = verify_module(&m, true);
+        assert!(v.ok, "관계형 clamp 계약 증명 실패: {:?}", v.issues);
+        assert_eq!(v.proved_clauses, 1);
+    }
+
+    #[test]
+    fn proves_monotonic_while_loop_invariant() {
+        let f = MirFunction {
+            name: "count_to_n".into(),
+            is_pub: true,
+            params: vec![MirParam { name: "n".into(), ty: MirType::I64 }],
+            ret_type: MirType::I64,
+            effects: vec![EffectKind::Pure],
+            requires: vec![MirExpr::Binary(
+                MirBinOp::Ge,
+                Box::new(MirExpr::Var("n".into())),
+                Box::new(MirExpr::Int(0)),
+            )],
+            ensures: vec![MirContractClause {
+                kind: MirContractKind::Ensures { ok_binder: None },
+                expr: MirExpr::Binary(
+                    MirBinOp::Eq,
+                    Box::new(MirExpr::Var("result".into())),
+                    Box::new(MirExpr::Var("n".into())),
+                ),
+            }],
+            body: vec![
+                MirStmt::Let {
+                    name: "i".into(),
+                    mutable: true,
+                    ty: Some(MirType::I64),
+                    value: MirExpr::Int(0),
+                },
+                MirStmt::While {
+                    cond: MirExpr::Binary(
+                        MirBinOp::Lt,
+                        Box::new(MirExpr::Var("i".into())),
+                        Box::new(MirExpr::Var("n".into())),
+                    ),
+                    invariant: None,
+                    body: vec![MirStmt::Assign {
+                        name: "i".into(),
+                        value: MirExpr::Binary(
+                            MirBinOp::Add,
+                            Box::new(MirExpr::Var("i".into())),
+                            Box::new(MirExpr::Int(1)),
+                        ),
+                    }],
+                },
+                MirStmt::Return(Some(MirExpr::Var("i".into()))),
+            ],
+            transport: MirTransport::Wasm,
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+        };
+        let m = MirModule {
+            name: "loop_inv".into(),
+            uses: vec![],
+            policies: vec![],
+            structs: vec![],
+            functions: vec![f],
+            invariants: vec![],
+            wires: vec![],
+            assumptions: vec![],
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+            module_sha256: String::new(),
+        };
+        let v = verify_module(&m, true);
+        assert!(v.ok, "단조 while 루프 불변식 증명 실패: {:?}", v.issues);
+        assert_eq!(v.proved_clauses, 1);
     }
 }

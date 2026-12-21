@@ -77,6 +77,7 @@ fn ctx_new() -> i64 effects { pure } {
   mem_set_i64(c, 67, -1);                 // 67: magic_bound_reg (CGO 0 <= idx <= bound)
   mem_set_i64(c, 68, 0);                  // 68: scratch_depth (r10/r11 사용 깊이)
   mem_set_i64(c, 69, 0);                  // 69: unroll_r11_busy (1이면 r11을 언롤 상한으로 예약)
+  mem_set_i64(c, 70, 0);                  // 70: rt_mem_free
   return c;
 }
 
@@ -860,6 +861,24 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { pure } {
   e_call_iat(c, 4); // HeapAlloc
   e_rt_epi(c);
 
+  // 2b) __sn_mem_free(ptr=rcx)
+  bind_lbl(c, cget(c, 70));
+  let f_dn = new_lbl(c);
+  e_test_rr(c, 1, 1);
+  e_jcc(c, 0x4, f_dn);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_call_iat(c, 3); // GetProcessHeap
+  e_mov_rr(c, 1, 0);
+  e_xor_rr(c, 2, 2);
+  e_mov_rm_rbp(c, 8, -24);
+  e_call_iat(c, 18); // HeapFree
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+  bind_lbl(c, f_dn);
+  e_xor_rr(c, 0, 0);
+  e1(c, 0xC3);
+
   // 3) __sn_fs_read_bytes(path=rcx, out=rdx, max=r8)
   bind_lbl(c, cget(c, 33));
   let r_ok = new_lbl(c);
@@ -1414,6 +1433,7 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { pure } {
     if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'm' && ch_at(s, p + 4) == 'k' && ch_at(s, p + 5) == 'd' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == 'r' { return 22; }
     if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 2) == 'o' && ch_at(s, p + 3) == 'c' && ch_at(s, p + 4) == '_' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'u' && ch_at(s, p + 7) == 'n' { return 25; }
     if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'o' && ch_at(s, p + 5) == 'p' && ch_at(s, p + 6) == 'e' && ch_at(s, p + 7) == 'n' { return 27; }
+    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'f' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'e' && ch_at(s, p + 7) == 'e' { return 34; }
     return 0;
   }
   if l == 9 {
@@ -1500,6 +1520,12 @@ fn parse_primary(c: i64) -> i64 effects { pure } {
         expect_sym(c, ')');
         e_mov_rr(c, 1, 0);
         return e_call(c, cget(c, 32));
+      }
+      if bid == 34 { // mem_free
+        parse_expr(c);
+        expect_sym(c, ')');
+        e_mov_rr(c, 1, 0);
+        return e_call(c, cget(c, 70));
       }
       if bid == 1 { // abs
         if cget(c, 62) >= 0 && cget(c, 67) >= 0 {
@@ -2953,11 +2979,11 @@ fn build_pe64_exe(c: i64) -> i64 effects { pure } {
   let idata_rva = 0x1000 + align_up(clen, 0x1000);
   let pe = cget(c, 41);
 
-  // .idata 섹션 (18개 심볼 -> ILT 152B + IAT 152B)
+  // .idata 섹션 (19개 심볼 -> ILT 160B + IAT 160B)
   let idata = mem_alloc(8192);
   let ilt_off = 40;
-  let iat_off = 192;
-  let mut cur = 344;
+  let iat_off = 200;
+  let mut cur = 360;
 
   let dll_rva = idata_rva + cur;
   let kname = mem_alloc(16);
@@ -3067,6 +3093,10 @@ fn build_pe64_exe(c: i64) -> i64 effects { pure } {
   mem_set_u8(sbuf, 8, 'd'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'r'); mem_set_u8(sbuf, 11, 'e');
   mem_set_u8(sbuf, 12, 's'); mem_set_u8(sbuf, 13, 's');
   cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 17, sbuf, 14);
+  // 18: HeapFree
+  mem_set_u8(sbuf, 0, 'H'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'p');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'r'); mem_set_u8(sbuf, 6, 'e'); mem_set_u8(sbuf, 7, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 18, sbuf, 8);
 
   buf_u32(idata, 0, idata_rva + ilt_off);
   buf_u32(idata, 12, dll_rva);
@@ -3701,6 +3731,7 @@ fn compile_file(in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 ef
   cset(c, 52, new_lbl(c));
   cset(c, 53, new_lbl(c));
   cset(c, 54, new_lbl(c));
+  cset(c, 70, new_lbl(c));
 
   scan_functions(c);
   if is_dll == 0 && cget(c, 37) < 0 { return 6; }

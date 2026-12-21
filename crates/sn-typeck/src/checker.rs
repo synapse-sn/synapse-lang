@@ -129,6 +129,7 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
     // 시스템·메모리·비트·파일·CLI 내장 함수 (셀프호스팅 컴파일러용)
     for (name, params, ret, eff) in [
         ("mem_alloc", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("mem_free", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("mem_get_u8", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
         ("mem_set_u8", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
         ("mem_get_i64", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),

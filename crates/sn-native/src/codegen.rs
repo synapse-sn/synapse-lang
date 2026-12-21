@@ -226,6 +226,7 @@ fn scan_expr_stats(e: &MirExpr, depth: usize, max_temp: &mut usize, max_call_arg
 struct RuntimeLabels {
     print_i64: Label,
     mem_alloc: Label,
+    mem_free: Label,
     fs_read_bytes: Label,
     fs_write_bytes: Label,
     cli_arg_copy: Label,
@@ -445,7 +446,7 @@ fn expr_needs_rbp(
             true
         }
         MirExpr::Call(callee, args) => match (callee.as_str(), args.len()) {
-            ("abs", 1) | ("print_i64", 1) | ("print_i32", 1) | ("mem_alloc", 1) => {
+            ("abs", 1) | ("print_i64", 1) | ("print_i32", 1) | ("mem_alloc", 1) | ("mem_free", 1) => {
                 expr_needs_rbp(&args[0], var_locs, scratch_depth, has_spare, spare_in_use)
             }
             ("shl" | "shr", 2) if matches!(args[1], MirExpr::Int(k) if (0..64).contains(&k)) => {
@@ -1437,6 +1438,15 @@ impl<'a> FnGen<'a> {
                 self.buf.call_label(self.rt.mem_alloc);
                 return Ok(());
             }
+            "mem_free" if args.len() == 1 => {
+                self.emit_expr(&args[0])?;
+                let r0 = self.cc.arg_regs()[0];
+                if r0 != Reg::Rax {
+                    self.buf.mov_rr(r0, Reg::Rax);
+                }
+                self.buf.call_label(self.rt.mem_free);
+                return Ok(());
+            }
             "sys_write_buf" if args.len() == 2 => {
                 self.emit_expr(&args[0])?;
                 let d0 = self.push_temp(Reg::Rax);
@@ -1687,6 +1697,29 @@ fn emit_mem_alloc_helper(buf: &mut X64Buf, kind: OutputKind) {
     buf.mov_rm_rbp(Reg::R8, -24);
     buf.call_iat("HeapAlloc");
     emit_rt_epilogue(buf);
+}
+
+fn emit_mem_free_helper(buf: &mut X64Buf, kind: OutputKind) {
+    if kind != OutputKind::WinExe {
+        buf.xor_rr(Reg::Rax, Reg::Rax);
+        buf.ret();
+        return;
+    }
+    let done = buf.new_label();
+    buf.test_rr(Reg::Rcx, Reg::Rcx);
+    buf.jcc_label(Cond::E, done);
+    emit_rt_prologue(buf);
+    buf.mov_mr_rbp(-24, Reg::Rcx); // ptr
+    buf.call_iat("GetProcessHeap");
+    buf.mov_rr(Reg::Rcx, Reg::Rax);
+    buf.xor_rr(Reg::Rdx, Reg::Rdx);
+    buf.mov_rm_rbp(Reg::R8, -24);
+    buf.call_iat("HeapFree");
+    buf.xor_rr(Reg::Rax, Reg::Rax);
+    emit_rt_epilogue(buf);
+    buf.bind_label(done);
+    buf.xor_rr(Reg::Rax, Reg::Rax);
+    buf.ret();
 }
 
 fn emit_fs_read_bytes_helper(buf: &mut X64Buf, kind: OutputKind) {
@@ -2181,6 +2214,7 @@ pub fn compile_module(module: &MirModule, kind: OutputKind) -> Result<CompiledCo
     let rt = RuntimeLabels {
         print_i64: buf.new_label(),
         mem_alloc: buf.new_label(),
+        mem_free: buf.new_label(),
         fs_read_bytes: buf.new_label(),
         fs_write_bytes: buf.new_label(),
         cli_arg_copy: buf.new_label(),
@@ -2230,6 +2264,8 @@ pub fn compile_module(module: &MirModule, kind: OutputKind) -> Result<CompiledCo
     emit_print_i64_helper(&mut buf, kind, cc);
     buf.bind_label(rt.mem_alloc);
     emit_mem_alloc_helper(&mut buf, kind);
+    buf.bind_label(rt.mem_free);
+    emit_mem_free_helper(&mut buf, kind);
     buf.bind_label(rt.fs_read_bytes);
     emit_fs_read_bytes_helper(&mut buf, kind);
     buf.bind_label(rt.fs_write_bytes);
