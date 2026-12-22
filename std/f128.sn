@@ -4,6 +4,7 @@
 
 pub fn dd128_new() -> i64 effects { mem } {
   let p = mem_alloc(16);
+  if p == 0 { return 0; }
   let z = f64_from_i64(0);
   mem_set_i64(p, 0, z);
   mem_set_i64(p, 1, z);
@@ -93,33 +94,58 @@ pub fn dd128_mul(out: i64, a: i64, b: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// 128-bit 고정밀 나눗셈: out = a / b (3-term 보정, 106-bit 정밀도)
+// 128-bit 고정밀 나눗셈: out = a / b (0-Heap-Alloc 실시간 DSP 호환, 3-term 보정, 106-bit 정밀도)
 pub fn dd128_div(out: i64, a: i64, b: i64) -> i64 effects { mem } {
+  if out == 0 || a == 0 || b == 0 { return -1; }
   let ah = mem_get_i64(a, 0);
+  let al = mem_get_i64(a, 1);
   let bh = mem_get_i64(b, 0);
+  let bl = mem_get_i64(b, 1);
+  let z = f64_from_i64(0);
+  if f64_eq(bh, z) != 0 && f64_eq(bl, z) != 0 {
+    mem_set_i64(out, 0, z);
+    mem_set_i64(out, 1, z);
+    return -1;
+  }
+
   let q1 = f64_div(ah, bh);
+  let p1 = f64_mul(q1, bh);
+  let e1 = f64_fma(q1, bh, f64_sub(z, p1));
+  let t1 = f64_add(e1, f64_mul(q1, bl));
+  let pr1_h = f64_add(p1, t1);
+  let pr1_l = f64_add(f64_sub(p1, pr1_h), t1);
 
-  let own prod = mem_alloc(16);
-  let own rem = mem_alloc(16);
-  let own q1_dd = mem_alloc(16);
-  dd128_set_f64(q1_dd, q1);
-  dd128_mul(prod, q1_dd, b);
-  dd128_sub(rem, a, prod);
+  let nb1h = f64_sub(z, pr1_h);
+  let nb1l = f64_sub(z, pr1_l);
+  let rs1 = f64_add(ah, nb1h);
+  let rbb1 = f64_sub(rs1, ah);
+  let re1 = f64_add(f64_sub(ah, f64_sub(rs1, rbb1)), f64_sub(nb1h, rbb1));
+  let rt1 = f64_add(f64_add(al, nb1l), re1);
+  let r1_h = f64_add(rs1, rt1);
+  let r1_l = f64_add(f64_sub(rs1, r1_h), rt1);
 
-  let q2 = f64_div(mem_get_i64(rem, 0), bh);
-  let own q2_dd = mem_alloc(16);
-  dd128_set_f64(q2_dd, q2);
-  dd128_mul(prod, q2_dd, b);
-  dd128_sub(rem, rem, prod);
+  let q2 = f64_div(r1_h, bh);
+  let p2 = f64_mul(q2, bh);
+  let e2 = f64_fma(q2, bh, f64_sub(z, p2));
+  let t2 = f64_add(e2, f64_mul(q2, bl));
+  let pr2_h = f64_add(p2, t2);
+  let pr2_l = f64_add(f64_sub(p2, pr2_h), t2);
 
-  let q3 = f64_div(mem_get_i64(rem, 0), bh);
+  let nb2h = f64_sub(z, pr2_h);
+  let nb2l = f64_sub(z, pr2_l);
+  let rs2 = f64_add(r1_h, nb2h);
+  let rbb2 = f64_sub(rs2, r1_h);
+  let re2 = f64_add(f64_sub(r1_h, f64_sub(rs2, rbb2)), f64_sub(nb2h, rbb2));
+  let rt2 = f64_add(f64_add(r1_l, nb2l), re2);
+  let r2_h = f64_add(rs2, rt2);
 
-  // QuickTwoSum(q1, q2) + q3
+  let q3 = f64_div(r2_h, bh);
+
   let s1 = f64_add(q1, q2);
-  let e1 = f64_add(f64_sub(q1, s1), q2);
-  let e2 = f64_add(e1, q3);
-  let hi = f64_add(s1, e2);
-  let lo = f64_add(f64_sub(s1, hi), e2);
+  let qe1 = f64_add(f64_sub(q1, s1), q2);
+  let qe2 = f64_add(qe1, q3);
+  let hi = f64_add(s1, qe2);
+  let lo = f64_add(f64_sub(s1, hi), qe2);
   mem_set_i64(out, 0, hi);
   mem_set_i64(out, 1, lo);
   return 0;
@@ -130,6 +156,7 @@ pub fn dd128_div(out: i64, a: i64, b: i64) -> i64 effects { mem } {
 // 상태: [10..25] = x1/x2/y1/y2 (좌+우 인접 페어 128-bit)
 pub fn dd128_biquad_slot_new() -> i64 effects { mem } {
   let s = mem_alloc(256);
+  if s == 0 { return 0; }
   let z = f64_from_i64(0);
   let mut i = 0;
   while i < 32 { mem_set_i64(s, i, z); i = i + 1; }

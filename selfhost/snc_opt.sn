@@ -387,6 +387,30 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, pidx: i64, bt: i64) -> i64 
       }
     } else if k == 4 && v == '/' && ldepth > 0 {
       has_div_loop = 1;
+    } else if k == 4 && v == '&' {
+      // 스칼라 주소 취함(&x / &mut x) 변수는 GPR 배정에서 제외하여 스택 슬롯 유지
+      let mut ai = ti + 1;
+      if tk_kind(c, ai) == 2 && eq3(s, tk_pos(c, ai), tk_len(c, ai), 'm', 'u', 't') { ai = ai + 1; }
+      if tk_kind(c, ai) == 2 && !(tk_kind(c, ai + 1) == 4 && tk_val(c, ai + 1) == '.') {
+        let ap = tk_pos(c, ai);
+        let al = tk_len(c, ai);
+        let mut ci_a = 0;
+        let mut found_a = -1;
+        while ci_a < cnt {
+          if eq_slice(s, mem_get_i64(c_pos, ci_a), mem_get_i64(c_len, ci_a), ap, al) {
+            mem_set_i64(c_dcnt, ci_a, mem_get_i64(c_dcnt, ci_a) + 100);
+            found_a = ci_a;
+            ci_a = cnt;
+          } else { ci_a = ci_a + 1; }
+        }
+        if found_a < 0 && cnt < 64 {
+          mem_set_i64(c_pos, cnt, ap);
+          mem_set_i64(c_len, cnt, al);
+          mem_set_i64(c_wt, cnt, 0);
+          mem_set_i64(c_dcnt, cnt, 100);
+          cnt = cnt + 1;
+        }
+      }
     } else if k == 2 {
       let tp = tk_pos(c, ti);
       let tl = tk_len(c, ti);
@@ -509,7 +533,7 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, pidx: i64, bt: i64) -> i64 
     wcnt = wcnt + 1;
   }
 
-  cset(c, 168, wcnt);
+  if wcnt == 0 { cset(c, 168, -2); } else { cset(c, 168, wcnt); }
   mem_free(c_pos); mem_free(c_len); mem_free(c_wt); mem_free(c_dcnt); mem_free(b_loop); mem_free(picked);
   return wcnt;
 }
@@ -517,6 +541,7 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, pidx: i64, bt: i64) -> i64 
 // add_loc_idx용 레지스터 결정기: 빈도 계획이 있으면 계획 레지스터 배정, 아니면 미사용 자유 레지스터 배정
 pub fn opt_pick_reg_for_loc(c: i64, p: i64, l: i64) -> i64 effects { mem } {
   let hcnt = cget(c, 168);
+  if hcnt == -2 { return -1; }
   if hcnt > 0 {
     let s = cget(c, 0);
     let hp = cget(c, 165);
@@ -718,10 +743,18 @@ pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { m
       // 익명 슬롯(len=0)으로 먼저 배정하므로 중첩 인라인·호출자 스코프와 절대 충돌하지 않음!
       parse_expr(c);
       if argc < pcnt {
+        if types_compat(mem_get_i64(cget(c, 130), fidx * 8 + argc), cget(c, 92)) == 0 {
+          fail_err(c, 49);
+          break;
+        }
+        if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 8 + argc) != 1 {
+          fail_err(c, 81);
+          break;
+        }
         let lidx = add_loc_idx(c, 0, 0, 0);
         mem_set_i64(cget(c, 90), lidx, mem_get_i64(pt_arr, argc));
         mem_set_i64(cget(c, 121), lidx, 0);
-        mem_set_i64(cget(c, 133), lidx, 0);
+        mem_set_i64(cget(c, 133), lidx, cget(c, 134));
         if mem_get_i64(pi32_arr, argc) != 0 { e_movsxd(c, 0, 0); }
         store_loc(c, lidx, 0);
         mem_set_i64(p_lidx, argc, lidx);
@@ -729,6 +762,13 @@ pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { m
       argc = argc + 1;
       if is_sym(c, ',') { adv(c); } else { break; }
     }
+  }
+  if cget(c, 30) != 0 {
+    mem_free(pp_arr); mem_free(pl_arr); mem_free(pt_arr); mem_free(pi32_arr); mem_free(p_lidx);
+    cset(c, 27, saved_lcnt);
+    cset(c, 168, saved_ra_cnt);
+    cset(c, 169, saved_ra_mask);
+    return 1;
   }
   expect_sym(c, ')');
   let mut pk = 0;

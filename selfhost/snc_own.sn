@@ -294,21 +294,22 @@ pub fn oc_try_bind_borrow(oc: i64, ti: i64, end_ti: i64, dst_vid: i64) -> i64 ef
   let mut is_m = 0;
   let mut p_ti = ti;
   let mut need_rp = 0;
+  while p_ti < end_ti && tk_kind(c, p_ti) == 4 && tk_val(c, p_ti) == '(' { p_ti = p_ti + 1; }
 
-  if tk_kind(c, ti) == 4 && tk_val(c, ti) == '&' {
+  if p_ti < end_ti && tk_kind(c, p_ti) == 4 && tk_val(c, p_ti) == '&' {
     is_b = 1;
-    p_ti = ti + 1;
+    p_ti = p_ti + 1;
     if p_ti < end_ti && tk_kind(c, p_ti) == 2 && eq3(s, tk_pos(c, p_ti), tk_len(c, p_ti), 'm', 'u', 't') {
       is_m = 1;
       p_ti = p_ti + 1;
     }
-  } else if tk_kind(c, ti) == 2 && ti + 2 < end_ti && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(' {
-    let tp = tk_pos(c, ti);
-    let tl = tk_len(c, ti);
+  } else if p_ti + 2 < end_ti && tk_kind(c, p_ti) == 2 && tk_kind(c, p_ti + 1) == 4 && tk_val(c, p_ti + 1) == '(' {
+    let tp = tk_pos(c, p_ti);
+    let tl = tk_len(c, p_ti);
     if eq6(s, tp, tl, 'b', 'o', 'r', 'r', 'o', 'w') {
-      is_b = 1; is_m = 0; p_ti = ti + 2; need_rp = 1;
+      is_b = 1; is_m = 0; p_ti = p_ti + 2; need_rp = 1;
     } else if tl == 10 && eq6(s, tp, 6, 'b', 'o', 'r', 'r', 'o', 'w') && ch_at(s, tp + 6) == '_' && ch_at(s, tp + 7) == 'm' && ch_at(s, tp + 8) == 'u' && ch_at(s, tp + 9) == 't' {
-      is_b = 1; is_m = 1; p_ti = ti + 2; need_rp = 1;
+      is_b = 1; is_m = 1; p_ti = p_ti + 2; need_rp = 1;
     }
   }
   if is_b == 0 { return -1; }
@@ -329,12 +330,22 @@ pub fn oc_try_bind_borrow(oc: i64, ti: i64, end_ti: i64, dst_vid: i64) -> i64 ef
   if need_rp != 0 && nxt < end_ti && tk_kind(c, nxt) == 4 && tk_val(c, nxt) == ')' {
     nxt = nxt + 1;
   }
+  while nxt < end_ti && tk_kind(c, nxt) == 4 && tk_val(c, nxt) == ')' { nxt = nxt + 1; }
 
   // 기존 활성 차용과 충돌 검사
   if oc_check_borrow_conflict(oc, ti, tv, fp, fl, is_m) != 0 { return end_ti; }
 
-  // 차용 바인딩 등록 (NLL-Lite last_use 스캔)
+  // 차용 바인딩 등록 (NLL-Lite last_use 스캔 + 내부 스코프 참조 외부 탈출 차단)
   if dst_vid >= 0 {
+    let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dst_vid);
+    let tv_scope = mem_get_i64(mem_get_i64(oc, 14), tv);
+    if dst_scope < tv_scope {
+      let vnp = mem_get_i64(mem_get_i64(oc, 12), tv);
+      let vnl = mem_get_i64(mem_get_i64(oc, 13), tv);
+      let ol = mem_get_i64(mem_get_i64(oc, 17), tv);
+      oc_set_err(oc, 77, vnp, vnl, fp, fl, ol, oc_tok_line(oc, ti), oc_tok_line(oc, ti));
+      return end_ti;
+    }
     let dnp = mem_get_i64(mem_get_i64(oc, 12), dst_vid);
     let dnl = mem_get_i64(mem_get_i64(oc, 13), dst_vid);
     let last_t = oc_scan_last_use(oc, nxt, dnp, dnl);
@@ -373,16 +384,17 @@ pub fn oc_check_call_borrows(oc: i64, lparen_ti: i64, stop_ti: i64) -> i64 effec
       let mut is_b = 0;
       let mut is_m = 0;
       let mut p_ti = arg_s;
-      if tk_kind(c, arg_s) == 4 && tk_val(c, arg_s) == '&' {
-        is_b = 1; p_ti = arg_s + 1;
+      while p_ti < k && tk_kind(c, p_ti) == 4 && (tk_val(c, p_ti) == '(' || tk_val(c, p_ti) == '[') { p_ti = p_ti + 1; }
+      if p_ti < k && tk_kind(c, p_ti) == 4 && tk_val(c, p_ti) == '&' {
+        is_b = 1; p_ti = p_ti + 1;
         if p_ti < k && tk_kind(c, p_ti) == 2 && eq3(s, tk_pos(c, p_ti), tk_len(c, p_ti), 'm', 'u', 't') {
           is_m = 1; p_ti = p_ti + 1;
         }
-      } else if tk_kind(c, arg_s) == 2 && arg_s + 2 < k && tk_kind(c, arg_s + 1) == 4 && tk_val(c, arg_s + 1) == '(' {
-        let ap = tk_pos(c, arg_s); let al = tk_len(c, arg_s);
-        if eq6(s, ap, al, 'b', 'o', 'r', 'r', 'o', 'w') { is_b = 1; is_m = 0; p_ti = arg_s + 2; }
+      } else if p_ti + 2 < k && tk_kind(c, p_ti) == 2 && tk_kind(c, p_ti + 1) == 4 && tk_val(c, p_ti + 1) == '(' {
+        let ap = tk_pos(c, p_ti); let al = tk_len(c, p_ti);
+        if eq6(s, ap, al, 'b', 'o', 'r', 'r', 'o', 'w') { is_b = 1; is_m = 0; p_ti = p_ti + 2; }
         else if al == 10 && eq6(s, ap, 6, 'b', 'o', 'r', 'r', 'o', 'w') && ch_at(s, ap + 6) == '_' && ch_at(s, ap + 7) == 'm' {
-          is_b = 1; is_m = 1; p_ti = arg_s + 2;
+          is_b = 1; is_m = 1; p_ti = p_ti + 2;
         }
       }
       if is_b != 0 && p_ti < k && tk_kind(c, p_ti) == 2 {
@@ -465,12 +477,15 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         }
       }
 
-      // 2) drop(x) 또는 mem_free(x)
+      // 2) drop(x) 또는 mem_free(x) — 괄호 감싼 ((x)) 언래핑 지원
       let is_drop = eq4(s, tp, tl, 'd', 'r', 'o', 'p');
       let is_mfree = tl == 8 && ch_at(s, tp) == 'm' && ch_at(s, tp + 3) == '_' && ch_at(s, tp + 4) == 'f' && ch_at(s, tp + 5) == 'r' && ch_at(s, tp + 6) == 'e' && ch_at(s, tp + 7) == 'e';
       if (is_drop != 0 || is_mfree != 0) && i + 2 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
-        if tk_kind(c, i + 2) == 2 && i + 3 < stop_ti && tk_kind(c, i + 3) == 4 && tk_val(c, i + 3) == ')' {
-          let xti = i + 2;
+        let mut xti = i + 2;
+        while xti < stop_ti && tk_kind(c, xti) == 4 && tk_val(c, xti) == '(' { xti = xti + 1; }
+        let mut xend = xti + 1;
+        while xend < stop_ti && tk_kind(c, xend) == 4 && tk_val(c, xend) == ')' { xend = xend + 1; }
+        if xti < stop_ti && tk_kind(c, xti) == 2 && xend > xti + 1 {
           let vid = oc_find_var(oc, tk_pos(c, xti), tk_len(c, xti));
           if vid >= 0 {
             let vkind = mem_get_i64(mem_get_i64(oc, 15), vid);
@@ -491,7 +506,7 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
               mem_set_i64(mem_get_i64(oc, 18), vid, cl);
             }
           }
-          i = i + 4;
+          i = xend;
           continue;
         }
       }
@@ -509,10 +524,12 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         continue;
       }
 
-      // 4) 필드명(.field)은 변수 조회 제외
+      // 4) 필드명(.field)은 변수 조회 제외 (단, 메서드 호출 .m(...)은 인자 차용 검사로 진행)
       if i > start_ti && tk_kind(c, i - 1) == 4 && tk_val(c, i - 1) == '.' {
-        i = i + 1;
-        continue;
+        if !(i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(') {
+          i = i + 1;
+          continue;
+        }
       }
 
       // 5) 값 복사 읽기(mem_get_i64 / mem_get_u8) 호출: 인자 유효성은 검사하되 포인터 리전 탈출 전파는 차단
@@ -531,9 +548,11 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         continue;
       }
 
-      // 5b) mem_set_i64(dst, idx, val): 외부 버퍼(dst)에 내부 리전 포인터(val) 저장 탈출 차단
+      // 5b) mem_set_i64(dst, idx, val) / atomic_store(dst, val) / atomic_cas(dst, exp, val): 외부 버퍼에 내부 리전 포인터 저장 차단
       let is_mset = tl == 11 && ch_at(s, tp) == 'm' && ch_at(s, tp + 4) == 's' && ch_at(s, tp + 8) == 'i';
-      if is_mset != 0 && i + 2 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
+      let is_astore = tl == 12 && eq6(s, tp, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, tp + 7) == 's';
+      let is_acas = tl == 10 && eq6(s, tp, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, tp + 7) == 'c';
+      if (is_mset != 0 || is_astore != 0 || is_acas != 0) && i + 2 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
         let mut pd = 1;
         let mut ri = i + 2;
         let mut c1 = -1;
@@ -546,16 +565,25 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
           }
           ri = ri + 1;
         }
-        if c1 > 0 && c2 > 0 {
+        let mut val_s = -1;
+        if is_astore != 0 && c1 > 0 {
+          oc_scan_expr_range(oc, i + 2, c1, 0);
+          val_s = c1 + 1;
+        } else if c1 > 0 && c2 > 0 {
           oc_scan_expr_range(oc, i + 2, c1, 0);
           oc_scan_expr_range(oc, c1 + 1, c2, 0);
+          val_s = c2 + 1;
+        }
+        if val_s > 0 {
           let vrd_box = mem_alloc(16);
           mem_set_i64(vrd_box, 0, -1);
-          oc_scan_expr_range(oc, c2 + 1, ri - 1, vrd_box);
+          oc_scan_expr_range(oc, val_s, ri - 1, vrd_box);
           let vrd = mem_get_i64(vrd_box, 0);
           mem_free(vrd_box);
-          if vrd >= 0 && tk_kind(c, i + 2) == 2 && i + 3 == c1 {
-            let dvid = oc_find_var(oc, tk_pos(c, i + 2), tk_len(c, i + 2));
+          let mut dst_t = i + 2;
+          while dst_t < c1 && tk_kind(c, dst_t) == 4 && tk_val(c, dst_t) == '(' { dst_t = dst_t + 1; }
+          if vrd >= 0 && dst_t < c1 && tk_kind(c, dst_t) == 2 {
+            let dvid = oc_find_var(oc, tk_pos(c, dst_t), tk_len(c, dst_t));
             if dvid >= 0 {
               let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dvid);
               if dst_scope < vrd {
@@ -715,7 +743,7 @@ pub fn oc_check_if_stmt(oc: i64, if_ti: i64, close_ti: i64) -> i64 effects { mem
       while si < snap_n {
         let ps = mem_get_i64(pre_st, si);
         let ts = mem_get_i64(then_st, si);
-        if ps == 0 && ts != 0 { mem_set_i64(st_arr, si, 3); }
+        if ps != ts && (ps != 0 || ts != 0) { mem_set_i64(st_arr, si, 3); }
         si = si + 1;
       }
     }
@@ -739,6 +767,13 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
     let k = tk_kind(c, i);
     if k == 4 && tk_val(c, i) == ';' {
       i = i + 1;
+      continue;
+    }
+
+    // 0) defer { ... } 는 스코프 종료 시 실행되므로 선형 흐름 조기 해제에서 제외
+    if k == 2 && eq5(s, tk_pos(c, i), tk_len(c, i), 'd', 'e', 'f', 'e', 'r') && i + 1 < close_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '{' {
+      let db_end = oc_find_rbrace(c, i + 1, close_ti);
+      i = db_end + 1;
       continue;
     }
 
@@ -796,6 +831,10 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
         if j < semi && tk_kind(c, j) == 4 && tk_val(c, j) == '=' {
           let rhs_ti = j + 1;
           let b_nxt = oc_try_bind_borrow(oc, rhs_ti, semi, dst_vid);
+          if b_nxt >= 0 && b_nxt < semi {
+            mem_set_i64(rd_box, 0, -1);
+            oc_scan_expr_range(oc, b_nxt, semi, rd_box);
+          }
           if b_nxt < 0 {
             mem_set_i64(rd_box, 0, -1);
             oc_scan_expr_range(oc, rhs_ti, semi, rd_box);
@@ -822,13 +861,29 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       }
     }
 
-    // 3) return [expr];  -> 리전 포인터 탈출 차단 (E_OWN_REGION_ESCAPE)
+    // 3) return [expr];  -> 리전 포인터·로컬 참조(&local)·로컬 캡처 클로저 탈출 차단 (E_OWN_REGION_ESCAPE)
     if k == 2 && eq6(s, tk_pos(c, i), tk_len(c, i), 'r', 'e', 't', 'u', 'r', 'n') {
       let semi = oc_find_semi(c, i + 1, close_ti);
       mem_set_i64(rd_box, 0, -1);
       oc_scan_expr_range(oc, i + 1, semi, rd_box);
-      let rrd = mem_get_i64(rd_box, 0);
-      if rrd >= 0 && mem_get_i64(oc, 3) == 0 {
+      let mut esc_ret = mem_get_i64(rd_box, 0) >= 0;
+      let mut rt0 = i + 1;
+      while rt0 < semi && tk_kind(c, rt0) == 4 && tk_val(c, rt0) == '(' { rt0 = rt0 + 1; }
+      if rt0 < semi && tk_kind(c, rt0) == 4 && tk_val(c, rt0) == '&' { esc_ret = 1; }
+      if rt0 < semi && tk_kind(c, rt0) == 4 && (tk_val(c, rt0) == '|' || tk_val(c, rt0) == ('|' * 256 + '|')) {
+        // 클로저 반환 시 로컬 참조/리전/소유 변수 캡처 탈출 검사
+        let mut ck = rt0 + 1;
+        while ck < semi {
+          if tk_kind(c, ck) == 2 {
+            let cvid = oc_find_var(oc, tk_pos(c, ck), tk_len(c, ck));
+            if cvid >= 0 && (mem_get_i64(mem_get_i64(oc, 20), cvid) >= 0 || mem_get_i64(mem_get_i64(oc, 19), cvid) >= 0) {
+              esc_ret = 1;
+            }
+          }
+          ck = ck + 1;
+        }
+      }
+      if esc_ret != 0 && mem_get_i64(oc, 3) == 0 {
         let mut rvp = tk_pos(c, i + 1);
         let mut rvl = tk_len(c, i + 1);
         if i + 1 >= semi || tk_kind(c, i + 1) != 2 { rvp = tk_pos(c, i); rvl = tk_len(c, i); }
@@ -853,6 +908,17 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       if j < close_ti && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
         let wb_end = oc_find_rbrace(c, j, close_ti);
         let snap_n = mem_get_i64(oc, 11);
+        // 루프 내 사용되는 외부 차용의 NLL 수명을 루프 끝(wb_end)까지 연장 (백엣지 변이 차단)
+        let bof_l = mem_get_i64(oc, 20);
+        let blast_l = mem_get_i64(oc, 24);
+        let mut bi_l = 0;
+        while bi_l < snap_n {
+          if mem_get_i64(bof_l, bi_l) >= 0 {
+            let lt_l = mem_get_i64(blast_l, bi_l);
+            if lt_l >= i && lt_l <= wb_end { mem_set_i64(blast_l, bi_l, wb_end); }
+          }
+          bi_l = bi_l + 1;
+        }
         let pre_st = mem_alloc(4096);
         let st_arr = mem_get_i64(oc, 16);
         let mut si = 0;
@@ -873,11 +939,13 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
             oc_scan_expr_range(oc, i + 1, j, 0);
             if mem_get_i64(oc, 3) == 0 { oc_check_block(oc, j, wb_end); }
           }
-          // 0회 실행 가능성 합류: ALIVE -> MOVED/DROPPED 는 루프 종료 후 MAYBE_MOVED
+          // 0회 실행 가능성 합류: 양방향 상태 변화(ALIVE<->MOVED/DROPPED) 모두 MAYBE_MOVED
           if mem_get_i64(oc, 3) == 0 {
             si = 0;
             while si < snap_n {
-              if mem_get_i64(pre_st, si) == 0 && mem_get_i64(st_arr, si) != 0 {
+              let ps_l = mem_get_i64(pre_st, si);
+              let cs_l = mem_get_i64(st_arr, si);
+              if ps_l != cs_l && (ps_l != 0 || cs_l != 0) {
                 mem_set_i64(st_arr, si, 3);
               }
               si = si + 1;
@@ -896,44 +964,13 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       continue;
     }
 
-    // 5b) 구조체 필드 대입: ident.field = expr; (필드 차용 충돌 + 리전 탈출 차단)
-    if k == 2 && i + 3 < close_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '.'
-      && tk_kind(c, i + 2) == 2 && tk_kind(c, i + 3) == 4 && tk_val(c, i + 3) == '='
-    {
-      let dvid = oc_find_var(oc, tk_pos(c, i), tk_len(c, i));
-      let fp = tk_pos(c, i + 2);
-      let fl = tk_len(c, i + 2);
-      let semi = oc_find_semi(c, i + 4, close_ti);
-      if dvid >= 0 {
-        if oc_check_use_var(oc, i, dvid) != 0 { break; }
-        if oc_check_borrow_conflict(oc, i, dvid, fp, fl, 2) != 0 { break; }
-      }
+    // 5a) 역참조 대입 *ptr = expr; 또는 배열/중첩 필드 대입 arr[idx] = expr; / s.a.b = expr; 리전 탈출 차단
+    if k == 4 && tk_val(c, i) == '*' && i + 2 < close_ti && tk_kind(c, i + 1) == 2 && tk_kind(c, i + 2) == 4 && tk_val(c, i + 2) == '=' {
+      let dvid = oc_find_var(oc, tk_pos(c, i + 1), tk_len(c, i + 1));
+      let semi = oc_find_semi(c, i + 3, close_ti);
+      if dvid >= 0 && oc_check_use_var(oc, i + 1, dvid) != 0 { break; }
       mem_set_i64(rd_box, 0, -1);
-      oc_scan_expr_range(oc, i + 4, semi, rd_box);
-      let rrd = mem_get_i64(rd_box, 0);
-      if dvid >= 0 && rrd >= 0 {
-        let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dvid);
-        if dst_scope < rrd {
-          let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
-          let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
-          let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
-          oc_set_err(oc, 77, vnp, vnl, fp, fl, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
-          break;
-        }
-      }
-      i = semi + 1;
-      continue;
-    }
-
-    // 6) 변수 대입: ident = expr; (차용 중 변경 차단 + 리전 외부 탈출 대입 차단)
-    if k == 2 && i + 1 < close_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '=' {
-      let dvid = oc_find_var(oc, tk_pos(c, i), tk_len(c, i));
-      let semi = oc_find_semi(c, i + 2, close_ti);
-      if dvid >= 0 {
-        if oc_check_borrow_conflict(oc, i, dvid, 0, 0, 2) != 0 { break; }
-      }
-      mem_set_i64(rd_box, 0, -1);
-      oc_scan_expr_range(oc, i + 2, semi, rd_box);
+      oc_scan_expr_range(oc, i + 3, semi, rd_box);
       let rrd = mem_get_i64(rd_box, 0);
       if dvid >= 0 && rrd >= 0 {
         let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dvid);
@@ -944,7 +981,80 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
           oc_set_err(oc, 77, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
           break;
         }
-        mem_set_i64(mem_get_i64(oc, 19), dvid, rrd);
+      }
+      i = semi + 1;
+      continue;
+    }
+
+    // 5b) 구조체 필드/배열 대입: ident.a[.b...] = expr; / ident[...] = expr; (필드 차용 충돌 + 리전 탈출 차단)
+    if k == 2 && i + 2 < close_ti && tk_kind(c, i + 1) == 4 && (tk_val(c, i + 1) == '.' || tk_val(c, i + 1) == '[') {
+      let semi_p = oc_find_semi(c, i + 1, close_ti);
+      let mut eq_ti = -1;
+      let mut sk = i + 1;
+      let mut spd = 0;
+      while sk < semi_p {
+        if tk_kind(c, sk) == 4 {
+          let sv = tk_val(c, sk);
+          if sv == '(' || sv == '[' { spd = spd + 1; }
+          else if sv == ')' || sv == ']' { if spd > 0 { spd = spd - 1; } }
+          else if sv == '=' && spd == 0 { eq_ti = sk; break; }
+        }
+        sk = sk + 1;
+      }
+      if eq_ti > i + 1 {
+        let dvid = oc_find_var(oc, tk_pos(c, i), tk_len(c, i));
+        let mut fp = 0; let mut fl = 0;
+        if tk_val(c, i + 1) == '.' && tk_kind(c, i + 2) == 2 {
+          fp = tk_pos(c, i + 2); fl = tk_len(c, i + 2);
+        }
+        if dvid >= 0 {
+          if oc_check_use_var(oc, i, dvid) != 0 { break; }
+          if oc_check_borrow_conflict(oc, i, dvid, fp, fl, 2) != 0 { break; }
+        }
+        oc_scan_expr_range(oc, i + 1, eq_ti, 0);
+        mem_set_i64(rd_box, 0, -1);
+        oc_scan_expr_range(oc, eq_ti + 1, semi_p, rd_box);
+        let rrd = mem_get_i64(rd_box, 0);
+        if dvid >= 0 && rrd >= 0 {
+          let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dvid);
+          if dst_scope < rrd {
+            let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
+            let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
+            let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
+            oc_set_err(oc, 77, vnp, vnl, fp, fl, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
+            break;
+          }
+        }
+        i = semi_p + 1;
+        continue;
+      }
+    }
+
+    // 6) 변수 대입: ident = expr; (차용 중 변경 차단 + 재할당 차용 검사 + 리전 외부 탈출 대입 차단)
+    if k == 2 && i + 1 < close_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '=' {
+      let dvid = oc_find_var(oc, tk_pos(c, i), tk_len(c, i));
+      let semi = oc_find_semi(c, i + 2, close_ti);
+      if dvid >= 0 {
+        if oc_check_borrow_conflict(oc, i, dvid, 0, 0, 2) != 0 { break; }
+      }
+      let b_nxt_a = oc_try_bind_borrow(oc, i + 2, semi, dvid);
+      if b_nxt_a >= 0 {
+        if b_nxt_a < semi { oc_scan_expr_range(oc, b_nxt_a, semi, rd_box); }
+      } else {
+        mem_set_i64(rd_box, 0, -1);
+        oc_scan_expr_range(oc, i + 2, semi, rd_box);
+        let rrd = mem_get_i64(rd_box, 0);
+        if dvid >= 0 && rrd >= 0 {
+          let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dvid);
+          if dst_scope < rrd {
+            let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
+            let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
+            let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
+            oc_set_err(oc, 77, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
+            break;
+          }
+          mem_set_i64(mem_get_i64(oc, 19), dvid, rrd);
+        }
       }
       // 재대입으로 소유권 재초기화 허용 (dvid가 MOVED/DROPPED였더라도 새 값 받으면 ALIVE)
       if dvid >= 0 && mem_get_i64(oc, 3) == 0 {
@@ -1029,5 +1139,11 @@ pub fn own_check_tokens(c: i64, strict: i64, json_out: i64) -> i64 effects { io,
   if err != 0 {
     oc_report_err(oc);
   }
+  let mut fi = 12;
+  while fi <= 25 {
+    mem_free(mem_get_i64(oc, fi));
+    fi = fi + 1;
+  }
+  mem_free(oc);
   return err;
 }

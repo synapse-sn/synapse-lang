@@ -368,9 +368,16 @@ pub fn w_unary(wc: i64) -> i64 effects { mem } {
   let c = mem_get_i64(wc, 0);
   if is_sym(c, '-') {
     adv(c);
-    w_op_s(wc, 0x42, 0);
     w_unary(wc);
-    return w_op(wc, 0x7D); // 0 - x
+    if mem_get_i64(wc, 13) == 1 {
+      w_op(wc, 0xBF); // f64.reinterpret_i64
+      w_op(wc, 0x9A); // f64.neg
+      w_op(wc, 0xBD); // i64.reinterpret_f64
+      mem_set_i64(wc, 13, 1);
+      return 0;
+    }
+    w_op_s(wc, 0x42, -1);
+    return w_op(wc, 0x7E); // x * -1 (부호 반전)
   }
   if is_sym(c, '!') {
     adv(c);
@@ -435,15 +442,29 @@ pub fn w_cmp(wc: i64) -> i64 effects { mem } {
   let op_le = '<' * 256 + '=';
   let op_ge = '>' * 256 + '=';
   while is_sym(c, op_eq) || is_sym(c, op_ne) || is_sym(c, '<') || is_sym(c, op_le) || is_sym(c, '>') || is_sym(c, op_ge) {
+    let lty = mem_get_i64(wc, 13);
     let op = cur_v(c); adv(c);
-    w_add(wc);
-    if op == op_eq { w_op(wc, 0x51); }
-    else if op == op_ne { w_op(wc, 0x52); }
-    else if op == '<' { w_op(wc, 0x53); }
-    else if op == op_le { w_op(wc, 0x57); }
-    else if op == '>' { w_op(wc, 0x55); }
-    else { w_op(wc, 0x59); }
+    if lty == 1 {
+      w_op(wc, 0xBF); // f64.reinterpret_i64 (lhs)
+      w_add(wc);
+      w_op(wc, 0xBF); // f64.reinterpret_i64 (rhs)
+      if op == op_eq { w_op(wc, 0x61); }
+      else if op == op_ne { w_op(wc, 0x62); }
+      else if op == '<' { w_op(wc, 0x63); }
+      else if op == '>' { w_op(wc, 0x64); }
+      else if op == op_le { w_op(wc, 0x65); }
+      else { w_op(wc, 0x66); }
+    } else {
+      w_add(wc);
+      if op == op_eq { w_op(wc, 0x51); }
+      else if op == op_ne { w_op(wc, 0x52); }
+      else if op == '<' { w_op(wc, 0x53); }
+      else if op == op_le { w_op(wc, 0x57); }
+      else if op == '>' { w_op(wc, 0x55); }
+      else { w_op(wc, 0x59); }
+    }
     w_op(wc, 0xAD); // i64.extend_i32_u
+    mem_set_i64(wc, 13, 0);
   }
   return 0;
 }
@@ -843,11 +864,77 @@ pub fn build_wasm_module(c: i64) -> i64 effects { mem } {
       let bbuf = mem_get_i64(wc, 1);
       let mut bi = 0;
       while bi < blen { cp = w_put(csec, cp, mem_get_u8(bbuf, bi)); bi = bi + 1; }
+      mem_free(hdr);
+    } else if is_kw4(c, 'i', 'm', 'p', 'l') {
+      // impl [Trait for] Struct 블록 내 메서드도 Code 섹션에 순서대로 방출 (fn_cnt 1:1 일치 보장)
+      adv(c);
+      let mut itp = cur_p(c); let mut itl = cur_l(c); adv(c);
+      if is_kw3(c, 'f', 'o', 'r') { adv(c); itp = cur_p(c); itl = cur_l(c); adv(c); }
+      let isid = find_struct_idx(c, itp, itl);
+      expect_sym(c, '{');
+      while !is_sym(c, '}') && cur_k(c) != 5 && mem_get_i64(wc, 7) == 0 {
+        if is_kw3(c, 'p', 'u', 'b') { adv(c); }
+        if is_kw2(c, 'f', 'n') {
+          adv(c); adv(c);
+          if is_sym(c, '<') {
+            let mut gd = 1; adv(c);
+            while gd > 0 && cur_k(c) != 5 {
+              if is_sym(c, '<') { gd = gd + 1; } else if is_sym(c, '>') { gd = gd - 1; }
+              adv(c);
+            }
+          }
+          mem_set_i64(wc, 2, 0);
+          mem_set_i64(wc, 5, 0);
+          expect_sym(c, '(');
+          let mut pcnt = 0;
+          if !is_sym(c, ')') {
+            let mut more = 1;
+            while more != 0 {
+              if is_kw3(c, 'm', 'u', 't') { adv(c); }
+              let is_sf = is_kw4(c, 's', 'e', 'l', 'f');
+              let pli = w_add_loc(wc, cur_p(c), cur_l(c));
+              adv(c);
+              let mut pty = 0;
+              if is_sym(c, ':') { adv(c); pty = parse_type_code(c); }
+              else if is_sf && isid >= 0 { pty = 100 + isid; }
+              mem_set_i64(mem_get_i64(wc, 12), pli, pty);
+              pcnt = pcnt + 1;
+              if is_sym(c, ',') { adv(c); } else { more = 0; }
+            }
+          }
+          expect_sym(c, ')');
+          mem_set_i64(wc, 6, pcnt);
+          if is_sym(c, op_arrow) { adv(c); skip_type(c); }
+          while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+            adv(c); skip_braces(c);
+          }
+          w_block(wc);
+          w_op_s(wc, 0x42, 0);
+          w_op(wc, 0x0B);
+          let extra_locs = mem_get_i64(wc, 5) - pcnt;
+          let hdr = mem_alloc(32);
+          let mut hp = 0;
+          if extra_locs > 0 {
+            hp = w_put(hdr, hp, 1); hp = w_uleb(hdr, hp, extra_locs); hp = w_put(hdr, hp, 0x7E);
+          } else {
+            hp = w_put(hdr, hp, 0);
+          }
+          let blen = mem_get_i64(wc, 2);
+          cp = w_uleb(csec, cp, hp + blen);
+          let mut hi = 0;
+          while hi < hp { cp = w_put(csec, cp, mem_get_u8(hdr, hi)); hi = hi + 1; }
+          let bbuf = mem_get_i64(wc, 1);
+          let mut bi = 0;
+          while bi < blen { cp = w_put(csec, cp, mem_get_u8(bbuf, bi)); bi = bi + 1; }
+          mem_free(hdr);
+        } else { adv(c); }
+      }
+      expect_sym(c, '}');
     } else if is_kw5(c, 'c', 'o', 'n', 's', 't') {
       adv(c);
       while !is_sym(c, ';') && cur_k(c) != 5 { adv(c); }
       if is_sym(c, ';') { adv(c); }
-    } else if is_kw5(c, 't', 'r', 'a', 'i', 't') || is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') || is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw4(c, 'e', 'n', 'u', 'm') || is_kw4(c, 'i', 'm', 'p', 'l') {
+    } else if is_kw5(c, 't', 'r', 'a', 'i', 't') || is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') || is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw4(c, 'e', 'n', 'u', 'm') {
       adv(c);
       while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
       skip_braces(c);

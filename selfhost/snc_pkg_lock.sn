@@ -13,6 +13,33 @@ pub fn fill_lock_path(p: i64) -> i64 effects { mem } {
   return k;
 }
 
+pub fn is_safe_pkg_name(buf: i64, len: i64) -> i64 effects { mem } {
+  if len <= 0 || len > 64 { return 0; }
+  if mem_get_u8(buf, 0) == '-' { return 0; }
+  let mut i = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    if !(is_alnum(ch) || ch == '-' || ch == '_') { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+pub fn is_safe_rel_dep_path(buf: i64, len: i64) -> i64 effects { mem } {
+  if len <= 0 || len > 512 { return 0; }
+  let c0 = mem_get_u8(buf, 0);
+  if c0 == '/' || c0 == '\\' || c0 == '-' { return 0; }
+  if len >= 2 && mem_get_u8(buf, 1) == ':' { return 0; }
+  let mut i = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    if ch < 32 || ch == 127 { return 0; }
+    if ch == '.' && i + 1 < len && mem_get_u8(buf, i + 1) == '.' { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
 pub fn is_safe_git_url(buf: i64, len: i64) -> i64 effects { mem } {
   if len < 10 || len > 256 { return 0; }
   if !(mem_get_u8(buf, 0) == 'h' && mem_get_u8(buf, 1) == 't' && mem_get_u8(buf, 2) == 't'
@@ -21,13 +48,13 @@ pub fn is_safe_git_url(buf: i64, len: i64) -> i64 effects { mem } {
   {
     return 0;
   }
-  let mut i = 0;
+  let mut i = 8;
   while i < len {
     let ch = mem_get_u8(buf, i);
-    // 셸 메타문자 전면 차단
-    if ch <= 32 || ch == '"' || ch == '\'' || ch == ';' || ch == '|' || ch == '&' || ch == '$' || ch == '`' || ch == '>' || ch == '<' {
-      return 0;
-    }
+    // 엄격 화이트리스트: 영숫자 및 안전한 URL 문자만 허용 (셸 메타·글롭·공백 전면 차단)
+    let ok = is_alnum(ch) || ch == '.' || ch == '-' || ch == '_' || ch == '/' || ch == ':' || ch == '#';
+    if !ok { return 0; }
+    if ch == '.' && i + 1 < len && mem_get_u8(buf, i + 1) == '.' { return 0; }
     i = i + 1;
   }
   return 1;
@@ -35,17 +62,20 @@ pub fn is_safe_git_url(buf: i64, len: i64) -> i64 effects { mem } {
 
 pub fn is_safe_git_ref(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
   if len <= 0 || len > 128 { return 0; }
+  if mem_get_u8(buf, start) == '-' { return 0; } // Git 옵션 인젝션 차단
   let mut i = 0;
   while i < len {
     let ch = mem_get_u8(buf, start + i);
     let ok = is_alnum(ch) || ch == '.' || ch == '-' || ch == '_' || ch == '/';
     if !ok { return 0; }
+    if ch == '.' && i + 1 < len && mem_get_u8(buf, start + i + 1) == '.' { return 0; }
     i = i + 1;
   }
   return 1;
 }
 
-pub fn pkg_sync_git_dep(val_b: i64, vl: i64, name_b: i64, kl: i64) -> i64 effects { fs_write, shell, mem } {
+pub fn pkg_sync_git_dep(val_b: i64, vl: i64, name_b: i64, kl: i64) -> i64 effects { fs_read, fs_write, shell, mem } {
+  if is_safe_pkg_name(name_b, kl) == 0 { return 1; }
   // 선택적 `#tag` / `#branch` / `#commit` 핀닝 분리
   let mut hash_pos = -1;
   let mut k = 0;
@@ -64,15 +94,36 @@ pub fn pkg_sync_git_dep(val_b: i64, vl: i64, name_b: i64, kl: i64) -> i64 effect
   }
   let ddir = ".synapse_deps";
   fs_mkdir(ddir);
+  // 이미 클론된 디렉토리면 fetch로 안전 재동기화
+  let head_p = mem_alloc(512);
+  let mut hp = b_append_cstr(head_p, 0, ddir);
+  hp = b_ch(head_p, hp, '/');
+  hp = b_append_slice(head_p, hp, name_b, 0, kl);
+  hp = b_append_cstr(head_p, hp, "/.git/HEAD");
+  mem_set_u8(head_p, hp, 0);
+  let probe = mem_alloc(64);
+  let exists = fs_read_bytes(head_p, probe, 16) > 0;
+  mem_free(head_p);
+  mem_free(probe);
+
   let cmd = mem_alloc(1024);
   let mut cp = 0;
-  cp = b_append_cstr(cmd, cp, "git clone ");
-  if ref_len == 0 { cp = b_append_cstr(cmd, cp, "--depth 1 "); }
-  cp = b_append_slice(cmd, cp, val_b, 0, url_len);
-  cp = b_ch(cmd, cp, ' ');
-  cp = b_append_cstr(cmd, cp, ddir);
-  cp = b_ch(cmd, cp, '/');
-  cp = b_append_slice(cmd, cp, name_b, 0, kl);
+  if exists != 0 {
+    cp = b_append_cstr(cmd, cp, "git -C ");
+    cp = b_append_cstr(cmd, cp, ddir);
+    cp = b_ch(cmd, cp, '/');
+    cp = b_append_slice(cmd, cp, name_b, 0, kl);
+    cp = b_append_cstr(cmd, cp, " fetch --all --tags");
+  } else {
+    cp = b_append_cstr(cmd, cp, "git clone ");
+    if ref_len == 0 { cp = b_append_cstr(cmd, cp, "--depth 1 "); }
+    cp = b_append_cstr(cmd, cp, "-- ");
+    cp = b_append_slice(cmd, cp, val_b, 0, url_len);
+    cp = b_ch(cmd, cp, ' ');
+    cp = b_append_cstr(cmd, cp, ddir);
+    cp = b_ch(cmd, cp, '/');
+    cp = b_append_slice(cmd, cp, name_b, 0, kl);
+  }
   mem_set_u8(cmd, cp, 0);
   if proc_run(cmd) != 0 { mem_free(cmd); return 1; }
   if ref_len > 0 {
@@ -157,7 +208,7 @@ pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write,
     let mut s = ls;
     while s < le && (mem_get_u8(tbuf, s) == ' ' || mem_get_u8(tbuf, s) == '\t') { s = s + 1; }
     if s < le && mem_get_u8(tbuf, s) == '[' {
-      if s + 14 <= le && mem_get_u8(tbuf, s + 1) == 'd' && mem_get_u8(tbuf, s + 2) == 'e' && mem_get_u8(tbuf, s + 3) == 'p' && mem_get_u8(tbuf, s + 13) == ']' {
+      if s + 14 <= le && eq7(tbuf, s + 1, 7, 'd', 'e', 'p', 'e', 'n', 'd', 'e') && eq5(tbuf, s + 8, 5, 'n', 'c', 'i', 'e', 's') && mem_get_u8(tbuf, s + 13) == ']' {
         in_deps = 1;
       } else {
         in_deps = 0;
@@ -183,6 +234,7 @@ pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write,
             b_append_slice(name_b, 0, tbuf, ks, kl);
             b_append_slice(val_b, 0, tbuf, vs, vl);
 
+            if is_safe_pkg_name(name_b, kl) == 0 { say_err_code('L', 8); return 1; }
             if mode == 2 && is_safe_git_url(val_b, vl) != 0 {
               if pkg_sync_git_dep(val_b, vl, name_b, kl) != 0 { say_err_code('L', 8); return 1; }
               dep_cnt = dep_cnt + 1;
@@ -196,13 +248,21 @@ pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write,
                 mem_set_u8(dep_local, lp, 0);
                 res_v = dep_local;
                 res_l = lp;
+              } else if is_safe_rel_dep_path(val_b, vl) == 0 {
+                mem_free(dep_local);
+                say_err_code('L', 8);
+                return 1;
               }
               let elen = pkg_resolve_entry_file(res_v, res_l, name_b, kl, entry_f);
               mem_free(dep_local);
               if elen <= 0 { say_err_code('L', 6); return 1; }
-              let fn_sz = fs_read_bytes(entry_f, fbuf, 2090000);
+              // 엔트리 + 모든 전이적 use 하위 모듈을 병합해 SHA-256 해싱 (하위 모듈 변조 완전 탐지)
+              let hc = ctx_new();
+              let fn_sz = fs_read_bytes(entry_f, cget(hc, 0), 2090000);
               if fn_sz <= 0 { say_err_code('L', 6); return 1; }
-              sha256_hex_buf(fbuf, fn_sz, hex);
+              cset(hc, 1, fn_sz);
+              load_uses(hc, entry_f);
+              sha256_hex_buf(cget(hc, 0), cget(hc, 1), hex);
 
               if mode == 0 {
                 op = b_append_slice(out, op, name_b, 0, kl);

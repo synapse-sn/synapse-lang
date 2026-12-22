@@ -27,6 +27,7 @@ pub fn audio_unlock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
 
 // 현재 스레드를 Windows MMCSS "Pro Audio" 실시간 스케줄러에 등록 (핸들 반환)
 pub fn audio_enter_pro_audio(task_idx_box: i64) -> i64 effects { ffi, mem } {
+  if task_idx_box == 0 { return 0; }
   mem_set_i64(task_idx_box, 0, 0);
   return AvSetMmThreadCharacteristicsA("Pro Audio", task_idx_box);
 }
@@ -52,6 +53,7 @@ pub fn biquad_new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> i64 effects { 
 }
 
 pub fn biquad_process_f32(bq: i64, buf: i64, len: i64) -> i64 effects { mem } {
+  if bq == 0 || buf == 0 || len <= 0 { return -1; }
   let b0 = mem_get_i64(bq, 0);
   let b1 = mem_get_i64(bq, 1);
   let b2 = mem_get_i64(bq, 2);
@@ -59,12 +61,14 @@ pub fn biquad_process_f32(bq: i64, buf: i64, len: i64) -> i64 effects { mem } {
   let a2 = mem_get_i64(bq, 4);
   let mut z1 = mem_get_i64(bq, 5);
   let mut z2 = mem_get_i64(bq, 6);
+  let neg_a1 = f64_sub(f64_from_i64(0), a1);
+  let neg_a2 = f64_sub(f64_from_i64(0), a2);
   let mut i = 0;
   while i < len {
     let x = f32_to_f64(mem_get_f32(buf, i));
-    let y = f64_add(f64_mul(b0, x), z1);
-    z1 = f64_add(f64_sub(f64_mul(b1, x), f64_mul(a1, y)), z2);
-    z2 = f64_sub(f64_mul(b2, x), f64_mul(a2, y));
+    let y = f64_fma(b0, x, z1);
+    z1 = f64_fma(b1, x, f64_fma(neg_a1, y, z2));
+    z2 = f64_fma(b2, x, f64_mul(neg_a2, y));
     mem_set_f32(buf, i, f32_from_f64(y));
     i = i + 1;
   }

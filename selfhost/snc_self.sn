@@ -1392,6 +1392,8 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   bind_lbl(c, larg_copy);
   e_mov_rm_rbp(c, 7, -32);    // rdi = dst
   e_mov_rm_rbp(c, 2, -40);    // rdx = max
+  e_cmp_ri(c, 2, 1); e_jcc(c, 0xC, larg_fail); // max <= 0 방어
+  e_sub_ri32(c, 2, 1);        // rdx = max - 1 (NUL 종단 1B 보장)
   e_xor_rr(c, 1, 1);          // rcx = copied = 0
   let larg_clp = new_lbl(c); let larg_cdn = new_lbl(c);
   bind_lbl(c, larg_clp);
@@ -1867,6 +1869,7 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_test_rr(c, 0, 0);
   e_jcc(c, 0x5, pr_ok);
   e_mov_ri32(c, 0, -1);
+  e_mov_mr_rbp(c, -56, 0);
   e_jmp(c, pr_dn);
   bind_lbl(c, pr_ok);
   e_mov_rm_rbp(c, 0, -40);
@@ -1886,8 +1889,10 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   e4(c, 0x48, 0x8B, 0x40, 8); // rax = pi.hThread
   e_mov_rr(c, 1, 0);
   e_call_iat(c, 7); // CloseHandle(hThread)
-  e_mov_rm_rbp(c, 0, -56);
   bind_lbl(c, pr_dn);
+  e_mov_rm_rbp(c, 1, -32);
+  e_call(c, cget(c, 70)); // HeapFree(si_ptr) 누수 제거
+  e_mov_rm_rbp(c, 0, -56);
   e_rt_epi(c);
 
   // 11) __sn_sys_time_ms() -> GetTickCount64()
@@ -2112,6 +2117,14 @@ fn require_eff(c: i64, bit: i64) -> i64 effects { mem } {
   return 0;
 }
 
+fn require_eff_mask(c: i64, callee_eff: i64) -> i64 effects { mem } {
+  let req = bit_and(callee_eff, 126);
+  if req != 0 && bit_and(cget(c, 59), req) != req {
+    return fail_err(c, 47);
+  }
+  return 0;
+}
+
 fn parse_effects_mask(c: i64) -> i64 effects { mem } {
   if !is_sym(c, '{') { return 1; }
   adv(c);
@@ -2325,6 +2338,8 @@ fn emit_region_alloc_inline(c: i64) -> i64 effects { mem } {
 // ===================== 표현식 & 문장 재귀 하강 코드젠 =====================
 
 fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) -> i64 effects { mem } {
+  require_eff_mask(c, mem_get_i64(cget(c, 60), fidx));
+  if cget(c, 30) != 0 { return 0; }
   let target = mem_get_i64(cget(c, 22), fidx);
   let expect_arity = mem_get_i64(cget(c, 57), fidx);
   let ret_ty_fn = mem_get_i64(cget(c, 91), fidx);
@@ -2397,7 +2412,7 @@ fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) 
     }
   }
   expect_sym(c, ')');
-  if argc != expect_arity { fail_err(c, 44); return 0; }
+  if argc != expect_arity { mem_free(disps); fail_err(c, 44); return 0; }
   let mut j = 0;
   while j < argc {
     let dp = mem_get_i64(disps, j);
@@ -2409,6 +2424,7 @@ fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) 
     }
     j = j + 1;
   }
+  mem_free(disps);
   cset(c, 28, cget(c, 28) - argc);
   e_call(c, target);
   if bit_and(gmask, 256) != 0 && inst_ty >= 0 { cset(c, 92, inst_ty); } else { cset(c, 92, ret_ty_fn); }
@@ -3110,22 +3126,32 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       // impl 연관 함수 호출 Struct::fn(...)
       let mfidx = find_impl_method(c, np, nl, vp, vl);
       if mfidx < 0 { fail_err(c, 40); return 0; }
+      require_eff_mask(c, mem_get_i64(cget(c, 60), mfidx));
+      if cget(c, 30) != 0 { return 0; }
       expect_sym(c, '(');
       let mdisps = mem_alloc(128);
       let mut margc = 0;
       if !is_sym(c, ')') {
         parse_expr(c);
+        if margc < 8 {
+          if types_compat(mem_get_i64(cget(c, 130), mfidx * 8 + margc), cget(c, 92)) == 0 { mem_free(mdisps); fail_err(c, 49); return 0; }
+          if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), mfidx * 8 + margc) != 1 { mem_free(mdisps); fail_err(c, 81); return 0; }
+        }
         mem_set_i64(mdisps, margc, push_tmp(c, 0));
         margc = margc + 1;
         while is_sym(c, ',') {
           adv(c);
           parse_expr(c);
+          if margc < 8 {
+            if types_compat(mem_get_i64(cget(c, 130), mfidx * 8 + margc), cget(c, 92)) == 0 { mem_free(mdisps); fail_err(c, 49); return 0; }
+            if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), mfidx * 8 + margc) != 1 { mem_free(mdisps); fail_err(c, 81); return 0; }
+          }
           mem_set_i64(mdisps, margc, push_tmp(c, 0));
           margc = margc + 1;
         }
       }
       expect_sym(c, ')');
-      if margc != mem_get_i64(cget(c, 57), mfidx) { fail_err(c, 44); return 0; }
+      if margc != mem_get_i64(cget(c, 57), mfidx) { mem_free(mdisps); fail_err(c, 44); return 0; }
       let mut mj = 0;
       while mj < margc {
         let dp = mem_get_i64(mdisps, mj);
@@ -3133,9 +3159,11 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         else { e_mov_rm_rbp(c, 0, dp); e_mov_mr_rsp(c, 32 + (mj - 4) * 8, 0); }
         mj = mj + 1;
       }
+      mem_free(mdisps);
       cset(c, 28, cget(c, 28) - margc);
       e_call(c, mem_get_i64(cget(c, 22), mfidx));
       cset(c, 92, mem_get_i64(cget(c, 91), mfidx));
+      cset(c, 134, mem_get_i64(cget(c, 132), mfidx));
       return 0;
     }
 
@@ -3217,7 +3245,7 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
     e_test_rr(c, 0, 0);
     return e_setcc_rax(c, 0x4);
   }
-  // & [mut] s.field (필드 슬롯 주소) 또는 & [mut] expr (Zero-Cost 참조)
+  // & [mut] s.field (필드 슬롯 주소) 또는 & [mut] x (스칼라 로컬 스택 슬롯 주소)
   if is_sym(c, '&') {
     adv(c);
     if is_kw3(c, 'm', 'u', 't') { adv(c); }
@@ -3235,6 +3263,21 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
           load_loc(c, 0, lidx);
           if fidx > 0 { e_add_ri32(c, 0, fidx * 8); }
           cset(c, 92, 0);
+          return 0;
+        }
+      }
+    }
+    if cur_k(c) == 2 {
+      let nx_k_b = tk_kind(c, ti_b + 1);
+      let nx_v_b = tk_val(c, ti_b + 1);
+      let is_post_b = nx_k_b == 4 && (nx_v_b == '.' || nx_v_b == '[' || nx_v_b == '(');
+      if !is_post_b {
+        let lidx_a = find_loc_idx(c, cur_p(c), cur_l(c));
+        if lidx_a >= 0 {
+          adv(c);
+          e_lea_rbp(c, 0, mem_get_i64(cget(c, 26), lidx_a));
+          cset(c, 92, 0);
+          cset(c, 134, mem_get_i64(cget(c, 133), lidx_a));
           return 0;
         }
       }
@@ -3394,10 +3437,18 @@ fn parse_mul(c: i64) -> i64 effects { mem } {
       if op == '*' { e_imul_rr(c, 0, 1); }
       else {
         let lok = new_lbl(c);
+        let ldo_div = new_lbl(c);
         let ldn = new_lbl(c);
         e_test_rr(c, 1, 1); e_jcc(c, 0x5, lok);
         e_xor_rr(c, 0, 0); e_jmp(c, ldn);
         bind_lbl(c, lok);
+        // i64::MIN / -1 및 i64::MIN % -1 하드웨어 #DE 크래시 방어
+        e_cmp_ri(c, 1, -1); e_jcc(c, 0x5, ldo_div);
+        e_mov_imm(c, 2, -9223372036854775807 - 1);
+        e_cmp_rr(c, 0, 2); e_jcc(c, 0x5, ldo_div);
+        if op == '%' { e_xor_rr(c, 0, 0); }
+        e_jmp(c, ldn);
+        bind_lbl(c, ldo_div);
         e2(c, 0x48, 0x99); // cqo
         e3(c, 0x48, 0xF7, 0xF9); // idiv rcx
         if op == '%' { e_mov_rr(c, 0, 2); }
@@ -4497,10 +4548,17 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
       }
       mem_free(pty_tmp);
       mem_free(psec_tmp);
+      let mut fn_eff_s = 1;
       while (is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's')) && cur_k(c) != 5 {
-        adv(c);
-        skip_braces(c);
+        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+          adv(c);
+          fn_eff_s = parse_effects_mask(c);
+        } else {
+          adv(c);
+          skip_braces(c);
+        }
       }
+      if rfi_rec >= 0 { mem_set_i64(cget(c, 60), rfi_rec, fn_eff_s); }
       while !is_sym(c, '{') && !is_sym(c, ';') && cur_k(c) != 5 { adv(c); }
       if is_sym(c, '{') {
         let bt_s = cget(c, 7);
@@ -5616,14 +5674,18 @@ fn b_append_slice(dst: i64, pos: i64, src: i64, off: i64, len: i64) -> i64 effec
 }
 
 fn b_append_u64(dst: i64, pos: i64, val: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  if val == -9223372036854775807 - 1 {
+    return b_append_cstr(dst, p, "-9223372036854775808");
+  }
   let tmp = mem_alloc(32);
   let mut v = val;
-  let mut p = pos;
   if v < 0 {
     p = b_ch(dst, p, '-');
     v = -v;
   }
   if v == 0 {
+    mem_free(tmp);
     p = b_ch(dst, p, '0');
     mem_set_u8(dst, p, 0);
     return p;
@@ -5639,6 +5701,7 @@ fn b_append_u64(dst: i64, pos: i64, val: i64) -> i64 effects { mem } {
     p = b_ch(dst, p, mem_get_u8(tmp, i));
     i = i - 1;
   }
+  mem_free(tmp);
   mem_set_u8(dst, p, 0);
   return p;
 }
@@ -6375,6 +6438,11 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   if own_rc != 0 {
     return own_rc;
   }
+  let smt_rc_c = smt_verify_contracts_strict(c, 0, strict);
+  if smt_rc_c != 0 {
+    say_err_code('C', smt_rc_c);
+    return smt_rc_c;
+  }
   cset(c, 31, new_lbl(c));
   cset(c, 32, new_lbl(c));
   cset(c, 33, new_lbl(c));
@@ -6773,24 +6841,7 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     say_err_code('T', 6);
     return 6;
   }
-  wlen = b_ch(src, wlen, '\n');
-  wlen = b_ch(src, wlen, 'p'); wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 'b'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, 'n'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'm'); wlen = b_ch(src, wlen, 'a'); wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, 'n');
-  wlen = b_ch(src, wlen, '('); wlen = b_ch(src, wlen, ')'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, '-'); wlen = b_ch(src, wlen, '>'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, '3'); wlen = b_ch(src, wlen, '2'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, 'e');
-  wlen = b_ch(src, wlen, 'c'); wlen = b_ch(src, wlen, 't'); wlen = b_ch(src, wlen, 's'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, '{'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'm'); wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 'm'); wlen = b_ch(src, wlen, ',');
-  wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, 'o'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, '{'); wlen = b_ch(src, wlen, '\n');
-  wlen = b_ch(src, wlen, 'l'); wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 't'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'm'); wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 't'); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, '='); wlen = b_ch(src, wlen, ' ');
-  wlen = b_ch(src, wlen, '0'); wlen = b_ch(src, wlen, ';'); wlen = b_ch(src, wlen, '\n');
+  wlen = b_append_cstr(src, wlen, "\npub fn main() -> i32 effects { io, fs_read, fs_write, shell, ffi, mem } {\nlet mut f = 0;\n");
 
   let mut total = 0;
   let tcnt = cget(tc, 6);

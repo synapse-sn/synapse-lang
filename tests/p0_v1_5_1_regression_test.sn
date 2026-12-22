@@ -1,0 +1,137 @@
+// Synapse Lang v1.5.1 P0 정밀 감사 전수 패치 회귀 테스트 (tests/p0_v1_5_1_regression_test.sn)
+use std.collections;
+use std.map;
+use std.json;
+use std.own;
+use std.f128;
+use std.simd;
+use std.snn;
+
+fn test_scalar_ref_and_deref() -> i64 effects { mem } {
+  let mut x: i64 = 42;
+  let px = &mut x;
+  *px = *px + 8;
+  let rx = &x;
+  let v = *rx;
+  if x != 50 || v != 50 { return 1; }
+  return 0;
+}
+
+fn test_zero_capture_and_mixed_closures() -> i64 effects { mem } {
+  let f0 = |a: i64| a * 3 + 1;
+  let k: i64 = 10;
+  let f1 = |a: i64| a + k;
+  let r0 = f0(7);
+  let r1 = f1(7);
+  let mut mf = |x: i64| x + 100;
+  let m0 = mf(5);
+  mf = |x: i64| x + k * 2;
+  let m1 = mf(5);
+  if r0 != 22 || r1 != 17 || m0 != 105 || m1 != 25 { return 1; }
+  return 0;
+}
+
+fn test_i64_min_div_mod_safe() -> i64 effects { pure } {
+  let mut mn: i64 = -9223372036854775807;
+  mn = mn - 1;
+  let mut neg1: i64 = -1;
+  let q = mn / neg1;
+  let r = mn % neg1;
+  if q != mn || r != 0 { return 1; }
+  return 0;
+}
+
+fn test_f64_comparisons_all_ops() -> i64 effects { pure } {
+  let a: f64 = 3.5;
+  let b: f64 = 1.25;
+  let c: f64 = 3.5;
+  let neg_a: f64 = -2.5;
+  let neg_b: f64 = -1.0;
+  if !(a > b) { return 1; }
+  if !(b < a) { return 2; }
+  if !(a >= c) || !(a <= c) { return 3; }
+  if !(a >= b) || !(b <= a) { return 4; }
+  if a < b || b > a { return 5; }
+  if !(neg_a < neg_b) || !(neg_b > neg_a) { return 6; }
+  return 0;
+}
+
+fn test_strmap_and_map_tombstone_recycle() -> i64 effects { mem } {
+  let sm = strmap_new(16);
+  if sm == 0 { return 1; }
+  let kbuf = mem_alloc(32);
+  let out = mem_alloc(8);
+  let mut i: i64 = 0;
+  while i < 64 {
+    mem_set_u8(kbuf, 0, 'k');
+    mem_set_u8(kbuf, 1, '0' + (i / 10));
+    mem_set_u8(kbuf, 2, '0' + (i % 10));
+    mem_set_u8(kbuf, 3, 0);
+    if strmap_set(sm, kbuf, i + 100) < 0 { return 2; }
+    if strmap_del(sm, kbuf) != 1 { return 3; }
+    i = i + 1;
+  }
+  if strmap_set(sm, "final", 777) < 0 { return 4; }
+  if strmap_get(sm, "final", out) != 1 || mem_get_i64(out, 0) != 777 { return 5; }
+  strmap_free(sm);
+  mem_free(kbuf);
+  mem_free(out);
+
+  let m = map_new(16);
+  if m == 0 { return 6; }
+  i = 0;
+  while i < 128 {
+    if map_put(m, i + 1, i * 10) != 0 { return 7; }
+    if map_del(m, i + 1) != 1 { return 8; }
+    i = i + 1;
+  }
+  // 툼스톤 청소 시 cap이 무한 2배 확장되지 않고 16 유지 확인
+  if mem_get_i64(m, 3) > 32 { return 9; }
+  map_free(m);
+  return 0;
+}
+
+fn test_json_nested_depth_isolation() -> i64 effects { mem } {
+  let doc = "{\"nested\":{\"id\":999,\"name\":\"inner\"},\"id\":42,\"name\":\"outer\"}";
+  let mut dlen = 0;
+  while mem_get_u8(doc, dlen) != 0 { dlen = dlen + 1; }
+  let id_v = json_get_i64(doc, dlen, "id", -1);
+  if id_v != 42 { return 1; }
+  let out = mem_alloc(32);
+  let nl = json_get_str(doc, dlen, "name", out, 32);
+  let ok = nl == 5 && mem_get_u8(out, 0) == 'o' && mem_get_u8(out, 4) == 'r';
+  mem_free(out);
+  if !ok { return 2; }
+  return 0;
+}
+
+fn test_arc_dd128_and_null_guards() -> i64 effects { mem } {
+  let a = arc_new(16);
+  if a == 0 { return 1; }
+  let a2 = arc_clone(a);
+  if a2 != a || arc_count(a) != 2 { return 2; }
+  if arc_release(a2) != 1 { return 3; }
+  if arc_release(a) != 0 { return 4; }
+
+  // 0-alloc dd128_div 정밀도 및 0 나눗셈 가드
+  let one = dd128_new();
+  let three = dd128_new();
+  let zero = dd128_new();
+  let q = dd128_new();
+  let back = dd128_new();
+  dd128_set_i64(one, 1);
+  dd128_set_i64(three, 3);
+  if dd128_div(q, one, zero) != -1 { return 5; }
+  if dd128_div(q, one, three) != 0 { return 6; }
+  dd128_mul(back, q, three);
+  let diff = f64_sub(dd128_hi(back), f64_from_i64(1));
+  mem_free(one); mem_free(three); mem_free(zero); mem_free(q); mem_free(back);
+  if f64_lt(diff, f64_sub(f64_from_i64(0), 0.000001)) != 0 || f64_lt(0.000001, diff) != 0 { return 7; }
+
+  // NULL 및 오버플로 가드
+  if f32_buf_new(200000000) != 0 { return 8; }
+  if simd_vec_add(0, 0, 0, 8) != -1 { return 9; }
+  if snn_new(20000, 20000, 1, 1) != 0 { return 10; }
+  if snn_step(0, 5) != 0 { return 11; }
+  return 0;
+}

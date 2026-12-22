@@ -506,12 +506,7 @@ pub fn emit_lambda_or_closure(c: i64) -> i64 effects { mem } {
   mem_set_i64(cget(c, 151), lc, cap_cnt);
   mem_free(lp_p); mem_free(lp_l);
 
-  if cap_cnt == 0 {
-    mem_free(cap_lidx);
-    cset(c, 92, 0);
-    return e_lea_rip(c, llbl);
-  }
-  // 캡처 클로저 환경 할당: [fn_ptr, cap0, cap1, ...] (W^X 안전 힙 객체, 타입코드=98)
+  // 모든 람다/클로저(0-캡처 포함)를 단일 W^X 안전 클로저 객체 [fn_ptr, cap0..] (타입=98)으로 통일
   e_mov_imm(c, 1, (1 + cap_cnt) * 8);
   e_call(c, cget(c, 32)); // rt_alloc
   let d_cl = push_tmp(c, 0);
@@ -598,17 +593,27 @@ pub fn scan_impl_decl(c: i64) -> i64 effects { mem } {
         }
       }
       let mut arity = 0;
+      let m_pty = mem_alloc(64);
+      let m_psec = mem_alloc(64);
+      let sid_impl = find_struct_idx(c, tp, tl);
       expect_sym(c, '(');
       if !is_sym(c, ')') {
         let mut more = 1;
         while more != 0 && cur_k(c) != 5 {
           if is_kw3(c, 'm', 'u', 't') { adv(c); }
+          let mut ptc_m = 0;
+          let mut psc_m = 0;
           if is_kw4(c, 's', 'e', 'l', 'f') {
             adv(c);
-            if is_sym(c, ':') { adv(c); skip_type(c); }
+            if sid_impl >= 0 { ptc_m = 100 + sid_impl; }
+            if is_sym(c, ':') { adv(c); ptc_m = parse_type_code(c); psc_m = cget(c, 134); }
           } else {
             adv(c);
-            if is_sym(c, ':') { adv(c); skip_type(c); }
+            if is_sym(c, ':') { adv(c); ptc_m = parse_type_code(c); psc_m = cget(c, 134); }
+          }
+          if arity < 8 {
+            mem_set_i64(m_pty, arity, ptc_m);
+            mem_set_i64(m_psec, arity, psc_m);
           }
           arity = arity + 1;
           if is_sym(c, ',') { adv(c); } else { more = 0; }
@@ -616,16 +621,36 @@ pub fn scan_impl_decl(c: i64) -> i64 effects { mem } {
       }
       expect_sym(c, ')');
       let mut rty = 0;
+      let mut rsec = 0;
       if is_sym(c, op_arrow) {
         adv(c);
         rty = parse_type_code(c);
+        rsec = cget(c, 134);
       }
       let fidx = reg_fn_anon(c, mpub, arity, rty);
       reg_impl_method(c, tp, tl, mp, ml, fidx);
+      let mut meff = 1;
       while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
-        adv(c);
-        skip_braces(c);
+        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+          adv(c);
+          meff = parse_effects_mask(c);
+        } else {
+          adv(c);
+          skip_braces(c);
+        }
       }
+      if fidx >= 0 {
+        mem_set_i64(cget(c, 60), fidx, meff);
+        mem_set_i64(cget(c, 132), fidx, rsec);
+        let mut mi_p = 0;
+        while mi_p < arity && mi_p < 8 {
+          mem_set_i64(cget(c, 130), fidx * 8 + mi_p, mem_get_i64(m_pty, mi_p));
+          mem_set_i64(cget(c, 131), fidx * 8 + mi_p, mem_get_i64(m_psec, mi_p));
+          mi_p = mi_p + 1;
+        }
+      }
+      mem_free(m_pty);
+      mem_free(m_psec);
       while !is_sym(c, '{') && !is_sym(c, ';') && cur_k(c) != 5 { adv(c); }
       if is_sym(c, '{') { skip_braces(c); } else if is_sym(c, ';') { adv(c); }
     } else {
@@ -1097,6 +1122,8 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
         let tl = mem_get_i64(cget(c, 94), sid);
         let fidx = find_impl_method(c, tp, tl, fp, fl);
         if fidx < 0 { fail_err(c, 40); return 0; }
+        require_eff_mask(c, mem_get_i64(cget(c, 60), fidx));
+        if cget(c, 30) != 0 { return 0; }
         let target = mem_get_i64(cget(c, 22), fidx);
         let expect_arity = mem_get_i64(cget(c, 57), fidx);
         let disps = mem_alloc(128);
@@ -1104,17 +1131,25 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
         let mut argc = 1;
         if !is_sym(c, ')') {
           parse_expr(c);
+          if argc < 8 {
+            if types_compat(mem_get_i64(cget(c, 130), fidx * 8 + argc), cget(c, 92)) == 0 { mem_free(disps); fail_err(c, 49); return 0; }
+            if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 8 + argc) != 1 { mem_free(disps); fail_err(c, 81); return 0; }
+          }
           mem_set_i64(disps, argc, push_tmp(c, 0));
           argc = argc + 1;
           while is_sym(c, ',') {
             adv(c);
             parse_expr(c);
+            if argc < 8 {
+              if types_compat(mem_get_i64(cget(c, 130), fidx * 8 + argc), cget(c, 92)) == 0 { mem_free(disps); fail_err(c, 49); return 0; }
+              if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 8 + argc) != 1 { mem_free(disps); fail_err(c, 81); return 0; }
+            }
             mem_set_i64(disps, argc, push_tmp(c, 0));
             argc = argc + 1;
           }
         }
         expect_sym(c, ')');
-        if argc != expect_arity { fail_err(c, 44); return 0; }
+        if argc != expect_arity { mem_free(disps); fail_err(c, 44); return 0; }
         let mut j = 0;
         while j < argc {
           let dp = mem_get_i64(disps, j);
@@ -1122,9 +1157,11 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
           else { e_mov_rm_rbp(c, 0, dp); e_mov_mr_rsp(c, 32 + (j - 4) * 8, 0); }
           j = j + 1;
         }
+        mem_free(disps);
         cset(c, 28, cget(c, 28) - argc);
         e_call(c, target);
         cset(c, 92, mem_get_i64(cget(c, 91), fidx));
+        cset(c, 134, mem_get_i64(cget(c, 132), fidx));
       } else {
         let fidx = find_struct_field(c, sid, fp, fl);
         if fidx < 0 { fail_err(c, 41); return 0; }

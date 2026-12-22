@@ -8,6 +8,10 @@ let nextId = 1;
 const pending = new Map();
 let recvBuf = Buffer.alloc(0);
 let diagCollection = null;
+let outputChannel = null;
+let restartCount = 0;
+let isShuttingDown = false;
+const changeTimers = new Map();
 
 function resolveSncPath() {
   const cfg = vscode.workspace.getConfiguration('synapse');
@@ -93,18 +97,32 @@ function onData(chunk) {
   }
 }
 
-function activate(context) {
-  diagCollection = vscode.languages.createDiagnosticCollection('synapse');
-  context.subscriptions.push(diagCollection);
-
+function startLspProcess() {
   const sncBin = resolveSncPath();
+  recvBuf = Buffer.alloc(0);
   proc = cp.spawn(sncBin, ['lsp'], { stdio: ['pipe', 'pipe', 'pipe'] });
   proc.stdout.on('data', onData);
+  // stderr 파이프 상시 드레인 (OS 64KB 버퍼 포화 데드락 차단)
+  proc.stderr.on('data', (chunk) => {
+    if (outputChannel) outputChannel.append(chunk.toString('utf8'));
+  });
   proc.on('error', (err) => {
-    vscode.window.showWarningMessage(`Synapse LSP failed to start (${sncBin}): ${err.message}`);
+    vscode.window.showWarningMessage(`Synapse LSP 실행 실패 (${sncBin}): ${err.message}`);
+  });
+  proc.on('exit', (code) => {
+    for (const [, resolve] of pending) resolve(null);
+    pending.clear();
+    if (!isShuttingDown && restartCount < 5) {
+      restartCount += 1;
+      if (outputChannel) outputChannel.appendLine(`[Synapse LSP] 예기치 않은 종료(code=${code}), 재시작 시도 ${restartCount}/5...`);
+      setTimeout(() => {
+        if (!isShuttingDown) startLspProcess();
+      }, 500 * restartCount);
+    }
   });
 
   sendRequest('initialize', { processId: process.pid, rootUri: null, capabilities: {} }).then(() => {
+    restartCount = 0;
     sendNotification('initialized', {});
     for (const doc of vscode.workspace.textDocuments) {
       if (doc.languageId === 'synapse') {
@@ -114,6 +132,15 @@ function activate(context) {
       }
     }
   });
+}
+
+function activate(context) {
+  isShuttingDown = false;
+  outputChannel = vscode.window.createOutputChannel('Synapse Lang LSP');
+  diagCollection = vscode.languages.createDiagnosticCollection('synapse');
+  context.subscriptions.push(outputChannel, diagCollection);
+
+  startLspProcess();
 
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument((doc) => {
@@ -125,10 +152,16 @@ function activate(context) {
     }),
     vscode.workspace.onDidChangeTextDocument((ev) => {
       if (ev.document.languageId === 'synapse') {
-        sendNotification('textDocument/didChange', {
-          textDocument: { uri: ev.document.uri.toString(), version: ev.document.version },
-          contentChanges: [{ text: ev.document.getText() }]
-        });
+        const uriStr = ev.document.uri.toString();
+        const prev = changeTimers.get(uriStr);
+        if (prev) clearTimeout(prev);
+        changeTimers.set(uriStr, setTimeout(() => {
+          changeTimers.delete(uriStr);
+          sendNotification('textDocument/didChange', {
+            textDocument: { uri: uriStr, version: ev.document.version },
+            contentChanges: [{ text: ev.document.getText() }]
+          });
+        }, 150));
       }
     }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
@@ -193,6 +226,9 @@ function activate(context) {
 }
 
 function deactivate() {
+  isShuttingDown = true;
+  for (const t of changeTimers.values()) clearTimeout(t);
+  changeTimers.clear();
   if (proc && !proc.killed) {
     sendRequest('shutdown', null).finally(() => {
       sendNotification('exit', null);

@@ -1,5 +1,5 @@
 // Synapse Lang 표준 라이브러리 — 문자열 해시맵(StrMap) & 정렬·이진탐색 (std/collections.sn)
-// StrMap 레이아웃 (40B): [0]=keys(cstr*), [1]=vals(i64), [2]=state(0=빈슬롯,1=사용,2=삭제), [3]=len, [4]=cap
+// StrMap 레이아웃 (48B): [0]=keys(cstr*), [1]=vals(i64), [2]=state(0=빈슬롯,1=사용,2=삭제), [3]=len, [4]=cap, [5]=filled(사용+툼스톤)
 
 pub fn strmap_cstr_len(s: i64) -> i64 effects { mem } {
   if s == 0 { return 0; }
@@ -52,7 +52,7 @@ pub fn strmap_hash(s: i64) -> i64 effects { mem } {
 pub fn strmap_new(init_cap: i64) -> i64 effects { mem } {
   let mut cap: i64 = 16;
   while cap < init_cap && cap < 1048576 { cap = cap * 2; }
-  let m = mem_alloc(40);
+  let m = mem_alloc(48);
   if m == 0 { return 0; }
   let keys = mem_alloc(cap * 8);
   let vals = mem_alloc(cap * 8);
@@ -69,6 +69,7 @@ pub fn strmap_new(init_cap: i64) -> i64 effects { mem } {
   mem_set_i64(m, 2, st);
   mem_set_i64(m, 3, 0);
   mem_set_i64(m, 4, cap);
+  mem_set_i64(m, 5, 0);
   return m;
 }
 
@@ -109,6 +110,7 @@ pub fn strmap_rehash(m: i64, ncap: i64) -> i64 effects { mem } {
   mem_set_i64(m, 1, nvals);
   mem_set_i64(m, 2, nst);
   mem_set_i64(m, 4, ncap);
+  mem_set_i64(m, 5, mem_get_i64(m, 3));
   return 0;
 }
 
@@ -116,8 +118,15 @@ pub fn strmap_set(m: i64, key: i64, val: i64) -> i64 effects { mem } {
   if m == 0 || key == 0 { return -1; }
   let len = mem_get_i64(m, 3);
   let mut cap = mem_get_i64(m, 4);
-  if (len + 1) * 10 >= cap * 7 {
-    if strmap_rehash(m, cap * 2) != 0 { return -1; }
+  let filled = mem_get_i64(m, 5);
+  // 툼스톤 누적 포함 부하율 >= 70% 시 재해싱 (실제 len이 작으면 동일 cap으로 툼스톤만 청소)
+  if (filled + 1) * 10 >= cap * 7 {
+    let mut ncap = cap;
+    if (len + 1) * 10 >= cap * 5 {
+      if cap > 8388608 { return -1; }
+      ncap = cap * 2;
+    }
+    if strmap_rehash(m, ncap) != 0 { return -1; }
     cap = mem_get_i64(m, 4);
   }
   let keys = mem_get_i64(m, 0);
@@ -139,6 +148,7 @@ pub fn strmap_set(m: i64, key: i64, val: i64) -> i64 effects { mem } {
       mem_set_i64(vals, slot, val);
       mem_set_i64(st, slot, 1);
       mem_set_i64(m, 3, len + 1);
+      if dst < 0 { mem_set_i64(m, 5, mem_get_i64(m, 5) + 1); }
       return 1;
     }
     if s == 1 && strmap_cstr_eq(mem_get_i64(keys, idx), key) != 0 {

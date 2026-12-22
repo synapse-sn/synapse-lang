@@ -54,13 +54,15 @@ pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
   return e1(c, 0xC3);
 }
 
-// 런타임 CPU 기능 비트 체크 (rax/rcx/rdx/r8/r9/r10 전부 보존, r11 임시 사용)
+// 런타임 CPU 기능 비트 체크 (rax/rcx/rdx/r8/r9/r10/r11 전부 보존, 16B 정렬 유지, 플래그 보존)
 pub fn emit_check_feat_keep_rax(c: i64, mask: i64, lbl_fb: i64) -> i64 effects { mem } {
-  e_mov_rr(c, 11, 0);        // mov r11, rax
+  e1(c, 0x50);               // push rax
+  e1(c, 0x50);               // push rax (16B alignment)
   e_call(c, cget(c, 128));   // rax = cpu_features()
   e2(c, 0x24, mask);         // and al, mask
   e2(c, 0x3C, mask);         // cmp al, mask
-  e_mov_rr(c, 0, 11);        // mov rax, r11 (플래그 불변)
+  e1(c, 0x58);               // pop rax (플래그 불변)
+  e1(c, 0x58);               // pop rax (플래그 불변)
   return e_jcc(c, 0x5, lbl_fb);
 }
 
@@ -694,8 +696,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // xmm0 = a
     e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9); // xmm1 = b
     e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD2); // xmm2 = c
-    e_mov_ri64(c, 10, 0x41A0000002000000);       // r10 = 134217729.0 (2^27 + 1)
-    e4(c, 0x66, 0x49, 0x0F, 0x6E); e1(c, 0xDA); // movq xmm3, r10 (split)
+    e_mov_ri64(c, 0, 0x41A0000002000000);       // rax = 134217729.0 (2^27 + 1, r10 미오염)
+    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD8); // movq xmm3, rax (split)
     sse2_pd_rr(c, 0x28, 4, 0); sse2_sd_rr(c, 0x59, 4, 1); // xmm4 = p = a * b
     sse2_pd_rr(c, 0x28, 5, 0); sse2_sd_rr(c, 0x59, 5, 3); // xmm5 = a * split
     sse2_pd_rr(c, 0x28, 6, 5); sse2_sd_rr(c, 0x5C, 6, 0); // xmm6 = ca - a

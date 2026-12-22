@@ -61,7 +61,7 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
   let mut got_sz = ext_fcnt * 8;
   if got_sz <= 0 { got_sz = 8; }
   let total = got_off + got_sz;
-  if total > 4194304 { return -1; }
+  if total > 6291456 { return -1; }
   cset(c, 137, text_off);
 
   // 0 초기화 (헤더 + 메타데이터 + RW)
@@ -240,13 +240,46 @@ pub fn build_elf64_so(c: i64) -> i64 effects { mem } {
       let flbl = mem_get_i64(cget(c, 22), fi);
       let foff = mem_get_i64(cget(c, 10), flbl);
       let thunk_off = cget(c, 9);
-      // SysV (rdi,rsi,rdx,rcx) -> Win64 (rcx,rdx,r8,r9) + jmp rel32 foff
-      e3(c, 0x49, 0x89, 0xC9); // mov r9, rcx
-      e3(c, 0x49, 0x89, 0xD0); // mov r8, rdx
-      e3(c, 0x48, 0x89, 0xF2); // mov rdx, rsi
-      e3(c, 0x48, 0x89, 0xF9); // mov rcx, rdi
+      let farity = mem_get_i64(cget(c, 57), fi);
+      let frty = mem_get_i64(cget(c, 91), fi);
+      // 완전 SysV AMD64 -> Synapse Win64 ABI 트램펄린:
+      // 16B 정렬 + 32B shadow space + 정수 6인자(rdi..r9) + 실수 xmm0..7 + f64 반환(xmm0)
+      e4(c, 0x48, 0x83, 0xEC, 104); // sub rsp, 104 (rsp 16B 정렬 유지)
+      if farity > 0 {
+        e_mov_mr_rsp(c, 56, 7); // [rsp+56] = rdi
+        e_mov_mr_rsp(c, 64, 6); // [rsp+64] = rsi
+        e_mov_mr_rsp(c, 72, 2); // [rsp+72] = rdx
+        e_mov_mr_rsp(c, 80, 1); // [rsp+80] = rcx
+        e_mov_mr_rsp(c, 88, 8); // [rsp+88] = r8
+        e_mov_mr_rsp(c, 96, 9); // [rsp+96] = r9
+        let mut g_i = 0;
+        let mut x_i = 0;
+        let mut ak = 0;
+        while ak < farity && ak < 6 {
+          let pty = mem_get_i64(cget(c, 130), fi * 8 + ak);
+          if pty == 1 && x_i < 8 {
+            e4(c, 0x66, 0x48, 0x0F, 0x7E); e1(c, 0xC0 + x_i * 8); // movq rax, xmm{x_i}
+            x_i = x_i + 1;
+          } else {
+            e4(c, 0x48, 0x8B, 0x44, 0x24); e1(c, 56 + g_i * 8);   // mov rax, [rsp+56+g_i*8]
+            g_i = g_i + 1;
+          }
+          if ak == 0 { e_mov_rr(c, 1, 0); }
+          else if ak == 1 { e_mov_rr(c, 2, 0); }
+          else if ak == 2 { e_mov_rr(c, 8, 0); }
+          else if ak == 3 { e_mov_rr(c, 9, 0); }
+          else if ak == 4 { e_mov_mr_rsp(c, 32, 0); }
+          else { e_mov_mr_rsp(c, 40, 0); }
+          ak = ak + 1;
+        }
+      }
       let rel = foff - (cget(c, 9) + 5);
-      e1(c, 0xE9); e_u32(c, rel);
+      e1(c, 0xE8); e_u32(c, rel);   // call foff
+      if frty == 1 {
+        e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax (SysV f64 return)
+      }
+      e4(c, 0x48, 0x83, 0xC4, 104); // add rsp, 104
+      e1(c, 0xC3);                  // ret
       mem_set_i64(exp_fi, exp_cnt, fi);
       mem_set_i64(exp_off, exp_cnt, thunk_off);
       exp_cnt = exp_cnt + 1;
@@ -285,7 +318,7 @@ pub fn build_elf64_so(c: i64) -> i64 effects { mem } {
   let dyn_off = rw_off;
   let dyn_sz = 8 * 16; // HASH, STRTAB, SYMTAB, STRSZ, SYMENT, FLAGS(0), SONAME(opt)/NULL
   let total = dyn_off + dyn_sz;
-  if total > 4194304 { return -1; }
+  if total > 6291456 { return -1; }
   cset(c, 137, text_off);
 
   let mut zi = 0;

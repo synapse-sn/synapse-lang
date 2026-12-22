@@ -1,34 +1,24 @@
 // Synapse Lang 표준 라이브러리 — Win32 ws2_32.dll TCP/HTTP 클라이언트 (std/net.sn)
-// System32 전용 로드(`LoadLibraryExA` + `LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800`)로 DLL 하이재킹 차단
+// System32 전용 로드(`LoadLibraryExA` + `LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800`) 및 핸들 캐싱으로
+// DLL 하이재킹·참조 카운트 누수 원천 차단 + x64 Win32 32비트 int(-1) 부호 확장 정확 판별
+
+extern "C" from "kernel32.dll" {
+  fn net_k32_get_mod(name: i64) -> i64 as "GetModuleHandleA";
+  fn net_k32_load_ex(name: i64, hfile: i64, flags: i32) -> i64 as "LoadLibraryExA";
+}
+
+pub fn net_sext_i32(v: i64) -> i64 effects { pure } {
+  let lo = bit_and(v, 0xFFFFFFFF);
+  if bit_and(lo, 0x80000000) != 0 {
+    return lo - 4294967296;
+  }
+  return lo;
+}
 
 pub fn net_ws2_open() -> i64 effects { ffi, mem } {
-  let kname = mem_alloc(16);
-  if kname == 0 { return 0; }
-  mem_set_u8(kname, 0, 'k'); mem_set_u8(kname, 1, 'e'); mem_set_u8(kname, 2, 'r'); mem_set_u8(kname, 3, 'n');
-  mem_set_u8(kname, 4, 'e'); mem_set_u8(kname, 5, 'l'); mem_set_u8(kname, 6, '3'); mem_set_u8(kname, 7, '2');
-  mem_set_u8(kname, 8, '.'); mem_set_u8(kname, 9, 'd'); mem_set_u8(kname, 10, 'l'); mem_set_u8(kname, 11, 'l');
-  let hk32 = dll_open(kname);
-  mem_free(kname);
-  if hk32 == 0 { return 0; }
-
-  let s_lle = mem_alloc(24);
-  if s_lle == 0 { return 0; }
-  mem_set_u8(s_lle, 0, 'L'); mem_set_u8(s_lle, 1, 'o'); mem_set_u8(s_lle, 2, 'a'); mem_set_u8(s_lle, 3, 'd');
-  mem_set_u8(s_lle, 4, 'L'); mem_set_u8(s_lle, 5, 'i'); mem_set_u8(s_lle, 6, 'b'); mem_set_u8(s_lle, 7, 'r');
-  mem_set_u8(s_lle, 8, 'a'); mem_set_u8(s_lle, 9, 'r'); mem_set_u8(s_lle, 10, 'y'); mem_set_u8(s_lle, 11, 'E');
-  mem_set_u8(s_lle, 12, 'x'); mem_set_u8(s_lle, 13, 'A');
-  let fp_lle = dll_sym(hk32, s_lle);
-  mem_free(s_lle);
-  if fp_lle == 0 { return 0; }
-
-  let name = mem_alloc(16);
-  if name == 0 { return 0; }
-  mem_set_u8(name, 0, 'w'); mem_set_u8(name, 1, 's'); mem_set_u8(name, 2, '2'); mem_set_u8(name, 3, '_');
-  mem_set_u8(name, 4, '3'); mem_set_u8(name, 5, '2'); mem_set_u8(name, 6, '.'); mem_set_u8(name, 7, 'd');
-  mem_set_u8(name, 8, 'l'); mem_set_u8(name, 9, 'l');
-  let h = dll_call3(fp_lle, name, 0, 0x0800); // LOAD_LIBRARY_SEARCH_SYSTEM32
-  mem_free(name);
-  return h;
+  let existing = net_k32_get_mod("ws2_32.dll");
+  if existing != 0 { return existing; }
+  return net_k32_load_ex("ws2_32.dll", 0, 0x0800); // LOAD_LIBRARY_SEARCH_SYSTEM32
 }
 
 pub fn net_init() -> i64 effects { ffi, mem } {
@@ -44,7 +34,7 @@ pub fn net_init() -> i64 effects { ffi, mem } {
   if fp == 0 { return -2; }
   let wsa = mem_alloc(512);
   if wsa == 0 { return -3; }
-  let rc = dll_call2(fp, 0x0202, wsa);
+  let rc = net_sext_i32(dll_call2(fp, 0x0202, wsa));
   mem_free(wsa);
   return rc;
 }
@@ -60,7 +50,7 @@ pub fn net_cleanup() -> i64 effects { ffi, mem } {
   let fp = dll_sym(h, s);
   mem_free(s);
   if fp == 0 { return -2; }
-  return dll_call0(fp);
+  return net_sext_i32(dll_call0(fp));
 }
 
 pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } {
@@ -108,7 +98,7 @@ pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 ef
   mem_set_u8(addr, 5, b);
   mem_set_u8(addr, 6, c);
   mem_set_u8(addr, 7, d);
-  let rc = dll_call3(fp_conn, sock, addr, 16);
+  let rc = net_sext_i32(dll_call3(fp_conn, sock, addr, 16));
   mem_free(addr);
   if rc != 0 {
     net_close(sock);
@@ -127,7 +117,7 @@ pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
   let fp = dll_sym(h, s);
   mem_free(s);
   if fp == 0 { return -1; }
-  return dll_call4(fp, sock, buf, len, 0);
+  return net_sext_i32(dll_call4(fp, sock, buf, len, 0));
 }
 
 pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
@@ -140,7 +130,7 @@ pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
   let fp = dll_sym(h, s);
   mem_free(s);
   if fp == 0 { return -1; }
-  return dll_call4(fp, sock, buf, max_len, 0);
+  return net_sext_i32(dll_call4(fp, sock, buf, max_len, 0));
 }
 
 pub fn net_close(sock: i64) -> i64 effects { ffi, mem } {
@@ -155,7 +145,7 @@ pub fn net_close(sock: i64) -> i64 effects { ffi, mem } {
   let fp = dll_sym(h, s);
   mem_free(s);
   if fp == 0 { return -1; }
-  return dll_call1(fp, sock);
+  return net_sext_i32(dll_call1(fp, sock));
 }
 
 pub fn net_http_get_localhost(port: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
@@ -234,12 +224,12 @@ pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i
   mem_set_u8(addr, 5, b);
   mem_set_u8(addr, 6, c);
   mem_set_u8(addr, 7, d);
-  let brc = dll_call3(fp_bind, sock, addr, 16);
+  let brc = net_sext_i32(dll_call3(fp_bind, sock, addr, 16));
   mem_free(addr);
   if brc != 0 { net_close(sock); return -1; }
   let mut bl = backlog;
   if bl <= 0 { bl = 16; }
-  if dll_call2(fp_listen, sock, bl) != 0 { net_close(sock); return -1; }
+  if net_sext_i32(dll_call2(fp_listen, sock, bl)) != 0 { net_close(sock); return -1; }
   return sock;
 }
 

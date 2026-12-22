@@ -399,15 +399,32 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
     i = i + 1;
   }
   cset(c, 1, i);
-  // file:///C:/... 또는 file:///path/... 형태면 load_uses로 형제/std 모듈도 함께 해석
+  // file:///C:/... 또는 file:///c%3A/... 형태 퍼센트 디코딩 후 load_uses로 형제/std 모듈도 함께 해석
   let ulen = cstr_len(uri);
   if ulen > 8 && mem_get_u8(uri, 0) == 'f' && mem_get_u8(uri, 4) == ':' && mem_get_u8(uri, 5) == '/' && mem_get_u8(uri, 6) == '/' {
     let fpath = mem_alloc(1024);
     let mut ps = 7;
-    if ulen > 10 && mem_get_u8(uri, 7) == '/' && mem_get_u8(uri, 9) == ':' { ps = 8; }
+    if ulen > 10 && mem_get_u8(uri, 7) == '/' && (mem_get_u8(uri, 9) == ':' || (ulen > 12 && mem_get_u8(uri, 9) == '%' && mem_get_u8(uri, 10) == '3' && (mem_get_u8(uri, 11) == 'A' || mem_get_u8(uri, 11) == 'a'))) { ps = 8; }
     let mut fp = 0;
     while ps < ulen && fp < 1000 {
-      mem_set_u8(fpath, fp, mem_get_u8(uri, ps));
+      let uch = mem_get_u8(uri, ps);
+      if uch == '%' && ps + 2 < ulen {
+        let h1 = mem_get_u8(uri, ps + 1);
+        let h2 = mem_get_u8(uri, ps + 2);
+        let mut v1 = -1;
+        if h1 >= '0' && h1 <= '9' { v1 = h1 - '0'; }
+        else if h1 >= 'a' && h1 <= 'f' { v1 = 10 + (h1 - 'a'); }
+        else if h1 >= 'A' && h1 <= 'F' { v1 = 10 + (h1 - 'A'); }
+        let mut v2 = -1;
+        if h2 >= '0' && h2 <= '9' { v2 = h2 - '0'; }
+        else if h2 >= 'a' && h2 <= 'f' { v2 = 10 + (h2 - 'a'); }
+        else if h2 >= 'A' && h2 <= 'F' { v2 = 10 + (h2 - 'A'); }
+        if v1 >= 0 && v2 >= 0 {
+          mem_set_u8(fpath, fp, v1 * 16 + v2);
+          fp = fp + 1; ps = ps + 3; continue;
+        }
+      }
+      mem_set_u8(fpath, fp, uch);
       fp = fp + 1; ps = ps + 1;
     }
     mem_set_u8(fpath, fp, 0);
@@ -416,8 +433,9 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
   }
   cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0); cset(c, 11, 0);
   cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0); cset(c, 30, 0);
-  cset(c, 37, -1); cset(c, 56, 0); cset(c, 97, 0); cset(c, 101, 0);
-  cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0); cset(c, 125, 0);
+  cset(c, 37, -1); cset(c, 56, 0); cset(c, 75, 0); cset(c, 78, 0);
+  cset(c, 86, 0); cset(c, 97, 0); cset(c, 101, 0);
+  cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0); cset(c, 120, 0); cset(c, 125, 0);
   cset(c, 129, 0); cset(c, 142, 0); cset(c, 147, 0); cset(c, 150, 0); cset(c, 157, 0);
   if tokenize(c) != 0 { return 5; }
   let sec_rc = verify_tokens_security(c);

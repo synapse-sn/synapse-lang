@@ -20,10 +20,12 @@ pub fn snn_q16_mul(a: i64, b: i64) -> i64 effects { pure } {
 }
 
 pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { mem } {
-  if n_in <= 0 || n_hid <= 0 || n_out <= 0 { return 0; }
-  let net = mem_alloc(128);
+  if n_in <= 0 || n_hid <= 0 || n_out <= 0 || n_in > 16384 || n_hid > 16384 || n_out > 16384 { return 0; }
   let w1_n = n_in * n_hid;
   let w2_n = n_hid * n_out;
+  if w1_n > 33554432 || w2_n > 33554432 { return 0; }
+  let net = mem_alloc(128);
+  if net == 0 { return 0; }
   let in_b = mem_alloc(n_in * 8);
   let w1 = mem_alloc(w1_n * 8);
   let w2 = mem_alloc(w2_n * 8);
@@ -33,6 +35,19 @@ pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { me
   let vo = mem_alloc(n_out * 8);
   let sh = mem_alloc(n_hid * 8);
   let oc = mem_alloc(n_out * 8);
+  if in_b == 0 || w1 == 0 || w2 == 0 || e1 == 0 || e2 == 0 || vh == 0 || vo == 0 || sh == 0 || oc == 0 {
+    if in_b != 0 { mem_free(in_b); }
+    if w1 != 0 { mem_free(w1); }
+    if w2 != 0 { mem_free(w2); }
+    if e1 != 0 { mem_free(e1); }
+    if e2 != 0 { mem_free(e2); }
+    if vh != 0 { mem_free(vh); }
+    if vo != 0 { mem_free(vo); }
+    if sh != 0 { mem_free(sh); }
+    if oc != 0 { mem_free(oc); }
+    mem_free(net);
+    return 0;
+  }
 
   mem_set_i64(net, 0, n_in);
   mem_set_i64(net, 1, n_hid);
@@ -80,6 +95,7 @@ pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { me
 }
 
 pub fn snn_set_input(net: i64, idx: i64, q16_val: i64) -> i64 effects { mem } {
+  if net == 0 { return -1; }
   let n_in = mem_get_i64(net, 0);
   if idx < 0 || idx >= n_in { return -1; }
   mem_set_i64(mem_get_i64(net, 3), idx, q16_val);
@@ -87,6 +103,7 @@ pub fn snn_set_input(net: i64, idx: i64, q16_val: i64) -> i64 effects { mem } {
 }
 
 pub fn snn_get_out(net: i64, idx: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
   let n_out = mem_get_i64(net, 2);
   if idx < 0 || idx >= n_out { return 0; }
   return mem_get_i64(mem_get_i64(net, 11), idx);
@@ -94,6 +111,7 @@ pub fn snn_get_out(net: i64, idx: i64) -> i64 effects { mem } {
 
 // T 틱 LIF 스파이크 시뮬레이션 + Eligibility Trace 축적
 pub fn snn_step(net: i64, ticks: i64) -> i64 effects { mem } {
+  if net == 0 || ticks <= 0 { return 0; }
   let n_in = mem_get_i64(net, 0);
   let n_hid = mem_get_i64(net, 1);
   let n_out = mem_get_i64(net, 2);
@@ -183,6 +201,7 @@ pub fn snn_step(net: i64, ticks: i64) -> i64 effects { mem } {
 
 // Reward-Modulated STDP 가중치 갱신: W = clamp(W + reward * lr * e, [-131072, +131072])
 pub fn snn_reward_stdp(net: i64, reward_q16: i64, lr_q16: i64) -> i64 effects { mem } {
+  if net == 0 { return -1; }
   let n_in = mem_get_i64(net, 0);
   let n_hid = mem_get_i64(net, 1);
   let n_out = mem_get_i64(net, 2);
