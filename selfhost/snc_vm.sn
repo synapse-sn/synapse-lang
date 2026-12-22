@@ -41,7 +41,7 @@
 // 31: loop_cont_pc (32*8)
 
 pub fn vp_new(c: i64) -> i64 effects { mem } {
-  let vp = mem_alloc(320);
+  let vp = mem_alloc(384);
   mem_set_i64(vp, 0, mem_alloc(524288));
   mem_set_i64(vp, 1, mem_alloc(524288));
   mem_set_i64(vp, 2, 0);
@@ -81,6 +81,7 @@ pub fn vp_new(c: i64) -> i64 effects { mem } {
   mem_set_i64(vp, 36, mem_alloc(8192)); // 36: fn_self_ty (1024*8)
   mem_set_i64(vp, 37, mem_alloc(256));  // 37: loop_cont_cnt (32*8)
   mem_set_i64(vp, 38, mem_alloc(4096)); // 38: loop_cont_pcs (32*16*8)
+  mem_set_i64(vp, 39, mem_alloc(256));  // 39: loop_own_base (32*8)
   return vp;
 }
 
@@ -409,6 +410,11 @@ pub fn vp_parse_primary(vp: i64) -> i64 effects { mem } {
     }
     if is_sym(c, '(') {
       adv(c);
+      if eq2(s, np, nl, 'O', 'k') || eq3(s, np, nl, 'E', 'r', 'r') {
+        vp_parse_expr(vp);
+        expect_sym(c, ')');
+        return 0;
+      }
       let bid = match_builtin(s, np, nl);
       if bid == 56 { // move(x)
         let lidx = vp_find_loc(vp, cur_p(c), cur_l(c));
@@ -810,12 +816,18 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     adv(c);
     let lcond = mem_get_i64(vp, 2);
     let ld = mem_get_i64(vp, 28);
+    let l_oc = mem_get_i64(vp, 25);
     mem_set_i64(mem_get_i64(vp, 29), ld, 0);
     mem_set_i64(mem_get_i64(vp, 31), ld, lcond);
+    mem_set_i64(mem_get_i64(vp, 39), ld, l_oc);
     mem_set_i64(vp, 28, ld + 1);
     vp_parse_expr(vp);
     let jz = vp_emit(vp, 38, 0, 0);
     vp_parse_block(vp);
+    if mem_get_i64(vp, 25) > l_oc {
+      vp_emit_defers(vp, l_oc);
+      mem_set_i64(vp, 25, l_oc);
+    }
     vp_emit(vp, 37, 0, lcond);
     let lexit = mem_get_i64(vp, 2);
     vp_patch_imm(vp, jz, lexit);
@@ -849,11 +861,17 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     if incl != 0 { vp_emit(vp, 33, 0, 0); } else { vp_emit(vp, 32, 0, 0); }
     let jz = vp_emit(vp, 38, 0, 0);
     let ld = mem_get_i64(vp, 28);
+    let l_oc = mem_get_i64(vp, 25);
     mem_set_i64(mem_get_i64(vp, 29), ld, 0);
     mem_set_i64(mem_get_i64(vp, 37), ld, 0);
     mem_set_i64(mem_get_i64(vp, 31), ld, -1); // for 루프 continue는 lstep으로 전방 패치
+    mem_set_i64(mem_get_i64(vp, 39), ld, l_oc);
     mem_set_i64(vp, 28, ld + 1);
     vp_parse_block(vp);
+    if mem_get_i64(vp, 25) > l_oc {
+      vp_emit_defers(vp, l_oc);
+      mem_set_i64(vp, 25, l_oc);
+    }
     let lstep = mem_get_i64(vp, 2);
     let cc = mem_get_i64(mem_get_i64(vp, 37), ld);
     let mut ci = 0;
@@ -882,6 +900,8 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     adv(c); expect_sym(c, ';');
     let ld = mem_get_i64(vp, 28) - 1;
     if ld < 0 { mem_set_i64(vp, 17, 112); return 0; }
+    let l_oc_b = mem_get_i64(mem_get_i64(vp, 39), ld);
+    if mem_get_i64(vp, 25) > l_oc_b { vp_emit_defers(vp, l_oc_b); }
     let bc = mem_get_i64(mem_get_i64(vp, 29), ld);
     let jpc = vp_emit(vp, 37, 0, 0);
     if bc < 16 {
@@ -894,6 +914,8 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     adv(c); expect_sym(c, ';');
     let ld = mem_get_i64(vp, 28) - 1;
     if ld < 0 { mem_set_i64(vp, 17, 112); return 0; }
+    let l_oc_c = mem_get_i64(mem_get_i64(vp, 39), ld);
+    if mem_get_i64(vp, 25) > l_oc_c { vp_emit_defers(vp, l_oc_c); }
     let cpc = mem_get_i64(mem_get_i64(vp, 31), ld);
     if cpc >= 0 { return vp_emit(vp, 37, 0, cpc); }
     let cc = mem_get_i64(mem_get_i64(vp, 37), ld);
@@ -2444,7 +2466,7 @@ pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
 
   let arg = mem_alloc(1024);
   let mut idx = 2;
-  while idx < 16 {
+  while idx < 64 {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 { break; }
     if al == 4 && ch_at(arg, 0) == '-' && ch_at(arg, 1) == '-' && ch_at(arg, 2) == 'v' && ch_at(arg, 3) == 'm' {
@@ -2741,6 +2763,8 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   say_buf(banner, cstr_len(banner));
   let history = mem_alloc(65536);
   let mut hlen = 0;
+  let fn_hist = mem_alloc(65536);
+  let mut fhlen = 0;
   let line_buf = mem_alloc(4096);
   let rb = mem_alloc(32);
   mem_set_i64(rb, 0, mem_alloc(65536));
@@ -2761,21 +2785,31 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     }
     if eq6(line_buf, 0, ll, ':', 'r', 'e', 's', 'e', 't') {
       hlen = 0;
+      fhlen = 0;
       let rmsg = "[repl] state cleared\n";
       say_buf(rmsg, cstr_len(rmsg));
       continue;
     }
 
-    // fn / let 선언은 히스토리에 누적, 일반 표현식은 즉시 평가
+    // fn / pub fn 선언은 최상위 fn_hist, let 선언은 main 내부 history에 누적
     let mut is_decl = 0;
+    let mut is_fn_decl = 0;
     if ll >= 4 && eq3(line_buf, 0, 3, 'l', 'e', 't') && ch_at(line_buf, 3) == ' ' { is_decl = 1; }
-    if ll >= 3 && eq2(line_buf, 0, 2, 'f', 'n') && ch_at(line_buf, 2) == ' ' { is_decl = 1; }
+    if ll >= 3 && eq2(line_buf, 0, 2, 'f', 'n') && ch_at(line_buf, 2) == ' ' { is_fn_decl = 1; }
+    if ll >= 7 && eq3(line_buf, 0, 3, 'p', 'u', 'b') && ch_at(line_buf, 3) == ' ' && eq2(line_buf, 4, 2, 'f', 'n') && ch_at(line_buf, 6) == ' ' { is_fn_decl = 1; }
     let c = ctx_new();
     let src = cget(c, 0);
     let mut sp = 0;
+    if fhlen > 0 { sp = b_append_slice(src, sp, fn_hist, 0, fhlen); }
+    if is_fn_decl != 0 {
+      sp = b_append_slice(src, sp, line_buf, 0, ll);
+      sp = b_ch(src, sp, '\n');
+    }
     sp = b_append_cstr(src, sp, "pub fn main() -> i64 effects { io, mem } { ");
     if hlen > 0 { sp = b_append_slice(src, sp, history, 0, hlen); }
-    if is_decl != 0 {
+    if is_fn_decl != 0 {
+      sp = b_append_cstr(src, sp, "return 0; }\n");
+    } else if is_decl != 0 {
       sp = b_append_slice(src, sp, line_buf, 0, ll);
       if ch_at(line_buf, ll - 1) != ';' && ch_at(line_buf, ll - 1) != '}' { sp = b_ch(src, sp, ';'); }
       sp = b_append_cstr(src, sp, " return 0; }\n");
@@ -2795,7 +2829,12 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
         let ec = vm_exec_fn(vm, mem_get_i64(vp, 12), 0, 0);
         vm_heap_audit_and_cleanup(vm);
         if ec == 0 {
-          if is_decl != 0 {
+          if is_fn_decl != 0 {
+            if fhlen + ll + 4 < 65000 {
+              fhlen = b_append_slice(fn_hist, fhlen, line_buf, 0, ll);
+              fhlen = b_ch(fn_hist, fhlen, '\n');
+            }
+          } else if is_decl != 0 {
             if hlen + ll + 4 < 65000 {
               hlen = b_append_slice(history, hlen, line_buf, 0, ll);
               if ch_at(line_buf, ll - 1) != ';' && ch_at(line_buf, ll - 1) != '}' { hlen = b_ch(history, hlen, ';'); }
@@ -2826,6 +2865,7 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     }
   }
   mem_free(history);
+  mem_free(fn_hist);
   mem_free(line_buf);
   return 0;
 }
@@ -2918,6 +2958,9 @@ pub fn cmd_vm_rpc() -> i64 effects { io, fs_read, fs_write, shell, mem } {
           let ce = "{\"ok\":false,\"error\":{\"code\":\"E_VM_COMPILE\"}}\n";
           say_buf(ce, cstr_len(ce));
         }
+      } else {
+        let pe = "{\"ok\":false,\"error\":{\"code\":\"E_RPC_PARSE_OR_OWN\"}}\n";
+        say_buf(pe, cstr_len(pe));
       }
     } else if eq4(method, 0, ml, 't', 'e', 's', 't') || eq3(method, 0, ml, 'r', 'u', 'n') {
       let pl = rpc_extract_str(line, n, "path", path, 1000);
@@ -2971,6 +3014,9 @@ pub fn cmd_vm_rpc() -> i64 effects { io, fs_read, fs_write, shell, mem } {
         if tokenize(c) == 0 && own_check_tokens(c, 1, 1) == 0 {
           let okm = "{\"ok\":true,\"stage\":\"check\"}\n";
           say_buf(okm, cstr_len(okm));
+        } else {
+          let pe2 = "{\"ok\":false,\"error\":{\"code\":\"E_RPC_CHECK_FAILED\"}}\n";
+          say_buf(pe2, cstr_len(pe2));
         }
       }
     }

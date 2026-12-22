@@ -1,6 +1,11 @@
 // Synapse Lang 표준 라이브러리 — IEEE-754 f64 보조 연산 (std/float.sn)
 // 모든 f64 값은 64비트 IEEE-754 비트 패턴(i64)으로 전달됩니다.
 
+pub fn f64_is_nan(x: i64) -> i64 effects { pure } {
+  if f64_eq(x, x) == 0 { return 1; }
+  return 0;
+}
+
 pub fn f64_from_ratio(num: i64, den: i64) -> i64
   requires { den != 0 }
   effects { pure }
@@ -8,25 +13,24 @@ pub fn f64_from_ratio(num: i64, den: i64) -> i64
   return f64_div(f64_from_i64(num), f64_from_i64(den));
 }
 
+// IEEE-754 부호 비트 마스킹 (-0.0 -> +0.0 정확 변환, 분기 0)
 pub fn f64_abs(x: i64) -> i64 effects { pure } {
-  let zero = f64_from_i64(0);
-  if f64_lt(x, zero) != 0 {
-    return f64_sub(zero, x);
-  }
-  return x;
+  return bit_and(x, 0x7FFFFFFFFFFFFFFF);
 }
 
+// NaN 안전 최소값 (한쪽이 NaN이면 유효값 반환)
 pub fn f64_min(a: i64, b: i64) -> i64 effects { pure } {
-  if f64_lt(a, b) != 0 {
-    return a;
-  }
+  if f64_is_nan(a) != 0 { return b; }
+  if f64_is_nan(b) != 0 { return a; }
+  if f64_lt(a, b) != 0 { return a; }
   return b;
 }
 
+// NaN 안전 최대값 (한쪽이 NaN이면 유효값 반환)
 pub fn f64_max(a: i64, b: i64) -> i64 effects { pure } {
-  if f64_lt(a, b) != 0 {
-    return b;
-  }
+  if f64_is_nan(a) != 0 { return b; }
+  if f64_is_nan(b) != 0 { return a; }
+  if f64_lt(a, b) != 0 { return b; }
   return a;
 }
 
@@ -34,11 +38,16 @@ pub fn f64_clamp(x: i64, lo: i64, hi: i64) -> i64 effects { pure } {
   return f64_min(f64_max(x, lo), hi);
 }
 
+// 0.49999999999999994 경계 오차 없는 정확한 반올림(round-half-away-from-zero)
 pub fn f64_round_i64(x: i64) -> i64 effects { pure } {
-  let zero = f64_from_i64(0);
+  let tr = f64_to_i64(x);
+  let frac = f64_abs(f64_sub(x, f64_from_i64(tr)));
   let half = f64_from_ratio(1, 2);
-  if f64_lt(x, zero) != 0 {
-    return f64_to_i64(f64_sub(x, half));
+  if f64_lt(frac, half) != 0 {
+    return tr;
   }
-  return f64_to_i64(f64_add(x, half));
+  if f64_lt(x, f64_from_i64(0)) != 0 {
+    return tr - 1;
+  }
+  return tr + 1;
 }

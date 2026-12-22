@@ -15,6 +15,10 @@ pub fn b_append_json_esc(dst: i64, pos: i64, src: i64, off: i64, len: i64) -> i6
       p = b_ch(dst, p, '\\'); p = b_ch(dst, p, 'r');
     } else if ch == '\t' {
       p = b_ch(dst, p, '\\'); p = b_ch(dst, p, 't');
+    } else if ch < 32 {
+      p = b_ch(dst, p, '\\'); p = b_ch(dst, p, 'u'); p = b_ch(dst, p, '0'); p = b_ch(dst, p, '0');
+      p = b_ch(dst, p, sha_hex_nib(shr(ch, 4)));
+      p = b_ch(dst, p, sha_hex_nib(ch));
     } else {
       p = b_ch(dst, p, ch);
     }
@@ -136,8 +140,8 @@ pub fn cmd_hash() -> i64 effects { io, fs_read, mem } {
     say_err_code('H', 1);
     return 2;
   }
-  let buf = mem_alloc(1572864);
-  let n = fs_read_bytes(path, buf, 1572860);
+  let buf = mem_alloc(8388608);
+  let n = fs_read_bytes(path, buf, 8388600);
   if n < 0 {
     mem_free(buf);
     say_err_code('H', 4);
@@ -223,43 +227,61 @@ pub fn cmd_pkg() -> i64 effects { io, fs_read, fs_write, shell, mem } {
       ni = ni + 1;
     }
 
+    if tn + nl + dl + 64 >= 32700 {
+      say_err_code('P', 9);
+      return 1;
+    }
     let out = mem_alloc(32768);
     let mut p = 0;
-    let mut has_deps_sec = 0;
+    let mut deps_insert_pos = -1;
     if tn > 0 {
-      p = b_append_slice(out, p, tbuf, 0, tn);
-      if p > 0 && mem_get_u8(out, p - 1) != '\n' { p = b_ch(out, p, '\n'); }
       let mut si = 0;
-      while si + 13 < tn {
-        if mem_get_u8(tbuf, si) == '[' && mem_get_u8(tbuf, si + 1) == 'd' && mem_get_u8(tbuf, si + 2) == 'e'
-          && mem_get_u8(tbuf, si + 3) == 'p' && mem_get_u8(tbuf, si + 13) == ']' {
-          has_deps_sec = 1;
+      let mut in_deps = 0;
+      while si < tn {
+        let ls = si;
+        while si < tn && mem_get_u8(tbuf, si) != '\n' && mem_get_u8(tbuf, si) != '\r' { si = si + 1; }
+        let le = si;
+        while si < tn && (mem_get_u8(tbuf, si) == '\n' || mem_get_u8(tbuf, si) == '\r') { si = si + 1; }
+        let mut s0 = ls;
+        while s0 < le && (mem_get_u8(tbuf, s0) == ' ' || mem_get_u8(tbuf, s0) == '\t') { s0 = s0 + 1; }
+        if s0 < le && mem_get_u8(tbuf, s0) == '[' {
+          if in_deps != 0 {
+            deps_insert_pos = ls;
+            in_deps = 0;
+          } else if s0 + 14 <= le && mem_get_u8(tbuf, s0 + 1) == 'd' && mem_get_u8(tbuf, s0 + 2) == 'e'
+            && mem_get_u8(tbuf, s0 + 3) == 'p' && mem_get_u8(tbuf, s0 + 13) == ']'
+          {
+            in_deps = 1;
+            deps_insert_pos = tn;
+          }
         }
-        si = si + 1;
+      }
+      if deps_insert_pos >= 0 {
+        p = b_append_slice(out, p, tbuf, 0, deps_insert_pos);
+        if p > 0 && mem_get_u8(out, p - 1) != '\n' { p = b_ch(out, p, '\n'); }
+        p = b_append_slice(out, p, name, 0, nl);
+        p = b_append_cstr(out, p, " = \"");
+        p = b_append_slice(out, p, dpath, 0, dl);
+        p = b_append_cstr(out, p, "\"\n");
+        if deps_insert_pos < tn {
+          p = b_append_slice(out, p, tbuf, deps_insert_pos, tn - deps_insert_pos);
+        }
+      } else {
+        p = b_append_slice(out, p, tbuf, 0, tn);
+        if p > 0 && mem_get_u8(out, p - 1) != '\n' { p = b_ch(out, p, '\n'); }
+        p = b_append_cstr(out, p, "[dependencies]\nstd = true\n");
+        p = b_append_slice(out, p, name, 0, nl);
+        p = b_append_cstr(out, p, " = \"");
+        p = b_append_slice(out, p, dpath, 0, dl);
+        p = b_append_cstr(out, p, "\"\n");
       }
     } else {
-      p = b_ch(out, p, '['); p = b_ch(out, p, 'p'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c');
-      p = b_ch(out, p, 'k'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'g'); p = b_ch(out, p, 'e');
-      p = b_ch(out, p, ']'); p = b_ch(out, p, '\n');
-      p = b_ch(out, p, 'n'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'e');
-      p = b_ch(out, p, ' '); p = b_ch(out, p, '='); p = b_ch(out, p, ' '); p = b_ch(out, p, '"');
-      p = b_ch(out, p, 'a'); p = b_ch(out, p, 'p'); p = b_ch(out, p, 'p'); p = b_ch(out, p, '"');
-      p = b_ch(out, p, '\n'); p = b_ch(out, p, '\n');
+      p = b_append_cstr(out, p, "[package]\nname = \"app\"\n\n[dependencies]\nstd = true\n");
+      p = b_append_slice(out, p, name, 0, nl);
+      p = b_append_cstr(out, p, " = \"");
+      p = b_append_slice(out, p, dpath, 0, dl);
+      p = b_append_cstr(out, p, "\"\n");
     }
-    if has_deps_sec == 0 {
-      p = b_ch(out, p, '['); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'p');
-      p = b_ch(out, p, 'e'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd'); p = b_ch(out, p, 'e');
-      p = b_ch(out, p, 'n'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'e');
-      p = b_ch(out, p, 's'); p = b_ch(out, p, ']'); p = b_ch(out, p, '\n');
-      p = b_ch(out, p, 's'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'd');
-      p = b_ch(out, p, ' '); p = b_ch(out, p, '='); p = b_ch(out, p, ' ');
-      p = b_ch(out, p, 't'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'e');
-      p = b_ch(out, p, '\n');
-    }
-    p = b_append_slice(out, p, name, 0, nl);
-    p = b_ch(out, p, ' '); p = b_ch(out, p, '='); p = b_ch(out, p, ' '); p = b_ch(out, p, '"');
-    p = b_append_slice(out, p, dpath, 0, dl);
-    p = b_ch(out, p, '"'); p = b_ch(out, p, '\n');
     if fs_write_bytes(toml_p, out, p) != p {
       say_err_code('P', 9);
       return 1;
@@ -571,44 +593,11 @@ pub fn emit_self_tauri_ipc_ts(c: i64, out_p: i64, mod_sha: i64) -> i64 effects {
 pub fn emit_self_tauri_caps(c: i64, out_p: i64, dll_name: i64, dll_sha: i64) -> i64 effects { fs_write, mem } {
   let b = mem_alloc(65536);
   let mut p = 0;
-  p = b_ch(b, p, '{'); p = b_ch(b, p, '\n');
-  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'd');
-  p = b_ch(b, p, 'e'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'f');
-  p = b_ch(b, p, 'i'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'r'); p = b_ch(b, p, '"'); p = b_ch(b, p, ':');
-  p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'y'); p = b_ch(b, p, 'n');
-  p = b_ch(b, p, 'a'); p = b_ch(b, p, 'p'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '-');
-  p = b_ch(b, p, 's'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'f'); p = b_ch(b, p, '"');
-  p = b_ch(b, p, ','); p = b_ch(b, p, '\n');
-
-  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'l');
-  p = b_ch(b, p, 'l'); p = b_ch(b, p, '"'); p = b_ch(b, p, ':'); p = b_ch(b, p, ' '); p = b_ch(b, p, '"');
+  p = b_append_cstr(b, p, "{\n  \"$schema\": \"../gen/schemas/desktop-schema.json\",\n  \"identifier\": \"synapse-self\",\n  \"description\": \"Synapse Lang v2 Tauri v2 capability (auto-generated)\",\n  \"windows\": [\"main\"],\n  \"permissions\": [\"core:default\"],\n  \"synapse_meta\": {\n    \"dll\": \"");
   p = b_append_cstr_json(b, p, dll_name);
-  p = b_ch(b, p, '"'); p = b_ch(b, p, ','); p = b_ch(b, p, '\n');
-
-  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'l');
-  p = b_ch(b, p, 'l'); p = b_ch(b, p, 'S'); p = b_ch(b, p, 'h'); p = b_ch(b, p, 'a'); p = b_ch(b, p, '2');
-  p = b_ch(b, p, '5'); p = b_ch(b, p, '6'); p = b_ch(b, p, '"'); p = b_ch(b, p, ':'); p = b_ch(b, p, ' ');
-  p = b_ch(b, p, '"'); p = b_append_cstr(b, p, dll_sha); p = b_ch(b, p, '"'); p = b_ch(b, p, ','); p = b_ch(b, p, '\n');
-
-  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 'w'); p = b_ch(b, p, 'i');
-  p = b_ch(b, p, 'n'); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'o'); p = b_ch(b, p, 'w'); p = b_ch(b, p, 's');
-  p = b_ch(b, p, '"'); p = b_ch(b, p, ':'); p = b_ch(b, p, ' '); p = b_ch(b, p, '['); p = b_ch(b, p, '"');
-  p = b_ch(b, p, 'm'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '"');
-  p = b_ch(b, p, ']'); p = b_ch(b, p, ','); p = b_ch(b, p, '\n');
-
-  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 'p'); p = b_ch(b, p, 'e');
-  p = b_ch(b, p, 'r'); p = b_ch(b, p, 'm'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 's'); p = b_ch(b, p, 's');
-  p = b_ch(b, p, 'i'); p = b_ch(b, p, 'o'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 's'); p = b_ch(b, p, '"');
-  p = b_ch(b, p, ':'); p = b_ch(b, p, ' '); p = b_ch(b, p, '['); p = b_ch(b, p, '"'); p = b_ch(b, p, 'c');
-  p = b_ch(b, p, 'o'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, ':'); p = b_ch(b, p, 'd');
-  p = b_ch(b, p, 'e'); p = b_ch(b, p, 'f'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'l');
-  p = b_ch(b, p, 't'); p = b_ch(b, p, '"'); p = b_ch(b, p, ']'); p = b_ch(b, p, ','); p = b_ch(b, p, '\n');
-
-  p = b_ch(b, p, ' '); p = b_ch(b, p, ' '); p = b_ch(b, p, '"'); p = b_ch(b, p, 'a'); p = b_ch(b, p, 'l');
-  p = b_ch(b, p, 'l'); p = b_ch(b, p, 'o'); p = b_ch(b, p, 'w'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'd');
-  p = b_ch(b, p, '_'); p = b_ch(b, p, 'c'); p = b_ch(b, p, 'o'); p = b_ch(b, p, 'm'); p = b_ch(b, p, 'm');
-  p = b_ch(b, p, 'a'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'd'); p = b_ch(b, p, 's'); p = b_ch(b, p, '"');
-  p = b_ch(b, p, ':'); p = b_ch(b, p, ' '); p = b_ch(b, p, '[');
+  p = b_append_cstr(b, p, "\",\n    \"dllSha256\": \"");
+  p = b_append_cstr(b, p, dll_sha);
+  p = b_append_cstr(b, p, "\",\n    \"allowed_commands\": [");
   let s = cget(c, 0);
   let fcnt = cget(c, 23);
   let fp_arr = cget(c, 20);
@@ -627,7 +616,7 @@ pub fn emit_self_tauri_caps(c: i64, out_p: i64, dll_name: i64, dll_sha: i64) -> 
     }
     fi = fi + 1;
   }
-  p = b_ch(b, p, ']'); p = b_ch(b, p, '\n'); p = b_ch(b, p, '}'); p = b_ch(b, p, '\n');
+  p = b_append_cstr(b, p, "]\n  }\n}\n");
   let wr = fs_write_bytes(out_p, b, p);
   mem_free(b);
   if wr != p { return 9; }

@@ -1,5 +1,5 @@
-// Synapse Lang 표준 라이브러리 — 결정론적 SplitMix64 PRNG (std/rand.sn)
-// Windows / Linux / VM / WASM 전 플랫폼 100% 호환 (0-Dep)
+// Synapse Lang 표준 라이브러리 — 결정론적 SplitMix64 PRNG & OS CSPRNG (std/rand.sn)
+// Windows / Linux / VM / WASM 전 플랫폼 호환 (기각 샘플링 무편향 rng_range)
 
 pub fn rng_new(seed: i64) -> i64 effects { mem } {
   let r = mem_alloc(8);
@@ -20,11 +20,50 @@ pub fn rng_next(r: i64) -> i64 effects { mem } {
   return bit_xor(z, shr(z, 31));
 }
 
+// 기각 샘플링(Rejection Sampling) 기반 무편향 범위 난수 [lo, hi_excl)
 pub fn rng_range(r: i64, lo: i64, hi_excl: i64) -> i64 effects { mem } {
-  if hi_excl <= lo { return lo; }
+  if r == 0 || hi_excl <= lo { return lo; }
+  // 부호 오버플로(hi_excl - lo < 0) 방어
+  let half_diff = (hi_excl / 2) - (lo / 2);
+  if half_diff > 4611686018427387900 {
+    let raw_f = rng_next(r);
+    if raw_f >= lo && raw_f < hi_excl { return raw_f; }
+    return lo;
+  }
   let span = hi_excl - lo;
-  let raw = bit_and(rng_next(r), 0x7FFFFFFFFFFFFFFF);
-  return lo + (raw % span);
+  if span <= 1 { return lo; }
+  let max_pos = 0x7FFFFFFFFFFFFFFF;
+  let limit = max_pos - (max_pos % span);
+  let mut tries = 0;
+  while tries < 64 {
+    let raw = bit_and(rng_next(r), max_pos);
+    if raw < limit {
+      return lo + (raw % span);
+    }
+    tries = tries + 1;
+  }
+  return lo + (bit_and(rng_next(r), max_pos) % span);
+}
+
+// OS CSPRNG 64비트 엔트로피 (Windows bcrypt.dll BCryptGenRandom, 폴백 시 SplitMix64)
+pub fn rng_os_u64() -> i64 effects { io, ffi, mem } {
+  let h = dll_open("bcrypt.dll");
+  if h != 0 {
+    let fp = dll_sym(h, "BCryptGenRandom");
+    if fp != 0 {
+      let box = mem_alloc(8);
+      if box != 0 {
+        let st = dll_call4(fp, 0, box, 8, 2); // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2
+        let v = mem_get_i64(box, 0);
+        mem_free(box);
+        if st == 0 { return v; }
+      }
+    }
+  }
+  let r = rng_new(sys_time_ms() + 0x9E3779B97F4A7C15);
+  let v = rng_next(r);
+  rng_free(r);
+  return v;
 }
 
 pub fn rng_free(r: i64) -> i64 effects { mem } {

@@ -1,0 +1,153 @@
+// Phase 3 (v1.7.0) Stdlib·VM·WASM·DX 크로스플랫폼 패리티 통합 회귀 테스트
+use std.math;
+use std.float;
+use std.collections;
+use std.str;
+use std.rand;
+use std.utf8;
+use std.path;
+
+fn approx_eq(a: f64, b: f64, eps: f64) -> i64 effects { pure } {
+  let d = f64_abs(f64_sub(a, b));
+  return f64_lt(d, eps);
+}
+
+pub fn test_math_transcendentals() -> i64 effects { pure } {
+  let eps = 0.000000001; // 1e-9
+  // sin / cos / tan
+  if approx_eq(f64_sin(0.0), 0.0, eps) == 0 { return 1; }
+  if approx_eq(f64_sin(1.5707963267948966), 1.0, eps) == 0 { return 2; }
+  if approx_eq(f64_cos(0.0), 1.0, eps) == 0 { return 3; }
+  if approx_eq(f64_cos(3.141592653589793), -1.0, eps) == 0 { return 4; }
+  if approx_eq(f64_tan(0.7853981633974483), 1.0, eps) == 0 { return 5; }
+  // sin^2(x) + cos^2(x) == 1 (large angle range reduction)
+  let s10 = f64_sin(10.0);
+  let c10 = f64_cos(10.0);
+  if approx_eq(s10 * s10 + c10 * c10, 1.0, eps) == 0 { return 6; }
+  // exp / log / pow
+  if approx_eq(f64_exp(0.0), 1.0, eps) == 0 { return 7; }
+  if approx_eq(f64_exp(1.0), 2.718281828459045, eps) == 0 { return 8; }
+  if approx_eq(f64_log(2.718281828459045), 1.0, eps) == 0 { return 9; }
+  if approx_eq(f64_log(f64_exp(5.5)), 5.5, eps) == 0 { return 10; }
+  if approx_eq(f64_pow(2.0, 10.0), 1024.0, eps) == 0 { return 11; }
+  if approx_eq(f64_pow(-2.0, 3.0), -8.0, eps) == 0 { return 12; }
+  // atan / atan2
+  if approx_eq(f64_atan(1.0), 0.7853981633974483, 0.0000001) == 0 { return 13; }
+  if approx_eq(f64_atan2(1.0, 1.0), 0.7853981633974483, 0.0000001) == 0 { return 14; }
+  if approx_eq(f64_atan2(-1.0, -1.0), -2.356194490192345, 0.0000001) == 0 { return 15; }
+  return 0;
+}
+
+pub fn test_float_nan_and_negzero() -> i64 effects { pure } {
+  let neg_zero = shl(1, 63);
+  if f64_abs(neg_zero) != 0 { return 1; }
+  let nan = 0x7FF8000000000000;
+  if f64_is_nan(nan) != 1 { return 2; }
+  if f64_is_nan(1.0) != 0 { return 3; }
+  if f64_eq(f64_min(nan, 3.0), 3.0) == 0 { return 4; }
+  if f64_eq(f64_max(3.0, nan), 3.0) == 0 { return 5; }
+  // 0.49999999999999994 (0x3FDFFFFFFFFFFFFF) must round to 0, NOT 1
+  if f64_round_i64(0x3FDFFFFFFFFFFFFF) != 0 { return 6; }
+  if f64_round_i64(2.5) != 3 { return 7; }
+  if f64_round_i64(-2.5) != -3 { return 8; }
+  return 0;
+}
+
+pub fn test_introsort_adversarial() -> i64 effects { mem } {
+  let n = 512;
+  let arr = mem_alloc(n * 8);
+  // 역정렬 + 오르간파이프 패턴
+  let mut i = 0;
+  while i < n {
+    let mut v = n - i;
+    if i < 256 { v = i * 2; } else { v = (n - i) * 2 + 1; }
+    mem_set_i64(arr, i, v);
+    i = i + 1;
+  }
+  sort_i64(arr, n);
+  i = 1;
+  while i < n {
+    if mem_get_i64(arr, i - 1) > mem_get_i64(arr, i) {
+      mem_free(arr);
+      return 1;
+    }
+    i = i + 1;
+  }
+  mem_free(arr);
+  return 0;
+}
+
+pub fn test_str_parse_strict() -> i64 effects { mem } {
+  let s1 = str_from_cstr("+42 ");
+  let v1 = str_parse_i64(s1, -1);
+  str_free(s1);
+  if v1 != 42 { return 1; }
+
+  // trailing garbage must be rejected
+  let s2 = str_from_cstr("123abc");
+  let v2 = str_parse_i64(s2, -99);
+  str_free(s2);
+  if v2 != -99 { return 2; }
+
+  // i64 overflow must be rejected
+  let s3 = str_from_cstr("99999999999999999999");
+  let v3 = str_parse_i64(s3, -77);
+  str_free(s3);
+  if v3 != -77 { return 3; }
+
+  // negative valid
+  let s4 = str_from_cstr("  -9000  ");
+  let v4 = str_parse_i64(s4, 0);
+  str_free(s4);
+  if v4 != -9000 { return 4; }
+  return 0;
+}
+
+pub fn test_utf8_and_path_hardening() -> i64 effects { mem } {
+  let buf = mem_alloc(4);
+  // 3-byte Hangul '가' (U+AC00) fits in cap=4 at pos=1, fails at pos=2
+  let w1 = utf8_encode_checked(0xAC00, buf, 1, 4);
+  let w2 = utf8_encode_checked(0xAC00, buf, 2, 4);
+  mem_free(buf);
+  if w1 != 3 || w2 != -1 { return 1; }
+
+  // Windows reserved device names & NTFS ADS must be rejected
+  if path_is_safe_rel("CON") != 0 { return 2; }
+  if path_is_safe_rel("sub/nul.txt") != 0 { return 3; }
+  if path_is_safe_rel("a/COM1.sn") != 0 { return 4; }
+  if path_is_safe_rel("dir/lpt9") != 0 { return 5; }
+  if path_is_safe_rel("file.txt:ads") != 0 { return 6; }
+  if path_is_safe_rel("safe/normal_file.sn") != 1 { return 7; }
+  return 0;
+}
+
+pub fn test_rand_and_vm_own_loop() -> i64 effects { mem } {
+  let r = rng_new(12345);
+  let mut i = 0;
+  while i < 100 {
+    let x = rng_range(r, 10, 20);
+    if x < 10 || x >= 20 { rng_free(r); return 1; }
+    i = i + 1;
+  }
+  rng_free(r);
+
+  // loop-scoped own + break/continue zero-leak & Ok() pass-through
+  let mut sum = 0;
+  let mut k = 0;
+  while k < 10 {
+    let own tmp = mem_alloc(32);
+    mem_set_i64(tmp, 0, Ok(k));
+    if k == 3 {
+      k = k + 1;
+      continue;
+    }
+    if k == 6 {
+      break;
+    }
+    sum = sum + mem_get_i64(tmp, 0);
+    k = k + 1;
+  }
+  // 0+1+2+4+5 = 12
+  if sum != 12 { return 2; }
+  return 0;
+}

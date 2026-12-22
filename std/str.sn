@@ -84,12 +84,12 @@ pub fn str_concat(a: i64, b: i64) -> i64 effects { mem } {
   let bb = mem_get_i64(b, 0);
   let mut i: i64 = 0;
   while i < la {
-    str_push_byte(out, mem_get_u8(ba, i));
+    if str_push_byte(out, mem_get_u8(ba, i)) < 0 { str_free(out); return 0; }
     i = i + 1;
   }
   let mut j: i64 = 0;
   while j < lb {
-    str_push_byte(out, mem_get_u8(bb, j));
+    if str_push_byte(out, mem_get_u8(bb, j)) < 0 { str_free(out); return 0; }
     j = j + 1;
   }
   return out;
@@ -109,7 +109,7 @@ pub fn str_slice(s: i64, start: i64, slen: i64) -> i64 effects { mem } {
   let bs = mem_get_i64(s, 0);
   let mut i: i64 = 0;
   while i < ln {
-    str_push_byte(out, mem_get_u8(bs, st + i));
+    if str_push_byte(out, mem_get_u8(bs, st + i)) < 0 { str_free(out); return 0; }
     i = i + 1;
   }
   return out;
@@ -158,7 +158,7 @@ pub fn str_from_cstr(cstr: i64) -> i64 effects { mem } {
   if s == 0 { return 0; }
   let mut i = 0;
   while i < n {
-    str_push_byte(s, mem_get_u8(cstr, i));
+    if str_push_byte(s, mem_get_u8(cstr, i)) < 0 { str_free(s); return 0; }
     i = i + 1;
   }
   return s;
@@ -197,17 +197,30 @@ pub fn str_parse_i64(s: i64, def: i64) -> i64 effects { mem } {
   if s == 0 { return def; }
   let len = mem_get_i64(s, 1);
   let buf = mem_get_i64(s, 0);
-  if len <= 0 { return def; }
+  if len <= 0 || buf == 0 { return def; }
   let mut i = 0;
-  while i < len && (mem_get_u8(buf, i) == ' ' || mem_get_u8(buf, i) == '\t') { i = i + 1; }
+  while i < len && (mem_get_u8(buf, i) == ' ' || mem_get_u8(buf, i) == '\t' || mem_get_u8(buf, i) == '\r' || mem_get_u8(buf, i) == '\n') { i = i + 1; }
   let mut neg = 0;
   if i < len && mem_get_u8(buf, i) == '-' { neg = 1; i = i + 1; }
+  else if i < len && mem_get_u8(buf, i) == '+' { i = i + 1; }
   let mut any = 0;
   let mut v = 0;
   while i < len {
     let ch = mem_get_u8(buf, i);
     if ch >= '0' && ch <= '9' {
-      v = v * 10 + (ch - '0');
+      let d = ch - '0';
+      if v > 922337203685477580 { return def; }
+      if v == 922337203685477580 {
+        if neg == 0 && d > 7 { return def; }
+        if neg != 0 && d > 8 { return def; }
+      }
+      if neg != 0 && v == 922337203685477580 && d == 8 {
+        v = -9223372036854775807 - 1;
+        any = 2;
+        i = i + 1;
+        break;
+      }
+      v = v * 10 + d;
       any = 1;
       i = i + 1;
     } else {
@@ -215,6 +228,12 @@ pub fn str_parse_i64(s: i64, def: i64) -> i64 effects { mem } {
     }
   }
   if any == 0 { return def; }
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { i = i + 1; }
+    else { return def; }
+  }
+  if any == 2 { return v; }
   if neg != 0 { return 0 - v; }
   return v;
 }

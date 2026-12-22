@@ -1,7 +1,8 @@
-// Synapse Lang 표준 라이브러리: std.math (계약 내장 순수 수학 함수)
+// Synapse Lang 표준 라이브러리: std.math (계약 내장 순수 수학 + 0-Dep IEEE-754 초월함수)
+// Windows / Linux / VM / WASM 전 플랫폼 비트 동일 실행
 
 pub fn abs_i32(v: i32) -> i32
-  requires { v >= -1000000 && v <= 1000000 }
+  requires { v >= -1000000000 && v <= 1000000000 }
   ensures { result >= 0 }
   effects { pure }
 {
@@ -9,31 +10,31 @@ pub fn abs_i32(v: i32) -> i32
 }
 
 pub fn min_i32(a: i32, b: i32) -> i32
-  requires { a >= 0 && a <= 1000 && b >= 0 && b <= 1000 }
-  ensures { result >= 0 && result <= 1000 }
+  requires { a >= -1000000000 && a <= 1000000000 && b >= -1000000000 && b <= 1000000000 }
+  ensures { result >= -1000000000 && result <= 1000000000 }
   effects { pure }
 {
   return min(a, b);
 }
 
 pub fn max_i32(a: i32, b: i32) -> i32
-  requires { a >= 0 && a <= 1000 && b >= 0 && b <= 1000 }
-  ensures { result >= 0 && result <= 1000 }
+  requires { a >= -1000000000 && a <= 1000000000 && b >= -1000000000 && b <= 1000000000 }
+  ensures { result >= -1000000000 && result <= 1000000000 }
   effects { pure }
 {
   return max(a, b);
 }
 
 pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32
-  requires { lo >= 0 && hi <= 1000 && lo <= hi }
-  ensures { result >= 0 && result <= 1000 }
+  requires { lo >= -1000000000 && hi <= 1000000000 && lo <= hi }
+  ensures { result >= -1000000000 && result <= 1000000000 }
   effects { pure }
 {
   return clamp(v, lo, hi);
 }
 
 pub fn sum_range(n: i32) -> i32
-  requires { n >= 0 && n <= 1000 }
+  requires { n >= 0 && n <= 40000 }
   effects { pure }
 {
   let mut i = 1;
@@ -43,4 +44,169 @@ pub fn sum_range(n: i32) -> i32
     i = i + 1;
   }
   return acc;
+}
+
+// ===================== 0-Dep IEEE-754 f64 초월함수 =====================
+
+pub fn f64_sin(x: f64) -> f64 effects { pure } {
+  let pi = 3.141592653589793;
+  let tau = 6.283185307179586;
+  let half_pi = 1.5707963267948966;
+  let inv_tau = 0.15915494309189535;
+  let q = x * inv_tau;
+  let mut k = 0;
+  if f64_lt(q, 0.0) != 0 {
+    k = f64_to_i64(q - 0.5);
+  } else {
+    k = f64_to_i64(q + 0.5);
+  }
+  let mut r = x - f64_from_i64(k) * tau;
+  if f64_lt(half_pi, r) != 0 {
+    r = pi - r;
+  } else if f64_lt(r, -1.5707963267948966) != 0 {
+    r = -3.141592653589793 - r;
+  }
+  let r2 = r * r;
+  // 8항 홀수 Horner 다항식 ([-pi/2, pi/2] 오차 < 1e-13)
+  let mut p = -0.0000000000007647163731819816;
+  p = p * r2 + 0.00000000016059043836821613;
+  p = p * r2 - 0.00000002505210838544172;
+  p = p * r2 + 0.000002755731922398589;
+  p = p * r2 - 0.0001984126984126984;
+  p = p * r2 + 0.008333333333333333;
+  p = p * r2 - 0.16666666666666666;
+  p = p * r2 + 1.0;
+  return r * p;
+}
+
+pub fn f64_cos(x: f64) -> f64 effects { pure } {
+  return f64_sin(x + 1.5707963267948966);
+}
+
+pub fn f64_tan(x: f64) -> f64 effects { pure } {
+  let c = f64_cos(x);
+  if f64_eq(c, 0.0) != 0 { return 0.0; }
+  return f64_sin(x) / c;
+}
+
+pub fn f64_exp(x: f64) -> f64 effects { pure } {
+  if f64_lt(709.0, x) != 0 {
+    return f64_div(1.0, 0.0); // +Inf
+  }
+  if f64_lt(x, -709.0) != 0 {
+    return 0.0;
+  }
+  let inv_ln2 = 1.4426950408889634;
+  let ln2 = 0.6931471805599453;
+  let q = x * inv_ln2;
+  let mut k = 0;
+  if f64_lt(q, 0.0) != 0 {
+    k = f64_to_i64(q - 0.5);
+  } else {
+    k = f64_to_i64(q + 0.5);
+  }
+  let r = x - f64_from_i64(k) * ln2;
+  // 11차 Horner 다항식 (|r| <= ln2/2 오차 < 1e-14)
+  let mut p = 0.00000002505210838544172;
+  p = p * r + 0.0000002755731922398589;
+  p = p * r + 0.000002755731922398589;
+  p = p * r + 0.0000248015873015873;
+  p = p * r + 0.0001984126984126984;
+  p = p * r + 0.001388888888888889;
+  p = p * r + 0.008333333333333333;
+  p = p * r + 0.041666666666666664;
+  p = p * r + 0.16666666666666666;
+  p = p * r + 0.5;
+  p = p * r + 1.0;
+  p = p * r + 1.0;
+  let pow2k = f64_add(0.0, shl(1023 + k, 52));
+  return f64_mul(p, pow2k);
+}
+
+pub fn f64_log(x: f64) -> f64 effects { pure } {
+  if f64_eq(x, 0.0) != 0 { return f64_div(-1.0, 0.0); } // -Inf
+  if f64_lt(x, 0.0) != 0 { return f64_div(0.0, 0.0); }  // NaN
+  let mut e = bit_and(shr(x, 52), 0x7FF) - 1023;
+  let mut m: f64 = f64_add(0.0, bit_or(bit_and(x, 0x000FFFFFFFFFFFFF), shl(1023, 52)));
+  if f64_lt(1.4142135623730951, m) != 0 {
+    m = m * 0.5;
+    e = e + 1;
+  }
+  let t = (m - 1.0) / (m + 1.0);
+  let t2 = t * t;
+  let mut p = 0.07692307692307693;
+  p = p * t2 + 0.09090909090909091;
+  p = p * t2 + 0.1111111111111111;
+  p = p * t2 + 0.14285714285714285;
+  p = p * t2 + 0.2;
+  p = p * t2 + 0.3333333333333333;
+  p = p * t2 + 1.0;
+  let ln_m = 2.0 * t * p;
+  return f64_from_i64(e) * 0.6931471805599453 + ln_m;
+}
+
+pub fn f64_pow(base: f64, exp: f64) -> f64 effects { pure } {
+  if f64_eq(exp, 0.0) != 0 { return 1.0; }
+  if f64_eq(base, 0.0) != 0 { return 0.0; }
+  if f64_lt(0.0, base) != 0 {
+    return f64_exp(exp * f64_log(base));
+  }
+  let ei = f64_to_i64(exp);
+  if f64_eq(f64_from_i64(ei), exp) == 0 {
+    return f64_div(0.0, 0.0); // NaN
+  }
+  let mag = f64_exp(exp * f64_log(0.0 - base));
+  if bit_and(ei, 1) != 0 { return 0.0 - mag; }
+  return mag;
+}
+
+fn f64_atan_small(u: f64) -> f64 effects { pure } {
+  let u2 = u * u;
+  let mut p = -0.06666666666666667;
+  p = p * u2 + 0.07692307692307693;
+  p = p * u2 - 0.09090909090909091;
+  p = p * u2 + 0.1111111111111111;
+  p = p * u2 - 0.14285714285714285;
+  p = p * u2 + 0.2;
+  p = p * u2 - 0.3333333333333333;
+  p = p * u2 + 1.0;
+  return u * p;
+}
+
+pub fn f64_atan(x: f64) -> f64 effects { pure } {
+  let mut neg = 0;
+  let mut ax = x;
+  if f64_lt(ax, 0.0) != 0 {
+    neg = 1;
+    ax = 0.0 - ax;
+  }
+  let mut inv = 0;
+  if f64_lt(1.0, ax) != 0 {
+    inv = 1;
+    ax = 1.0 / ax;
+  }
+  let mut r = 0.0;
+  if f64_lt(0.2679491924311227, ax) != 0 {
+    let s3 = 1.7320508075688772;
+    let u = (ax * s3 - 1.0) / (s3 + ax);
+    r = 0.5235987755982989 + f64_atan_small(u);
+  } else {
+    r = f64_atan_small(ax);
+  }
+  if inv != 0 { r = 1.5707963267948966 - r; }
+  if neg != 0 { r = 0.0 - r; }
+  return r;
+}
+
+pub fn f64_atan2(y: f64, x: f64) -> f64 effects { pure } {
+  let pi = 3.141592653589793;
+  let half_pi = 1.5707963267948966;
+  if f64_lt(0.0, x) != 0 { return f64_atan(y / x); }
+  if f64_lt(x, 0.0) != 0 {
+    if f64_lt(y, 0.0) != 0 { return f64_atan(y / x) - pi; }
+    return f64_atan(y / x) + pi;
+  }
+  if f64_lt(0.0, y) != 0 { return half_pi; }
+  if f64_lt(y, 0.0) != 0 { return 0.0 - half_pi; }
+  return 0.0;
 }

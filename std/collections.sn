@@ -229,42 +229,111 @@ pub fn strmap_free(m: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// ===================== 제자리 퀵소트 & 이진 탐색 =====================
+// ===================== 제자리 Introsort (O(n log n) 최악 보장) & 이진 탐색 =====================
+
+fn sort_i64_sift_down(arr: i64, base: i64, start: i64, count: i64) -> i64 effects { mem } {
+  let mut root = start;
+  while root * 2 + 1 < count {
+    let mut child = root * 2 + 1;
+    let mut swap_i = root;
+    if mem_get_i64(arr, base + swap_i) < mem_get_i64(arr, base + child) {
+      swap_i = child;
+    }
+    if child + 1 < count && mem_get_i64(arr, base + swap_i) < mem_get_i64(arr, base + child + 1) {
+      swap_i = child + 1;
+    }
+    if swap_i == root { return 0; }
+    let tmp = mem_get_i64(arr, base + root);
+    mem_set_i64(arr, base + root, mem_get_i64(arr, base + swap_i));
+    mem_set_i64(arr, base + swap_i, tmp);
+    root = swap_i;
+  }
+  return 0;
+}
+
+fn sort_i64_heapsort(arr: i64, lo: i64, hi: i64) -> i64 effects { mem } {
+  let count = hi - lo + 1;
+  if count <= 1 { return 0; }
+  let mut start = (count - 2) / 2;
+  while start >= 0 {
+    sort_i64_sift_down(arr, lo, start, count);
+    if start == 0 { break; }
+    start = start - 1;
+  }
+  let mut end = count - 1;
+  while end > 0 {
+    let tmp = mem_get_i64(arr, lo + end);
+    mem_set_i64(arr, lo + end, mem_get_i64(arr, lo));
+    mem_set_i64(arr, lo, tmp);
+    sort_i64_sift_down(arr, lo, 0, end);
+    end = end - 1;
+  }
+  return 0;
+}
+
+fn sort_i64_intro(arr: i64, lo_in: i64, hi_in: i64, depth_in: i64) -> i64 effects { mem } {
+  let mut lo = lo_in;
+  let mut hi = hi_in;
+  let mut depth = depth_in;
+  while lo < hi {
+    if hi - lo <= 16 {
+      let mut i = lo + 1;
+      while i <= hi {
+        let key = mem_get_i64(arr, i);
+        let mut j = i - 1;
+        while j >= lo && mem_get_i64(arr, j) > key {
+          mem_set_i64(arr, j + 1, mem_get_i64(arr, j));
+          j = j - 1;
+        }
+        mem_set_i64(arr, j + 1, key);
+        i = i + 1;
+      }
+      return 0;
+    }
+    if depth <= 0 {
+      return sort_i64_heapsort(arr, lo, hi);
+    }
+    depth = depth - 1;
+    // Median-of-3 피벗 선택 (정렬/역정렬 입력 방어)
+    let mid = lo + (hi - lo) / 2;
+    let a = mem_get_i64(arr, lo);
+    let b = mem_get_i64(arr, mid);
+    let c = mem_get_i64(arr, hi);
+    let mut pivot = b;
+    if (a <= b && b <= c) || (c <= b && b <= a) { pivot = b; }
+    else if (b <= a && a <= c) || (c <= a && a <= b) { pivot = a; }
+    else { pivot = c; }
+    let mut l = lo;
+    let mut r = hi;
+    while l <= r {
+      while mem_get_i64(arr, l) < pivot { l = l + 1; }
+      while mem_get_i64(arr, r) > pivot { r = r - 1; }
+      if l <= r {
+        let tmp = mem_get_i64(arr, l);
+        mem_set_i64(arr, l, mem_get_i64(arr, r));
+        mem_set_i64(arr, r, tmp);
+        l = l + 1;
+        r = r - 1;
+      }
+    }
+    // 작은 분할만 재귀, 큰 분할은 꼬리 루프 -> 스택 깊이 O(log n) 엄격 보장
+    if r - lo < hi - l {
+      if lo < r { sort_i64_intro(arr, lo, r, depth); }
+      lo = l;
+    } else {
+      if l < hi { sort_i64_intro(arr, l, hi, depth); }
+      hi = r;
+    }
+  }
+  return 0;
+}
 
 pub fn sort_i64_range(arr: i64, lo: i64, hi: i64) -> i64 effects { mem } {
   if lo >= hi { return 0; }
-  if hi - lo <= 16 {
-    let mut i = lo + 1;
-    while i <= hi {
-      let key = mem_get_i64(arr, i);
-      let mut j = i - 1;
-      while j >= lo && mem_get_i64(arr, j) > key {
-        mem_set_i64(arr, j + 1, mem_get_i64(arr, j));
-        j = j - 1;
-      }
-      mem_set_i64(arr, j + 1, key);
-      i = i + 1;
-    }
-    return 0;
-  }
-  let mid = lo + (hi - lo) / 2;
-  let pivot = mem_get_i64(arr, mid);
-  let mut l = lo;
-  let mut r = hi;
-  while l <= r {
-    while mem_get_i64(arr, l) < pivot { l = l + 1; }
-    while mem_get_i64(arr, r) > pivot { r = r - 1; }
-    if l <= r {
-      let tmp = mem_get_i64(arr, l);
-      mem_set_i64(arr, l, mem_get_i64(arr, r));
-      mem_set_i64(arr, r, tmp);
-      l = l + 1;
-      r = r - 1;
-    }
-  }
-  if lo < r { sort_i64_range(arr, lo, r); }
-  if l < hi { sort_i64_range(arr, l, hi); }
-  return 0;
+  let mut n = hi - lo + 1;
+  let mut lg = 0;
+  while n > 1 { n = shr(n, 1); lg = lg + 1; }
+  return sort_i64_intro(arr, lo, hi, lg * 2);
 }
 
 pub fn sort_i64(arr: i64, len: i64) -> i64 effects { mem } {

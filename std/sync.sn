@@ -1,75 +1,51 @@
 // Synapse Lang 표준 라이브러리 — Win32 스레드·타이밍·동기화 (std/sync.sn)
-// System32 제한 로드(`LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x0800`) 적용
+// System32 전용 로드(`GetModuleHandleA` + `LoadLibraryExA(LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800)`)
+
+extern "C" from "kernel32.dll" {
+  fn sync_k32_get_mod(name: i64) -> i64 as "GetModuleHandleA";
+  fn sync_k32_load_ex(name: i64, hfile: i64, flags: i32) -> i64 as "LoadLibraryExA";
+}
 
 pub fn sync_k32_open() -> i64 effects { ffi, mem } {
-  let name = mem_alloc(16);
-  if name == 0 { return 0; }
-  mem_set_u8(name, 0, 'k'); mem_set_u8(name, 1, 'e'); mem_set_u8(name, 2, 'r'); mem_set_u8(name, 3, 'n');
-  mem_set_u8(name, 4, 'e'); mem_set_u8(name, 5, 'l'); mem_set_u8(name, 6, '3'); mem_set_u8(name, 7, '2');
-  mem_set_u8(name, 8, '.'); mem_set_u8(name, 9, 'd'); mem_set_u8(name, 10, 'l'); mem_set_u8(name, 11, 'l');
-  let h = dll_open(name);
-  mem_free(name);
-  return h;
+  let existing = sync_k32_get_mod("kernel32.dll");
+  if existing != 0 { return existing; }
+  return sync_k32_load_ex("kernel32.dll", 0, 0x0800);
 }
 
 pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
   if ms < 0 { return -1; }
+  let mut clamped = ms;
+  if clamped > 2147483647 { clamped = 2147483647; } // 0xFFFFFFFF(INFINITE) 랩어라운드 방지
   let h = sync_k32_open();
   if h == 0 { return -1; }
-  let s = mem_alloc(8);
-  if s == 0 { return -1; }
-  mem_set_u8(s, 0, 'S'); mem_set_u8(s, 1, 'l'); mem_set_u8(s, 2, 'e'); mem_set_u8(s, 3, 'e'); mem_set_u8(s, 4, 'p');
-  let fp = dll_sym(h, s);
-  mem_free(s);
+  let fp = dll_sym(h, "Sleep");
   if fp == 0 { return -2; }
-  dll_call1(fp, ms);
+  dll_call1(fp, clamped);
   return 0;
 }
 
 pub fn sync_thread_id() -> i64 effects { ffi, mem } {
   let h = sync_k32_open();
   if h == 0 { return 0; }
-  let s = mem_alloc(24);
-  if s == 0 { return 0; }
-  mem_set_u8(s, 0, 'G'); mem_set_u8(s, 1, 'e'); mem_set_u8(s, 2, 't'); mem_set_u8(s, 3, 'C');
-  mem_set_u8(s, 4, 'u'); mem_set_u8(s, 5, 'r'); mem_set_u8(s, 6, 'r'); mem_set_u8(s, 7, 'e');
-  mem_set_u8(s, 8, 'n'); mem_set_u8(s, 9, 't'); mem_set_u8(s, 10, 'T'); mem_set_u8(s, 11, 'h');
-  mem_set_u8(s, 12, 'r'); mem_set_u8(s, 13, 'e'); mem_set_u8(s, 14, 'a'); mem_set_u8(s, 15, 'd');
-  mem_set_u8(s, 16, 'I'); mem_set_u8(s, 17, 'd');
-  let fp = dll_sym(h, s);
-  mem_free(s);
+  let fp = dll_sym(h, "GetCurrentThreadId");
   if fp == 0 { return 0; }
-  return dll_call0(fp);
+  return bit_and(dll_call0(fp), 0xFFFFFFFF);
 }
 
 pub fn sync_wait(handle: i64, timeout_ms: i64) -> i64 effects { ffi, mem } {
   if handle == 0 { return -1; }
   let h = sync_k32_open();
   if h == 0 { return -1; }
-  let s = mem_alloc(24);
-  if s == 0 { return -1; }
-  mem_set_u8(s, 0, 'W'); mem_set_u8(s, 1, 'a'); mem_set_u8(s, 2, 'i'); mem_set_u8(s, 3, 't');
-  mem_set_u8(s, 4, 'F'); mem_set_u8(s, 5, 'o'); mem_set_u8(s, 6, 'r'); mem_set_u8(s, 7, 'S');
-  mem_set_u8(s, 8, 'i'); mem_set_u8(s, 9, 'n'); mem_set_u8(s, 10, 'g'); mem_set_u8(s, 11, 'l');
-  mem_set_u8(s, 12, 'e'); mem_set_u8(s, 13, 'O'); mem_set_u8(s, 14, 'b'); mem_set_u8(s, 15, 'j');
-  mem_set_u8(s, 16, 'e'); mem_set_u8(s, 17, 'c'); mem_set_u8(s, 18, 't');
-  let fp = dll_sym(h, s);
-  mem_free(s);
+  let fp = dll_sym(h, "WaitForSingleObject");
   if fp == 0 { return -2; }
-  return dll_call2(fp, handle, timeout_ms);
+  return bit_and(dll_call2(fp, handle, timeout_ms), 0xFFFFFFFF);
 }
 
 pub fn sync_close(handle: i64) -> i64 effects { ffi, mem } {
   if handle == 0 { return 0; }
   let h = sync_k32_open();
   if h == 0 { return 0; }
-  let s = mem_alloc(16);
-  if s == 0 { return 0; }
-  mem_set_u8(s, 0, 'C'); mem_set_u8(s, 1, 'l'); mem_set_u8(s, 2, 'o'); mem_set_u8(s, 3, 's');
-  mem_set_u8(s, 4, 'e'); mem_set_u8(s, 5, 'H'); mem_set_u8(s, 6, 'a'); mem_set_u8(s, 7, 'n');
-  mem_set_u8(s, 8, 'd'); mem_set_u8(s, 9, 'l'); mem_set_u8(s, 10, 'e');
-  let fp = dll_sym(h, s);
-  mem_free(s);
+  let fp = dll_sym(h, "CloseHandle");
   if fp == 0 { return 0; }
   return dll_call1(fp, handle);
 }
