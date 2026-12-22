@@ -1,0 +1,71 @@
+name: Synapse Lang CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-tcb:
+    name: Reference Crates (Zero-Dep TCB)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust Workspace Tests
+        run: cargo test --workspace
+
+  selfhost-bootstrap:
+    name: Self-Hosting Bootstrap & Regression Suite
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Seed snc.exe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          gh release download --repo synapse-sn/synapse-lang --pattern "snc.exe" --dir bin
+      - name: 3-Stage Fixed-Point Bootstrap & Strict Self-Verify
+        run: |
+          .\bin\snc.exe bootstrap
+          .\bin\snc.exe --version
+          .\bin\snc.exe verify selfhost\snc_self.sn --strict
+      - name: Run All .sn Test Suites (VM + Leak Audit)
+        run: |
+          .\bin\snc.exe test --vm --leak-fail tests\stdlib_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\ownership_v2_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\snn_std_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\atomic_simd_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\f128_dsp_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\hardening_suite_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\v1_3_regression_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\v1_4_regression_test.sn
+      - name: Cross-Compile Linux ELF64 & Shared Library (.so)
+        run: |
+          New-Item -ItemType Directory -Force -Path out/linux_ci | Out-Null
+          .\bin\snc.exe build examples\bench_vs_rust.sn --target elf64 -o out\linux_ci\bench_linux
+          .\bin\snc.exe build examples\tauri_core_demo.sn --target elf64-so -o out\linux_ci\libcore_demo.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synapse-linux-elf64
+          path: out/linux_ci/
+
+  linux-exec:
+    name: Linux ELF64 & .so Live Execution
+    needs: selfhost-bootstrap
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: synapse-linux-elf64
+          path: linux_ci
+      - name: Execute Static PIE ELF64 & Call Exported .so via ctypes
+        run: |
+          chmod +x linux_ci/bench_linux
+          ./linux_ci/bench_linux
+          python3 -c "import ctypes; lib = ctypes.CDLL('./linux_ci/libcore_demo.so'); lib.sum_weights.argtypes = [ctypes.c_int64, ctypes.c_int64]; lib.sum_weights.restype = ctypes.c_int64; assert lib.sum_weights(19, 23) == 42, 'sum_weights failed'; print('ELF64 .so ctypes OK:', lib.sum_weights(19, 23))"
