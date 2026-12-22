@@ -2,7 +2,7 @@
 
 > **100% Pure `.sn` Self-Hosting Dual-Engine Compiler & AI · SNN · AVX2/128-bit FMA3 (Auto SSE2 Fallback) Self-Evolving Runtime (0% Cargo / Rust / LLVM / MSVC Dependency)**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [synapse-lang-v1.4.0](https://github.com/synapse-sn/synapse-kit/releases) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v1.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` pairs **Zero-Lifetime Ownership v2 (Field Split-Borrow, O(1) `region` Bump Arena, RAII Auto-Drop)** with first-class **Effects & Contracts**. During development and AI agent loops, it runs instantaneously in a **Generational Memory-Guarded Bytecode VM (`--vm`)** powered by **Time-Series Self-Evolution (`evolve`)** and a **Deterministic Q16.16 SNN (`snn`)**; for release, a single `snc.exe` binary compiles directly to **Windows PE32+ (`.exe`/`.dll`), Linux ELF64 (static PIE & dynamic `.so`), WebAssembly 1.0 (`.wasm`), and `.snb` bytecode** with zero external toolchain dependencies.
 
@@ -23,7 +23,7 @@
 ## 🚀 Installation & Quick Start
 
 ### 1. Download Single Binary (Recommended)
-Download `snc.exe` (`1,472,000 B`) from [synapse-lang-v1.4.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.4.0) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
+Download `snc.exe` (`1,472,000 B`) from [v1.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
 
 ```powershell
 # Verify SHA-256 checksum (v1.4.0)
@@ -331,7 +331,6 @@ snc pkg verify     # Fails with ERR L=7 on any 1-byte tampering
 The entire compiler lives in 18 pure `.sn` modules under [selfhost/](./selfhost). After modifying the compiler, verify the 3-stage bit-identical fixed point (`Stage2 == Stage3`) with one command:
 
 ```powershell
-cd lang
 .\bin\snc.exe bootstrap
 # [bootstrap] FIXED-POINT OK 1472000B (SHA256: 7883BC9C...DF847BA3)
 ```

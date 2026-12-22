@@ -8,15 +8,15 @@ Zero-dependency VS Code language extension backed directly by the self-hosted `s
 - Hover info, Go-to-Definition, Auto-Completion, and Document Outline (`documentSymbol`).
 
 ## Local Installation (Zero `npm install`)
-Copy or symlink `lang/editors/vscode` into your VS Code extensions directory:
+Copy or symlink `editors/vscode` into your VS Code extensions directory:
 
 - **Windows (PowerShell)**:
   ```powershell
-  Copy-Item -Recurse lang\editors\vscode "$env:USERPROFILE\.vscode\extensions\synapse-lang-1.4.0"
+  Copy-Item -Recurse editors\vscode "$env:USERPROFILE\.vscode\extensions\synapse-lang-1.4.0"
   ```
 - **Linux / macOS**:
   ```bash
-  ln -s "$(pwd)/lang/editors/vscode" "$HOME/.vscode/extensions/synapse-lang-1.4.0"
+  ln -s "$(pwd)/editors/vscode" "$HOME/.vscode/extensions/synapse-lang-1.4.0"
   ```
 
-Reload VS Code and open any `.sn` file. Configure `synapse.sncPath` in Settings if `snc` is not on your `PATH` or inside `lang/bin/`.
+Reload VS Code and open any `.sn` file. Configure `synapse.sncPath` in Settings if `snc` is not on your `PATH` or inside `bin/`.

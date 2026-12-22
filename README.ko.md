@@ -2,7 +2,7 @@
 
 > **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2/128-bit FMA3(자동 SSE2 폴백) 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [synapse-lang-v1.4.0](https://github.com/synapse-sn/synapse-kit/releases) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v1.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2(필드 분리 차용 · `region` O(1) 범프 할당 · RAII Auto-Drop)**와 **효과(Effect)·계약(Contract)**을 1급 문법으로 강제하면서, 개발·테스트·AI 에이전트 단계에서는 **세대-태그 힙 가드 바이트코드 VM(`--vm`) + 시계열 자기개선(`evolve`) + 결정론적 Q16.16 SNN(`snn`)**으로 밀리초 단위 즉시 실행하고, 배포 시에는 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`), `.snb` 바이트코드**를 직접 빌드하는 시스템 프로그래밍 언어입니다.
 
@@ -23,7 +23,7 @@
 ## 🚀 설치 및 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 (권장)
-[synapse-lang-v1.4.0 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.4.0)에서 `snc.exe` (`1,472,000 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+[v1.4.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0)에서 `snc.exe` (`1,472,000 B`)를 받아 `bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
 
 ```powershell
 # SHA-256 무결성 검증 (v1.4.0)
@@ -341,7 +341,6 @@ snc pkg verify     # 1바이트라도 변조되면 ERR L=7 차단
 컴파일러 소스는 전부 [selfhost/](./selfhost) 아래 18개 순수 `.sn` 모듈로 구성되어 있습니다. 컴파일러를 수정한 뒤 아래 명령 한 줄로 3단계 고정점(`Stage2 == Stage3`)을 검증할 수 있습니다:
 
 ```powershell
-cd lang
 .\bin\snc.exe bootstrap
 # [bootstrap] FIXED-POINT OK 1472000B (SHA256: 7883BC9C...DF847BA3)
 ```
