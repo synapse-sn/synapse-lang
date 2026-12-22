@@ -25,7 +25,7 @@ pub fn write_debug_symbols_json(c: i64, entry_p: i64, out_p: i64, bin_sz: i64, m
   let sha = mem_alloc(128);
   sha256_hex_buf(cget(c, 41), bin_sz, sha);
 
-  let buf = mem_alloc(262144);
+  let buf = mem_alloc(524288);
   let mut p = 0;
   p = b_ch(buf, p, '{'); p = b_ch(buf, p, '\n');
   p = b_ch(buf, p, ' '); p = b_ch(buf, p, ' '); p = b_ch(buf, p, '"');
@@ -46,7 +46,7 @@ pub fn write_debug_symbols_json(c: i64, entry_p: i64, out_p: i64, bin_sz: i64, m
   p = b_ch(buf, p, '"'); p = b_append_cstr(buf, p, sha); p = b_ch(buf, p, '"'); p = b_ch(buf, p, ','); p = b_ch(buf, p, '\n');
 
   let mut text_base = 0x1000;
-  if mode == 2 { text_base = 120; }
+  if mode == 2 || mode == 3 || mode == 6 { text_base = cget(c, 137); }
   p = b_ch(buf, p, ' '); p = b_ch(buf, p, ' '); p = b_ch(buf, p, '"');
   p = b_ch(buf, p, 't'); p = b_ch(buf, p, 'e'); p = b_ch(buf, p, 'x'); p = b_ch(buf, p, 't');
   p = b_ch(buf, p, '_'); p = b_ch(buf, p, 'r'); p = b_ch(buf, p, 'v'); p = b_ch(buf, p, 'a');
@@ -96,9 +96,34 @@ pub fn write_debug_symbols_json(c: i64, entry_p: i64, out_p: i64, bin_sz: i64, m
     }
     i = i + 1;
   }
-  p = b_ch(buf, p, '\n'); p = b_ch(buf, p, ' '); p = b_ch(buf, p, ' '); p = b_ch(buf, p, ']'); p = b_ch(buf, p, '\n');
+  p = b_ch(buf, p, '\n'); p = b_ch(buf, p, ' '); p = b_ch(buf, p, ' '); p = b_ch(buf, p, ']'); p = b_ch(buf, p, ','); p = b_ch(buf, p, '\n');
+  p = b_append_cstr(buf, p, "  \"lines\": [");
+  let lcnt = cget(c, 157);
+  let l_arr = cget(c, 155);
+  let o_arr = cget(c, 156);
+  let mut li = 0;
+  let mut lemit = 0;
+  let mut prev_ln = -1;
+  let mut prev_rva = -1;
+  while li < lcnt && p + 64 < 524000 {
+    let ln = mem_get_i64(l_arr, li);
+    let rva = text_base + mem_get_i64(o_arr, li);
+    if ln != prev_ln || rva != prev_rva {
+      if lemit > 0 { p = b_ch(buf, p, ','); }
+      p = b_ch(buf, p, '[');
+      p = b_append_u64(buf, p, ln);
+      p = b_ch(buf, p, ',');
+      p = b_append_u64(buf, p, rva);
+      p = b_ch(buf, p, ']');
+      prev_ln = ln; prev_rva = rva;
+      lemit = lemit + 1;
+    }
+    li = li + 1;
+  }
+  p = b_ch(buf, p, ']'); p = b_ch(buf, p, '\n');
   p = b_ch(buf, p, '}'); p = b_ch(buf, p, '\n');
   fs_write_bytes(dbg_p, buf, p);
+  mem_free(dbg_p); mem_free(sha); mem_free(buf);
   return 0;
 }
 
@@ -131,8 +156,8 @@ pub fn cmd_trace() -> i64 effects { io, fs_read, mem } {
     return 2;
   }
   let target = parse_hex_or_dec(rva_s, cstr_len(rva_s));
-  let buf = mem_alloc(262144);
-  let n = fs_read_bytes(dbg_p, buf, 260000);
+  let buf = mem_alloc(524288);
+  let n = fs_read_bytes(dbg_p, buf, 520000);
   if n <= 0 { say_err_code('T', 4); return 1; }
 
   // 각 심볼 엔트리 `{"name":"...","line":L,"rva":R,"size":S}` 스캔
@@ -172,6 +197,40 @@ pub fn cmd_trace() -> i64 effects { io, fs_read, mem } {
       i = k;
     } else {
       i = i + 1;
+    }
+  }
+
+  // 문장 단위 라인 테이블 `"lines": [[line,rva],...]`가 있으면 정확한 소스 줄번호로 정밀화
+  if best_ns >= 0 {
+    let mut lp = 0;
+    while lp + 10 < n {
+      if mem_get_u8(buf, lp) == '"' && mem_get_u8(buf, lp + 1) == 'l' && mem_get_u8(buf, lp + 2) == 'i'
+        && mem_get_u8(buf, lp + 3) == 'n' && mem_get_u8(buf, lp + 4) == 'e' && mem_get_u8(buf, lp + 5) == 's'
+        && mem_get_u8(buf, lp + 6) == '"'
+      {
+        lp = lp + 7;
+        while lp < n && mem_get_u8(buf, lp) != '[' { lp = lp + 1; }
+        lp = lp + 1;
+        let mut best_stmt_rva = -1;
+        while lp < n && mem_get_u8(buf, lp) != ']' {
+          if mem_get_u8(buf, lp) == '[' {
+            lp = lp + 1;
+            let mut sln = 0;
+            while lp < n && is_digit(mem_get_u8(buf, lp)) { sln = sln * 10 + (mem_get_u8(buf, lp) - '0'); lp = lp + 1; }
+            if lp < n && mem_get_u8(buf, lp) == ',' { lp = lp + 1; }
+            let mut srva = 0;
+            while lp < n && is_digit(mem_get_u8(buf, lp)) { srva = srva * 10 + (mem_get_u8(buf, lp) - '0'); lp = lp + 1; }
+            if srva >= best_rva && srva <= target && srva >= best_stmt_rva {
+              best_stmt_rva = srva;
+              best_line = sln;
+            }
+            while lp < n && mem_get_u8(buf, lp) != ']' { lp = lp + 1; }
+          }
+          lp = lp + 1;
+        }
+        break;
+      }
+      lp = lp + 1;
     }
   }
 

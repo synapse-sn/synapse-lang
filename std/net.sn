@@ -210,3 +210,85 @@ pub fn net_http_get_localhost(port: i64, out_buf: i64, max_len: i64) -> i64 effe
   net_cleanup();
   return total;
 }
+
+// Win32 TCP 서버 리스너 (bind + listen -> listen_sock 또는 -1)
+pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } {
+  if a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 || port < 1 || port > 65535 {
+    return -1;
+  }
+  let h = net_ws2_open();
+  if h == 0 { return -1; }
+  let fp_sock = dll_sym(h, "socket");
+  let fp_bind = dll_sym(h, "bind");
+  let fp_listen = dll_sym(h, "listen");
+  if fp_sock == 0 || fp_bind == 0 || fp_listen == 0 { return -1; }
+  let sock = dll_call3(fp_sock, 2, 1, 6);
+  if sock < 0 { return -1; }
+  let addr = mem_alloc(16);
+  if addr == 0 { net_close(sock); return -1; }
+  mem_set_u8(addr, 0, 2); // AF_INET
+  mem_set_u8(addr, 1, 0);
+  mem_set_u8(addr, 2, shr(port, 8));
+  mem_set_u8(addr, 3, bit_and(port, 255));
+  mem_set_u8(addr, 4, a);
+  mem_set_u8(addr, 5, b);
+  mem_set_u8(addr, 6, c);
+  mem_set_u8(addr, 7, d);
+  let brc = dll_call3(fp_bind, sock, addr, 16);
+  mem_free(addr);
+  if brc != 0 { net_close(sock); return -1; }
+  let mut bl = backlog;
+  if bl <= 0 { bl = 16; }
+  if dll_call2(fp_listen, sock, bl) != 0 { net_close(sock); return -1; }
+  return sock;
+}
+
+pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } {
+  if listen_sock < 0 { return -1; }
+  let h = net_ws2_open();
+  if h == 0 { return -1; }
+  let fp_acc = dll_sym(h, "accept");
+  if fp_acc == 0 { return -1; }
+  return dll_call3(fp_acc, listen_sock, 0, 0);
+}
+
+// Win32 DNS IPv4 해석 (ws2_32.dll getaddrinfo -> out_4bytes[0..3]에 IPv4 옥텟 기록, 성공=0)
+pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } {
+  if host_cstr == 0 || out_4bytes == 0 { return -1; }
+  let h = net_ws2_open();
+  if h == 0 { return -1; }
+  let fp_gai = dll_sym(h, "getaddrinfo");
+  let fp_fai = dll_sym(h, "freeaddrinfo");
+  if fp_gai == 0 || fp_fai == 0 { return -1; }
+  // struct addrinfo (48B on Win64): ai_family(off 4) = AF_INET(2), ai_socktype(off 8) = SOCK_STREAM(1)
+  let hints = mem_alloc(64);
+  let res_box = mem_alloc(16);
+  if hints == 0 || res_box == 0 {
+    if hints != 0 { mem_free(hints); }
+    if res_box != 0 { mem_free(res_box); }
+    return -1;
+  }
+  mem_set_u8(hints, 4, 2);
+  mem_set_u8(hints, 8, 1);
+  let rc = dll_call4(fp_gai, host_cstr, 0, hints, res_box);
+  mem_free(hints);
+  if rc != 0 {
+    mem_free(res_box);
+    return -2;
+  }
+  let ai = mem_get_i64(res_box, 0);
+  mem_free(res_box);
+  if ai == 0 { return -3; }
+  // Win64 struct addrinfo: ai_addr at offset 32 (4 * 8)
+  let sa = mem_get_i64(ai, 4);
+  if sa == 0 {
+    dll_call1(fp_fai, ai);
+    return -4;
+  }
+  mem_set_u8(out_4bytes, 0, mem_get_u8(sa, 4));
+  mem_set_u8(out_4bytes, 1, mem_get_u8(sa, 5));
+  mem_set_u8(out_4bytes, 2, mem_get_u8(sa, 6));
+  mem_set_u8(out_4bytes, 3, mem_get_u8(sa, 7));
+  dll_call1(fp_fai, ai);
+  return 0;
+}

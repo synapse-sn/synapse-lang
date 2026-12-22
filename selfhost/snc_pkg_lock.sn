@@ -33,6 +33,63 @@ pub fn is_safe_git_url(buf: i64, len: i64) -> i64 effects { mem } {
   return 1;
 }
 
+pub fn is_safe_git_ref(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  if len <= 0 || len > 128 { return 0; }
+  let mut i = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, start + i);
+    let ok = is_alnum(ch) || ch == '.' || ch == '-' || ch == '_' || ch == '/';
+    if !ok { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+pub fn pkg_sync_git_dep(val_b: i64, vl: i64, name_b: i64, kl: i64) -> i64 effects { fs_write, shell, mem } {
+  // 선택적 `#tag` / `#branch` / `#commit` 핀닝 분리
+  let mut hash_pos = -1;
+  let mut k = 0;
+  while k < vl {
+    if mem_get_u8(val_b, k) == '#' { hash_pos = k; break; }
+    k = k + 1;
+  }
+  let mut url_len = vl;
+  let mut ref_start = 0;
+  let mut ref_len = 0;
+  if hash_pos > 0 {
+    url_len = hash_pos;
+    ref_start = hash_pos + 1;
+    ref_len = vl - ref_start;
+    if is_safe_git_ref(val_b, ref_start, ref_len) == 0 { return 1; }
+  }
+  let ddir = ".synapse_deps";
+  fs_mkdir(ddir);
+  let cmd = mem_alloc(1024);
+  let mut cp = 0;
+  cp = b_append_cstr(cmd, cp, "git clone ");
+  if ref_len == 0 { cp = b_append_cstr(cmd, cp, "--depth 1 "); }
+  cp = b_append_slice(cmd, cp, val_b, 0, url_len);
+  cp = b_ch(cmd, cp, ' ');
+  cp = b_append_cstr(cmd, cp, ddir);
+  cp = b_ch(cmd, cp, '/');
+  cp = b_append_slice(cmd, cp, name_b, 0, kl);
+  mem_set_u8(cmd, cp, 0);
+  if proc_run(cmd) != 0 { mem_free(cmd); return 1; }
+  if ref_len > 0 {
+    cp = 0;
+    cp = b_append_cstr(cmd, cp, "git -C ");
+    cp = b_append_cstr(cmd, cp, ddir);
+    cp = b_ch(cmd, cp, '/');
+    cp = b_append_slice(cmd, cp, name_b, 0, kl);
+    cp = b_append_cstr(cmd, cp, " checkout ");
+    cp = b_append_slice(cmd, cp, val_b, ref_start, ref_len);
+    mem_set_u8(cmd, cp, 0);
+    if proc_run(cmd) != 0 { mem_free(cmd); return 1; }
+  }
+  mem_free(cmd);
+  return 0;
+}
+
 pub fn pkg_resolve_entry_file(dep_val: i64, dlen: i64, name: i64, nlen: i64, out_f: i64) -> i64 effects { fs_read, mem } {
   let probe = mem_alloc(64);
   // 1) 직접 .sn 파일 경로인 경우
@@ -85,7 +142,7 @@ pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write,
     op = b_ch(out, op, 'k'); op = b_ch(out, op, ']'); op = b_ch(out, op, '\n');
   }
 
-  let fbuf = mem_alloc(524288);
+  let fbuf = mem_alloc(2097152);
   let hex = mem_alloc(128);
   let entry_f = mem_alloc(1024);
   let mut dep_cnt = 0;
@@ -127,30 +184,23 @@ pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write,
             b_append_slice(val_b, 0, tbuf, vs, vl);
 
             if mode == 2 && is_safe_git_url(val_b, vl) != 0 {
-              // .synapse_deps/<name> 안전 클론
-              let ddir = mem_alloc(64);
-              let mut dp = 0;
-              dp = b_ch(ddir, dp, '.'); dp = b_ch(ddir, dp, 's'); dp = b_ch(ddir, dp, 'y'); dp = b_ch(ddir, dp, 'n');
-              dp = b_ch(ddir, dp, 'a'); dp = b_ch(ddir, dp, 'p'); dp = b_ch(ddir, dp, 's'); dp = b_ch(ddir, dp, 'e');
-              dp = b_ch(ddir, dp, '_'); dp = b_ch(ddir, dp, 'd'); dp = b_ch(ddir, dp, 'e'); dp = b_ch(ddir, dp, 'p');
-              dp = b_ch(ddir, dp, 's'); mem_set_u8(ddir, dp, 0);
-              fs_mkdir(ddir);
-              let cmd = mem_alloc(1024);
-              let mut cp = 0;
-              cp = b_ch(cmd, cp, 'g'); cp = b_ch(cmd, cp, 'i'); cp = b_ch(cmd, cp, 't'); cp = b_ch(cmd, cp, ' ');
-              cp = b_ch(cmd, cp, 'c'); cp = b_ch(cmd, cp, 'l'); cp = b_ch(cmd, cp, 'o'); cp = b_ch(cmd, cp, 'n');
-              cp = b_ch(cmd, cp, 'e'); cp = b_ch(cmd, cp, ' '); cp = b_ch(cmd, cp, '-'); cp = b_ch(cmd, cp, '-');
-              cp = b_ch(cmd, cp, 'd'); cp = b_ch(cmd, cp, 'e'); cp = b_ch(cmd, cp, 'p'); cp = b_ch(cmd, cp, 't');
-              cp = b_ch(cmd, cp, 'h'); cp = b_ch(cmd, cp, ' '); cp = b_ch(cmd, cp, '1'); cp = b_ch(cmd, cp, ' ');
-              cp = b_append_slice(cmd, cp, val_b, 0, vl); cp = b_ch(cmd, cp, ' ');
-              cp = b_append_cstr(cmd, cp, ddir); cp = b_ch(cmd, cp, '/');
-              cp = b_append_slice(cmd, cp, name_b, 0, kl); mem_set_u8(cmd, cp, 0);
-              proc_run(cmd);
+              if pkg_sync_git_dep(val_b, vl, name_b, kl) != 0 { say_err_code('L', 8); return 1; }
               dep_cnt = dep_cnt + 1;
             } else if mode == 0 || mode == 1 {
-              let elen = pkg_resolve_entry_file(val_b, vl, name_b, kl, entry_f);
+              let mut res_v = val_b;
+              let mut res_l = vl;
+              let dep_local = mem_alloc(256);
+              if is_safe_git_url(val_b, vl) != 0 {
+                let mut lp = b_append_cstr(dep_local, 0, ".synapse_deps/");
+                lp = b_append_slice(dep_local, lp, name_b, 0, kl);
+                mem_set_u8(dep_local, lp, 0);
+                res_v = dep_local;
+                res_l = lp;
+              }
+              let elen = pkg_resolve_entry_file(res_v, res_l, name_b, kl, entry_f);
+              mem_free(dep_local);
               if elen <= 0 { say_err_code('L', 6); return 1; }
-              let fn_sz = fs_read_bytes(entry_f, fbuf, 520000);
+              let fn_sz = fs_read_bytes(entry_f, fbuf, 2090000);
               if fn_sz <= 0 { say_err_code('L', 6); return 1; }
               sha256_hex_buf(fbuf, fn_sz, hex);
 
@@ -169,13 +219,17 @@ pub fn cmd_pkg_lock_or_verify(mode: i64) -> i64 effects { io, fs_read, fs_write,
                 let mut found = 0;
                 let mut si = 0;
                 while si + np <= ln && found == 0 {
-                  let mut ok = 1;
-                  let mut k = 0;
-                  while k < np {
-                    if mem_get_u8(lbuf, si + k) != mem_get_u8(needle, k) { ok = 0; k = np; }
-                    else { k = k + 1; }
+                  // 줄 시작 경계 검증 (부분 문자열 오매칭 방지)
+                  let at_bol = si == 0 || mem_get_u8(lbuf, si - 1) == '\n';
+                  if at_bol != 0 {
+                    let mut ok = 1;
+                    let mut k = 0;
+                    while k < np {
+                      if mem_get_u8(lbuf, si + k) != mem_get_u8(needle, k) { ok = 0; k = np; }
+                      else { k = k + 1; }
+                    }
+                    if ok != 0 { found = 1; }
                   }
-                  if ok != 0 { found = 1; }
                   si = si + 1;
                 }
                 if found == 0 { say_err_code('L', 7); return 1; }

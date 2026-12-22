@@ -37,9 +37,9 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
 
   // 2) RX 세그먼트 오프셋 배치 (파일 오프셋 == 가상 주소)
   // [0..64): Elf64_Ehdr
-  // [64..344): 5 * Elf64_Phdr (5 * 56 = 280B -> 344)
-  // [344..372): .interp ("/lib64/ld-linux-x86-64.so.2\0", 28B)
-  let interp_off = 344;
+  // [64..400): 6 * Elf64_Phdr (6 * 56 = 336B -> 400, PT_GNU_STACK NX 포함)
+  // [400..428): .interp ("/lib64/ld-linux-x86-64.so.2\0", 28B)
+  let interp_off = 400;
   let interp_sz = 28;
   let hash_off = align_up(interp_off + interp_sz, 8);
   let nsyms = 1 + ext_fcnt;
@@ -61,7 +61,8 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
   let mut got_sz = ext_fcnt * 8;
   if got_sz <= 0 { got_sz = 8; }
   let total = got_off + got_sz;
-  if total > 1572864 { return -1; }
+  if total > 4194304 { return -1; }
+  cset(c, 137, text_off);
 
   // 0 초기화 (헤더 + 메타데이터 + RW)
   let mut zi = 0;
@@ -80,12 +81,12 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
   buf_u64(elf, 32, 64);       // e_phoff
   buf_u16(elf, 52, 64);       // e_ehsize
   buf_u16(elf, 54, 56);       // e_phentsize
-  buf_u16(elf, 56, 5);        // e_phnum = 5
+  buf_u16(elf, 56, 6);        // e_phnum = 6 (+PT_GNU_STACK NX)
 
   // PHDR 0: PT_PHDR (6)
   buf_u32(elf, 64, 6); buf_u32(elf, 68, 4);
   buf_u64(elf, 72, 64); buf_u64(elf, 80, 64); buf_u64(elf, 88, 64);
-  buf_u64(elf, 96, 280); buf_u64(elf, 104, 280); buf_u64(elf, 112, 8);
+  buf_u64(elf, 96, 336); buf_u64(elf, 104, 336); buf_u64(elf, 112, 8);
 
   // PHDR 1: PT_INTERP (3)
   buf_u32(elf, 120, 3); buf_u32(elf, 124, 4);
@@ -106,6 +107,11 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
   buf_u32(elf, 288, 2); buf_u32(elf, 292, 6);
   buf_u64(elf, 296, dyn_off); buf_u64(elf, 304, dyn_off); buf_u64(elf, 312, dyn_off);
   buf_u64(elf, 320, dyn_sz); buf_u64(elf, 328, dyn_sz); buf_u64(elf, 336, 8);
+
+  // PHDR 5: PT_GNU_STACK (0x6474e551, PF_R|PF_W=6, 비실행 스택 NX 강제)
+  buf_u32(elf, 344, 0x6474E551); buf_u32(elf, 348, 6);
+  buf_u64(elf, 352, 0); buf_u64(elf, 360, 0); buf_u64(elf, 368, 0);
+  buf_u64(elf, 376, 0); buf_u64(elf, 384, 0); buf_u64(elf, 392, 16);
 
   // 5) .interp = "/lib64/ld-linux-x86-64.so.2\0"
   let mut ip = interp_off;
@@ -198,5 +204,167 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
   buf_u64(elf, dp, 24); buf_u64(elf, dp + 8, 0);          dp = dp + 16; // DT_BIND_NOW
   buf_u64(elf, dp, 0);  buf_u64(elf, dp + 8, 0);                        // DT_NULL
 
+  return total;
+}
+
+// 표준 SysV ELF 심볼 해시 (`dlopen`/`dlsym`용)
+pub fn elf_sysv_hash(buf: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let mut h = 0;
+  let mut i = 0;
+  while i < len {
+    h = bit_and(shl(h, 4) + mem_get_u8(buf, off + i), 0xFFFFFFFF);
+    let g = bit_and(h, 0xF0000000);
+    if g != 0 { h = bit_xor(h, shr(g, 24)); }
+    h = bit_and(h, bit_xor(g, 0xFFFFFFFF));
+    i = i + 1;
+  }
+  return h;
+}
+
+// Linux x86-64 공유 라이브러리 (.so) 조립기 (`--target elf64-so`)
+// - 모든 pub fn을 SysV AMD64 ABI -> Win64 내부 ABI 16B 트램펄린 썽크로 감싸 .dynsym + SysV DT_HASH 내보내기
+pub fn build_elf64_so(c: i64) -> i64 effects { mem } {
+  let code = cget(c, 8);
+  let src = cget(c, 0);
+  let fn_cnt = cget(c, 23);
+  let elf = cget(c, 41);
+
+  // 1) pub fn 수집 및 SysV->Win64 16B ABI 썽크를 .text 끝에 추가
+  let exp_fi = mem_alloc(4096);
+  let exp_off = mem_alloc(4096);
+  let mut exp_cnt = 0;
+  let mut fi = 0;
+  while fi < fn_cnt && exp_cnt < 500 {
+    let fl = mem_get_i64(cget(c, 21), fi);
+    if mem_get_i64(cget(c, 55), fi) != 0 && fl > 0 {
+      let flbl = mem_get_i64(cget(c, 22), fi);
+      let foff = mem_get_i64(cget(c, 10), flbl);
+      let thunk_off = cget(c, 9);
+      // SysV (rdi,rsi,rdx,rcx) -> Win64 (rcx,rdx,r8,r9) + jmp rel32 foff
+      e3(c, 0x49, 0x89, 0xC9); // mov r9, rcx
+      e3(c, 0x49, 0x89, 0xD0); // mov r8, rdx
+      e3(c, 0x48, 0x89, 0xF2); // mov rdx, rsi
+      e3(c, 0x48, 0x89, 0xF9); // mov rcx, rdi
+      let rel = foff - (cget(c, 9) + 5);
+      e1(c, 0xE9); e_u32(c, rel);
+      mem_set_i64(exp_fi, exp_cnt, fi);
+      mem_set_i64(exp_off, exp_cnt, thunk_off);
+      exp_cnt = exp_cnt + 1;
+    }
+    fi = fi + 1;
+  }
+  let clen = cget(c, 9);
+
+  // 2) .dynstr 조립
+  let dynstr = mem_alloc(65536);
+  let sym_str_off = mem_alloc(4096);
+  mem_set_u8(dynstr, 0, 0);
+  let mut dslen = 1;
+  let mut ei = 0;
+  while ei < exp_cnt {
+    let fidx = mem_get_i64(exp_fi, ei);
+    mem_set_i64(sym_str_off, ei, dslen);
+    dslen = put_cstr(dynstr, dslen, mem_get_i64(cget(c, 20), fidx), src, mem_get_i64(cget(c, 21), fidx));
+    ei = ei + 1;
+  }
+
+  // 3) 레이아웃: Ehdr(64) + 5*Phdr(280) = 344B
+  //    PHDRs: PT_PHDR, PT_LOAD RX, PT_LOAD RW, PT_DYNAMIC, PT_GNU_STACK
+  let nsyms = 1 + exp_cnt;
+  let mut nbuckets = 16;
+  if exp_cnt > 16 { nbuckets = 64; }
+  let hash_off = 344;
+  let hash_sz = (2 + nbuckets + nsyms) * 4;
+  let dynsym_off = align_up(hash_off + hash_sz, 8);
+  let dynsym_sz = nsyms * 24;
+  let dynstr_off = dynsym_off + dynsym_sz;
+  let text_off = align_up(dynstr_off + dslen, 16);
+  let rx_end = text_off + clen;
+
+  let rw_off = align_up(rx_end, 0x1000);
+  let dyn_off = rw_off;
+  let dyn_sz = 8 * 16; // HASH, STRTAB, SYMTAB, STRSZ, SYMENT, FLAGS(0), SONAME(opt)/NULL
+  let total = dyn_off + dyn_sz;
+  if total > 4194304 { return -1; }
+  cset(c, 137, text_off);
+
+  let mut zi = 0;
+  while zi < total { mem_set_u8(elf, zi, 0); zi = zi + 1; }
+
+  // Ehdr (ET_DYN)
+  mem_set_u8(elf, 0, 0x7F); mem_set_u8(elf, 1, 'E'); mem_set_u8(elf, 2, 'L'); mem_set_u8(elf, 3, 'F');
+  mem_set_u8(elf, 4, 2); mem_set_u8(elf, 5, 1); mem_set_u8(elf, 6, 1);
+  buf_u16(elf, 16, 3); buf_u16(elf, 18, 62); buf_u32(elf, 20, 1);
+  buf_u64(elf, 24, 0);        // e_entry = 0 (shared library)
+  buf_u64(elf, 32, 64);       // e_phoff
+  buf_u16(elf, 52, 64); buf_u16(elf, 54, 56); buf_u16(elf, 56, 5);
+
+  // PHDR 0: PT_PHDR
+  buf_u32(elf, 64, 6); buf_u32(elf, 68, 4);
+  buf_u64(elf, 72, 64); buf_u64(elf, 80, 64); buf_u64(elf, 88, 64);
+  buf_u64(elf, 96, 280); buf_u64(elf, 104, 280); buf_u64(elf, 112, 8);
+  // PHDR 1: PT_LOAD RX
+  buf_u32(elf, 120, 1); buf_u32(elf, 124, 5);
+  buf_u64(elf, 128, 0); buf_u64(elf, 136, 0); buf_u64(elf, 144, 0);
+  buf_u64(elf, 152, rx_end); buf_u64(elf, 160, rx_end); buf_u64(elf, 168, 0x1000);
+  // PHDR 2: PT_LOAD RW
+  buf_u32(elf, 176, 1); buf_u32(elf, 180, 6);
+  buf_u64(elf, 184, rw_off); buf_u64(elf, 192, rw_off); buf_u64(elf, 200, rw_off);
+  buf_u64(elf, 208, total - rw_off); buf_u64(elf, 216, total - rw_off); buf_u64(elf, 224, 0x1000);
+  // PHDR 3: PT_DYNAMIC
+  buf_u32(elf, 232, 2); buf_u32(elf, 236, 6);
+  buf_u64(elf, 240, dyn_off); buf_u64(elf, 248, dyn_off); buf_u64(elf, 256, dyn_off);
+  buf_u64(elf, 264, dyn_sz); buf_u64(elf, 272, dyn_sz); buf_u64(elf, 280, 8);
+  // PHDR 4: PT_GNU_STACK (NX)
+  buf_u32(elf, 288, 0x6474E551); buf_u32(elf, 292, 6);
+  buf_u64(elf, 296, 0); buf_u64(elf, 304, 0); buf_u64(elf, 312, 0);
+  buf_u64(elf, 320, 0); buf_u64(elf, 328, 0); buf_u64(elf, 336, 16);
+
+  // 4) SysV .hash (nbuckets, nchain=nsyms, buckets[nbuckets], chains[nsyms])
+  buf_u32(elf, hash_off, nbuckets);
+  buf_u32(elf, hash_off + 4, nsyms);
+  let buckets_off = hash_off + 8;
+  let chains_off = buckets_off + nbuckets * 4;
+  let b_head = mem_alloc(512);
+  let mut bi_h = 0;
+  while bi_h < nbuckets { mem_set_i64(b_head, bi_h, 0); bi_h = bi_h + 1; }
+
+  ei = 0;
+  while ei < exp_cnt {
+    let fidx = mem_get_i64(exp_fi, ei);
+    let sym_idx = 1 + ei;
+    let so = dynsym_off + sym_idx * 24;
+    buf_u32(elf, so, mem_get_i64(sym_str_off, ei)); // st_name
+    mem_set_u8(elf, so + 4, 0x12);                  // STB_GLOBAL | STT_FUNC
+    mem_set_u8(elf, so + 5, 0);
+    buf_u16(elf, so + 6, 1);                        // st_shndx = 1 (defined!)
+    buf_u64(elf, so + 8, text_off + mem_get_i64(exp_off, ei)); // st_value = thunk VA
+    buf_u64(elf, so + 16, 17);                      // st_size
+
+    let h = elf_sysv_hash(src, mem_get_i64(cget(c, 20), fidx), mem_get_i64(cget(c, 21), fidx));
+    let bkt = h % nbuckets;
+    let prev = mem_get_i64(b_head, bkt);
+    buf_u32(elf, chains_off + sym_idx * 4, prev);
+    mem_set_i64(b_head, bkt, sym_idx);
+    buf_u32(elf, buckets_off + bkt * 4, sym_idx);
+    ei = ei + 1;
+  }
+
+  // 5) .dynstr + .text 복사
+  let mut ci = 0;
+  while ci < dslen { mem_set_u8(elf, dynstr_off + ci, mem_get_u8(dynstr, ci)); ci = ci + 1; }
+  let mut bi = 0;
+  while bi < clen { mem_set_u8(elf, text_off + bi, mem_get_u8(code, bi)); bi = bi + 1; }
+
+  // 6) .dynamic
+  let mut dp = dyn_off;
+  buf_u64(elf, dp, 4);  buf_u64(elf, dp + 8, hash_off);   dp = dp + 16; // DT_HASH
+  buf_u64(elf, dp, 5);  buf_u64(elf, dp + 8, dynstr_off); dp = dp + 16; // DT_STRTAB
+  buf_u64(elf, dp, 6);  buf_u64(elf, dp + 8, dynsym_off); dp = dp + 16; // DT_SYMTAB
+  buf_u64(elf, dp, 10); buf_u64(elf, dp + 8, dslen);      dp = dp + 16; // DT_STRSZ
+  buf_u64(elf, dp, 11); buf_u64(elf, dp + 8, 24);         dp = dp + 16; // DT_SYMENT
+  buf_u64(elf, dp, 0);  buf_u64(elf, dp + 8, 0);                        // DT_NULL
+
+  mem_free(exp_fi); mem_free(exp_off); mem_free(dynstr); mem_free(sym_str_off); mem_free(b_head);
   return total;
 }

@@ -1,0 +1,146 @@
+// Synapse Lang 표준 라이브러리 — 경로 조작 & Path Traversal 방어 (std/path.sn)
+// 호출자 버퍼 방식(0 hidden alloc)으로 메모리 누수 원천 차단
+
+pub fn path_cstr_len(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let mut i: i64 = 0;
+  while mem_get_u8(p, i) != 0 { i = i + 1; }
+  return i;
+}
+
+pub fn path_is_sep(ch: i64) -> i64 effects { pure } {
+  if ch == '/' || ch == '\\' { return 1; }
+  return 0;
+}
+
+// 안전한 상대 경로 여부 검증 (Path Traversal `..`, 절대경로 `/`/`\`, 드라이브 `C:`, NUL/제어문자 차단)
+pub fn path_is_safe_rel(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let n = path_cstr_len(p);
+  if n <= 0 || n > 4096 { return 0; }
+  let c0 = mem_get_u8(p, 0);
+  if path_is_sep(c0) != 0 { return 0; }
+  if n >= 2 && mem_get_u8(p, 1) == ':' { return 0; }
+  let mut i: i64 = 0;
+  while i < n {
+    let ch = mem_get_u8(p, i);
+    if ch < 32 { return 0; }
+    // 세그먼트 단위 ".." 검사
+    let at_seg_start = i == 0 || path_is_sep(mem_get_u8(p, i - 1)) != 0;
+    if at_seg_start && ch == '.' && i + 1 < n && mem_get_u8(p, i + 1) == '.' {
+      if i + 2 == n || path_is_sep(mem_get_u8(p, i + 2)) != 0 {
+        return 0;
+      }
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+
+// 두 경로를 `/`로 정규화하여 out에 결합 (반환: 길이, 버퍼 부족 시 -1)
+pub fn path_join(a: i64, b: i64, out: i64, max_len: i64) -> i64 effects { mem } {
+  if out == 0 || max_len < 2 { return -1; }
+  let mut la = path_cstr_len(a);
+  let lb = path_cstr_len(b);
+  while la > 1 && path_is_sep(mem_get_u8(a, la - 1)) != 0 { la = la - 1; }
+  let mut bs: i64 = 0;
+  while bs < lb && path_is_sep(mem_get_u8(b, bs)) != 0 { bs = bs + 1; }
+  let mut p: i64 = 0;
+  let mut i: i64 = 0;
+  while i < la {
+    if p + 1 >= max_len { return -1; }
+    let mut ch = mem_get_u8(a, i);
+    if ch == '\\' { ch = '/'; }
+    mem_set_u8(out, p, ch);
+    p = p + 1;
+    i = i + 1;
+  }
+  if la > 0 && bs < lb {
+    if p == 0 || mem_get_u8(out, p - 1) != '/' {
+      if p + 1 >= max_len { return -1; }
+      mem_set_u8(out, p, '/');
+      p = p + 1;
+    }
+  }
+  i = bs;
+  while i < lb {
+    if p + 1 >= max_len { return -1; }
+    let mut ch = mem_get_u8(b, i);
+    if ch == '\\' { ch = '/'; }
+    mem_set_u8(out, p, ch);
+    p = p + 1;
+    i = i + 1;
+  }
+  mem_set_u8(out, p, 0);
+  return p;
+}
+
+// 파일명(basename) 추출
+pub fn path_basename(p: i64, out: i64, max_len: i64) -> i64 effects { mem } {
+  if out == 0 || max_len < 1 { return -1; }
+  let mut n = path_cstr_len(p);
+  while n > 0 && path_is_sep(mem_get_u8(p, n - 1)) != 0 { n = n - 1; }
+  let mut s = n;
+  while s > 0 && path_is_sep(mem_get_u8(p, s - 1)) == 0 { s = s - 1; }
+  let blen = n - s;
+  if blen + 1 > max_len { return -1; }
+  let mut i: i64 = 0;
+  while i < blen {
+    mem_set_u8(out, i, mem_get_u8(p, s + i));
+    i = i + 1;
+  }
+  mem_set_u8(out, blen, 0);
+  return blen;
+}
+
+// 상위 디렉토리(dirname) 추출
+pub fn path_dirname(p: i64, out: i64, max_len: i64) -> i64 effects { mem } {
+  if out == 0 || max_len < 2 { return -1; }
+  let mut n = path_cstr_len(p);
+  while n > 1 && path_is_sep(mem_get_u8(p, n - 1)) != 0 { n = n - 1; }
+  let mut s = n;
+  while s > 0 && path_is_sep(mem_get_u8(p, s - 1)) == 0 { s = s - 1; }
+  if s == 0 {
+    mem_set_u8(out, 0, '.');
+    mem_set_u8(out, 1, 0);
+    return 1;
+  }
+  while s > 1 && path_is_sep(mem_get_u8(p, s - 1)) != 0 { s = s - 1; }
+  if s + 1 > max_len { return -1; }
+  let mut i: i64 = 0;
+  while i < s {
+    let mut ch = mem_get_u8(p, i);
+    if ch == '\\' { ch = '/'; }
+    mem_set_u8(out, i, ch);
+    i = i + 1;
+  }
+  mem_set_u8(out, s, 0);
+  return s;
+}
+
+// 확장자(ext, `.` 제외) 추출 (없으면 빈 문자열 길이 0)
+pub fn path_ext(p: i64, out: i64, max_len: i64) -> i64 effects { mem } {
+  if out == 0 || max_len < 1 { return -1; }
+  let n = path_cstr_len(p);
+  let mut s = n;
+  while s > 0 && path_is_sep(mem_get_u8(p, s - 1)) == 0 { s = s - 1; }
+  let mut dot: i64 = -1;
+  let mut i = n - 1;
+  while i > s {
+    if mem_get_u8(p, i) == '.' { dot = i; break; }
+    i = i - 1;
+  }
+  if dot < 0 || dot + 1 >= n {
+    mem_set_u8(out, 0, 0);
+    return 0;
+  }
+  let elen = n - (dot + 1);
+  if elen + 1 > max_len { return -1; }
+  i = 0;
+  while i < elen {
+    mem_set_u8(out, i, mem_get_u8(p, dot + 1 + i));
+    i = i + 1;
+  }
+  mem_set_u8(out, elen, 0);
+  return elen;
+}

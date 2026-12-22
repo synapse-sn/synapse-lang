@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.2.2
+# ⚡ Synapse Lang (`snc`) v1.4.0
 
 > **100% Pure `.sn` Self-Hosting Dual-Engine Compiler & AI · SNN · AVX2/128-bit FMA3 (Auto SSE2 Fallback) Self-Evolving Runtime (0% Cargo / Rust / LLVM / MSVC Dependency)**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [synapse-lang-v1.2.2](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.2) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [synapse-lang-v1.4.0](https://github.com/synapse-sn/synapse-kit/releases) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` pairs **Zero-Lifetime Ownership v2 (Field Split-Borrow, O(1) `region` Bump Arena, RAII Auto-Drop)** with first-class **Effects & Contracts**. During development and AI agent loops, it runs instantaneously in a **Generational Memory-Guarded Bytecode VM (`--vm`)** powered by **Time-Series Self-Evolution (`evolve`)** and a **Deterministic Q16.16 SNN (`snn`)**; for release, a single `snc.exe` binary compiles directly to **Windows PE32+ (`.exe`/`.dll`), Linux ELF64 (static PIE & dynamic `.so`), WebAssembly 1.0 (`.wasm`), and `.snb` bytecode** with zero external toolchain dependencies.
 
@@ -23,12 +23,12 @@
 ## 🚀 Installation & Quick Start
 
 ### 1. Download Single Binary (Recommended)
-Download `snc.exe` (`1,309,696 B`) from [synapse-lang-v1.2.2](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.2) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
+Download `snc.exe` (`1,472,000 B`) from [synapse-lang-v1.4.0](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.4.0) and place it in `lang/bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
 
 ```powershell
-# Verify SHA-256 checksum (v1.2.2)
+# Verify SHA-256 checksum (v1.4.0)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# Expected: 09D4609180C8A1237B8137F7A5E8A194A2BD7718BBF9C69E14CCCB60CBC60C1A
+# Expected: 7883BC9CB9D6BFFF724F7F163BD6C7D106358058ED10C4310DECBC29DF847BA3
 ```
 
 ### 2. Initialize & Run Your First Project
@@ -289,15 +289,18 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 
 | Module | Purpose |
 | :--- | :--- |
-| [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | Dynamic vector, hash map, string utilities |
-| [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | Linear arena, first-class ownership (`OwnBox`, `Rc`, `Region`), result helpers |
+| [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn), [std/collections.sn](./std/collections.sn) | Dynamic vector, integer/string hash maps (`StrMap`), string utilities, in-place quicksort & binary search |
+| [std/path.sn](./std/path.sn), [std/utf8.sn](./std/utf8.sn), [std/env.sn](./std/env.sn), [std/json.sn](./std/json.sn), [std/rand.sn](./std/rand.sn) | Path utilities with traversal guard, strict RFC 3629 UTF-8, CLI/env vars, JSON parser, XorShift64* PRNG |
+| [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | Linear arena, first-class ownership (`OwnBox`, `Rc`, `Arc`, `Region`), result helpers |
 | [std/snn.sn](./std/snn.sn) | First-class deterministic Q16.16 SNN (`snn_new`, `snn_step`, `snn_reward_stdp`) |
 | [std/atomic.sn](./std/atomic.sn), [std/simd.sn](./std/simd.sn), [std/audio.sn](./std/audio.sn), [std/f128.sn](./std/f128.sn) | Lock-free Atomics & SPSC, AVX2/128-bit FMA3 SIMD, `VirtualLock`+MMCSS Audio, 128-bit Double-Double (`-638 dB`) |
 | [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | Integer & floating-point math |
 | [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint sanitization & security policy helpers |
 | [std/ffi.sn](./std/ffi.sn) | Safe dynamic DLL invocation (`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
 | [std/thread.sn](./std/thread.sn), [std/sync.sn](./std/sync.sn) | Native Win32 OS threads (`CreateThread`), `CriticalSection` mutex, sleep |
-| [std/net.sn](./std/net.sn), [std/https.sn](./std/https.sn) | Win32 `ws2_32.dll` TCP sockets & `winhttp.dll` native TLS 1.2/1.3 HTTPS |
+| [std/net.sn](./std/net.sn), [std/net_posix.sn](./std/net_posix.sn), [std/https.sn](./std/https.sn) | Win32 TCP client/server/DNS (`getaddrinfo`), Linux POSIX sockets, `winhttp.dll` native TLS 1.2/1.3 HTTPS |
+
+> 💡 **VS Code Extension**: Zero-dependency `.sn` TextMate syntax + `snc lsp` extension is included under [editors/vscode/](./editors/vscode).
 
 ---
 
@@ -330,5 +333,5 @@ The entire compiler lives in 18 pure `.sn` modules under [selfhost/](./selfhost)
 ```powershell
 cd lang
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 1283584B (SHA256: 2922650C...2577D252)
+# [bootstrap] FIXED-POINT OK 1472000B (SHA256: 7883BC9C...DF847BA3)
 ```

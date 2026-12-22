@@ -1,0 +1,287 @@
+// Synapse Lang 표준 라이브러리 — 문자열 해시맵(StrMap) & 정렬·이진탐색 (std/collections.sn)
+// StrMap 레이아웃 (40B): [0]=keys(cstr*), [1]=vals(i64), [2]=state(0=빈슬롯,1=사용,2=삭제), [3]=len, [4]=cap
+
+pub fn strmap_cstr_len(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let mut i: i64 = 0;
+  while mem_get_u8(s, i) != 0 { i = i + 1; }
+  return i;
+}
+
+pub fn strmap_cstr_eq(a: i64, b: i64) -> i64 effects { mem } {
+  if a == 0 || b == 0 { return 0; }
+  let mut i: i64 = 0;
+  while 1 == 1 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn strmap_cstr_dup(s: i64) -> i64 effects { mem } {
+  let n = strmap_cstr_len(s);
+  let out = mem_alloc(n + 1);
+  if out == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < n {
+    mem_set_u8(out, i, mem_get_u8(s, i));
+    i = i + 1;
+  }
+  mem_set_u8(out, n, 0);
+  return out;
+}
+
+// FNV-1a 64-bit 변형 해시 (비음수 62비트 반환)
+pub fn strmap_hash(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let mut h: i64 = 2166136261;
+  let mut i: i64 = 0;
+  while 1 == 1 {
+    let ch = mem_get_u8(s, i);
+    if ch == 0 { break; }
+    h = bit_xor(h, ch);
+    h = bit_and(h * 16777619, 4611686018427387903);
+    i = i + 1;
+  }
+  return h;
+}
+
+pub fn strmap_new(init_cap: i64) -> i64 effects { mem } {
+  let mut cap: i64 = 16;
+  while cap < init_cap && cap < 1048576 { cap = cap * 2; }
+  let m = mem_alloc(40);
+  if m == 0 { return 0; }
+  let keys = mem_alloc(cap * 8);
+  let vals = mem_alloc(cap * 8);
+  let st = mem_alloc(cap * 8);
+  if keys == 0 || vals == 0 || st == 0 {
+    if keys != 0 { mem_free(keys); }
+    if vals != 0 { mem_free(vals); }
+    if st != 0 { mem_free(st); }
+    mem_free(m);
+    return 0;
+  }
+  mem_set_i64(m, 0, keys);
+  mem_set_i64(m, 1, vals);
+  mem_set_i64(m, 2, st);
+  mem_set_i64(m, 3, 0);
+  mem_set_i64(m, 4, cap);
+  return m;
+}
+
+pub fn strmap_len(m: i64) -> i64 effects { mem } {
+  if m == 0 { return 0; }
+  return mem_get_i64(m, 3);
+}
+
+pub fn strmap_rehash(m: i64, ncap: i64) -> i64 effects { mem } {
+  let okeys = mem_get_i64(m, 0);
+  let ovals = mem_get_i64(m, 1);
+  let ost = mem_get_i64(m, 2);
+  let ocap = mem_get_i64(m, 4);
+  let nkeys = mem_alloc(ncap * 8);
+  let nvals = mem_alloc(ncap * 8);
+  let nst = mem_alloc(ncap * 8);
+  if nkeys == 0 || nvals == 0 || nst == 0 {
+    if nkeys != 0 { mem_free(nkeys); }
+    if nvals != 0 { mem_free(nvals); }
+    if nst != 0 { mem_free(nst); }
+    return -1;
+  }
+  let mask = ncap - 1;
+  let mut i: i64 = 0;
+  while i < ocap {
+    if mem_get_i64(ost, i) == 1 {
+      let kp = mem_get_i64(okeys, i);
+      let mut idx = bit_and(strmap_hash(kp), mask);
+      while mem_get_i64(nst, idx) == 1 { idx = bit_and(idx + 1, mask); }
+      mem_set_i64(nkeys, idx, kp);
+      mem_set_i64(nvals, idx, mem_get_i64(ovals, i));
+      mem_set_i64(nst, idx, 1);
+    }
+    i = i + 1;
+  }
+  mem_free(okeys); mem_free(ovals); mem_free(ost);
+  mem_set_i64(m, 0, nkeys);
+  mem_set_i64(m, 1, nvals);
+  mem_set_i64(m, 2, nst);
+  mem_set_i64(m, 4, ncap);
+  return 0;
+}
+
+pub fn strmap_set(m: i64, key: i64, val: i64) -> i64 effects { mem } {
+  if m == 0 || key == 0 { return -1; }
+  let len = mem_get_i64(m, 3);
+  let mut cap = mem_get_i64(m, 4);
+  if (len + 1) * 10 >= cap * 7 {
+    if strmap_rehash(m, cap * 2) != 0 { return -1; }
+    cap = mem_get_i64(m, 4);
+  }
+  let keys = mem_get_i64(m, 0);
+  let vals = mem_get_i64(m, 1);
+  let st = mem_get_i64(m, 2);
+  let mask = cap - 1;
+  let mut idx = bit_and(strmap_hash(key), mask);
+  let mut first_tomb: i64 = -1;
+  let mut step: i64 = 0;
+  while step < cap {
+    let s = mem_get_i64(st, idx);
+    if s == 0 {
+      let dst = first_tomb;
+      let mut slot = idx;
+      if dst >= 0 { slot = dst; }
+      let kdup = strmap_cstr_dup(key);
+      if kdup == 0 { return -1; }
+      mem_set_i64(keys, slot, kdup);
+      mem_set_i64(vals, slot, val);
+      mem_set_i64(st, slot, 1);
+      mem_set_i64(m, 3, len + 1);
+      return 1;
+    }
+    if s == 1 && strmap_cstr_eq(mem_get_i64(keys, idx), key) != 0 {
+      mem_set_i64(vals, idx, val);
+      return 0;
+    }
+    if s == 2 && first_tomb < 0 { first_tomb = idx; }
+    idx = bit_and(idx + 1, mask);
+    step = step + 1;
+  }
+  return -1;
+}
+
+// 조회: 존재 시 out_val_ptr[0]에 값 기록 후 1 반환, 미존재 시 0
+pub fn strmap_get(m: i64, key: i64, out_val_ptr: i64) -> i64 effects { mem } {
+  if m == 0 || key == 0 { return 0; }
+  let keys = mem_get_i64(m, 0);
+  let vals = mem_get_i64(m, 1);
+  let st = mem_get_i64(m, 2);
+  let cap = mem_get_i64(m, 4);
+  let mask = cap - 1;
+  let mut idx = bit_and(strmap_hash(key), mask);
+  let mut step: i64 = 0;
+  while step < cap {
+    let s = mem_get_i64(st, idx);
+    if s == 0 { return 0; }
+    if s == 1 && strmap_cstr_eq(mem_get_i64(keys, idx), key) != 0 {
+      if out_val_ptr != 0 { mem_set_i64(out_val_ptr, 0, mem_get_i64(vals, idx)); }
+      return 1;
+    }
+    idx = bit_and(idx + 1, mask);
+    step = step + 1;
+  }
+  return 0;
+}
+
+pub fn strmap_del(m: i64, key: i64) -> i64 effects { mem } {
+  if m == 0 || key == 0 { return 0; }
+  let keys = mem_get_i64(m, 0);
+  let st = mem_get_i64(m, 2);
+  let cap = mem_get_i64(m, 4);
+  let mask = cap - 1;
+  let mut idx = bit_and(strmap_hash(key), mask);
+  let mut step: i64 = 0;
+  while step < cap {
+    let s = mem_get_i64(st, idx);
+    if s == 0 { return 0; }
+    if s == 1 && strmap_cstr_eq(mem_get_i64(keys, idx), key) != 0 {
+      mem_free(mem_get_i64(keys, idx));
+      mem_set_i64(keys, idx, 0);
+      mem_set_i64(st, idx, 2);
+      mem_set_i64(m, 3, mem_get_i64(m, 3) - 1);
+      return 1;
+    }
+    idx = bit_and(idx + 1, mask);
+    step = step + 1;
+  }
+  return 0;
+}
+
+pub fn strmap_free(m: i64) -> i64 effects { mem } {
+  if m == 0 { return 0; }
+  let keys = mem_get_i64(m, 0);
+  let vals = mem_get_i64(m, 1);
+  let st = mem_get_i64(m, 2);
+  let cap = mem_get_i64(m, 4);
+  let mut i: i64 = 0;
+  while i < cap {
+    if mem_get_i64(st, i) == 1 && mem_get_i64(keys, i) != 0 {
+      mem_free(mem_get_i64(keys, i));
+    }
+    i = i + 1;
+  }
+  mem_free(keys);
+  mem_free(vals);
+  mem_free(st);
+  mem_free(m);
+  return 0;
+}
+
+// ===================== 제자리 퀵소트 & 이진 탐색 =====================
+
+pub fn sort_i64_range(arr: i64, lo: i64, hi: i64) -> i64 effects { mem } {
+  if lo >= hi { return 0; }
+  if hi - lo <= 16 {
+    let mut i = lo + 1;
+    while i <= hi {
+      let key = mem_get_i64(arr, i);
+      let mut j = i - 1;
+      while j >= lo && mem_get_i64(arr, j) > key {
+        mem_set_i64(arr, j + 1, mem_get_i64(arr, j));
+        j = j - 1;
+      }
+      mem_set_i64(arr, j + 1, key);
+      i = i + 1;
+    }
+    return 0;
+  }
+  let mid = lo + (hi - lo) / 2;
+  let pivot = mem_get_i64(arr, mid);
+  let mut l = lo;
+  let mut r = hi;
+  while l <= r {
+    while mem_get_i64(arr, l) < pivot { l = l + 1; }
+    while mem_get_i64(arr, r) > pivot { r = r - 1; }
+    if l <= r {
+      let tmp = mem_get_i64(arr, l);
+      mem_set_i64(arr, l, mem_get_i64(arr, r));
+      mem_set_i64(arr, r, tmp);
+      l = l + 1;
+      r = r - 1;
+    }
+  }
+  if lo < r { sort_i64_range(arr, lo, r); }
+  if l < hi { sort_i64_range(arr, l, hi); }
+  return 0;
+}
+
+pub fn sort_i64(arr: i64, len: i64) -> i64 effects { mem } {
+  if arr == 0 || len <= 1 { return 0; }
+  return sort_i64_range(arr, 0, len - 1);
+}
+
+pub fn bsearch_i64(arr: i64, len: i64, target: i64) -> i64 effects { mem } {
+  if arr == 0 || len <= 0 { return -1; }
+  let mut lo: i64 = 0;
+  let mut hi = len - 1;
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2;
+    let v = mem_get_i64(arr, mid);
+    if v == target { return mid; }
+    if v < target { lo = mid + 1; } else { hi = mid - 1; }
+  }
+  return -1;
+}
+
+// std/vec.sn Vec<i64> 호환 래퍼 ([0]=data, [1]=len)
+pub fn vec_sort_i64(v: i64) -> i64 effects { mem } {
+  if v == 0 { return 0; }
+  return sort_i64(mem_get_i64(v, 0), mem_get_i64(v, 1));
+}
+
+pub fn vec_bsearch_i64(v: i64, target: i64) -> i64 effects { mem } {
+  if v == 0 { return -1; }
+  return bsearch_i64(mem_get_i64(v, 0), mem_get_i64(v, 1), target);
+}

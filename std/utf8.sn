@@ -1,0 +1,100 @@
+// Synapse Lang 표준 라이브러리 — RFC 3629 엄격 UTF-8 검증·디코딩·인코딩 (std/utf8.sn)
+// 과장 인코딩(overlong) 및 UTF-16 대리쌍(0xD800..0xDFFF), >0x10FFFF 거부
+
+// pos 위치의 UTF-8 문자 1개를 디코딩해 out_cp_ptr[0]에 저장하고 소비 바이트 수(1..4) 반환 (오류 시 -1)
+pub fn utf8_decode_at(buf: i64, len: i64, pos: i64, out_cp_ptr: i64) -> i64 effects { mem } {
+  if buf == 0 || pos < 0 || pos >= len { return -1; }
+  let b0 = mem_get_u8(buf, pos);
+  if b0 < 0x80 {
+    if out_cp_ptr != 0 { mem_set_i64(out_cp_ptr, 0, b0); }
+    return 1;
+  }
+  if b0 >= 0xC2 && b0 <= 0xDF {
+    if pos + 1 >= len { return -1; }
+    let b1 = mem_get_u8(buf, pos + 1);
+    if bit_and(b1, 0xC0) != 0x80 { return -1; }
+    let cp = bit_or(shl(bit_and(b0, 0x1F), 6), bit_and(b1, 0x3F));
+    if out_cp_ptr != 0 { mem_set_i64(out_cp_ptr, 0, cp); }
+    return 2;
+  }
+  if b0 >= 0xE0 && b0 <= 0xEF {
+    if pos + 2 >= len { return -1; }
+    let b1 = mem_get_u8(buf, pos + 1);
+    let b2 = mem_get_u8(buf, pos + 2);
+    if bit_and(b1, 0xC0) != 0x80 || bit_and(b2, 0xC0) != 0x80 { return -1; }
+    if b0 == 0xE0 && b1 < 0xA0 { return -1; } // overlong
+    if b0 == 0xED && b1 >= 0xA0 { return -1; } // UTF-16 surrogate
+    let cp = bit_or(bit_or(shl(bit_and(b0, 0x0F), 12), shl(bit_and(b1, 0x3F), 6)), bit_and(b2, 0x3F));
+    if out_cp_ptr != 0 { mem_set_i64(out_cp_ptr, 0, cp); }
+    return 3;
+  }
+  if b0 >= 0xF0 && b0 <= 0xF4 {
+    if pos + 3 >= len { return -1; }
+    let b1 = mem_get_u8(buf, pos + 1);
+    let b2 = mem_get_u8(buf, pos + 2);
+    let b3 = mem_get_u8(buf, pos + 3);
+    if bit_and(b1, 0xC0) != 0x80 || bit_and(b2, 0xC0) != 0x80 || bit_and(b3, 0xC0) != 0x80 { return -1; }
+    if b0 == 0xF0 && b1 < 0x90 { return -1; } // overlong
+    if b0 == 0xF4 && b1 > 0x8F { return -1; } // > U+10FFFF
+    let cp = bit_or(bit_or(shl(bit_and(b0, 0x07), 18), shl(bit_and(b1, 0x3F), 12)), bit_or(shl(bit_and(b2, 0x3F), 6), bit_and(b3, 0x3F)));
+    if out_cp_ptr != 0 { mem_set_i64(out_cp_ptr, 0, cp); }
+    return 4;
+  }
+  return -1;
+}
+
+// 바이트 버퍼 전체의 UTF-8 유효성 검사 (유효=1, 무효=0)
+pub fn utf8_is_valid(buf: i64, len: i64) -> i64 effects { mem } {
+  if len < 0 { return 0; }
+  if len == 0 { return 1; }
+  if buf == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < len {
+    let w = utf8_decode_at(buf, len, i, 0);
+    if w <= 0 { return 0; }
+    i = i + w;
+  }
+  return 1;
+}
+
+// 유효 UTF-8 버퍼의 유니코드 문자(스칼라 값) 개수 반환 (무효 시 -1)
+pub fn utf8_char_count(buf: i64, len: i64) -> i64 effects { mem } {
+  if len < 0 { return -1; }
+  if len == 0 { return 0; }
+  if buf == 0 { return -1; }
+  let mut i: i64 = 0;
+  let mut cnt: i64 = 0;
+  while i < len {
+    let w = utf8_decode_at(buf, len, i, 0);
+    if w <= 0 { return -1; }
+    i = i + w;
+    cnt = cnt + 1;
+  }
+  return cnt;
+}
+
+// 유니코드 스칼라 값 cp를 out_buf[pos..]에 UTF-8 인코딩 (반환: 기록 바이트 수 1..4, 무효 시 -1)
+pub fn utf8_encode(cp: i64, out_buf: i64, pos: i64) -> i64 effects { mem } {
+  if out_buf == 0 || cp < 0 || cp > 0x10FFFF { return -1; }
+  if cp >= 0xD800 && cp <= 0xDFFF { return -1; }
+  if cp < 0x80 {
+    mem_set_u8(out_buf, pos, cp);
+    return 1;
+  }
+  if cp < 0x800 {
+    mem_set_u8(out_buf, pos, bit_or(0xC0, shr(cp, 6)));
+    mem_set_u8(out_buf, pos + 1, bit_or(0x80, bit_and(cp, 0x3F)));
+    return 2;
+  }
+  if cp < 0x10000 {
+    mem_set_u8(out_buf, pos, bit_or(0xE0, shr(cp, 12)));
+    mem_set_u8(out_buf, pos + 1, bit_or(0x80, bit_and(shr(cp, 6), 0x3F)));
+    mem_set_u8(out_buf, pos + 2, bit_or(0x80, bit_and(cp, 0x3F)));
+    return 3;
+  }
+  mem_set_u8(out_buf, pos, bit_or(0xF0, shr(cp, 18)));
+  mem_set_u8(out_buf, pos + 1, bit_or(0x80, bit_and(shr(cp, 12), 0x3F)));
+  mem_set_u8(out_buf, pos + 2, bit_or(0x80, bit_and(shr(cp, 6), 0x3F)));
+  mem_set_u8(out_buf, pos + 3, bit_or(0x80, bit_and(cp, 0x3F)));
+  return 4;
+}

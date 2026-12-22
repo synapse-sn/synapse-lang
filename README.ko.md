@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.2.2
+# ⚡ Synapse Lang (`snc`) v1.4.0
 
 > **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2/128-bit FMA3(자동 SSE2 폴백) 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [synapse-lang-v1.2.2](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.2) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [synapse-lang-v1.4.0](https://github.com/synapse-sn/synapse-kit/releases) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2(필드 분리 차용 · `region` O(1) 범프 할당 · RAII Auto-Drop)**와 **효과(Effect)·계약(Contract)**을 1급 문법으로 강제하면서, 개발·테스트·AI 에이전트 단계에서는 **세대-태그 힙 가드 바이트코드 VM(`--vm`) + 시계열 자기개선(`evolve`) + 결정론적 Q16.16 SNN(`snn`)**으로 밀리초 단위 즉시 실행하고, 배포 시에는 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`), `.snb` 바이트코드**를 직접 빌드하는 시스템 프로그래밍 언어입니다.
 
@@ -23,12 +23,12 @@
 ## 🚀 설치 및 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 (권장)
-[synapse-lang-v1.2.2 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.2.2)에서 `snc.exe` (`1,309,696 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+[synapse-lang-v1.4.0 릴리즈](https://github.com/synapse-sn/synapse-kit/releases/tag/synapse-lang-v1.4.0)에서 `snc.exe` (`1,472,000 B`)를 받아 `lang/bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v1.2.2)
+# SHA-256 무결성 검증 (v1.4.0)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# 기대값: 09D4609180C8A1237B8137F7A5E8A194A2BD7718BBF9C69E14CCCB60CBC60C1A
+# 기대값: 7883BC9CB9D6BFFF724F7F163BD6C7D106358058ED10C4310DECBC29DF847BA3
 ```
 
 ### 2. 첫 프로젝트 생성 & 실행
@@ -99,6 +99,9 @@ snc build examples\bench_vs_rust.sn --target elf64 -o bench_linux
 # 4. Linux x86-64 동적 링크 ELF64 PIE (libc.so.6 / libm.so.6 / 커스텀 .so 호출, System V AMD64 ABI)
 snc build linux_app.sn --target elf64-dyn -o linux_app
 
+# 5. Linux x86-64 공유 라이브러리 (.so, ET_DYN + SysV ABI export 썽크 + DT_HASH)
+snc build examples\tauri_core_demo.sn --target elf64-so -o libcore_demo.so
+
 # 5. WebAssembly 1.0 MVP 모듈 (.wasm, Bun/브라우저/Wasmtime 직접 실행)
 snc build math_mod.sn --target wasm -o math_mod.wasm
 
@@ -149,6 +152,13 @@ snc snn predict tests\ownership_v2_test.sn
 - **SSE2 / AVX2 / 128-bit FMA3 SIMD 내장**: `f64_fma`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`, `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf`, `simd_biquad_stereo_f32` (`f64x2`), **`simd_biquad_stereo_dd128` (128-bit Double-Double, 106-bit 가수, `-638 dB` 노이즈 플로어)** + [std/f128.sn](./std/f128.sn)
 - **실시간 오디오 DSP ([std/audio.sn](./std/audio.sn))**: Win32 `VirtualLock` 물리 RAM 고정 + Windows MMCSS `Pro Audio` 실시간 스레드 등록 + Biquad IIR 필터
 - **7-Suite 통합 회귀·퍼징 검증**: [tests/hardening_suite_test.sn](./tests/hardening_suite_test.sn)(CPUID SSE2 폴백 동등성·결정론적 퍼징 100회·스트레스) 및 [tests/dll_runtime_host_test.sn](./tests/dll_runtime_host_test.sn) 포함 VM+Native 전 항목 통과.
+
+### 5. v1.3.0 컴파일러 건전성 · 보안 타입 · Linux 풀 런타임 · DX 업그레이드
+- **줄·열·소스 스니펫 에러 진단 & CLI `--help`/`--version`**: 모든 컴파일 오류가 `[snc] error[E49] line L:C: ...` 형식과 소스 발췌로 출력됩니다.
+- **정적 타입(`E49`) · CaMeL 보안 타입(`E81`/`E82`) · Enum `match` 완전성(`E83`)**: `Tainted<T>` 싱크 유출 차단, `Secret<T>` 출력 유출 차단, `struct`/`enum`/`f64` 정적 타입 검사, 열거형 `match` 누락 배리언트 차단.
+- **소유권 v2 & 기호 구간 SMT 검증기 하드닝**: `while`/`for` 루프 2-Pass 이동·이중해제 탐지, `else if` 합류, 암묵적 `own` 이전, 필드/`mem_set_i64` 리전 탈출 차단, `requires` 호출 지점 검증(`V=73`) 및 `--strict` 미증명 사후조건 차단(`V=72`).
+- **Linux x86-64 커널 Syscall 풀 런타임 & WASM 개선**: `elf64`/`elf64-dyn`에서 `SYS_mmap`/`munmap` 힙 할당·파일 I/O·`/proc/self/cmdline`·`PT_GNU_STACK` NX 헤더 지원; `wasm`에서 `&&`/`||` 단락 평가·`break`/`continue`·`clamp`·선형 메모리 지원.
+- **표준 라이브러리 확장 & LSP/CI 강화**: `std/https.sn` 누수·경계 버그 수정 및 범용 `https_request` 추가, `std/own.sn` 스레드 안전 `Arc`, [std/json.sn](./std/json.sn), [std/rand.sn](./std/rand.sn), `std/str.sn` 확장, LSP 줄/열 진단·소유권/계약 실시간 검사, GitHub Actions CI 통합.
 
 ---
 
@@ -289,15 +299,18 @@ snc build linux_app.sn --target elf64-dyn -o linux_app
 
 | 모듈 | 역할 |
 | :--- | :--- |
-| [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn) | 동적 배열, 해시맵, 문자열 유틸리티 |
-| [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | 선형 아레나, 1급 소유권(`OwnBox`·`Rc`·`Region`), 결과 헬퍼 |
+| [std/vec.sn](./std/vec.sn), [std/map.sn](./std/map.sn), [std/str.sn](./std/str.sn), [std/collections.sn](./std/collections.sn) | 동적 배열, 정수/문자열 해시맵(`StrMap`), 문자열 유틸리티, 제자리 퀵소트·이진탐색 |
+| [std/path.sn](./std/path.sn), [std/utf8.sn](./std/utf8.sn), [std/env.sn](./std/env.sn), [std/json.sn](./std/json.sn), [std/rand.sn](./std/rand.sn) | Path Traversal 방어 경로 유틸, RFC 3629 엄격 UTF-8, CLI/환경변수, JSON 파서, XorShift64* 난수 |
+| [std/arena.sn](./std/arena.sn), [std/own.sn](./std/own.sn), [std/result.sn](./std/result.sn) | 선형 아레나, 1급 소유권(`OwnBox`·`Rc`·`Arc`·`Region`), 결과 헬퍼 |
 | [std/snn.sn](./std/snn.sn) | 1급 결정론적 Q16.16 SNN(`snn_new`·`snn_step`·`snn_reward_stdp`) |
 | [std/atomic.sn](./std/atomic.sn), [std/simd.sn](./std/simd.sn), [std/audio.sn](./std/audio.sn), [std/f128.sn](./std/f128.sn) | Lock-free Atomic & SPSC, AVX2/128-bit FMA3 SIMD, `VirtualLock`+MMCSS 오디오, 128-bit Double-Double (`-638 dB`) |
 | [std/math.sn](./std/math.sn), [std/float.sn](./std/float.sn) | 정수·부동소수점 수학 함수 |
 | [std/sanitize.sn](./std/sanitize.sn), [std/policy.sn](./std/policy.sn) | Taint 정제 및 보안 정책 헬퍼 |
 | [std/ffi.sn](./std/ffi.sn) | 동적 DLL 안전 호출(`dll_call0`~`8`, `dll_call_f64_1`~`4`) |
 | [std/thread.sn](./std/thread.sn), [std/sync.sn](./std/sync.sn) | Win32 OS 멀티스레드(`CreateThread`) · `CriticalSection` 뮤텍스 · 슬립 |
-| [std/net.sn](./std/net.sn), [std/https.sn](./std/https.sn) | Win32 `ws2_32.dll` TCP 소켓 및 `winhttp.dll` 네이티브 TLS 1.2/1.3 HTTPS |
+| [std/net.sn](./std/net.sn), [std/net_posix.sn](./std/net_posix.sn), [std/https.sn](./std/https.sn) | Win32 TCP 클라이언트·서버·DNS(`getaddrinfo`), Linux POSIX 소켓, `winhttp.dll` 네이티브 TLS 1.2/1.3 HTTPS |
+
+> 💡 **VS Code 확장**: [editors/vscode/](./editors/vscode)에 `npm install` 없이 바로 쓸 수 있는 `.sn` 문법 강조 + `snc lsp` 연동 확장이 포함되어 있습니다.
 
 ---
 
@@ -330,5 +343,5 @@ snc pkg verify     # 1바이트라도 변조되면 ERR L=7 차단
 ```powershell
 cd lang
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 1283584B (SHA256: 2922650C...2577D252)
+# [bootstrap] FIXED-POINT OK 1472000B (SHA256: 7883BC9C...DF847BA3)
 ```

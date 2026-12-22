@@ -73,7 +73,7 @@ fn collect_sn_files(target: &Path, out: &mut Vec<PathBuf>) {
 
 fn print_help() {
     eprintln!(
-        "Synapse Lang Compiler & Project Manager (snc v2.2.0 — Self-Hosting · Cargo-Free)\n\
+        "Synapse Lang Reference TCB & Legacy Seed CLI (snc-ref v1.3.0 — Zero-Dep Rust)\n\
          사용법:\n\
          \tsnc init [dir]\n\
          \tsnc check [path] [--no-cache]\n\

@@ -1,0 +1,74 @@
+// Synapse Lang 표준 라이브러리 — Linux POSIX TCP 클라이언트·서버 (std/net_posix.sn)
+// `--target elf64-dyn` 환경에서 libc.so.6 소켓 API에 직결
+
+extern "C" from "libc.so.6" {
+  fn posix_socket(domain: i64, ty: i64, proto: i64) -> i64 as "socket";
+  fn posix_bind(fd: i64, addr: i64, len: i64) -> i64 as "bind";
+  fn posix_listen(fd: i64, backlog: i64) -> i64 as "listen";
+  fn posix_accept(fd: i64, addr: i64, len_ptr: i64) -> i64 as "accept";
+  fn posix_connect(fd: i64, addr: i64, len: i64) -> i64 as "connect";
+  fn posix_send(fd: i64, buf: i64, len: i64, flags: i64) -> i64 as "send";
+  fn posix_recv(fd: i64, buf: i64, len: i64, flags: i64) -> i64 as "recv";
+  fn posix_close(fd: i64) -> i64 as "close";
+}
+
+pub fn net_posix_make_addr(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { mem } {
+  let addr = mem_alloc(16);
+  if addr == 0 { return 0; }
+  mem_set_u8(addr, 0, 2); // AF_INET
+  mem_set_u8(addr, 1, 0);
+  mem_set_u8(addr, 2, shr(port, 8));
+  mem_set_u8(addr, 3, bit_and(port, 255));
+  mem_set_u8(addr, 4, a);
+  mem_set_u8(addr, 5, b);
+  mem_set_u8(addr, 6, c);
+  mem_set_u8(addr, 7, d);
+  return addr;
+}
+
+pub fn net_posix_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 { return -1; }
+  let fd = posix_socket(2, 1, 6);
+  if fd < 0 { return -1; }
+  let addr = net_posix_make_addr(a, b, c, d, port);
+  if addr == 0 { posix_close(fd); return -1; }
+  let rc = posix_connect(fd, addr, 16);
+  mem_free(addr);
+  if rc != 0 { posix_close(fd); return -1; }
+  return fd;
+}
+
+pub fn net_posix_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 { return -1; }
+  let fd = posix_socket(2, 1, 6);
+  if fd < 0 { return -1; }
+  let addr = net_posix_make_addr(a, b, c, d, port);
+  if addr == 0 { posix_close(fd); return -1; }
+  let brc = posix_bind(fd, addr, 16);
+  mem_free(addr);
+  if brc != 0 { posix_close(fd); return -1; }
+  let mut bl = backlog;
+  if bl <= 0 { bl = 16; }
+  if posix_listen(fd, bl) != 0 { posix_close(fd); return -1; }
+  return fd;
+}
+
+pub fn net_posix_accept(listen_fd: i64) -> i64 effects { ffi, mem } {
+  if listen_fd < 0 { return -1; }
+  return posix_accept(listen_fd, 0, 0);
+}
+
+pub fn net_posix_send(fd: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
+  if fd < 0 || buf == 0 || len <= 0 { return -1; }
+  return posix_send(fd, buf, len, 0);
+}
+
+pub fn net_posix_recv(fd: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if fd < 0 || buf == 0 || max_len <= 0 { return -1; }
+  return posix_recv(fd, buf, max_len, 0);
+}
+
+pub fn net_posix_close(fd: i64) -> i64 effects { ffi, mem } {
+  if fd < 0 { return -1; }
+  return posix_close(fd);
+}

@@ -1,8 +1,26 @@
-# Synapse Lang (`.sn` v2.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v1.3.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 2.0.0-draft  
-> **원칙**: 외부 의존성 0개(순수 Rust `std`), 선언 단위 `opaque` 기본값, 물리적 TCB 분리(`snc` ↔ `sn-core`), 계약·보안·효과 1급 시민화.  
-> **호환성**: `D:\synapse\runtime\src\sn\` v1 제어 언어(`policy`, `native fn`, `invariant`, `wire`)의 문법을 유지한다.
+> **버전**: 1.3.0 (셀프호스팅 컴파일러 `selfhost/` + 0-Dep Rust 레퍼런스 TCB `crates/` 통합 명세)  
+> **원칙**: 외부 의존성 0개, 셀프호스팅 x86-64/WASM/VM 듀얼 엔진, 소유권 v2 · CaMeL 보안 타입(`Tainted`/`Secret`/`Trusted`) · 효과(`effects`) · 계약(`requires`/`ensures`) 1급 시민화.  
+> **구조**:
+> - `selfhost/` (주력 배포 컴파일러 `snc` v1.3.0): 100% 순수 `.sn` 셀프호스팅 컴파일러 (PE32+ EXE/DLL, Linux ELF64 정적/동적 PIE + 커널 syscall 런타임 + `PT_GNU_STACK` NX, WebAssembly 1.0 MVP, 세대-태그 안전 바이트코드 VM, LSP, 패키지 락파일).
+> - `crates/` (레퍼런스 TCB 커널 `snc-ref` v1.3.0): `SN-MIR` TSV 직렬화, `sn-core` 독립 검증 커널, `verdict.assumptions.json` 생성용 순수 Rust `std` 레퍼런스 구현.
+
+---
+
+## 0. v1.3.0 셀프호스팅 코어 확장 요약
+- **정적 타입·보안·완전성 진단 (줄·열·소스 스니펫 포함)**:
+  - `E49` (`SN-TYPE-001`): `f64`/`f32`/`struct`/`enum` 인자·변수·대입 정적 타입 불일치 차단.
+  - `E81` (`SN-TAINT-001`): `Tainted<T>` 값이 `sanitize_*`/`Trusted<T>` 승격 없이 출력(`print_*`/`sys_write_buf`)·파일쓰기(`fs_write_bytes`)·셸(`proc_run`)·FFI 싱크 또는 일반 파라미터로 흐를 때 컴파일 차단.
+  - `E82` (`SN-SECRET-001`): `Secret<T>` 값이 출력/로그 싱크로 유출될 때 컴파일 차단.
+  - `E83` (`SN-MATCH-001`): 열거형(`enum`) `match`에서 `_` 와일드카드 없이 배리언트가 누락되면 컴파일 차단.
+- **소유권 검사기 v2 하드닝 (`selfhost/snc_own.sn`)**:
+  - `while`/`for` 루프 2-Pass 반복 이동·이중해제 탐지, `else if` 재귀 분기 합류(`MAYBE_MOVED`), 암묵적 `own` 소유권 이전, 구조체 필드 대입(`s.f = ptr`) 및 `mem_set_i64` 기반 `region` 탈출 차단, 함수당 변수 슬롯 512 확장.
+- **기호 구간·관계형 계약 검증기 (`selfhost/snc_verify_smt.sn`)**:
+  - `requires` 파라미터 구간 주입 + 모든 호출 지점 사전조건 위반 차단(`ERR V=73`), 지역변수·산술(`+`/`-`)·`clamp`/`min`/`max`/`abs` 구간 전파, `--strict` 미증명 사후조건 차단(`ERR V=72`), 변수 구간 0 나눗셈 탐지(`ERR V=71`).
+- **Linux x86-64 커널 syscall 풀 런타임 & WASM 단락 평가**:
+  - `elf64`/`elf64-dyn`: `SYS_mmap`/`SYS_munmap` 힙 할당기, `open`/`read`/`write`/`mkdir`/`unlink`/`rename`/`clock_gettime`/`/proc/self/cmdline` 인자 복사, 문자열 헬퍼, `PT_GNU_STACK` NX 헤더 적용.
+  - `wasm`: `&&`/`||` 단락 평가, `break`/`continue`, `clamp`, 선형 메모리 `mem_alloc`/`mem_get_*`/`mem_set_*`, 로컬 256개 확장.
 
 ---
 
@@ -201,3 +219,12 @@ Stmt         ::= "let" ["mut"] Ident [":" Type] "=" Expr ";"
 - `snc init [dir]`: `synapse.toml`, `src/main.sn`, `tests/basic_test.sn` 생성.
 - `snc build [--selfhost]` / `snc run [--selfhost]` / `snc test [--strict]` / `snc bootstrap [--keep-stages]` / `snc clean`.
 - `build` 완료 시 `interface_sha256`, `body_sha256`, `module_sha256`, 컴파일러 모드를 `sn.lock`에 기록.
+
+---
+
+## 9. v1.4.0 셀프호스팅 컴파일러 확장 (`selfhost/snc_self.sn`)
+- **언어 코어**: `const` 전역 상수, `trait Name { ... }` + `impl Trait for Struct` 필수 메서드 검증(`E84` `SN-TRAIT-001`), 명시적·추론 제네릭 호출(`fn_name<T>(...)` / `E49` 일관성 검사), W^X 안전 렉시컬 캡처 클로저(`[fn_ptr, cap0..cap3]` + `r10` 환경 포인터).
+- **Linux 런타임 & 공유 라이브러리**: Linux `proc_run` (`SYS_fork`+`SYS_execve("/bin/sh", ["-c", cmd])`+`SYS_wait4`), `--target elf64-so` (`ET_DYN` 공유 라이브러리 `.so`, SysV→Win64 ABI 썽크, `.dynsym`/`.dynstr`/SysV `DT_HASH`, `PT_GNU_STACK` NX).
+- **WASM 1.0 백엔드 확장**: `f64` 리터럴/사칙연산/`sqrt`/`lt`/`eq`, `const`, `struct` 리터럴·필드 읽기/쓰기, `enum` 생성자, `match` 분기.
+- **정적 검증 & 컴파일러 스케일링**: SMT `if`/early-return 경로 민감 구간 정밀화 + `*` 곱셈 구간 전파 + `while invariant` 절 지원, 동일 호출 내 차용 충돌(`foo(&mut x, &x)` 차단, 분리 필드 `&mut s.a, &mut s.b` 허용), 버퍼 4MiB / 함수 2048개 / 로컬 256슬롯(3264B 프레임) 확장.
+- **표준 라이브러리 & DX**: `std/path.sn`, `std/utf8.sn`, `std/env.sn`, `std/collections.sn`(`StrMap`, `vec_sort_i64`, `vec_bsearch_i64`), `std/net_posix.sn`, `std/net.sn`(TCP 서버 + DNS `getaddrinfo`), 문장 단위 라인 디버그(`.sndbg.json` `"lines"` + `snc trace`), 다중 문서 LSP + `documentSymbol` + `use` 해석, Git `#tag`/`#commit` 핀닝, 제로 의존성 VS Code 확장(`lang/editors/vscode/`).

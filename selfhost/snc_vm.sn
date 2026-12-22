@@ -396,7 +396,17 @@ pub fn vp_parse_primary(vp: i64) -> i64 effects { mem } {
       return 0;
     }
     adv(c);
-    // 함수 / 내장 호출
+    // 함수 / 내장 호출 (명시적 제네릭 <T>(...) 허용)
+    if is_sym(c, '<') && vp_find_loc(vp, np, nl) < 0 && find_const_idx(c, np, nl) < 0 {
+      let sv = cget(c, 7);
+      let mut gd = 1;
+      adv(c);
+      while gd > 0 && cur_k(c) != 5 {
+        if is_sym(c, '<') { gd = gd + 1; } else if is_sym(c, '>') { gd = gd - 1; }
+        adv(c);
+      }
+      if !is_sym(c, '(') { cset(c, 7, sv); }
+    }
     if is_sym(c, '(') {
       adv(c);
       let bid = match_builtin(s, np, nl);
@@ -446,9 +456,16 @@ pub fn vp_parse_primary(vp: i64) -> i64 effects { mem } {
       mem_set_i64(vp, 24, mem_get_i64(mem_get_i64(vp, 10), fid));
       return vp_emit(vp, 40, argc, fid);
     }
-    // 로컬 변수 참조
+    // 로컬 변수 참조 또는 const 전역 상수
     let lidx = vp_find_loc(vp, np, nl);
-    if lidx < 0 { mem_set_i64(vp, 17, 112); return 0; }
+    if lidx < 0 {
+      let cidx = find_const_idx(c, np, nl);
+      if cidx >= 0 {
+        mem_set_i64(vp, 24, mem_get_i64(cget(c, 141), cidx));
+        return vp_emit(vp, 1, 0, mem_get_i64(cget(c, 140), cidx));
+      }
+      mem_set_i64(vp, 17, 112); return 0;
+    }
     mem_set_i64(vp, 24, mem_get_i64(mem_get_i64(vp, 21), lidx));
     return vp_emit(vp, 5, 0, lidx);
   }
@@ -1015,13 +1032,21 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
   let mut im_ord = 0;
   while cur_k(c) != 5 {
     if is_kw3(c, 'p', 'u', 'b') { adv(c); }
-    if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw4(c, 'e', 'n', 'u', 'm') {
+    if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw4(c, 'e', 'n', 'u', 'm') || is_kw5(c, 't', 'r', 'a', 'i', 't') {
       adv(c);
       while cur_k(c) != 5 && !is_sym(c, '{') { adv(c); }
       skip_braces(c);
+    } else if is_kw5(c, 'c', 'o', 'n', 's', 't') {
+      adv(c);
+      while cur_k(c) != 5 && !is_sym(c, ';') { adv(c); }
+      if is_sym(c, ';') { adv(c); }
     } else if is_kw4(c, 'i', 'm', 'p', 'l') {
       adv(c);
-      let imp_tp = cur_p(c); let imp_tl = cur_l(c); adv(c); // impl T
+      let mut imp_tp = cur_p(c); let mut imp_tl = cur_l(c); adv(c); // impl T [for S]
+      if is_kw3(c, 'f', 'o', 'r') {
+        adv(c);
+        imp_tp = cur_p(c); imp_tl = cur_l(c); adv(c);
+      }
       let imp_sid = find_struct_idx(c, imp_tp, imp_tl);
       expect_sym(c, '{');
       while !is_sym(c, '}') && cur_k(c) != 5 {

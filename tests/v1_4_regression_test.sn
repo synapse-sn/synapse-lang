@@ -1,0 +1,156 @@
+// Synapse Lang v1.4.0 종합 회귀 테스트 (tests/v1_4_regression_test.sn)
+// 검증 항목: const, trait + impl Trait for Struct, 제네릭, 경로 민감 SMT(if/early-return/곱셈),
+//           std/path, std/utf8, std/collections (StrMap, vec_sort_i64, vec_bsearch_i64)
+// VM(--vm --leak-fail) 및 네이티브(snc run) 모두 leaks=0 통과 필수
+
+use std.vec;
+use std.path;
+use std.utf8;
+use std.collections;
+
+const LIMIT_BASE: i64 = 100;
+const NEG_OFFSET: i64 = -7;
+
+trait Measurable {
+  fn measure(self) -> i64;
+}
+
+struct Box2D {
+  w: i64,
+  h: i64,
+}
+
+impl Measurable for Box2D {
+  fn measure(self) -> i64 effects { mem } {
+    return self.w * self.h;
+  }
+}
+
+fn identity<T>(x: T) -> T effects { pure } {
+  return x;
+}
+
+fn clamp_nonneg(x: i64) -> i64 ensures { result >= 0 } effects { pure } {
+  if x < 0 {
+    return 0;
+  }
+  return x;
+}
+
+fn bounded_mul(a: i64, b: i64) -> i64
+  requires { a >= 1 && a <= 10 && b >= 2 && b <= 5 }
+  ensures { result >= 2 && result <= 50 }
+  effects { pure }
+{
+  return a * b;
+}
+
+fn test_const_and_generics() -> i64 effects { pure } {
+  let v1 = LIMIT_BASE + NEG_OFFSET;
+  if v1 != 93 { return 1; }
+  let g1 = identity<i64>(42);
+  if g1 != 42 { return 2; }
+  let g2 = identity(99);
+  if g2 != 99 { return 3; }
+  if clamp_nonneg(-5) != 0 || clamp_nonneg(17) != 17 { return 4; }
+  if bounded_mul(3, 4) != 12 { return 5; }
+  return 0;
+}
+
+fn test_trait_impl() -> i64 effects { mem } {
+  let b = Box2D { w: 6, h: 7 };
+  let area = b.measure();
+  mem_free(b);
+  if area != 42 { return 1; }
+  return 0;
+}
+
+fn test_std_path() -> i64 effects { mem } {
+  if path_is_safe_rel("src/main.sn") != 1 { return 1; }
+  if path_is_safe_rel("../secret.txt") != 0 { return 2; }
+  if path_is_safe_rel("a/../../b") != 0 { return 3; }
+  if path_is_safe_rel("/etc/passwd") != 0 { return 4; }
+  if path_is_safe_rel("C:\\Windows\\win.ini") != 0 { return 5; }
+
+  let out = mem_alloc(128);
+  let jl = path_join("lang/std/", "/path.sn", out, 128);
+  if jl != 16 || mem_get_u8(out, 0) != 'l' || mem_get_u8(out, 9) != 'p' { mem_free(out); return 6; }
+  let bl = path_basename("lang/std/path.sn", out, 128);
+  if bl != 7 || mem_get_u8(out, 0) != 'p' || mem_get_u8(out, 6) != 'n' { mem_free(out); return 7; }
+  let dl = path_dirname("lang/std/path.sn", out, 128);
+  if dl != 8 || mem_get_u8(out, 5) != 's' { mem_free(out); return 8; }
+  let el = path_ext("lang/std/path.sn", out, 128);
+  if el != 2 || mem_get_u8(out, 0) != 's' || mem_get_u8(out, 1) != 'n' { mem_free(out); return 9; }
+  mem_free(out);
+  return 0;
+}
+
+fn test_std_utf8() -> i64 effects { mem } {
+  let buf = mem_alloc(32);
+  let mut p: i64 = 0;
+  // 'A' (1B) + U+00E9 'é' (2B) + U+AC00 '가' (3B) + U+1F600 😀 (4B) = 10B, 4 chars
+  p = p + utf8_encode(65, buf, p);
+  p = p + utf8_encode(0xE9, buf, p);
+  p = p + utf8_encode(0xAC00, buf, p);
+  p = p + utf8_encode(0x1F600, buf, p);
+  if p != 10 { mem_free(buf); return 1; }
+  if utf8_is_valid(buf, p) != 1 { mem_free(buf); return 2; }
+  if utf8_char_count(buf, p) != 4 { mem_free(buf); return 3; }
+
+  let cp_box = mem_alloc(8);
+  let w3 = utf8_decode_at(buf, p, 3, cp_box);
+  let cp3 = mem_get_i64(cp_box, 0);
+  let w4 = utf8_decode_at(buf, p, 6, cp_box);
+  let cp4 = mem_get_i64(cp_box, 0);
+  mem_free(cp_box);
+  if w3 != 3 || cp3 != 0xAC00 || w4 != 4 || cp4 != 0x1F600 { mem_free(buf); return 4; }
+
+  // 잘못된 대리쌍(0xD800) 거부 확인
+  if utf8_encode(0xD800, buf, 0) != -1 { mem_free(buf); return 5; }
+  // 과장 인코딩(0xC0 0x80) 거부 확인
+  mem_set_u8(buf, 0, 0xC0); mem_set_u8(buf, 1, 0x80);
+  if utf8_is_valid(buf, 2) != 0 { mem_free(buf); return 6; }
+  mem_free(buf);
+  return 0;
+}
+
+fn test_std_collections() -> i64 effects { mem } {
+  let m = strmap_new(8);
+  if m == 0 { return 1; }
+  strmap_set(m, "alpha", 10);
+  strmap_set(m, "beta", 20);
+  strmap_set(m, "gamma", 30);
+  strmap_set(m, "beta", 25);
+  if strmap_len(m) != 3 { strmap_free(m); return 2; }
+
+  let out = mem_alloc(8);
+  let f1 = strmap_get(m, "beta", out);
+  let v1 = mem_get_i64(out, 0);
+  let f2 = strmap_get(m, "missing", out);
+  strmap_del(m, "alpha");
+  let f3 = strmap_get(m, "alpha", out);
+  mem_free(out);
+  let mlen = strmap_len(m);
+  strmap_free(m);
+  if f1 != 1 || v1 != 25 || f2 != 0 || f3 != 0 || mlen != 2 { return 3; }
+
+  let v = vec_new(8);
+  vec_push(v, 42); vec_push(v, 7); vec_push(v, 99); vec_push(v, -3); vec_push(v, 15);
+  vec_sort_i64(v);
+  let ok_ord = vec_get(v, 0) == -3 && vec_get(v, 1) == 7 && vec_get(v, 2) == 15 && vec_get(v, 3) == 42 && vec_get(v, 4) == 99;
+  let idx = vec_bsearch_i64(v, 42);
+  let miss = vec_bsearch_i64(v, 100);
+  vec_free(v);
+  if !ok_ord || idx != 3 || miss != -1 { return 4; }
+  return 0;
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  if test_const_and_generics() != 0 { return 1; }
+  if test_trait_impl() != 0 { return 2; }
+  if test_std_path() != 0 { return 3; }
+  if test_std_utf8() != 0 { return 4; }
+  if test_std_collections() != 0 { return 5; }
+  print_i64(1400);
+  return 0;
+}

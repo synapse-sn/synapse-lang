@@ -137,15 +137,34 @@ pub fn find_struct_drop_lbl(c: i64, sid: i64) -> i64 effects { mem } {
   return -1;
 }
 
+// 타입 코드 + CaMeL 보안 태그 파싱:
+// c[134] = sec (0=plain, 1=Tainted, 2=Secret, 3=Trusted)
 pub fn parse_type_code(c: i64) -> i64 effects { mem } {
+  cset(c, 134, 0);
   if cur_k(c) != 2 { return 0; }
   let p = cur_p(c);
   let l = cur_l(c);
   let s = cget(c, 0);
+  let mut sec = 0;
+  if eq7(s, p, l, 'T', 'a', 'i', 'n', 't', 'e', 'd') { sec = 1; }
+  else if eq6(s, p, l, 'S', 'e', 'c', 'r', 'e', 't') { sec = 2; }
+  else if eq7(s, p, l, 'T', 'r', 'u', 's', 't', 'e', 'd') { sec = 3; }
+  if sec != 0 {
+    adv(c);
+    let mut inner_tc = 0;
+    if is_sym(c, '<') {
+      adv(c);
+      inner_tc = parse_type_code(c);
+      while !is_sym(c, '>') && cur_k(c) != 5 { adv(c); }
+      if is_sym(c, '>') { adv(c); }
+    }
+    cset(c, 134, sec);
+    return inner_tc;
+  }
   let mut tc = 0;
   if eq3(s, p, l, 'f', '6', '4') { tc = 1; }
   else if eq3(s, p, l, 'f', '3', '2') { tc = 2; }
-  else if eq3(s, p, l, 's', 't', 'r') { tc = 3; }
+  else if eq3(s, p, l, 's', 't', 'r') || eq3(s, p, l, 'S', 't', 'r') { tc = 3; }
   else {
     let sid = find_struct_idx(c, p, l);
     if sid >= 0 { tc = 100 + sid; }
@@ -155,12 +174,38 @@ pub fn parse_type_code(c: i64) -> i64 effects { mem } {
     }
   }
   skip_type(c);
+  cset(c, 134, 0);
   return tc;
+}
+
+// 정적 타입 호환성 검사 (호환=1, 불일치=0 -> ERR 49)
+pub fn types_compat(expect_ty: i64, actual_ty: i64) -> i64 effects { pure } {
+  if expect_ty < 0 || actual_ty < 0 { return 1; } // 제네릭 타입 파라미터
+  if expect_ty == actual_ty { return 1; }
+  if expect_ty == 0 {
+    // i64/포인터: f64/f32 비트패턴·str 포인터·region 핸들 허용, 명목 struct/enum은 차단
+    if actual_ty < 100 { return 1; }
+    return 0;
+  }
+  if expect_ty == 3 {
+    // str: C 문자열 버퍼(i64) 허용
+    if actual_ty == 0 { return 1; }
+    return 0;
+  }
+  return 0;
+}
+
+// 두 보안 태그 병합 (Secret > Tainted > Trusted/Plain)
+pub fn merge_sec(a: i64, b: i64) -> i64 effects { pure } {
+  if a == 2 || b == 2 { return 2; }
+  if a == 1 || b == 1 { return 1; }
+  if a == 3 && b == 3 { return 3; }
+  return 0;
 }
 
 pub fn reg_fn_anon(c: i64, is_pub: i64, arity: i64, ret_ty: i64) -> i64 effects { mem } {
   let n = cget(c, 23);
-  if n >= 1020 { fail_err(c, 30); return 0; }
+  if n >= 2040 { fail_err(c, 30); return 0; }
   let lbl = new_lbl(c);
   mem_set_i64(cget(c, 20), n, 0);
   mem_set_i64(cget(c, 21), n, 0);
@@ -279,11 +324,260 @@ pub fn scan_enum_decl(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
-pub fn scan_impl_decl(c: i64) -> i64 effects { mem } {
-  adv(c); // 'impl'
+// ===================== const 전역 상수 & trait 선언/검증 & 클로저 캡처 =====================
+
+pub fn find_const_idx(c: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let cnt = cget(c, 142);
+  let cp = cget(c, 138);
+  let cl = cget(c, 139);
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(cp, i), mem_get_i64(cl, i), p, l) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn scan_const_decl(c: i64) -> i64 effects { mem } {
+  adv(c); // 'const'
+  let np = cur_p(c);
+  let nl = cur_l(c);
+  adv(c);
+  let mut cty = 0;
+  if is_sym(c, ':') { adv(c); cty = parse_type_code(c); }
+  expect_sym(c, '=');
+  let mut neg = 0;
+  if is_sym(c, '-') { neg = 1; adv(c); }
+  let mut cval = 0;
+  if cur_k(c) == 1 {
+    cval = cur_v(c);
+    if neg != 0 { cval = 0 - cval; }
+    adv(c);
+  } else if cur_k(c) == 6 {
+    cval = cur_v(c);
+    if neg != 0 { cval = bit_xor(cval, shl(1, 63)); }
+    cty = 1;
+    adv(c);
+  } else if is_kw4(c, 't', 'r', 'u', 'e') {
+    cval = 1; adv(c);
+  } else if is_kw5(c, 'f', 'a', 'l', 's', 'e') {
+    cval = 0; adv(c);
+  }
+  expect_sym(c, ';');
+  let cnt = cget(c, 142);
+  if cnt < 255 {
+    mem_set_i64(cget(c, 138), cnt, np);
+    mem_set_i64(cget(c, 139), cnt, nl);
+    mem_set_i64(cget(c, 140), cnt, cval);
+    mem_set_i64(cget(c, 141), cnt, cty);
+    cset(c, 142, cnt + 1);
+  }
+  return 0;
+}
+
+pub fn find_trait_idx(c: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let cnt = cget(c, 147);
+  let tp = cget(c, 143);
+  let tl = cget(c, 144);
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(tp, i), mem_get_i64(tl, i), p, l) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn scan_trait_decl(c: i64) -> i64 effects { mem } {
+  adv(c); // 'trait'
   let tp = cur_p(c);
   let tl = cur_l(c);
   adv(c);
+  let tid = cget(c, 147);
+  if tid >= 120 { skip_braces(c); return 0; }
+  let mstart = cget(c, 150);
+  let mut mcnt = 0;
+  expect_sym(c, '{');
+  while !is_sym(c, '}') && cur_k(c) != 5 {
+    if is_kw3(c, 'p', 'u', 'b') { adv(c); }
+    if is_kw2(c, 'f', 'n') {
+      adv(c);
+      let mp = cur_p(c);
+      let ml = cur_l(c);
+      adv(c);
+      let mi = mstart + mcnt;
+      if mi < 510 {
+        mem_set_i64(cget(c, 148), mi, mp);
+        mem_set_i64(cget(c, 149), mi, ml);
+        mcnt = mcnt + 1;
+      }
+      while !is_sym(c, ';') && !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
+      if is_sym(c, '{') { skip_braces(c); } else if is_sym(c, ';') { adv(c); }
+    } else {
+      adv(c);
+    }
+  }
+  expect_sym(c, '}');
+  mem_set_i64(cget(c, 143), tid, tp);
+  mem_set_i64(cget(c, 144), tid, tl);
+  mem_set_i64(cget(c, 145), tid, mstart);
+  mem_set_i64(cget(c, 146), tid, mcnt);
+  cset(c, 147, tid + 1);
+  cset(c, 150, mstart + mcnt);
+  return 0;
+}
+
+// 람다/렉시컬 클로저 등록 및 캡처 코드 방출 (캡처 0개=C 콜백 호환 bare fn ptr, 캡처 1..4개=힙 클로저 객체 [fn_ptr, cap0..])
+pub fn emit_lambda_or_closure(c: i64) -> i64 effects { mem } {
+  let lc = cget(c, 125);
+  if lc >= 120 { fail_err(c, 30); return 0; }
+  let llbl = new_lbl(c);
+  let ltok = cget(c, 7);
+  mem_set_i64(cget(c, 122), lc, llbl);
+  mem_set_i64(cget(c, 123), lc, ltok);
+  mem_set_i64(cget(c, 124), lc, cget(c, 59));
+  cset(c, 125, lc + 1);
+
+  // 람다 파라미터 이름 수집
+  let lp_p = mem_alloc(128);
+  let lp_l = mem_alloc(128);
+  let mut lpcnt = 0;
+  if is_sym(c, '|' * 256 + '|') {
+    adv(c);
+  } else {
+    adv(c);
+    while !is_sym(c, '|') && cur_k(c) != 5 {
+      if cur_k(c) == 2 && lpcnt < 16 {
+        mem_set_i64(lp_p, lpcnt, cur_p(c));
+        mem_set_i64(lp_l, lpcnt, cur_l(c));
+        lpcnt = lpcnt + 1;
+      }
+      adv(c);
+      if is_sym(c, ':') { adv(c); skip_type(c); }
+      if is_sym(c, ',') { adv(c); }
+    }
+    expect_sym(c, '|');
+  }
+  let body_start = cget(c, 7);
+  skip_lambda_body(c);
+  let body_end = cget(c, 7);
+
+  // 본문 내 외부 지역 변수 캡처 스캔 (최대 4개)
+  let s = cget(c, 0);
+  let mut cap_cnt = 0;
+  let cap_lidx = mem_alloc(32);
+  let mut ti = body_start;
+  while ti < body_end && cap_cnt < 4 {
+    if tk_kind(c, ti) == 2 {
+      let tp = tk_pos(c, ti);
+      let tl = tk_len(c, ti);
+      let prev_dot = ti > body_start && tk_kind(c, ti - 1) == 4 && tk_val(c, ti - 1) == '.';
+      let next_call = ti + 1 < body_end && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(';
+      if !prev_dot && !next_call {
+        let mut is_lpar = 0;
+        let mut pi = 0;
+        while pi < lpcnt {
+          if eq_slice(s, mem_get_i64(lp_p, pi), mem_get_i64(lp_l, pi), tp, tl) { is_lpar = 1; break; }
+          pi = pi + 1;
+        }
+        if is_lpar == 0 {
+          let olidx = find_loc_idx(c, tp, tl);
+          if olidx >= 0 {
+            let mut dup = 0;
+            let mut ci = 0;
+            while ci < cap_cnt {
+              if mem_get_i64(cap_lidx, ci) == olidx { dup = 1; break; }
+              ci = ci + 1;
+            }
+            if dup == 0 {
+              mem_set_i64(cap_lidx, cap_cnt, olidx);
+              mem_set_i64(cget(c, 152), lc * 4 + cap_cnt, tp);
+              mem_set_i64(cget(c, 153), lc * 4 + cap_cnt, tl);
+              mem_set_i64(cget(c, 154), lc * 4 + cap_cnt, mem_get_i64(cget(c, 90), olidx));
+              cap_cnt = cap_cnt + 1;
+            }
+          }
+        }
+      }
+    }
+    ti = ti + 1;
+  }
+  mem_set_i64(cget(c, 151), lc, cap_cnt);
+  mem_free(lp_p); mem_free(lp_l);
+
+  if cap_cnt == 0 {
+    mem_free(cap_lidx);
+    cset(c, 92, 0);
+    return e_lea_rip(c, llbl);
+  }
+  // 캡처 클로저 환경 할당: [fn_ptr, cap0, cap1, ...] (W^X 안전 힙 객체, 타입코드=98)
+  e_mov_imm(c, 1, (1 + cap_cnt) * 8);
+  e_call(c, cget(c, 32)); // rt_alloc
+  let d_cl = push_tmp(c, 0);
+  e_lea_rip(c, llbl);
+  e_mov_rr(c, 2, 0);
+  e_mov_rm_rbp(c, 0, d_cl);
+  e3(c, 0x48, 0x89, 0x10); // mov [rax], rdx (fn_ptr)
+  let mut ci = 0;
+  while ci < cap_cnt {
+    load_loc(c, 2, mem_get_i64(cap_lidx, ci));
+    e_mov_rm_rbp(c, 0, d_cl);
+    e3(c, 0x48, 0x89, 0x90); e_u32(c, (1 + ci) * 8);
+    ci = ci + 1;
+  }
+  mem_free(cap_lidx);
+  e_mov_rm_rbp(c, 0, d_cl);
+  cset(c, 28, cget(c, 28) - 1);
+  cset(c, 92, 98); // Closure type
+  return 0;
+}
+
+// 클로저 변수 호출: cl(a0, a1, ...) -> r10 = cl, call qword ptr [r10]
+pub fn emit_closure_call(c: i64, lidx: i64) -> i64 effects { mem } {
+  let disps = mem_alloc(128);
+  let mut argc = 0;
+  if !is_sym(c, ')') {
+    parse_expr(c);
+    mem_set_i64(disps, argc, push_tmp(c, 0));
+    argc = argc + 1;
+    while is_sym(c, ',') {
+      adv(c);
+      parse_expr(c);
+      mem_set_i64(disps, argc, push_tmp(c, 0));
+      argc = argc + 1;
+    }
+  }
+  expect_sym(c, ')');
+  let mut j = 0;
+  while j < argc {
+    let dp = mem_get_i64(disps, j);
+    if j < 4 { e_mov_rm_rbp(c, arg_reg_of(j), dp); }
+    else { e_mov_rm_rbp(c, 0, dp); e_mov_mr_rsp(c, 32 + (j - 4) * 8, 0); }
+    j = j + 1;
+  }
+  mem_free(disps);
+  cset(c, 28, cget(c, 28) - argc);
+  load_loc(c, 10, lidx); // r10 = closure ptr
+  e3(c, 0x41, 0xFF, 0x12); // call qword ptr [r10]
+  cset(c, 92, 0);
+  cset(c, 134, 0);
+  return 0;
+}
+
+pub fn scan_impl_decl(c: i64) -> i64 effects { mem } {
+  adv(c); // 'impl'
+  let mut tp = cur_p(c);
+  let mut tl = cur_l(c);
+  adv(c);
+  let mut trait_id = -1;
+  if is_kw3(c, 'f', 'o', 'r') {
+    trait_id = find_trait_idx(c, tp, tl);
+    adv(c); // 'for'
+    tp = cur_p(c);
+    tl = cur_l(c);
+    adv(c);
+  }
   let op_arrow = '-' * 256 + '>';
   expect_sym(c, '{');
   while !is_sym(c, '}') && cur_k(c) != 5 {
@@ -338,7 +632,23 @@ pub fn scan_impl_decl(c: i64) -> i64 effects { mem } {
       adv(c);
     }
   }
-  return expect_sym(c, '}');
+  expect_sym(c, '}');
+  // impl Trait for Struct 필수 메서드 누락 검증 (ERR 84: SN-TRAIT-001)
+  if trait_id >= 0 {
+    let ms = mem_get_i64(cget(c, 145), trait_id);
+    let mc = mem_get_i64(cget(c, 146), trait_id);
+    let mut mi = 0;
+    while mi < mc {
+      let req_p = mem_get_i64(cget(c, 148), ms + mi);
+      let req_l = mem_get_i64(cget(c, 149), ms + mi);
+      if find_impl_method(c, tp, tl, req_p, req_l) < 0 {
+        fail_err(c, 84);
+        return 0;
+      }
+      mi = mi + 1;
+    }
+  }
+  return 0;
 }
 
 // RAII / defer 정리 코드 방출 (return 직전 및 함수 종료 직전 LIFO 순서)
@@ -391,12 +701,18 @@ pub fn emit_defers(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// Pass 2: impl 블록 내 메서드 본문 컴파일
+// Pass 2: impl [Trait for] Struct 블록 내 메서드 본문 컴파일
 pub fn compile_impl_block(c: i64) -> i64 effects { mem } {
   adv(c); // 'impl'
-  let tp = cur_p(c);
-  let tl = cur_l(c);
+  let mut tp = cur_p(c);
+  let mut tl = cur_l(c);
   adv(c);
+  if is_kw3(c, 'f', 'o', 'r') {
+    adv(c);
+    tp = cur_p(c);
+    tl = cur_l(c);
+    adv(c);
+  }
   let sid = find_struct_idx(c, tp, tl);
   let op_arrow = '-' * 256 + '>';
   expect_sym(c, '{');
@@ -473,7 +789,7 @@ pub fn compile_impl_block(c: i64) -> i64 effects { mem } {
 
       e_push(c, 5);
       e_mov_rr(c, 5, 4);
-      e_sub_rsp(c, 2240);
+      e_sub_rsp(c, 3264);
       e_mov_mr_rbp(c, -8, 3); e_mov_mr_rbp(c, -16, 12); e_mov_mr_rbp(c, -24, 13);
       e_mov_mr_rbp(c, -32, 14); e_mov_mr_rbp(c, -40, 15); e_mov_mr_rbp(c, -48, 7); e_mov_mr_rbp(c, -56, 6);
 
@@ -504,7 +820,8 @@ pub fn compile_impl_block(c: i64) -> i64 effects { mem } {
       adv(c);
     }
   }
-  return expect_sym(c, '}');
+  expect_sym(c, '}');
+  return 0;
 }
 
 // 대기열에 등록된 인라인 람다 `|a, b| expr` / `|a, b| { ... }` 컴파일
@@ -548,7 +865,7 @@ pub fn compile_queued_lambdas(c: i64) -> i64 effects { mem } {
 
     e_push(c, 5);
     e_mov_rr(c, 5, 4);
-    e_sub_rsp(c, 2240);
+    e_sub_rsp(c, 3264);
     e_mov_mr_rbp(c, -8, 3); e_mov_mr_rbp(c, -16, 12); e_mov_mr_rbp(c, -24, 13);
     e_mov_mr_rbp(c, -32, 14); e_mov_mr_rbp(c, -40, 15); e_mov_mr_rbp(c, -48, 7); e_mov_mr_rbp(c, -56, 6);
 
@@ -560,6 +877,17 @@ pub fn compile_queued_lambdas(c: i64) -> i64 effects { mem } {
       if pi < 4 { store_loc(c, lidx, arg_reg_of(pi)); }
       else { e_mov_rm_rbp(c, 0, 48 + (pi - 4) * 8); store_loc(c, lidx, 0); }
       pi = pi + 1;
+    }
+    // 캡처된 외부 변수를 r10 클로저 환경 포인터에서 로컬 슬롯으로 복원
+    let cap_cnt = mem_get_i64(cget(c, 151), li);
+    let mut ci = 0;
+    while ci < cap_cnt {
+      let clidx = add_loc_idx(c, mem_get_i64(cget(c, 152), li * 4 + ci), mem_get_i64(cget(c, 153), li * 4 + ci), 1);
+      mem_set_i64(cget(c, 90), clidx, mem_get_i64(cget(c, 154), li * 4 + ci));
+      mem_set_i64(cget(c, 121), clidx, 0);
+      e4(c, 0x49, 0x8B, 0x42, (1 + ci) * 8); // mov rax, [r10 + (1+ci)*8]
+      store_loc(c, clidx, 0);
+      ci = ci + 1;
     }
 
     if is_sym(c, '{') {
@@ -580,7 +908,7 @@ pub fn compile_queued_lambdas(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// match expr { pat => body, ... } 문장 코드젠
+// match expr { pat => body, ... } 문장 코드젠 (Enum 완전성 검사 포함 -> ERR 83)
 pub fn parse_match_stmt(c: i64) -> i64 effects { mem } {
   adv(c); // 'match'
   parse_expr(c);
@@ -588,11 +916,15 @@ pub fn parse_match_stmt(c: i64) -> i64 effects { mem } {
   let op_fat = '=' * 256 + '>';
   let op_col2 = ':' * 256 + ':';
   let lend = new_lbl(c);
+  let mut matched_eid = -1;
+  let mut has_wildcard = 0;
+  let mut matched_mask = 0;
   expect_sym(c, '{');
   while !is_sym(c, '}') && cur_k(c) != 5 && cget(c, 30) == 0 {
     let lnext = new_lbl(c);
     let saved_loc_cnt = cget(c, 27);
     if cur_k(c) == 2 && cur_l(c) == 1 && ch_at(cget(c, 0), cur_p(c)) == '_' {
+      has_wildcard = 1;
       adv(c);
       expect_sym(c, op_fat);
       if is_sym(c, '{') { parse_block(c); } else { parse_expr(c); }
@@ -618,6 +950,8 @@ pub fn parse_match_stmt(c: i64) -> i64 effects { mem } {
       let eid = find_enum_idx(c, ep, el);
       let vidx = find_enum_variant(c, eid, vp, vl);
       if eid < 0 || vidx < 0 { fail_err(c, 40); return 0; }
+      matched_eid = eid;
+      if vidx >= 0 && vidx < 63 { matched_mask = bit_or(matched_mask, shl(1, vidx)); }
       let boxed = enum_is_boxed(c, eid);
       e_mov_rm_rbp(c, 0, d_scr);
       if boxed != 0 {
@@ -654,6 +988,19 @@ pub fn parse_match_stmt(c: i64) -> i64 effects { mem } {
     }
   }
   expect_sym(c, '}');
+  // Enum match 완전성 검사: 와일드카드 `_` 없이 누락된 배리언트가 있으면 ERR 83 차단
+  if matched_eid >= 0 && has_wildcard == 0 && cget(c, 30) == 0 {
+    let vcnt = mem_get_i64(cget(c, 105), matched_eid);
+    let mut vi = 0;
+    while vi < vcnt && vi < 63 {
+      if bit_and(matched_mask, shl(1, vi)) == 0 {
+        fail_err(c, 83);
+        vi = vcnt;
+      } else {
+        vi = vi + 1;
+      }
+    }
+  }
   bind_lbl(c, lend);
   cset(c, 28, cget(c, 28) - 1);
   return 0;

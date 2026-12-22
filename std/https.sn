@@ -1,5 +1,6 @@
 // Synapse Lang 표준 라이브러리 — 네이티브 TLS 1.2/1.3 HTTPS 클라이언트 (std/https.sn)
 // Windows 내장 `winhttp.dll` 직결 (외부 OpenSSL DLL 불필요)
+// v1.3.0: 조기 에러 반환 누수 0건 + NUL 종단 1바이트 오버플로 차단 + 범용 메서드(GET/POST/PUT/DELETE) 지원
 
 extern "C" from "winhttp.dll" {
   pub fn wh_open(agent_w: i64, access: i32, proxy_w: i64, bypass_w: i64, flags: i32) -> i64 as "WinHttpOpen";
@@ -13,9 +14,11 @@ extern "C" from "winhttp.dll" {
 
 // ASCII C 문자열을 WinHTTP용 UTF-16LE 버퍼로 변환
 pub fn https_to_utf16(ascii_ptr: i64) -> i64 effects { mem } {
+  if ascii_ptr == 0 { return 0; }
   let mut n = 0;
   while mem_get_u8(ascii_ptr, n) != 0 { n = n + 1; }
   let w = mem_alloc((n + 1) * 2);
+  if w == 0 { return 0; }
   let mut i = 0;
   while i < n {
     mem_set_u8(w, i * 2, mem_get_u8(ascii_ptr, i));
@@ -27,32 +30,76 @@ pub fn https_to_utf16(ascii_ptr: i64) -> i64 effects { mem } {
   return w;
 }
 
+// 범용 HTTPS 요청 (GET/POST/PUT/DELETE + 커스텀 포트 + 요청 본문)
+// out_buf는 최소 2바이트 이상이며, 최대 max_bytes-1 바이트를 읽고 안전하게 NUL 종단한다.
+pub fn https_request(method_ascii: i64, host_ascii: i64, port: i64, path_ascii: i64, body_ptr: i64, body_len: i64, out_buf: i64, max_bytes: i64) -> i64 effects { ffi, mem } {
+  if method_ascii == 0 || host_ascii == 0 || path_ascii == 0 || out_buf == 0 || max_bytes < 2 || port < 1 || port > 65535 {
+    return -10;
+  }
+  let w_agent = https_to_utf16("SynapseLang/1.3");
+  let w_host = https_to_utf16(host_ascii);
+  let w_verb = https_to_utf16(method_ascii);
+  let w_path = https_to_utf16(path_ascii);
+  if w_agent == 0 || w_host == 0 || w_verb == 0 || w_path == 0 {
+    mem_free(w_agent); mem_free(w_host); mem_free(w_verb); mem_free(w_path);
+    return -11;
+  }
+  let mut rc = 0;
+  let mut h_sess = 0;
+  let mut h_conn = 0;
+  let mut h_req = 0;
+  h_sess = wh_open(w_agent, 0, 0, 0, 0);
+  if h_sess == 0 {
+    rc = -1;
+  } else {
+    h_conn = wh_connect(h_sess, w_host, port, 0);
+    if h_conn == 0 {
+      rc = -2;
+    } else {
+      // WINHTTP_FLAG_SECURE = 0x00800000
+      h_req = wh_open_req(h_conn, w_verb, w_path, 0, 0, 0, 0x00800000);
+      if h_req == 0 {
+        rc = -3;
+      } else {
+        let mut blen = body_len;
+        let mut bptr = body_ptr;
+        if bptr == 0 || blen < 0 { bptr = 0; blen = 0; }
+        if wh_send_req(h_req, 0, 0, bptr, blen, blen, 0) == 0 {
+          rc = -4;
+        } else if wh_recv_resp(h_req, 0) == 0 {
+          rc = -5;
+        } else {
+          let rbox = mem_alloc(8);
+          if rbox == 0 {
+            rc = -6;
+          } else {
+            let cap = max_bytes - 1; // NUL 종단 1바이트 예약 (오버플로 방지)
+            let mut total = 0;
+            let mut more = 1;
+            while more != 0 && total < cap {
+              mem_set_i64(rbox, 0, 0);
+              let ok = wh_read_data(h_req, out_buf + total, cap - total, rbox);
+              let got = mem_get_i64(rbox, 0);
+              if ok == 0 || got <= 0 { more = 0; }
+              else if total + got > cap { total = cap; more = 0; }
+              else { total = total + got; }
+            }
+            mem_set_u8(out_buf, total, 0);
+            mem_free(rbox);
+            rc = total;
+          }
+        }
+      }
+    }
+  }
+  if h_req != 0 { wh_close(h_req); }
+  if h_conn != 0 { wh_close(h_conn); }
+  if h_sess != 0 { wh_close(h_sess); }
+  mem_free(w_agent); mem_free(w_host); mem_free(w_verb); mem_free(w_path);
+  return rc;
+}
+
 // HTTPS GET 요청 수행 후 응답 바이트 수 반환 (실패 시 음수)
 pub fn https_get(host_ascii: i64, path_ascii: i64, out_buf: i64, max_bytes: i64) -> i64 effects { ffi, mem } {
-  let w_agent = https_to_utf16("SynapseLang/1.0");
-  let w_host = https_to_utf16(host_ascii);
-  let w_verb = https_to_utf16("GET");
-  let w_path = https_to_utf16(path_ascii);
-  let h_sess = wh_open(w_agent, 0, 0, 0, 0);
-  if h_sess == 0 { return -1; }
-  let h_conn = wh_connect(h_sess, w_host, 443, 0);
-  if h_conn == 0 { wh_close(h_sess); return -2; }
-  // WINHTTP_FLAG_SECURE = 0x00800000
-  let h_req = wh_open_req(h_conn, w_verb, w_path, 0, 0, 0, 0x00800000);
-  if h_req == 0 { wh_close(h_conn); wh_close(h_sess); return -3; }
-  if wh_send_req(h_req, 0, 0, 0, 0, 0, 0) == 0 { wh_close(h_req); wh_close(h_conn); wh_close(h_sess); return -4; }
-  if wh_recv_resp(h_req, 0) == 0 { wh_close(h_req); wh_close(h_conn); wh_close(h_sess); return -5; }
-  let rbox = mem_alloc(8);
-  let mut total = 0;
-  let mut more = 1;
-  while more != 0 && total < max_bytes {
-    mem_set_i64(rbox, 0, 0);
-    let ok = wh_read_data(h_req, out_buf + total, max_bytes - total, rbox);
-    let got = mem_get_i64(rbox, 0);
-    if ok == 0 || got <= 0 { more = 0; } else { total = total + got; }
-  }
-  mem_set_u8(out_buf, total, 0);
-  wh_close(h_req); wh_close(h_conn); wh_close(h_sess);
-  mem_free(rbox); mem_free(w_agent); mem_free(w_host); mem_free(w_verb); mem_free(w_path);
-  return total;
+  return https_request("GET", host_ascii, 443, path_ascii, 0, 0, out_buf, max_bytes);
 }

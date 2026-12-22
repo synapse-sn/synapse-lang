@@ -1,0 +1,73 @@
+// Synapse Lang v1.3.0 통합 회귀 테스트 (tests/v1_3_regression_test.sn)
+// 검증: std/own Arc(원자적 RC), std/json, std/rand, std/str 확장, Tainted/Trusted 정제 흐름, 관계형 계약, 0-Leak
+use std.own;
+use std.json;
+use std.rand;
+use std.str;
+
+pub fn sanitize_port(raw: Tainted<i64>) -> Trusted<i64>
+  ensures { result >= 1 && result <= 65535 }
+  effects { pure }
+{
+  return clamp(raw, 1, 65535);
+}
+
+pub fn safe_div_req(a: i64, b: i64) -> i64
+  requires { b != 0 }
+  effects { pure }
+{
+  return a / b;
+}
+
+pub fn test_arc_atomic_refcount() -> i64 effects { mem } {
+  let a1 = arc_new(32);
+  if a1 == 0 { return 1; }
+  mem_set_i64(arc_ptr(a1), 0, 777);
+  let a2 = arc_clone(a1);
+  if arc_count(a1) != 2 { return 2; }
+  let v = mem_get_i64(arc_ptr(a2), 0);
+  if arc_release(a2) != 1 { return 3; }
+  if arc_release(a1) != 0 { return 4; }
+  if v != 777 { return 5; }
+  return 0;
+}
+
+pub fn test_std_json_parser() -> i64 effects { mem } {
+  let raw = "{\"ok\":true,\"port\":8080,\"neg\":-42,\"name\":\"synapse\\nv1.3\"}";
+  let mut rlen = 0;
+  while mem_get_u8(raw, rlen) != 0 { rlen = rlen + 1; }
+  if json_get_bool(raw, rlen, "ok", 0) != 1 { return 1; }
+  if json_get_i64(raw, rlen, "port", 0) != 8080 { return 2; }
+  if json_get_i64(raw, rlen, "neg", 0) != -42 { return 3; }
+  let out = mem_alloc(64);
+  let sl = json_get_str(raw, rlen, "name", out, 64);
+  let ok = sl == 12 && mem_get_u8(out, 0) == 's' && mem_get_u8(out, 7) == '\n';
+  mem_free(out);
+  if !ok { return 4; }
+  return 0;
+}
+
+pub fn test_std_rand_and_str_ext() -> i64 effects { mem } {
+  let rng = rng_new(12345);
+  let v1 = rng_range(rng, 10, 20);
+  let v2 = rng_range(rng, 10, 20);
+  rng_free(rng);
+  if v1 < 10 || v1 >= 20 || v2 < 10 || v2 >= 20 { return 1; }
+
+  let s = str_from_cstr("  -4096 \t\n");
+  let trimmed = str_trim(s);
+  let parsed = str_parse_i64(trimmed, 0);
+  let sw = str_starts_with(trimmed, "-40");
+  str_free(trimmed);
+  str_free(s);
+  if parsed != -4096 || sw != 1 { return 2; }
+  return 0;
+}
+
+pub fn test_taint_sanitize_and_req() -> i64 effects { pure } {
+  let raw: Tainted<i64> = 99999;
+  let safe = sanitize_port(raw);
+  if safe != 65535 { return 1; }
+  if safe_div_req(100, 5) != 20 { return 2; }
+  return 0;
+}

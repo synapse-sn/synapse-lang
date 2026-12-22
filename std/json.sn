@@ -1,0 +1,111 @@
+// Synapse Lang 표준 라이브러리 — 0-Dep 순수 .sn JSON 파서 & 빌더 (std/json.sn)
+// Windows / Linux / VM 전 플랫폼 100% 호환
+
+pub fn json_find_key_val(buf: i64, len: i64, key_cstr: i64) -> i64 effects { mem } {
+  if buf == 0 || key_cstr == 0 || len <= 0 { return -1; }
+  let mut klen = 0;
+  while mem_get_u8(key_cstr, klen) != 0 { klen = klen + 1; }
+  let mut in_str = 0;
+  let mut i = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    if in_str != 0 {
+      if ch == '\\' && i + 1 < len { i = i + 2; continue; }
+      if ch == '"' { in_str = 0; }
+      i = i + 1;
+      continue;
+    }
+    if ch == '"' {
+      // 키 문자열 매칭 검사 (따옴표 경계 정확히 확인)
+      let ks = i + 1;
+      let mut ke = ks;
+      while ke < len {
+        let kc = mem_get_u8(buf, ke);
+        if kc == '\\' && ke + 1 < len { ke = ke + 2; continue; }
+        if kc == '"' { break; }
+        ke = ke + 1;
+      }
+      if ke < len && ke - ks == klen {
+        let mut eq = 1;
+        let mut j = 0;
+        while j < klen {
+          if mem_get_u8(buf, ks + j) != mem_get_u8(key_cstr, j) { eq = 0; break; }
+          j = j + 1;
+        }
+        if eq != 0 {
+          let mut p = ke + 1;
+          while p < len && (mem_get_u8(buf, p) == ' ' || mem_get_u8(buf, p) == '\t' || mem_get_u8(buf, p) == '\r' || mem_get_u8(buf, p) == '\n') { p = p + 1; }
+          if p < len && mem_get_u8(buf, p) == ':' {
+            p = p + 1;
+            while p < len && (mem_get_u8(buf, p) == ' ' || mem_get_u8(buf, p) == '\t' || mem_get_u8(buf, p) == '\r' || mem_get_u8(buf, p) == '\n') { p = p + 1; }
+            return p;
+          }
+        }
+      }
+      i = ke + 1;
+      continue;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn json_get_i64(buf: i64, len: i64, key_cstr: i64, def: i64) -> i64 effects { mem } {
+  let vp = json_find_key_val(buf, len, key_cstr);
+  if vp < 0 || vp >= len { return def; }
+  let mut i = vp;
+  let mut neg = 0;
+  if mem_get_u8(buf, i) == '-' { neg = 1; i = i + 1; }
+  let mut any = 0;
+  let mut v = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    if ch >= '0' && ch <= '9' { v = v * 10 + (ch - '0'); any = 1; i = i + 1; }
+    else { break; }
+  }
+  if any == 0 { return def; }
+  if neg != 0 { return 0 - v; }
+  return v;
+}
+
+pub fn json_get_bool(buf: i64, len: i64, key_cstr: i64, def: i64) -> i64 effects { mem } {
+  let vp = json_find_key_val(buf, len, key_cstr);
+  if vp < 0 || vp >= len { return def; }
+  if vp + 4 <= len && mem_get_u8(buf, vp) == 't' && mem_get_u8(buf, vp + 1) == 'r' && mem_get_u8(buf, vp + 2) == 'u' && mem_get_u8(buf, vp + 3) == 'e' {
+    return 1;
+  }
+  if vp + 5 <= len && mem_get_u8(buf, vp) == 'f' && mem_get_u8(buf, vp + 1) == 'a' && mem_get_u8(buf, vp + 2) == 'l' && mem_get_u8(buf, vp + 3) == 's' && mem_get_u8(buf, vp + 4) == 'e' {
+    return 0;
+  }
+  return def;
+}
+
+pub fn json_get_str(buf: i64, len: i64, key_cstr: i64, out: i64, max_out: i64) -> i64 effects { mem } {
+  if out == 0 || max_out < 1 { return -1; }
+  let vp = json_find_key_val(buf, len, key_cstr);
+  if vp < 0 || vp >= len || mem_get_u8(buf, vp) != '"' { return -1; }
+  let mut i = vp + 1;
+  let mut op = 0;
+  while i < len && op < max_out - 1 {
+    let ch = mem_get_u8(buf, i);
+    if ch == '"' {
+      mem_set_u8(out, op, 0);
+      return op;
+    }
+    if ch == '\\' && i + 1 < len {
+      let nx = mem_get_u8(buf, i + 1);
+      if nx == 'n' { mem_set_u8(out, op, '\n'); }
+      else if nx == 'r' { mem_set_u8(out, op, '\r'); }
+      else if nx == 't' { mem_set_u8(out, op, '\t'); }
+      else { mem_set_u8(out, op, nx); }
+      op = op + 1;
+      i = i + 2;
+    } else {
+      mem_set_u8(out, op, ch);
+      op = op + 1;
+      i = i + 1;
+    }
+  }
+  mem_set_u8(out, op, 0);
+  return op;
+}
