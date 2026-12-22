@@ -402,6 +402,56 @@ pub fn test_deterministic_fuzz_100() -> i64 effects { mem } {
   return 0;
 }
 
+// 7) v1.5.0 옵티마이저 회귀: 7-GPR 루프 가중 레지스터 할당 · 중첩 소형 함수 인라이닝(매개변수 섀도잉) · 순수 XMM f64 트리 평가 · LEA(*3/*5/*9)
+fn opt_leaf_mix(a: i64, b: i64) -> i64 effects { pure } {
+  return (a * 3 + b * 5) + bit_xor(a * 9, b);
+}
+
+fn opt_nested_mix(a: i64, b: i64) -> i64 effects { pure } {
+  let t = opt_leaf_mix(a + 1, b + 2);
+  return opt_leaf_mix(t, a) + b;
+}
+
+pub fn test_optimizer_regalloc_inline_f64() -> i64 effects { pure } {
+  let mut a: i64 = 3;
+  let mut b: i64 = 7;
+  let mut c: i64 = 11;
+  let mut d: i64 = 17;
+  let mut e: i64 = 23;
+  let mut f: i64 = 29;
+  let mut i: i64 = 0;
+  while i < 200 {
+    let m = opt_nested_mix(a, b);
+    a = bit_and(a + m, 65535);
+    b = bit_and(b * 3 + c, 65535);
+    c = bit_and(c * 5 + d, 65535);
+    d = bit_and(d * 9 + e, 65535);
+    e = bit_and(bit_xor(e, f) + i, 65535);
+    f = bit_and(bit_or(f, 1) + a, 65535);
+    i = i + 1;
+  }
+  let int_sum = a + b + c + d + e + f;
+
+  let mut fx = f64_from_i64(1);
+  let mut fy = f64_div(f64_from_i64(1), f64_from_i64(4));
+  let c0 = f64_div(f64_from_i64(3), f64_from_i64(8));
+  let c1 = f64_div(f64_from_i64(1), f64_from_i64(2));
+  let mut k: i64 = 0;
+  while k < 64 {
+    let t = f64_sub(f64_add(f64_mul(fx, c0), f64_mul(fy, c1)), f64_div(c0, f64_from_i64(2)));
+    fx = f64_add(abs_f64(t), f64_mul(fy, c0));
+    fy = f64_add(t, c1);
+    k = k + 1;
+  }
+  let f_scaled = f64_to_i64(f64_mul(f64_add(fx, fy), f64_from_i64(100000)));
+  if int_sum <= 0 || f_scaled <= 0 { return 1; }
+  let chk = opt_nested_mix(10, 20);
+  if chk != 3200 { return 2; }
+  if f64_eq(f64_add(f64_mul(f64_from_i64(6), f64_from_i64(7)), f64_from_i64(0)), f64_from_i64(42)) != 1 { return 3; }
+  if f64_lt(f64_sub(f64_from_i64(10), f64_from_i64(3)), f64_from_i64(8)) != 1 { return 4; }
+  return 0;
+}
+
 pub fn main() -> i32 effects { io, mem } {
   if test_cpuid_and_sse2_fallback_parity() != 0 { return 1; }
   if test_compiler_arithmetic_bitwise_edges() != 0 { return 2; }
@@ -409,5 +459,6 @@ pub fn main() -> i32 effects { io, mem } {
   if test_structs_enums_region_stress() != 0 { return 4; }
   if test_atomic_spsc_stress() != 0 { return 5; }
   if test_deterministic_fuzz_100() != 0 { return 6; }
+  if test_optimizer_regalloc_inline_f64() != 0 { return 7; }
   return 0;
 }

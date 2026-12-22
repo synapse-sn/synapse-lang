@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.4.0
+# ⚡ Synapse Lang (`snc`) v1.5.0
 
-> **100% Pure `.sn` Self-Hosting Dual-Engine Compiler & AI · SNN · AVX2/128-bit FMA3 (Auto SSE2 Fallback) Self-Evolving Runtime (0% Cargo / Rust / LLVM / MSVC Dependency)**  
+> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`snc_opt`) & AI · SNN · AVX2/128-bit FMA3 (Auto SSE2 Fallback) Self-Evolving Runtime (0% Cargo / Rust / LLVM / MSVC Dependency)**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v1.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v1.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.5.0) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` pairs **Zero-Lifetime Ownership v2 (Field Split-Borrow, O(1) `region` Bump Arena, RAII Auto-Drop)** with first-class **Effects & Contracts**. During development and AI agent loops, it runs instantaneously in a **Generational Memory-Guarded Bytecode VM (`--vm`)** powered by **Time-Series Self-Evolution (`evolve`)** and a **Deterministic Q16.16 SNN (`snn`)**; for release, a single `snc.exe` binary compiles directly to **Windows PE32+ (`.exe`/`.dll`), Linux ELF64 (static PIE & dynamic `.so`), WebAssembly 1.0 (`.wasm`), and `.snb` bytecode** with zero external toolchain dependencies.
 
@@ -23,12 +23,12 @@
 ## 🚀 Installation & Quick Start
 
 ### 1. Download Single Binary (Recommended)
-Download `snc.exe` (`1,472,000 B`) from [v1.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
+Download `snc.exe` (`2,544,640 B`) from [v1.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.5.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC installation is required.
 
 ```powershell
-# Verify SHA-256 checksum (v1.4.0)
+# Verify SHA-256 checksum (v1.5.0)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# Expected: 7883BC9CB9D6BFFF724F7F163BD6C7D106358058ED10C4310DECBC29DF847BA3
+# Expected: 17D3350212E6CB2CA71EB2D8358F93BB210BF6C78C03EA81F71484E4652307F7
 ```
 
 ### 2. Initialize & Run Your First Project
@@ -131,16 +131,20 @@ snc evolve report
 snc snn predict tests\ownership_v2_test.sn
 ```
 
-### 3. Real Benchmarks vs Rust (Windows x86-64, Same Machine)
+### 3. Real Benchmarks vs Rust `-O3` (Windows x86-64, Same Machine Median)
 
-| Benchmark | Synapse Lang v1.1.0 | Rust (`rustc -O` / `--test`) | Result |
-| :--- | :---: | :---: | :---: |
-| **Single-File Compile Time** | **21 ms** (0 ms internal) | 451 ms | **21.5× faster** |
-| **1,000,000 Struct Alloc + Sum + Free** | **`region` 0 ms** (5 KB binary) | `Box::new` 31 ms | **30×+ faster**, 0 `'a` annotations |
-| **5-Test Edit-Run Loop (Cold)** | **VM 53 ms** (Gen-Guard + 0-Leak + SNN) | 325 ms (no Miri) | **6.1× faster** |
-| **204.8M MAC DSP FIR (4096-tap × 50k)** | **AVX2+FMA3 16 ms** (12.8 GMAC/s, 8 KB) | 78 ms (`opt-level=3 target-cpu=native`) | **4.88× faster** |
-| **10-Band Stereo EQ (64s × 200k = 12.8M frames)** | **64-bit `f64x2` 0.86 µs/blk** / **128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× faster · 128-bit RT `-638 dB`** |
-| **Built-in Q16.16 SNN Inference (16→16→4, T=8)** | **16 µs / call** (1,000 calls = 16 ms) | — | 0% external ML deps |
+| Benchmark | Synapse v1.4.0 | **Synapse v1.5.0 (`snc_opt`)** | Rust (`rustc -O3 target-cpu=native`) | Result |
+| :--- | :---: | :---: | :---: | :---: |
+| **Single-File Compile Time** | 34 ms | **24 ms** | 1,049 ms | **43.7× faster** |
+| **Self-Compilation (`snc_self`, 19 modules)** | 16,812 ms | **5,531 ms** | — | **3.04× self-speedup** |
+| **7-GPR Tight Loop (100M iters, checksum `663136429`)** | 156 ms | **16 ms** | 16 ms | **9.75× over v1.4.0 · Ties Rust `-O3`** |
+| **Small Leaf Function Calls (50M iters)** | 375 ms | **109 ms** | 46 ms | **3.44× over v1.4.0** |
+| **Pure Scalar `f64` Biquad+Clipper (10M samples)** | 360 ms | **94 ms** | 34 ms | **3.83× over v1.4.0** |
+| **Total (3-Workload Sum)** | 891 ms | **219 ms** | 96 ms | **4.07× over v1.4.0** |
+| **1,000,000 Struct Alloc + Sum + Free** | `region` 0 ms | **`region` 0 ms** (5 KB) | `Box::new` 31 ms | **30×+ faster**, 0 `'a` annotations |
+| **204.8M MAC DSP FIR (4096-tap × 50k)** | AVX2+FMA3 16 ms | **AVX2+FMA3 16 ms** (12.8 GMAC/s) | 78 ms | **4.88× faster** |
+| **10-Band Stereo EQ (64s × 200k)** | 0.86 µs / 5.23 µs | **64-bit 0.86 µs/blk · 128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× faster · 128-bit `-638 dB`** |
+| **Built-in Q16.16 SNN Inference (16→16→4, T=8)** | 16 µs / call | **16 µs / call** | — | 0% external ML deps |
 
 ### 4. v1.2.2 Production Hardening · Lock-Free Atomics · AVX2/128-bit FMA3 SIMD · Auto SSE2 Fallback
 - **CPUID Runtime Detection + Pure SSE2 Fallback**: Built-in `cpu_features()` (one-time CPUID+XGETBV probe cached in `.idata` for ~1 ns dispatch) and `cpu_set_features(mask)`. All 9 AVX2/FMA3/128-bit kernels transparently fall back to pure baseline SSE2 (including exact Dekker/Veltkamp `TwoProd` + Knuth `TwoSum`) on older x86-64 CPUs with zero `SIGILL` crashes.
@@ -149,6 +153,11 @@ snc snn predict tests\ownership_v2_test.sn
 - **SSE2 / AVX2 / 128-bit FMA3 SIMD**: `f64_fma`, `simd_f32x4_add|mul`, `simd_f32x8_add|mul|fma`, `simd_f32_dot`, `simd_f32_gain`, `simd_f32_mac_buf`, `simd_biquad_stereo_f32` (`f64x2`), **`simd_biquad_stereo_dd128` (128-bit Double-Double, 106-bit significand, `-638 dB` floor)** + [std/f128.sn](./std/f128.sn).
 - **Real-Time Audio DSP ([std/audio.sn](./std/audio.sn))**: Win32 `VirtualLock` RAM pinning + Windows MMCSS `Pro Audio` thread scheduling + Biquad IIR filter.
 - **7-Suite Hardening & Fuzzing Verification**: Verified across VM + Native + Pure DLL + Linux ELF64 including [tests/hardening_suite_test.sn](./tests/hardening_suite_test.sn) and [tests/dll_runtime_host_test.sn](./tests/dll_runtime_host_test.sn).
+
+### 5. v1.5.0 Optimizing Compiler Pass (`selfhost/snc_opt.sn`)
+- **Loop-Weighted 7-GPR Linear Register Allocator**: Scores locals by loop nesting depth (`1 / 16 / 256 / 1024`) to promote the top 6–7 hot integer/pointer locals into callee-saved GPRs (`rbx, r12..r15, rsi, rdi`), while keeping `f64` locals in L1 `[rbp+disp]` for fused SSE2 memory operands without GPR↔XMM crossing penalties. Automatically preserves `rdi` on `elf64-dyn`/`elf64-so` targets and loops containing division or external FFI calls.
+- **Automatic Small Non-Recursive Function Inlining (with v1.4.0 Safety Guards)**: Inlines small functions (`arity <= 4`, `3 <= blen <= 40`, depth `< 2`) directly into the caller scope with zero stack frames and zero-label expansion for single-expression `{ return <expr>; }`, while excluding generic, security-typed (`Tainted`/`Secret`/`Trusted`), contracted (`requires`/`ensures`), `match`, `trait`, and `impl` functions.
+- **Pure-XMM `f64` Expression Tree Evaluator & `i64` Fast Paths**: Evaluates nested `f64_add/sub/mul/div/lt/eq/from_i64` trees inside `xmm0..xmm5` with zero stack spills, alongside 1-cycle `lea` for `* 3/5/9`, 64-bit immediate/register `imul`, and spill-free bitwise/comparison fast paths.
 
 ---
 
@@ -328,9 +337,9 @@ snc pkg verify     # Fails with ERR L=7 on any 1-byte tampering
 
 ## 🔁 3-Stage Self-Hosting Bootstrap
 
-The entire compiler lives in 18 pure `.sn` modules under [selfhost/](./selfhost). After modifying the compiler, verify the 3-stage bit-identical fixed point (`Stage2 == Stage3`) with one command:
+The entire compiler lives in 19 pure `.sn` modules (including `snc_opt.sn`) under [selfhost/](./selfhost). After modifying the compiler, verify the 3-stage bit-identical fixed point (`Stage2 == Stage3`) with one command:
 
 ```powershell
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 1472000B (SHA256: 7883BC9C...DF847BA3)
+# [bootstrap] FIXED-POINT OK 2544640B (SHA256: 17D33502...52307F7)
 ```

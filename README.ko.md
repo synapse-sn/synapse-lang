@@ -1,8 +1,8 @@
-# ⚡ Synapse Lang (`snc`) v1.4.0
+# ⚡ Synapse Lang (`snc`) v1.5.0
 
-> **100% 순수 `.sn` 셀프호스팅 듀얼 엔진 컴파일러 & AI · SNN · AVX2/128-bit FMA3(자동 SSE2 폴백) 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
+> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러(`snc_opt`) & AI · SNN · AVX2/128-bit FMA3(자동 SSE2 폴백) 자가진화 런타임 (Cargo / Rust / LLVM / MSVC 의존성 0%)**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v1.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v1.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.5.0) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2(필드 분리 차용 · `region` O(1) 범프 할당 · RAII Auto-Drop)**와 **효과(Effect)·계약(Contract)**을 1급 문법으로 강제하면서, 개발·테스트·AI 에이전트 단계에서는 **세대-태그 힙 가드 바이트코드 VM(`--vm`) + 시계열 자기개선(`evolve`) + 결정론적 Q16.16 SNN(`snn`)**으로 밀리초 단위 즉시 실행하고, 배포 시에는 단일 바이너리 `snc.exe` 하나로 **Windows PE32+(`.exe`/`.dll`), Linux ELF64(정적 PIE / 동적 `.so`), WebAssembly 1.0(`.wasm`), `.snb` 바이트코드**를 직접 빌드하는 시스템 프로그래밍 언어입니다.
 
@@ -23,12 +23,12 @@
 ## 🚀 설치 및 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 (권장)
-[v1.4.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.4.0)에서 `snc.exe` (`1,472,000 B`)를 받아 `bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
+[v1.5.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v1.5.0)에서 `snc.exe` (`2,544,640 B`)를 받아 `bin/snc.exe` (또는 `PATH` 경로)에 배치하면 바로 사용할 수 있습니다. Cargo, Rust, LLVM, MSVC 설치가 필요 없습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v1.4.0)
+# SHA-256 무결성 검증 (v1.5.0)
 Get-FileHash .\snc.exe -Algorithm SHA256
-# 기대값: 7883BC9CB9D6BFFF724F7F163BD6C7D106358058ED10C4310DECBC29DF847BA3
+# 기대값: 17D3350212E6CB2CA71EB2D8358F93BB210BF6C78C03EA81F71484E4652307F7
 ```
 
 ### 2. 첫 프로젝트 생성 & 실행
@@ -134,16 +134,20 @@ snc evolve report
 snc snn predict tests\ownership_v2_test.sn
 ```
 
-### 3. Rust 대비 실측 비교 벤치마크 (Windows x86-64, 동일 머신 실측)
+### 3. Rust `-O3` 대비 실측 비교 벤치마크 (Windows x86-64, 동일 머신 중앙값)
 
-| 항목 | Synapse Lang v1.1.0 | Rust (`rustc -O` / `--test`) | 비교 |
-| :--- | :---: | :---: | :---: |
-| **단일 파일 컴파일 속도** | **21 ms** (내부 0ms) | 451 ms | **21.5× 빠름** |
-| **100만 회 구조체 할당·연산·해제** | **`region` 0 ms** (5 KB 바이너리) | `Box::new` 31 ms | **30×+ 빠름**, `'a` 0글자 |
-| **5개 테스트 수정-실행 루프 (콜드)** | **VM 53 ms** (세대-태그+누수0+SNN 포함) | 325 ms (Miri 미포함) | **6.1× 빠름** |
-| **2억 MAC DSP FIR (4096-tap × 50k)** | **AVX2+FMA3 16 ms** (12.8 GMAC/s, 8 KB) | 78 ms (`opt-level=3 target-cpu=native`) | **4.88× 빠름** |
-| **10-Band Stereo EQ (64s × 200k = 12.8M 프레임)** | **64-bit `f64x2` 0.86 µs/blk** / **128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× 빠름 · 128-bit 실시간 `-638 dB`** |
-| **내장 Q16.16 SNN 추론 (16→16→4, T=8)** | **16 µs / call** (1,000회 16ms) | — | 외부 ML 라이브러리 0% |
+| 항목 | Synapse v1.4.0 | **Synapse v1.5.0 (`snc_opt`)** | Rust (`rustc -O3 target-cpu=native`) | 비교 |
+| :--- | :---: | :---: | :---: | :---: |
+| **단일 파일 컴파일 속도** | 34 ms | **24 ms** | 1,049 ms | **43.7× 빠름** |
+| **자가 컴파일 (`snc_self`, 19모듈)** | 16,812 ms | **5,531 ms** | — | **3.04× 자가 가속** |
+| **7-GPR 핫 루프 (1억 회, 체크섬 `663136429`)** | 156 ms | **16 ms** | 16 ms | **v1.4.0 대비 9.75× · Rust `-O3` 동률** |
+| **소형 리프 함수 호출 (5천만 회)** | 375 ms | **109 ms** | 46 ms | **v1.4.0 대비 3.44× 가속** |
+| **순수 스칼라 `f64` Biquad+Clipper (1천만 회)** | 360 ms | **94 ms** | 34 ms | **v1.4.0 대비 3.83× 가속** |
+| **벤치마크 3종 총합** | 891 ms | **219 ms** | 96 ms | **v1.4.0 대비 4.07× 가속** |
+| **100만 회 구조체 할당·연산·해제** | `region` 0 ms | **`region` 0 ms** (5 KB) | `Box::new` 31 ms | **30×+ 빠름**, `'a` 0글자 |
+| **2억 MAC DSP FIR (4096-tap × 50k)** | AVX2+FMA3 16 ms | **AVX2+FMA3 16 ms** (12.8 GMAC/s) | 78 ms | **4.88× 빠름** |
+| **10-Band Stereo EQ (64s × 200k)** | 0.86 µs / 5.23 µs | **64-bit 0.86 µs/blk · 128-bit `dd128` 5.23 µs/blk** | 2.14 µs/blk (64-bit) | **64-bit 2.49× 빠름 · 128-bit `-638 dB`** |
+| **내장 Q16.16 SNN 추론 (16→16→4, T=8)** | 16 µs / call | **16 µs / call** | — | 외부 ML 라이브러리 0% |
 
 ### 4. v1.2.2 프로덕션 하드닝 · Lock-free Atomic · AVX2/128-bit FMA3 SIMD · 자동 SSE2 폴백
 - **CPUID 런타임 자동 감지 + 순수 SSE2 폴백**: `cpu_features()`(프로세스당 1회 CPUID+XGETBV 프로브, `.idata` ~1ns 캐시) 및 `cpu_set_features(mask)` 내장. AVX2/FMA3 미지원 구형 x86-64 CPU에서도 9종 SIMD·128-bit 커널이 크래시 없이 순수 SSE2(Dekker/Veltkamp 무오차 `TwoProd` + Knuth `TwoSum` 포함)로 자동 폴백됩니다.
@@ -159,6 +163,11 @@ snc snn predict tests\ownership_v2_test.sn
 - **소유권 v2 & 기호 구간 SMT 검증기 하드닝**: `while`/`for` 루프 2-Pass 이동·이중해제 탐지, `else if` 합류, 암묵적 `own` 이전, 필드/`mem_set_i64` 리전 탈출 차단, `requires` 호출 지점 검증(`V=73`) 및 `--strict` 미증명 사후조건 차단(`V=72`).
 - **Linux x86-64 커널 Syscall 풀 런타임 & WASM 개선**: `elf64`/`elf64-dyn`에서 `SYS_mmap`/`munmap` 힙 할당·파일 I/O·`/proc/self/cmdline`·`PT_GNU_STACK` NX 헤더 지원; `wasm`에서 `&&`/`||` 단락 평가·`break`/`continue`·`clamp`·선형 메모리 지원.
 - **표준 라이브러리 확장 & LSP/CI 강화**: `std/https.sn` 누수·경계 버그 수정 및 범용 `https_request` 추가, `std/own.sn` 스레드 안전 `Arc`, [std/json.sn](./std/json.sn), [std/rand.sn](./std/rand.sn), `std/str.sn` 확장, LSP 줄/열 진단·소유권/계약 실시간 검사, GitHub Actions CI 통합.
+
+### 6. v1.5.0 최적화 패스 (`selfhost/snc_opt.sn`)
+- **루프 가중치 7-GPR 선형 레지스터 할당기**: 루프 중첩 깊이 가중치(`1 / 16 / 256 / 1024`) 기반으로 함수당 상위 6~7개 핫 정수·포인터 변수를 칼리-세이브 GPR(`rbx, r12..r15, rsi, rdi`)에 승격하며, `f64` 지역 변수는 L1 `[rbp+disp]`에 유지해 GPR↔XMM 도메인 크로싱을 제거합니다. `elf64-dyn`/`elf64-so` 및 나눗셈·외부 호출 함수에서는 `rdi`를 자동 보존합니다.
+- **소형 비재귀 함수 자동 인라이닝 (v1.4.0 보안·계약·제네릭 가드 포함)**: `arity <= 4`, `3 <= blen <= 40` 순수·메모리 소형 함수(깊이 `< 2`)를 무스택 프레임으로 인라이닝하며, 제네릭/보안 타입(`Tainted`/`Secret`/`Trusted`)/계약(`requires`/`ensures`)/`match`/`trait`/`impl` 함수는 정적 안전을 위해 자동 제외합니다.
+- **순수 XMM `f64` 표현식 트리 평가기 & `i64` 고속 경로**: 중첩 `f64_add/sub/mul/div/lt/eq/from_i64` 트리를 `xmm0..xmm5` 내부에서 스택 스필 없이 직접 평가하며, `* 3/5/9` 1사이클 `lea`, 64비트 상수/레지스터 `imul`, 비트연산·비교 무스필 고속 경로를 생성합니다.
 
 ---
 
@@ -338,9 +347,9 @@ snc pkg verify     # 1바이트라도 변조되면 ERR L=7 차단
 
 ## 🔁 3단계 셀프호스팅 부트스트랩
 
-컴파일러 소스는 전부 [selfhost/](./selfhost) 아래 18개 순수 `.sn` 모듈로 구성되어 있습니다. 컴파일러를 수정한 뒤 아래 명령 한 줄로 3단계 고정점(`Stage2 == Stage3`)을 검증할 수 있습니다:
+컴파일러 소스는 전부 [selfhost/](./selfhost) 아래 19개 순수 `.sn` 모듈(`snc_opt.sn` 포함)로 구성되어 있습니다. 컴파일러를 수정한 뒤 아래 명령 한 줄로 3단계 고정점(`Stage2 == Stage3`)을 검증할 수 있습니다:
 
 ```powershell
 .\bin\snc.exe bootstrap
-# [bootstrap] FIXED-POINT OK 1472000B (SHA256: 7883BC9C...DF847BA3)
+# [bootstrap] FIXED-POINT OK 2544640B (SHA256: 17D33502...52307F7)
 ```

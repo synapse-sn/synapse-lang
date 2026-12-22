@@ -1,0 +1,800 @@
+// Synapse Lang v1.5.0 네이티브 x86-64 최적화 패스 (selfhost/snc_opt.sn)
+// - 1) 루프 가중치 기반 빈도 지향 선형 레지스터 할당기 (최대 7 GPR: rbx, r12..r15, rsi + 비나눗셈 함수 rdi)
+// - 2) 소형 비재귀 함수 자동 인라이닝 (<= 64 토큰, 깊이 <= 2, ZERO call/ret/프레임 오버헤드)
+// - 3) f64 SSE2 레지스터/메모리 직결 연산 + i64 곱셈/비교 무스필 패스트패스
+// - 컨텍스트 슬롯: 160=fn_decl_tok, 161=fn_body_tok, 162=fn_body_len, 163=fn_inl_ok, 164=inl_depth,
+//                  165=ra_hot_pos, 166=ra_hot_len, 167=ra_hot_reg, 168=ra_hot_cnt, 169=ra_used_mask,
+//                  170=opt_flags, 171=loc_base, 172=xmm_depth
+
+// ===================== SSE2 레지스터/메모리 직결 인코더 =====================
+
+// movq xmm0, r64 (r = 0..15)
+pub fn e_movq_xmm0_r(c: i64, r: i64) -> i64 effects { mem } {
+  let rex = 0x48 + shr(r, 3);
+  e4(c, 0x66, rex, 0x0F, 0x6E);
+  return e1(c, 0xC0 + bit_and(r, 7));
+}
+
+// movq xmm1, r64 (r = 0..15)
+pub fn e_movq_xmm1_r(c: i64, r: i64) -> i64 effects { mem } {
+  let rex = 0x48 + shr(r, 3);
+  e4(c, 0x66, rex, 0x0F, 0x6E);
+  return e1(c, 0xC8 + bit_and(r, 7));
+}
+
+// movsd xmm0, qword ptr [rbp + disp32]
+pub fn e_movsd_xmm0_rbp(c: i64, disp: i64) -> i64 effects { mem } {
+  e4(c, 0xF2, 0x0F, 0x10, 0x85);
+  return e_u32(c, disp);
+}
+
+// <op>sd xmm0, qword ptr [rbp + disp32] (op: 0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div)
+pub fn e_sse2_sd_rbp(c: i64, op: i64, disp: i64) -> i64 effects { mem } {
+  e4(c, 0xF2, 0x0F, op, 0x85);
+  return e_u32(c, disp);
+}
+
+// f64 인자 식 내부에 XMM(xmm2..5)을 덮어쓸 수 있는 일반 함수 호출이 있는지 검사
+pub fn opt_f64_expr_has_call(c: i64, start_ti: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let mut ti = start_ti;
+  let mut pd = 0;
+  while tk_kind(c, ti) != 5 {
+    let k = tk_kind(c, ti);
+    let v = tk_val(c, ti);
+    if k == 4 {
+      if v == '(' { pd = pd + 1; }
+      else if v == ')' {
+        if pd == 0 { return 0; }
+        pd = pd - 1;
+      } else if pd == 0 && (v == ',' || v == ';' || v == '}') {
+        return 0;
+      }
+    } else if k == 2 && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(' {
+      let bid = match_builtin(s, tk_pos(c, ti), tk_len(c, ti));
+      if !(bid == 1 || bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 14 || bid == 15 || bid == 35 || bid == 36 || (bid >= 38 && bid <= 43) || bid == 54 || bid == 55 || bid == 75) {
+        return 1;
+      }
+    }
+    ti = ti + 1;
+  }
+  return 0;
+}
+
+// 순수 XMM 트리 평가기: f64 표현식(리터럴·로컬·f64_add/sub/mul/div/from_i64)을 스택·GPR 왕복 0회로 xmm0에 직접 적재
+pub fn opt_eval_f64_to_xmm0(c: i64) -> i64 effects { mem } {
+  let k = cur_k(c);
+  let nx_k = tk_kind(c, cget(c, 7) + 1);
+  let nx_v = tk_val(c, cget(c, 7) + 1);
+  // 단순 f64 리터럴 (뒤에 연산자 없을 때)
+  if k == 6 && !(nx_k == 4 && (nx_v == '+' || nx_v == '-' || nx_v == '*' || nx_v == '/')) {
+    let fv = cur_v(c);
+    adv(c);
+    e_mov_imm(c, 0, fv);
+    return e4(c, 0x66, 0x48, 0x0F, 0x6E) + e1(c, 0xC0); // movq xmm0, rax
+  }
+  // 단항 음수 f64 리터럴: `-1.0`
+  if k == 4 && cur_v(c) == '-' && nx_k == 6 {
+    let nn_k = tk_kind(c, cget(c, 7) + 2);
+    let nn_v = tk_val(c, cget(c, 7) + 2);
+    if !(nn_k == 4 && (nn_v == '+' || nn_v == '-' || nn_v == '*' || nn_v == '/')) {
+      adv(c);
+      let fv = bit_xor(cur_v(c), shl(1, 63));
+      adv(c);
+      e_mov_imm(c, 0, fv);
+      return e4(c, 0x66, 0x48, 0x0F, 0x6E) + e1(c, 0xC0);
+    }
+  }
+  // 단순 로컬 변수 (스택이면 movsd xmm0, [rbp+disp] 직결, 레지스터면 movq xmm0, r)
+  if k == 2 && !(nx_k == 4 && (nx_v == '(' || nx_v == '[' || nx_v == '.' || nx_v == '+' || nx_v == '-' || nx_v == '*' || nx_v == '/' || nx_v == (':' * 256 + ':'))) {
+    let lidx = find_loc_idx(c, cur_p(c), cur_l(c));
+    if lidx >= 0 && mem_get_i64(cget(c, 121), lidx) == 0 {
+      adv(c);
+      let rr = mem_get_i64(cget(c, 61), lidx);
+      if rr >= 0 { return e_movq_xmm0_r(c, rr); }
+      return e_movsd_xmm0_rbp(c, mem_get_i64(cget(c, 26), lidx));
+    }
+  }
+  // f64 내장 함수 직결 트리 (f64_from_i64 / f64_add / f64_sub / f64_mul / f64_div)
+  if k == 2 && nx_k == 4 && nx_v == '(' {
+    let bid = match_builtin(cget(c, 0), cur_p(c), cur_l(c));
+    if bid == 35 { // f64_from_i64(expr) -> cvtsi2sd xmm0, rax
+      adv(c); adv(c);
+      parse_expr(c); expect_sym(c, ')');
+      return e4(c, 0xF2, 0x48, 0x0F, 0x2A) + e1(c, 0xC0);
+    }
+    if bid >= 38 && bid <= 41 {
+      let mut fop = 0x58;
+      if bid == 39 { fop = 0x5C; }
+      else if bid == 40 { fop = 0x59; }
+      else if bid == 41 { fop = 0x5E; }
+      let xd = cget(c, 172);
+      if xd < 4 {
+        adv(c); adv(c); // name '('
+        opt_eval_f64_to_xmm0(c);
+        expect_sym(c, ',');
+        // 우측이 단순 로컬이면 xmm 스크래치도 생략하고 메모리/레지스터 직결!
+        if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == ')' {
+          let rlidx = find_loc_idx(c, cur_p(c), cur_l(c));
+          if rlidx >= 0 && mem_get_i64(cget(c, 121), rlidx) == 0 {
+            adv(c); expect_sym(c, ')');
+            let rr = mem_get_i64(cget(c, 61), rlidx);
+            if rr >= 0 {
+              e_movq_xmm1_r(c, rr);
+              return e4(c, 0xF2, 0x0F, fop, 0xC1);
+            }
+            return e_sse2_sd_rbp(c, fop, mem_get_i64(cget(c, 26), rlidx));
+          }
+        }
+        // 우측이 단순 f64 리터럴이면 xmm1 직결
+        if cur_k(c) == 6 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == ')' {
+          let fv = cur_v(c);
+          adv(c); expect_sym(c, ')');
+          e_mov_imm(c, 1, fv);
+          e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9); // movq xmm1, rcx
+          return e4(c, 0xF2, 0x0F, fop, 0xC1);
+        }
+        // 우측이 중첩 f64 식이면 (외부 호출 없을 때) xmm(2 + xd)에 0사이클 레지스터 보존 후 재귀 평가!
+        if opt_f64_expr_has_call(c, cget(c, 7)) == 0 {
+          let xreg = 2 + xd;
+          e4(c, 0x66, 0x0F, 0x28, 0xC0 + xreg * 8); // movapd xmm(xreg), xmm0
+          cset(c, 172, xd + 1);
+          opt_eval_f64_to_xmm0(c);
+          cset(c, 172, xd);
+          expect_sym(c, ')');
+          if bid == 38 || bid == 40 {
+            return e4(c, 0xF2, 0x0F, fop, 0xC0 + xreg);
+          }
+          e4(c, 0xF2, 0x0F, fop, 0xC0 + xreg * 8);
+          return e4(c, 0x66, 0x0F, 0x28, 0xC0 + xreg);
+        }
+        // 우측에 외부 함수 호출이 있는 경우만 안전하게 스택 경유
+        e4(c, 0x66, 0x48, 0x0F, 0x7E); e1(c, 0xC0); // movq rax, xmm0
+        push_tmp(c, 0);
+        parse_expr(c); expect_sym(c, ')');
+        e_mov_rr(c, 1, 0); pop_tmp(c, 0);
+        e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0);
+        e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9);
+        return e4(c, 0xF2, 0x0F, fop, 0xC1);
+      }
+    }
+  }
+  // 폴백: 일반 parse_expr -> rax -> movq xmm0, rax
+  parse_expr(c);
+  return e4(c, 0x66, 0x48, 0x0F, 0x6E) + e1(c, 0xC0);
+}
+
+// bid 38..43 (f64_add/sub/mul/div/lt/eq) 순수 XMM 트리 평가기 진입점
+pub fn opt_emit_f64_builtin(c: i64, bid: i64) -> i64 effects { mem } {
+  let xd0 = cget(c, 172);
+  opt_eval_f64_to_xmm0(c);
+  expect_sym(c, ',');
+  if bid >= 38 && bid <= 41 {
+    let mut fop = 0x58;
+    if bid == 39 { fop = 0x5C; }
+    else if bid == 40 { fop = 0x59; }
+    else if bid == 41 { fop = 0x5E; }
+    if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == ')' {
+      let rlidx = find_loc_idx(c, cur_p(c), cur_l(c));
+      if rlidx >= 0 && mem_get_i64(cget(c, 121), rlidx) == 0 {
+        adv(c); expect_sym(c, ')');
+        let rr = mem_get_i64(cget(c, 61), rlidx);
+        if rr >= 0 { e_movq_xmm1_r(c, rr); e4(c, 0xF2, 0x0F, fop, 0xC1); }
+        else { e_sse2_sd_rbp(c, fop, mem_get_i64(cget(c, 26), rlidx)); }
+        cset(c, 92, 1);
+        e4(c, 0x66, 0x48, 0x0F, 0x7E); return e1(c, 0xC0);
+      }
+    }
+    if cur_k(c) == 6 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == ')' {
+      let fv = cur_v(c);
+      adv(c); expect_sym(c, ')');
+      e_mov_imm(c, 1, fv);
+      e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9);
+      e4(c, 0xF2, 0x0F, fop, 0xC1);
+      cset(c, 92, 1);
+      e4(c, 0x66, 0x48, 0x0F, 0x7E); return e1(c, 0xC0);
+    }
+    if xd0 < 4 && opt_f64_expr_has_call(c, cget(c, 7)) == 0 {
+      let xreg = 2 + xd0;
+      e4(c, 0x66, 0x0F, 0x28, 0xC0 + xreg * 8);
+      cset(c, 172, xd0 + 1);
+      opt_eval_f64_to_xmm0(c);
+      cset(c, 172, xd0);
+      expect_sym(c, ')');
+      if bid == 38 || bid == 40 {
+        e4(c, 0xF2, 0x0F, fop, 0xC0 + xreg);
+      } else {
+        e4(c, 0xF2, 0x0F, fop, 0xC0 + xreg * 8);
+        e4(c, 0x66, 0x0F, 0x28, 0xC0 + xreg);
+      }
+    } else {
+      e4(c, 0x66, 0x48, 0x0F, 0x7E); e1(c, 0xC0);
+      push_tmp(c, 0);
+      parse_expr(c); expect_sym(c, ')');
+      e_mov_rr(c, 1, 0); pop_tmp(c, 0);
+      e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0);
+      e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9);
+      e4(c, 0xF2, 0x0F, fop, 0xC1);
+    }
+    cset(c, 92, 1);
+    e4(c, 0x66, 0x48, 0x0F, 0x7E); return e1(c, 0xC0);
+  }
+  if xd0 < 4 && opt_f64_expr_has_call(c, cget(c, 7)) == 0 {
+    let xreg_c = 2 + xd0;
+    e4(c, 0x66, 0x0F, 0x28, 0xC0 + xreg_c * 8);
+    cset(c, 172, xd0 + 1);
+    opt_eval_f64_to_xmm0(c);
+    cset(c, 172, xd0);
+    expect_sym(c, ')');
+    cset(c, 92, 0);
+    if bid == 42 {
+      e2(c, 0x31, 0xC0);
+      e4(c, 0x66, 0x0F, 0x2E, 0xC0 + xreg_c);
+      return e3(c, 0x0F, 0x97, 0xC0);
+    }
+    e2(c, 0x31, 0xC0);
+    e4(c, 0x66, 0x0F, 0x2E, 0xC0 + xreg_c);
+    e3(c, 0x0F, 0x94, 0xC0);
+    e3(c, 0x0F, 0x9B, 0xC2);
+    return e2(c, 0x20, 0xD0);
+  }
+  e4(c, 0x66, 0x48, 0x0F, 0x7E); e1(c, 0xC0);
+  push_tmp(c, 0);
+  parse_expr(c); expect_sym(c, ')');
+  e_mov_rr(c, 1, 0); pop_tmp(c, 0);
+  e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0);
+  e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9);
+  cset(c, 92, 0);
+  if bid == 42 {
+    e2(c, 0x31, 0xC0);
+    e4(c, 0x66, 0x0F, 0x2E, 0xC8);
+    return e3(c, 0x0F, 0x97, 0xC0);
+  }
+  e2(c, 0x31, 0xC0);
+  e4(c, 0x66, 0x0F, 0x2E, 0xC1);
+  e3(c, 0x0F, 0x94, 0xC0);
+  e3(c, 0x0F, 0x9B, 0xC2);
+  return e2(c, 0x20, 0xD0);
+}
+
+// SSE2 스칼라 f64 이항 연산: lhs는 이미 rax, rhs가 단순 로컬 변수면 push_tmp 없이 직결 처리
+// op_code: 0x58=add, 0x5C=sub, 0x59=mul, 0x5E=div
+pub fn opt_try_f64_bin_local(c: i64, op_code: i64, check_mul_prec: i64) -> i64 effects { mem } {
+  if cur_k(c) != 2 { return 0; }
+  let nx_k = tk_kind(c, cget(c, 7) + 1);
+  let nx_v = tk_val(c, cget(c, 7) + 1);
+  if nx_k == 4 && (nx_v == '(' || nx_v == '[' || nx_v == '.' || nx_v == (':' * 256 + ':')) {
+    return 0;
+  }
+  if check_mul_prec != 0 && nx_k == 4 && (nx_v == '*' || nx_v == '/' || nx_v == '%') {
+    return 0;
+  }
+  let lidx = find_loc_idx(c, cur_p(c), cur_l(c));
+  if lidx < 0 { return 0; }
+  if mem_get_i64(cget(c, 121), lidx) != 0 { return 0; } // moved 체크는 기본 경로 위임
+  adv(c);
+  e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax
+  let rr = mem_get_i64(cget(c, 61), lidx);
+  if rr >= 0 {
+    e_movq_xmm1_r(c, rr);
+    e4(c, 0xF2, 0x0F, op_code, 0xC1); // <op>sd xmm0, xmm1
+  } else {
+    let disp = mem_get_i64(cget(c, 26), lidx);
+    e_sse2_sd_rbp(c, op_code, disp);  // <op>sd xmm0, [rbp + disp]
+  }
+  e4(c, 0x66, 0x48, 0x0F, 0x7E); e1(c, 0xC0); // movq rax, xmm0
+  cset(c, 92, 1);
+  return 1;
+}
+
+// f64_add/sub/mul/div(a, b) 내장 함수용 무스필 패스트패스 (a는 rax, 현재 토큰은 ',' 직후 b)
+pub fn opt_try_f64_builtin_rhs(c: i64, op_code: i64) -> i64 effects { mem } {
+  if cur_k(c) != 2 { return 0; }
+  if !(tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == ')') { return 0; }
+  let lidx = find_loc_idx(c, cur_p(c), cur_l(c));
+  if lidx < 0 { return 0; }
+  if mem_get_i64(cget(c, 121), lidx) != 0 { return 0; }
+  adv(c);
+  expect_sym(c, ')');
+  e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax
+  let rr = mem_get_i64(cget(c, 61), lidx);
+  if rr >= 0 {
+    e_movq_xmm1_r(c, rr);
+    e4(c, 0xF2, 0x0F, op_code, 0xC1);
+  } else {
+    e_sse2_sd_rbp(c, op_code, mem_get_i64(cget(c, 26), lidx));
+  }
+  e4(c, 0x66, 0x48, 0x0F, 0x7E); e1(c, 0xC0);
+  cset(c, 92, 1);
+  return 1;
+}
+
+// ===================== 1) 루프 가중치 기반 선형 레지스터 할당기 =====================
+
+pub fn opt_reg_by_rank(rank: i64) -> i64 effects { pure } {
+  if rank == 0 { return 3; }  // rbx
+  if rank == 1 { return 12; } // r12
+  if rank == 2 { return 13; } // r13
+  if rank == 3 { return 14; } // r14
+  if rank == 4 { return 15; } // r15
+  if rank == 5 { return 6; }  // rsi
+  if rank == 6 { return 7; }  // rdi (비나눗셈·비elf_dyn 함수 전용 7번째 GPR)
+  return -1;
+}
+
+// 현재 사용 중이지 않은 첫 Callee-Saved GPR 할당 (인라인·폴백 겸용)
+pub fn opt_alloc_free_reg(c: i64, allow_rdi: i64) -> i64 effects { mem } {
+  let used = cget(c, 169);
+  let mut lim = 6;
+  if allow_rdi != 0 { lim = 7; }
+  let mut k = 0;
+  while k < lim {
+    let r = opt_reg_by_rank(k);
+    if bit_and(used, shl(1, r)) == 0 {
+      cset(c, 169, bit_or(used, shl(1, r)));
+      return r;
+    }
+    k = k + 1;
+  }
+  return -1;
+}
+
+// 함수 진입 시 토큰 선스캔: 루프 깊이 가중치(1 / 16 / 256 / 1024)로 상위 6~7개 핵심 변수에 하드웨어 레지스터 우선 배정
+pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, pidx: i64, bt: i64) -> i64 effects { mem } {
+  cset(c, 168, 0);
+  cset(c, 169, 0);
+  if !(tk_kind(c, bt) == 4 && tk_val(c, bt) == '{') { return 0; }
+
+  let s = cget(c, 0);
+  let c_pos = mem_alloc(512);  // 64 * 8
+  let c_len = mem_alloc(512);
+  let c_wt = mem_alloc(512);
+  let c_dcnt = mem_alloc(512); // 중복 선언(섀도잉) 감지기: dcnt > 1이면 안전을 위해 승격 제외
+  let b_loop = mem_alloc(512); // 중괄호 깊이별 루프 여부
+  let mut cnt = 0;
+
+  // 파라미터 등록
+  let mut pi = 0;
+  while pi < pidx && cnt < 64 {
+    mem_set_i64(c_pos, cnt, mem_get_i64(p_pos, pi));
+    mem_set_i64(c_len, cnt, mem_get_i64(p_len, pi));
+    mem_set_i64(c_wt, cnt, 2);
+    mem_set_i64(c_dcnt, cnt, 1);
+    cnt = cnt + 1;
+    pi = pi + 1;
+  }
+
+  let mut ti = bt + 1;
+  let mut depth = 1;
+  let mut ldepth = 0;
+  let mut next_brace_loop = 0;
+  let mut has_div_loop = 0;
+  let mut has_magic_or_ext = 0;
+  if cget(c, 56) >= 3 || cget(c, 78) > 0 { has_magic_or_ext = 1; }
+
+  while depth > 0 && tk_kind(c, ti) != 5 {
+    let k = tk_kind(c, ti);
+    let v = tk_val(c, ti);
+    if k == 4 && v == '{' {
+      if depth < 64 { mem_set_i64(b_loop, depth, next_brace_loop); }
+      if next_brace_loop != 0 { ldepth = ldepth + 1; }
+      next_brace_loop = 0;
+      depth = depth + 1;
+    } else if k == 4 && v == '}' {
+      depth = depth - 1;
+      if depth > 0 && depth < 64 && mem_get_i64(b_loop, depth) != 0 {
+        ldepth = ldepth - 1;
+      }
+    } else if k == 4 && v == '/' && ldepth > 0 {
+      has_div_loop = 1;
+    } else if k == 2 {
+      let tp = tk_pos(c, ti);
+      let tl = tk_len(c, ti);
+      // while / for 감지 -> 다음 '{'를 루프 깊이로 마킹
+      if eq5(s, tp, tl, 'w', 'h', 'i', 'l', 'e') {
+        next_brace_loop = 1;
+      } else if eq3(s, tp, tl, 'f', 'o', 'r') {
+        next_brace_loop = 1;
+        // for <ident> in ...
+        if tk_kind(c, ti + 1) == 2 {
+          let vp = tk_pos(c, ti + 1);
+          let vl = tk_len(c, ti + 1);
+          let mut found = -1;
+          let mut ci = 0;
+          while ci < cnt {
+            if eq_slice(s, mem_get_i64(c_pos, ci), mem_get_i64(c_len, ci), vp, vl) { found = ci; ci = cnt; }
+            else { ci = ci + 1; }
+          }
+          if found >= 0 {
+            mem_set_i64(c_dcnt, found, mem_get_i64(c_dcnt, found) + 1);
+          } else if cnt < 64 {
+            let mut w = 16;
+            if ldepth == 1 { w = 256; } else if ldepth >= 2 { w = 1024; }
+            mem_set_i64(c_pos, cnt, vp);
+            mem_set_i64(c_len, cnt, vl);
+            mem_set_i64(c_wt, cnt, w * 4);
+            mem_set_i64(c_dcnt, cnt, 1);
+            cnt = cnt + 1;
+          }
+        }
+      } else if eq3(s, tp, tl, 'l', 'e', 't') {
+        // let [own] [mut] <ident>
+        let mut ni = ti + 1;
+        if tk_kind(c, ni) == 2 && (eq3(s, tk_pos(c, ni), tk_len(c, ni), 'o', 'w', 'n') || eq5(s, tk_pos(c, ni), tk_len(c, ni), 'o', 'w', 'n', 'e', 'd')) { ni = ni + 1; }
+        if tk_kind(c, ni) == 2 && eq3(s, tk_pos(c, ni), tk_len(c, ni), 'm', 'u', 't') { ni = ni + 1; }
+        if tk_kind(c, ni) == 2 {
+          let vp = tk_pos(c, ni);
+          let vl = tk_len(c, ni);
+          let mut found = -1;
+          let mut ci = 0;
+          while ci < cnt {
+            if eq_slice(s, mem_get_i64(c_pos, ci), mem_get_i64(c_len, ci), vp, vl) { found = ci; ci = cnt; }
+            else { ci = ci + 1; }
+          }
+          if found >= 0 {
+            mem_set_i64(c_dcnt, found, mem_get_i64(c_dcnt, found) + 1);
+          } else if cnt < 64 {
+            // f64 변수는 L1 스택 [rbp+disp]에서 movsd/mulsd 직결이 GPR보다 유리(도메인 교차 스톨 제거 + GPR 절약)
+            let mut is_f64_init = 0;
+            if tk_kind(c, ni + 1) == 4 && tk_val(c, ni + 1) == '=' {
+              let ivk = tk_kind(c, ni + 2);
+              if ivk == 6 { is_f64_init = 1; }
+              else if ivk == 4 && tk_val(c, ni + 2) == '-' && tk_kind(c, ni + 3) == 6 { is_f64_init = 1; }
+              else if ivk == 2 && tk_kind(c, ni + 3) == 4 && tk_val(c, ni + 3) == '(' {
+                let ib = match_builtin(s, tk_pos(c, ni + 2), tk_len(c, ni + 2));
+                if ib == 35 || (ib >= 38 && ib <= 41) || ib == 55 || ib == 82 || ib == 86 { is_f64_init = 1; }
+              }
+            }
+            if is_f64_init == 0 {
+              let mut w = 1;
+              if ldepth == 1 { w = 16; } else if ldepth == 2 { w = 256; } else if ldepth >= 3 { w = 1024; }
+              mem_set_i64(c_pos, cnt, vp);
+              mem_set_i64(c_len, cnt, vl);
+              mem_set_i64(c_wt, cnt, w);
+              mem_set_i64(c_dcnt, cnt, 1);
+              cnt = cnt + 1;
+            }
+          }
+        }
+      } else {
+        // 일반 식별자 참조 가중치 누적 (함수 호출·필드 접근 제외)
+        let prev_dot = (ti > bt + 1) && (tk_kind(c, ti - 1) == 4 && tk_val(c, ti - 1) == '.');
+        let next_call = tk_kind(c, ti + 1) == 4 && (tk_val(c, ti + 1) == '(' || tk_val(c, ti + 1) == (':' * 256 + ':'));
+        if !prev_dot && !next_call {
+          let mut ci = 0;
+          while ci < cnt {
+            if eq_slice(s, mem_get_i64(c_pos, ci), mem_get_i64(c_len, ci), tp, tl) {
+              let mut w = 1;
+              if ldepth == 1 { w = 16; } else if ldepth == 2 { w = 256; } else if ldepth >= 3 { w = 1024; }
+              mem_set_i64(c_wt, ci, mem_get_i64(c_wt, ci) + w);
+              ci = cnt;
+            } else {
+              ci = ci + 1;
+            }
+          }
+        }
+      }
+    }
+    ti = ti + 1;
+  }
+
+  let mut max_regs = 6;
+  if has_div_loop == 0 && has_magic_or_ext == 0 { max_regs = 7; }
+
+  // 상위 max_regs개 가중치 선택 (중복 선언 dcnt > 1 변수는 제외)
+  let picked = mem_alloc(512);
+  let hp = cget(c, 165);
+  let hl = cget(c, 166);
+  let hr = cget(c, 167);
+  let mut wcnt = 0;
+  while wcnt < max_regs {
+    let mut best = -1;
+    let mut best_w = 0;
+    let mut ci = 0;
+    while ci < cnt {
+      if mem_get_i64(picked, ci) == 0 && mem_get_i64(c_dcnt, ci) == 1 {
+        let cw = mem_get_i64(c_wt, ci);
+        if cw > best_w {
+          best_w = cw;
+          best = ci;
+        }
+      }
+      ci = ci + 1;
+    }
+    if best < 0 { break; }
+    mem_set_i64(picked, best, 1);
+    mem_set_i64(hp, wcnt, mem_get_i64(c_pos, best));
+    mem_set_i64(hl, wcnt, mem_get_i64(c_len, best));
+    mem_set_i64(hr, wcnt, opt_reg_by_rank(wcnt));
+    wcnt = wcnt + 1;
+  }
+
+  cset(c, 168, wcnt);
+  mem_free(c_pos); mem_free(c_len); mem_free(c_wt); mem_free(c_dcnt); mem_free(b_loop); mem_free(picked);
+  return wcnt;
+}
+
+// add_loc_idx용 레지스터 결정기: 빈도 계획이 있으면 계획 레지스터 배정, 아니면 미사용 자유 레지스터 배정
+pub fn opt_pick_reg_for_loc(c: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let hcnt = cget(c, 168);
+  if hcnt > 0 {
+    let s = cget(c, 0);
+    let hp = cget(c, 165);
+    let hl = cget(c, 166);
+    let hr = cget(c, 167);
+    let used = cget(c, 169);
+    let mut i = 0;
+    while i < hcnt {
+      if eq_slice(s, mem_get_i64(hp, i), mem_get_i64(hl, i), p, l) {
+        let r = mem_get_i64(hr, i);
+        if bit_and(used, shl(1, r)) == 0 {
+          cset(c, 169, bit_or(used, shl(1, r)));
+          return r;
+        }
+        return -1;
+      }
+      i = i + 1;
+    }
+    return -1;
+  }
+  return opt_alloc_free_reg(c, 0);
+}
+
+// ===================== 2) 소형 비재귀 함수 자동 인라이닝 =====================
+
+// scan_functions 직후 함수별 인라인 적격성 판정 (1=적격, 0=비적격)
+pub fn opt_check_inlineable(c: i64, fidx: i64) -> i64 effects { mem } {
+  let cached = mem_get_i64(cget(c, 163), fidx);
+  if cached != 0 {
+    if cached == 1 { return 1; }
+    return 0;
+  }
+  let arity = mem_get_i64(cget(c, 57), fidx);
+  let dt = mem_get_i64(cget(c, 160), fidx);
+  let bt = mem_get_i64(cget(c, 161), fidx);
+  let blen = mem_get_i64(cget(c, 162), fidx);
+  if arity < 0 || arity > 4 || dt <= 0 || bt <= 0 || blen < 3 || blen > 40 {
+    mem_set_i64(cget(c, 163), fidx, -1);
+    return 0;
+  }
+  let s = cget(c, 0);
+  let fp = mem_get_i64(cget(c, 20), fidx);
+  let fl = mem_get_i64(cget(c, 21), fidx);
+  if eq4(s, fp, fl, 'm', 'a', 'i', 'n') {
+    mem_set_i64(cget(c, 163), fidx, -1);
+    return 0;
+  }
+  // v1.4.0 가드: 제네릭/보안 타입/계약이 있는 함수는 인라이닝 제외
+  if mem_get_i64(cget(c, 158), fidx) != 0 || mem_get_i64(cget(c, 132), fidx) != 0 {
+    mem_set_i64(cget(c, 163), fidx, -1);
+    return 0;
+  }
+  let mut pchk = 0;
+  while pchk < arity && pchk < 8 {
+    if mem_get_i64(cget(c, 131), fidx * 8 + pchk) != 0 {
+      mem_set_i64(cget(c, 163), fidx, -1);
+      return 0;
+    }
+    pchk = pchk + 1;
+  }
+  if tk_kind(c, dt) != 4 || tk_val(c, dt) != '(' {
+    mem_set_i64(cget(c, 163), fidx, -1);
+    return 0;
+  }
+  // 선언 헤더~본문 사이 requires/ensures 계약 차단
+  let mut hti = dt;
+  while hti < bt && tk_kind(c, hti) != 5 {
+    if tk_kind(c, hti) == 2 {
+      let hp = tk_pos(c, hti);
+      let hl = tk_len(c, hti);
+      if (hl == 8 && eq4(s, hp, 4, 'r', 'e', 'q', 'u') && eq4(s, hp + 4, 4, 'i', 'r', 'e', 's'))
+        || eq7(s, hp, hl, 'e', 'n', 's', 'u', 'r', 'e', 's')
+      {
+        mem_set_i64(cget(c, 163), fidx, -1);
+        return 0;
+      }
+    }
+    hti = hti + 1;
+  }
+  // 본문 검사: 자기 재귀·defer·region·owned·own·move·drop·람다('|')·extern·contracts 차단
+  let mut ti = bt;
+  let end_ti = bt + blen;
+  while ti < end_ti {
+    let k = tk_kind(c, ti);
+    let v = tk_val(c, ti);
+    if k == 4 && v == '|' {
+      mem_set_i64(cget(c, 163), fidx, -1);
+      return 0;
+    }
+    if k == 2 {
+      let tp = tk_pos(c, ti);
+      let tl = tk_len(c, ti);
+      if eq_slice(s, tp, tl, fp, fl) && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(' {
+        mem_set_i64(cget(c, 163), fidx, -1);
+        return 0; // 직접 재귀 금지
+      }
+      if eq5(s, tp, tl, 'd', 'e', 'f', 'e', 'r')
+        || eq6(s, tp, tl, 'r', 'e', 'g', 'i', 'o', 'n')
+        || eq5(s, tp, tl, 'o', 'w', 'n', 'e', 'd')
+        || eq3(s, tp, tl, 'o', 'w', 'n')
+        || eq4(s, tp, tl, 'm', 'o', 'v', 'e')
+        || eq4(s, tp, tl, 'd', 'r', 'o', 'p')
+        || eq6(s, tp, tl, 'e', 'x', 't', 'e', 'r', 'n')
+        || eq5(s, tp, tl, 'w', 'h', 'i', 'l', 'e')
+        || eq3(s, tp, tl, 'f', 'o', 'r')
+        || eq5(s, tp, tl, 'm', 'a', 't', 'c', 'h')
+        || eq5(s, tp, tl, 't', 'r', 'a', 'i', 't')
+        || eq4(s, tp, tl, 'i', 'm', 'p', 'l')
+        || eq7(s, tp, tl, 'T', 'a', 'i', 'n', 't', 'e', 'd')
+        || eq6(s, tp, tl, 'S', 'e', 'c', 'r', 'e', 't')
+        || eq7(s, tp, tl, 'T', 'r', 'u', 's', 't', 'e', 'd')
+        || eq7(s, tp, tl, 'e', 'n', 's', 'u', 'r', 'e', 's')
+        || (tl == 8 && eq4(s, tp, 4, 'r', 'e', 'q', 'u') && eq4(s, tp + 4, 4, 'i', 'r', 'e', 's'))
+      {
+        mem_set_i64(cget(c, 163), fidx, -1);
+        return 0;
+      }
+    }
+    ti = ti + 1;
+  }
+  mem_set_i64(cget(c, 163), fidx, 1);
+  return 1;
+}
+
+// 호출 지점 `foo(arg0, ...)` 자동 인라인 전개 (성공=1, 폴백=0)
+// 호출 시점 토큰 커서: '(' 직후 첫 인자 토큰
+pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { mem } {
+  let depth = cget(c, 164);
+  if depth >= 2 || cget(c, 69) != 0 || cget(c, 9) > 2600000 || cget(c, 11) > 110000 || cget(c, 15) > 110000 || cget(c, 28) > 70 { return 0; }
+  if cget(c, 27) + 24 >= 240 { return 0; }
+  if opt_check_inlineable(c, fidx) == 0 { return 0; }
+
+  // 호출자 인자 수 사전 검사 + 피호출자 파라미터 메타 선파싱 (무스택 레지스터 직접 바인딩!)
+  let expect_arity = mem_get_i64(cget(c, 57), fidx);
+  let call_arg_tok = cget(c, 7);
+  let saved_lcnt = cget(c, 27);
+  let saved_epi = cget(c, 29);
+  let saved_eff = cget(c, 59);
+  let saved_m62 = cget(c, 62);
+  let saved_m63 = cget(c, 63);
+  let saved_m67 = cget(c, 67);
+  let saved_sd = cget(c, 68);
+  let saved_ld = cget(c, 89);
+  let saved_def = cget(c, 120);
+  let saved_ra_cnt = cget(c, 168);
+  let saved_ra_mask = cget(c, 169);
+  let saved_loc_base = cget(c, 171);
+
+  // 1) 피호출자 파라미터 이름/타입/효과 먼저 읽기
+  cset(c, 7, mem_get_i64(cget(c, 160), fidx));
+  let pp_arr = mem_alloc(64);
+  let pl_arr = mem_alloc(64);
+  let pt_arr = mem_alloc(64);
+  let pi32_arr = mem_alloc(64);
+  expect_sym(c, '(');
+  let mut pcnt = 0;
+  if !is_sym(c, ')') {
+    let mut more = 1;
+    while more != 0 && pcnt < 8 {
+      mem_set_i64(pp_arr, pcnt, cur_p(c));
+      mem_set_i64(pl_arr, pcnt, cur_l(c));
+      adv(c);
+      expect_sym(c, ':');
+      mem_set_i64(pi32_arr, pcnt, is_kw3(c, 'i', '3', '2'));
+      mem_set_i64(pt_arr, pcnt, parse_type_code(c));
+      pcnt = pcnt + 1;
+      if is_sym(c, ',') { adv(c); } else { more = 0; }
+    }
+  }
+  expect_sym(c, ')');
+  let op_arr_i = '-' * 256 + '>';
+  if is_sym(c, op_arr_i) { adv(c); skip_type(c); }
+  let mut ceff = 1;
+  while !is_sym(c, '{') && cur_k(c) != 5 {
+    if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+      adv(c);
+      ceff = parse_effects_mask(c);
+    } else if is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') {
+      adv(c);
+      skip_braces(c);
+    } else {
+      adv(c);
+    }
+  }
+  let bt_inl = cget(c, 7);
+  if pcnt != expect_arity {
+    cset(c, 7, call_arg_tok);
+    mem_free(pp_arr); mem_free(pl_arr); mem_free(pt_arr); mem_free(pi32_arr);
+    return 0;
+  }
+
+  // 2) 호출자 스코프에서 인자 평가 즉시 미사용 Callee-Saved 레지스터/슬롯에 직결 저장 (push_tmp/pop_tmp 0회!)
+  cset(c, 7, call_arg_tok);
+  let p_lidx = mem_alloc(64);
+  let mut argc = 0;
+  cset(c, 168, 0);
+  if !is_sym(c, ')') {
+    while argc < 8 {
+      // 익명 슬롯(len=0)으로 먼저 배정하므로 중첩 인라인·호출자 스코프와 절대 충돌하지 않음!
+      parse_expr(c);
+      if argc < pcnt {
+        let lidx = add_loc_idx(c, 0, 0, 0);
+        mem_set_i64(cget(c, 90), lidx, mem_get_i64(pt_arr, argc));
+        mem_set_i64(cget(c, 121), lidx, 0);
+        mem_set_i64(cget(c, 133), lidx, 0);
+        if mem_get_i64(pi32_arr, argc) != 0 { e_movsxd(c, 0, 0); }
+        store_loc(c, lidx, 0);
+        mem_set_i64(p_lidx, argc, lidx);
+      }
+      argc = argc + 1;
+      if is_sym(c, ',') { adv(c); } else { break; }
+    }
+  }
+  expect_sym(c, ')');
+  let mut pk = 0;
+  while pk < pcnt && pk < argc {
+    let plx = mem_get_i64(p_lidx, pk);
+    mem_set_i64(cget(c, 24), plx, mem_get_i64(pp_arr, pk));
+    mem_set_i64(cget(c, 25), plx, mem_get_i64(pl_arr, pk));
+    pk = pk + 1;
+  }
+  mem_free(pp_arr); mem_free(pl_arr); mem_free(pt_arr); mem_free(pi32_arr); mem_free(p_lidx);
+  if argc != expect_arity {
+    cset(c, 27, saved_lcnt);
+    cset(c, 168, saved_ra_cnt);
+    cset(c, 169, saved_ra_mask);
+    fail_err(c, 44);
+    return 1;
+  }
+  let saved_ti = cget(c, 7);
+
+  // 3) 피호출자 스코프 전환 후 본문 전개
+  cset(c, 7, bt_inl);
+  cset(c, 171, saved_lcnt);
+  cset(c, 62, -1);
+  cset(c, 63, -1);
+  cset(c, 67, -1);
+  cset(c, 68, 0);
+  cset(c, 89, 0);
+  cset(c, 120, 0);
+  cset(c, 164, depth + 1);
+  cset(c, 59, ceff);
+
+  // 단일 표현식 `{ return <expr>; }` 무레이블·무분기 직접 전개 패스트패스
+  let bl_inl = mem_get_i64(cget(c, 162), fidx);
+  let is_single_ret = (tk_kind(c, bt_inl) == 4 && tk_val(c, bt_inl) == '{')
+    && (tk_kind(c, bt_inl + 1) == 2 && eq6(cget(c, 0), tk_pos(c, bt_inl + 1), tk_len(c, bt_inl + 1), 'r', 'e', 't', 'u', 'r', 'n'))
+    && (tk_kind(c, bt_inl + bl_inl - 2) == 4 && tk_val(c, bt_inl + bl_inl - 2) == ';')
+    && (tk_kind(c, bt_inl + bl_inl - 1) == 4 && tk_val(c, bt_inl + bl_inl - 1) == '}');
+  if is_single_ret != 0 {
+    adv(c); adv(c); // '{' 'return'
+    parse_expr(c);
+    expect_sym(c, ';');
+    expect_sym(c, '}');
+  } else {
+    let inl_epi = new_lbl(c);
+    cset(c, 29, inl_epi);
+    parse_block(c);
+    e_xor_rr(c, 0, 0);
+    bind_lbl(c, inl_epi);
+  }
+
+  // 호출자 상태 완전 복원
+  cset(c, 7, saved_ti);
+  cset(c, 27, saved_lcnt);
+  cset(c, 29, saved_epi);
+  cset(c, 59, saved_eff);
+  cset(c, 62, saved_m62);
+  cset(c, 63, saved_m63);
+  cset(c, 67, saved_m67);
+  cset(c, 68, saved_sd);
+  cset(c, 89, saved_ld);
+  cset(c, 120, saved_def);
+  cset(c, 164, depth);
+  cset(c, 168, saved_ra_cnt);
+  cset(c, 169, saved_ra_mask);
+  cset(c, 171, saved_loc_base);
+  cset(c, 92, ret_ty_fn);
+  cset(c, 134, 0);
+  return 1;
+}
