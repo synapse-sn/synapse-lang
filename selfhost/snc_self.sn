@@ -198,6 +198,10 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 170, 1);                 // 170: opt_flags
   mem_set_i64(c, 171, 0);                 // 171: loc_base
   mem_set_i64(c, 172, 0);                 // 172: xmm_depth (0..3 -> xmm2..xmm5)
+  mem_set_i64(c, 173, 264);               // 173: temp_base (동적 스택 프레임 임시 슬롯 시작)
+  mem_set_i64(c, 174, 3264);              // 174: frame_sz (동적 스택 프레임 크기)
+  mem_set_i64(c, 175, 0);                 // 175: xmm_save_cnt (0..6 -> xmm6..xmm11)
+  mem_set_i64(c, 176, 0);                 // 176: ra_xmm_used
   return c;
 }
 
@@ -2088,6 +2092,9 @@ fn add_loc_idx(c: i64, p: i64, l: i64, is_mut: i64) -> i64 effects { mem } {
 
 fn load_loc(c: i64, dst: i64, lidx: i64) -> i64 effects { mem } {
   let r = mem_get_i64(cget(c, 61), lidx);
+  if r >= 100 {
+    return e_movq_r_xmm(c, dst, r - 100);
+  }
   if r >= 0 {
     if r != dst { return e_mov_rr(c, dst, r); }
     return 0;
@@ -2097,6 +2104,9 @@ fn load_loc(c: i64, dst: i64, lidx: i64) -> i64 effects { mem } {
 
 fn store_loc(c: i64, lidx: i64, src: i64) -> i64 effects { mem } {
   let r = mem_get_i64(cget(c, 61), lidx);
+  if r >= 100 {
+    return e_movq_xmm_r(c, r - 100, src);
+  }
   if r >= 0 {
     if r != src { return e_mov_rr(c, r, src); }
     return 0;
@@ -2107,7 +2117,9 @@ fn store_loc(c: i64, lidx: i64, src: i64) -> i64 effects { mem } {
 fn loc_reg_at(c: i64, p: i64, l: i64) -> i64 effects { mem } {
   let idx = find_loc_idx(c, p, l);
   if idx < 0 { return -1; }
-  return mem_get_i64(cget(c, 61), idx);
+  let r = mem_get_i64(cget(c, 61), idx);
+  if r >= 100 { return -1; }
+  return r;
 }
 
 fn require_eff(c: i64, bit: i64) -> i64 effects { mem } {
@@ -2152,7 +2164,7 @@ fn parse_effects_mask(c: i64) -> i64 effects { mem } {
 
 fn push_tmp(c: i64, r: i64) -> i64 effects { mem } {
   let d = cget(c, 28);
-  let disp = -8 * (264 + d);
+  let disp = -8 * (cget(c, 173) + d);
   cset(c, 28, d + 1);
   e_mov_mr_rbp(c, disp, r);
   return disp;
@@ -2161,7 +2173,7 @@ fn push_tmp(c: i64, r: i64) -> i64 effects { mem } {
 fn pop_tmp(c: i64, r: i64) -> i64 effects { mem } {
   let d = cget(c, 28) - 1;
   cset(c, 28, d);
-  return e_mov_rm_rbp(c, r, -8 * (264 + d));
+  return e_mov_rm_rbp(c, r, -8 * (cget(c, 173) + d));
 }
 
 // ===================== 파서 보조 (타입/블록 스킵 및 내장 식별) =====================
@@ -2687,21 +2699,19 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         }
         parse_expr(c);
         expect_sym(c, ')');
-        let ld = new_lbl(c);
-        e_cmp_ri(c, 0, 0);
-        e_jcc(c, 0xD, ld);
-        e_neg(c, 0);
-        return bind_lbl(c, ld);
+        // 분기 없는 branchless abs: mov rcx, rax; neg rcx; test rax, rax; cmovs rax, rcx
+        e_mov_rr(c, 1, 0);
+        e_neg(c, 1);
+        e_test_rr(c, 0, 0);
+        return e4(c, 0x48, 0x0F, 0x48, 0xC1);
       }
-      if bid == 2 || bid == 3 { // min / max
+      if bid == 2 || bid == 3 { // min / max (branchless cmovg / cmovl)
         parse_expr(c); push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); expect_sym(c, ')');
         e_mov_rr(c, 1, 0); pop_tmp(c, 0);
-        let ld = new_lbl(c);
         e_cmp_rr(c, 0, 1);
-        if bid == 2 { e_jcc(c, 0xE, ld); } else { e_jcc(c, 0xD, ld); }
-        e_mov_rr(c, 0, 1);
-        return bind_lbl(c, ld);
+        if bid == 2 { return e4(c, 0x48, 0x0F, 0x4F, 0xC1); } // cmovg rax, rcx
+        return e4(c, 0x48, 0x0F, 0x4C, 0xC1);                  // cmovl rax, rcx
       }
       if bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 13 || bid == 15 {
         if bid == 13 || bid == 15 { require_eff(c, 64); }
@@ -2782,17 +2792,14 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         parse_expr(c); let dv = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); let dlo = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); let dhi = push_tmp(c, 0); expect_sym(c, ')');
-        let lhi = new_lbl(c);
-        let ldn = new_lbl(c);
+        // 분기 없는 branchless clamp: cmovl(lo) + cmovg(hi)
         e_mov_rm_rbp(c, 0, dv);
         e_mov_rm_rbp(c, 1, dlo);
-        e_cmp_rr(c, 0, 1); e_jcc(c, 0xD, lhi);
-        e_mov_rr(c, 0, 1); e_jmp(c, ldn);
-        bind_lbl(c, lhi);
+        e_cmp_rr(c, 0, 1);
+        e4(c, 0x48, 0x0F, 0x4C, 0xC1); // cmovl rax, rcx
         e_mov_rm_rbp(c, 1, dhi);
-        e_cmp_rr(c, 0, 1); e_jcc(c, 0xE, ldn);
-        e_mov_rr(c, 0, 1);
-        bind_lbl(c, ldn);
+        e_cmp_rr(c, 0, 1);
+        e4(c, 0x48, 0x0F, 0x4F, 0xC1); // cmovg rax, rcx
         cset(c, 28, cget(c, 28) - 3);
         if bid == 17 { cset(c, 134, 3); } // sanitize_i32 -> Trusted
         return 0;
@@ -3993,6 +4000,9 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     let mut has_decl_ty = 0;
     if is_sym(c, ':') { adv(c); decl_ty = parse_type_code(c); decl_sec = cget(c, 134); has_decl_ty = 1; }
     expect_sym(c, '=');
+    if (decl_ty == 1 || has_decl_ty == 0) && is_owned == 0 && decl_sec == 0 && opt_try_f64_direct_let(c, np, nl, is_mut) != 0 {
+      return 0;
+    }
     parse_expr(c);
     let expr_ty = cget(c, 92);
     let expr_sec = cget(c, 134);
@@ -4359,7 +4369,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       if kv >= -2147483648 && kv <= 2147483647 {
         let aop = tk_val(c, ti + 3);
         cset(c, 7, ti + 6);
-        if lreg >= 0 {
+        if lreg >= 0 && lreg < 16 {
           if aop == '+' { return e_add_ri32(c, lreg, kv); }
           return e_sub_ri32(c, lreg, kv);
         }
@@ -4368,7 +4378,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       }
     }
     // x = x +/- <single_term>; (정수 레지스터 변수 무스필 누적)
-    if lty_a == 0 && lreg >= 0
+    if lty_a == 0 && lreg >= 0 && lreg < 16
        && tk_kind(c, ti + 2) == 2
        && eq_slice(cget(c, 0), np, nl, tk_pos(c, ti + 2), tk_len(c, ti + 2))
        && tk_kind(c, ti + 3) == 4
@@ -4428,6 +4438,9 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       return 0;
     }
     adv(c); adv(c);
+    if lty_a == 1 && (lreg < 0 || lreg >= 100) && opt_try_f64_direct_assign(c, lidx) != 0 {
+      return 0;
+    }
     parse_expr(c);
     if types_compat(lty_a, cget(c, 92)) == 0 { fail_err(c, 49); return 0; }
     if cget(c, 134) == 1 && mem_get_i64(cget(c, 133), lidx) != 1 {
@@ -4807,6 +4820,8 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
       cset(c, 169, 0);
       cset(c, 171, 0);
       cset(c, 172, 0);
+      cset(c, 175, 0);
+      cset(c, 176, 0);
       cset(c, 64, fp);
       cset(c, 65, fl);
       cset(c, 66, flbl);
@@ -4866,8 +4881,8 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
         // 2) 순수 1인자 결합 법칙 이진 재귀 TRE (Frameless)
         skip_braces(c);
       } else {
-        // 3) 일반 함수 프롤로그 + 루프 가중치 레지스터 할당 계획 + Callee-Saved 레지스터 보존
-        opt_plan_regs(c, p_pos_arr, p_len_arr, pidx, bt);
+        // 3) 일반 함수 프롤로그 + 루프 가중치 GPR/XMM 레지스터 할당 계획 + Callee-Saved 레지스터 보존
+        opt_plan_regs(c, p_pos_arr, p_len_arr, p_ty_arr, pidx, bt);
         let mut shrink_sext = 0;
         if pidx == 1 && tk_kind(c, bt) == 4 && tk_val(c, bt) == '{'
           && tk_kind(c, bt + 1) == 2 && eq2(cget(c, 0), tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')
@@ -4898,7 +4913,7 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
 
         e_push(c, 5);
         e_mov_rr(c, 5, 4);
-        e_sub_rsp(c, 3264); // [rbp-8..-56] saved regs + locals(-64..-2008) + temps(-2112..-3136) + call area
+        e_sub_rsp(c, cget(c, 174)); // 동적 스택 프레임 (함수별 실제 로컬/임시 슬롯 크기)
         e_mov_mr_rbp(c, -8, 3);
         e_mov_mr_rbp(c, -16, 12);
         e_mov_mr_rbp(c, -24, 13);
@@ -4906,6 +4921,15 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
         e_mov_mr_rbp(c, -40, 15);
         e_mov_mr_rbp(c, -48, 7);
         e_mov_mr_rbp(c, -56, 6);
+        let xsave_cnt = cget(c, 175);
+        if xsave_cnt > 0 {
+          let xbase = cget(c, 174) - 144;
+          let mut xsi = 0;
+          while xsi < xsave_cnt {
+            e_movups_rbp_xmm(c, 0 - (xbase + 16 * (xsi + 1)), 6 + xsi);
+            xsi = xsi + 1;
+          }
+        }
 
         let mut pi = 0;
         while pi < pidx {
@@ -4937,6 +4961,14 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
         e_mov_rm_rbp(c, 15, -40);
         e_mov_rm_rbp(c, 7, -48);
         e_mov_rm_rbp(c, 6, -56);
+        if xsave_cnt > 0 {
+          let xbase_e = cget(c, 174) - 144;
+          let mut xei = 0;
+          while xei < xsave_cnt {
+            e_movups_xmm_rbp(c, 6 + xei, 0 - (xbase_e + 16 * (xei + 1)));
+            xei = xei + 1;
+          }
+        }
         e_mov_rr(c, 4, 5); // mov rsp, rbp
         e_pop(c, 5);
         e1(c, 0xC3);
