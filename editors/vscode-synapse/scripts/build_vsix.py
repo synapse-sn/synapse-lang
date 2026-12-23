@@ -17,6 +17,7 @@ INCLUDE_FILES = [
     "syntaxes/synapse.tmLanguage.json",
     "snippets/synapse.json",
     "README.md",
+    "LICENSE.txt",
 ]
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
@@ -24,6 +25,7 @@ CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".json" ContentType="application/json"/>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
+  <Default Extension=".txt" ContentType="text/plain"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 """
@@ -36,7 +38,7 @@ MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
     <Description xml:space="preserve">{PKG['description']}</Description>
     <Tags>{",".join(PKG.get("keywords", []))}</Tags>
     <Categories>{",".join(PKG.get("categories", []))}</Categories>
-    <License>extension/README.md</License>
+    <License>extension/LICENSE.txt</License>
   </Metadata>
   <Installation>
     <InstallationTarget Id="Microsoft.VisualStudio.Code"/>
@@ -45,6 +47,7 @@ MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true"/>
   </Assets>
 </PackageManifest>
 """
