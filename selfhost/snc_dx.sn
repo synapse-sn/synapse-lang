@@ -425,6 +425,7 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut has_entry = 0;
   let mut has_verdict = 0;
   let mut strict = 0;
+  let mut unsafe_pol = 0; // 0=audit, 1=forbid-unsafe, 2=require-unsafe-blocks
 
   let mut idx = 2;
   while idx < 12 {
@@ -433,6 +434,12 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
       idx = 12;
     } else if al == 8 && eq6(arg, 2, 6, 's', 't', 'r', 'i', 'c', 't') && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' {
       strict = 1;
+      idx = idx + 1;
+    } else if al == 15 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq6(arg, 2, 6, 'f', 'o', 'r', 'b', 'i', 'd') && mem_get_u8(arg, 8) == '-' && eq6(arg, 9, 6, 'u', 'n', 's', 'a', 'f', 'e') {
+      unsafe_pol = 1;
+      idx = idx + 1;
+    } else if al == 23 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'r', 'e', 'q', 'u', 'i', 'r', 'e') && mem_get_u8(arg, 9) == '-' && eq6(arg, 10, 6, 'u', 'n', 's', 'a', 'f', 'e') {
+      unsafe_pol = 2;
       idx = idx + 1;
     } else if al == 14 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'e', 'm', 'i', 't') && mem_get_u8(arg, 6) == '-' && eq7(arg, 7, 7, 'v', 'e', 'r', 'd', 'i', 'c', 't') {
       idx = idx + 1;
@@ -459,7 +466,43 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
     return 1;
   }
   cset(c, 1, n);
+  cset(c, 183, unsafe_pol);
+  // --require-unsafe-blocks: raw 소스에서 unsafe { ... } 블록 외부의 원시 메모리/FFI 사용 사전 감사
+  if unsafe_pol == 2 {
+    let raw_s = cget(c, 0);
+    let raw_n = cget(c, 1);
+    let mut ri = 0;
+    let mut u_viol = 0;
+    while ri < raw_n && u_viol == 0 {
+      let rch = mem_get_u8(raw_s, ri);
+      if rch == '"' {
+        ri = ri + 1;
+        while ri < raw_n && mem_get_u8(raw_s, ri) != '"' { if mem_get_u8(raw_s, ri) == '\\' { ri = ri + 1; } ri = ri + 1; }
+        if ri < raw_n { ri = ri + 1; }
+      } else if rch == '/' && ri + 1 < raw_n && mem_get_u8(raw_s, ri + 1) == '/' {
+        while ri < raw_n && mem_get_u8(raw_s, ri) != '\n' { ri = ri + 1; }
+      } else if tr_match_kw(raw_s, raw_n, ri, "unsafe") != 0 {
+        let jb = tr_skip_ws(raw_s, raw_n, ri + 6);
+        if jb < raw_n && mem_get_u8(raw_s, jb) == '{' { ri = tr_skip_balanced(raw_s, raw_n, jb, '{', '}'); }
+        else { ri = ri + 6; }
+      } else if tr_match_kw(raw_s, raw_n, ri, "mem_get_i64") != 0 || tr_match_kw(raw_s, raw_n, ri, "mem_set_i64") != 0 || tr_match_kw(raw_s, raw_n, ri, "dll_open") != 0 {
+        u_viol = 1;
+      } else {
+        ri = ri + 1;
+      }
+    }
+    if u_viol != 0 {
+      if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, 0, 86); }
+      say_err_code('V', 86);
+      return 1;
+    }
+  }
   load_uses(c, entry);
+  if unsafe_pol == 1 && cget(c, 182) > 0 {
+    if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, 0, 85); }
+    say_err_code('V', 85);
+    return 1;
+  }
   if tokenize(c) != 0 {
     if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, 0, 5); }
     say_err_code('V', 5);

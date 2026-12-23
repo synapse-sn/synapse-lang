@@ -115,3 +115,100 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
   mem_free(buf);
   return w;
 }
+
+// ===================== v3.3.0 표준 Windows MSF 7.0 .pdb 방출기 =====================
+// Microsoft C/C++ MSF 7.00 슈퍼블록 + FPM + Stream Directory + PDB Info/DBI/CodeView RSDS 심볼
+pub fn write_windows_pdb(c: i64, entry_p: i64, out_p: i64) -> i64 effects { fs_write, mem } {
+  let pdb_path = mem_alloc(1024);
+  let mut pp = b_append_cstr(pdb_path, 0, out_p);
+  pp = b_append_cstr(pdb_path, pp, ".pdb");
+  mem_set_u8(pdb_path, pp, 0);
+
+  let blk_sz = 4096;
+  let num_blks = 6; // [0]=SuperBlock, [1]=FPM1, [2]=FPM2, [3]=StreamDir, [4]=PDB Info(GUID), [5]=DBI+Symbols
+  let total = blk_sz * num_blks;
+  let buf = mem_alloc(total);
+  let mut i = 0;
+  while i < total { mem_set_u8(buf, i, 0); i = i + 1; }
+
+  // Block 0: MSF 7.00 SuperBlock Magic (32B)
+  let mut p = b_append_cstr(buf, 0, "Microsoft C/C++ MSF 7.00\r\n");
+  mem_set_u8(buf, p, 0x1A); p = p + 1;
+  mem_set_u8(buf, p, 0x44); p = p + 1;
+  mem_set_u8(buf, p, 0x53); p = p + 1;
+  mem_set_u8(buf, p, 0); mem_set_u8(buf, p + 1, 0); mem_set_u8(buf, p + 2, 0);
+  dw_u32(buf, 32, blk_sz);   // BlockSize = 4096
+  dw_u32(buf, 36, 1);        // FreeBlockMapBlock = 1
+  dw_u32(buf, 40, num_blks); // NumBlocks = 6
+  dw_u32(buf, 44, 48);       // NumDirectoryBytes
+  dw_u32(buf, 48, 0);        // Unknown
+  dw_u32(buf, 52, 3);        // BlockMapAddr = Block 3 (Directory Map)
+  // Block 1 & 2: FPM (사용 중 비트=0, 미사용=0xFF)
+  i = 1;
+  while i < blk_sz {
+    mem_set_u8(buf, blk_sz + i, 255);
+    mem_set_u8(buf, blk_sz * 2 + i, 255);
+    i = i + 1;
+  }
+  mem_set_u8(buf, blk_sz, 0xC0);
+  mem_set_u8(buf, blk_sz * 2, 0xC0);
+
+  // Block 3: Stream Directory (4 streams: 0=OldDir, 1=PDB Info(Blk4), 2=TPI(0B), 3=DBI+Sym(Blk5))
+  let sd = blk_sz * 3;
+  dw_u32(buf, sd + 0, 4);    // NumStreams = 4
+  dw_u32(buf, sd + 4, 0);    // Stream 0 size
+  dw_u32(buf, sd + 8, 64);   // Stream 1 (PDB Info) size
+  dw_u32(buf, sd + 12, 0);   // Stream 2 (TPI) size
+  dw_u32(buf, sd + 16, 4096);// Stream 3 (DBI + Public Symbols) size
+  dw_u32(buf, sd + 20, 4);   // Stream 1 block = 4
+  dw_u32(buf, sd + 24, 5);   // Stream 3 block = 5
+
+  // Block 4: PDB Info Stream (VC70 version=20000404, signature, age=1, deterministic SHA-256 GUID)
+  let pi = blk_sz * 4;
+  dw_u32(buf, pi + 0, 20000404); // PdbStreamVersion::VC70
+  dw_u32(buf, pi + 4, 0x534E3333); // Signature "SN33"
+  dw_u32(buf, pi + 8, 1);          // Age = 1
+  let guid = mem_alloc(32);
+  sha256_hash(cget(c, 0), cget(c, 1), guid);
+  i = 0;
+  while i < 16 { mem_set_u8(buf, pi + 12 + i, mem_get_u8(guid, i)); i = i + 1; }
+  mem_free(guid);
+
+  // Block 5: CodeView DBI + S_PUB32 함수 심볼 테이블
+  let db = blk_sz * 5;
+  dw_u32(buf, db + 0, 0xFFFFFFFF); // VersionSignature
+  dw_u32(buf, db + 4, 19990903);   // DbiStreamVersion::V70
+  dw_u32(buf, db + 8, 1);          // Age
+  let mut sp = db + 64;
+  let fcnt = cget(c, 23);
+  let s = cget(c, 0);
+  let fpos = cget(c, 20);
+  let flen = cget(c, 21);
+  let flbl = cget(c, 22);
+  let loff = cget(c, 10);
+  let text_rva = cget(c, 137);
+  let mut fi = 0;
+  while fi < fcnt && sp + 96 < total {
+    let lid = mem_get_i64(flbl, fi);
+    let mut off = 0;
+    if lid >= 0 { off = mem_get_i64(loff, lid); }
+    let np = mem_get_i64(fpos, fi);
+    let nl = mem_get_i64(flen, fi);
+    if off >= 0 && nl > 0 && nl < 64 {
+      let rec_len = 12 + nl + 1;
+      sp = dw_u16(buf, sp, rec_len);
+      sp = dw_u16(buf, sp, 0x110E); // S_PUB32
+      sp = dw_u32(buf, sp, 2);      // CVPUBSYMFLAGS_FUNCTION
+      sp = dw_u32(buf, sp, text_rva + off);
+      sp = dw_u16(buf, sp, 1);      // Section 1 (.text)
+      sp = b_append_slice(buf, sp, s, np, nl);
+      mem_set_u8(buf, sp, 0); sp = sp + 1;
+    }
+    fi = fi + 1;
+  }
+
+  let w = fs_write_bytes(pdb_path, buf, total);
+  mem_free(pdb_path);
+  mem_free(buf);
+  return w;
+}

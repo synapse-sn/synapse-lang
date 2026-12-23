@@ -21,9 +21,12 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   let text_off = 1024;
   let text_end = text_off + clen;
   let linkedit_off = bit_and(text_end + page_sz - 1, 0 - page_sz);
+  // 가변 다중 페이지 SHA-256 CodeDirectory (16KB 페이지당 32B 해시 슬롯!)
+  let mut n_pages = shr(linkedit_off, 14);
+  if n_pages < 1 { n_pages = 1; }
 
-  // 코드서명 크기 (SuperBlob 20B + CodeDirectory 44B + ident 8B + 32B SHA-256 페이지 해시)
-  let cd_sz = 44 + 8 + 32;
+  // 코드서명 크기 (SuperBlob 20B + CodeDirectory 44B + ident 8B + n_pages * 32B SHA-256)
+  let cd_sz = 44 + 8 + n_pages * 32;
   let sig_sz = 20 + cd_sz;
   let total = linkedit_off + sig_sz;
 
@@ -35,8 +38,8 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(out, 4, 0x0100000C);   // CPU_TYPE_ARM64
   buf_u32(out, 8, 0);            // CPU_SUBTYPE_ARM64_ALL
   buf_u32(out, 12, 2);           // MH_EXECUTE
-  buf_u32(out, 16, 5);           // ncmds: PAGEZERO, TEXT, LINKEDIT, MAIN, CODE_SIGNATURE
-  buf_u32(out, 20, 72 + 152 + 72 + 24 + 16); // sizeofcmds = 336
+  buf_u32(out, 16, 7);           // ncmds: PAGEZERO, TEXT, LINKEDIT, MAIN, LOAD_DYLINKER, LOAD_DYLIB, CODE_SIGNATURE
+  buf_u32(out, 20, 72 + 152 + 72 + 24 + 32 + 56 + 16); // sizeofcmds = 424
   buf_u32(out, 24, 0x00200085);  // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
   buf_u32(out, 28, 0);
 
@@ -86,16 +89,31 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u64(out, p + 16, 0);       // stacksize
   p = p + 24;
 
-  // 6) LC_CODE_SIGNATURE (16B, 0x1D)
+  // 6) LC_LOAD_DYLINKER (32B, 0x0E) -> "/usr/lib/dyld"
+  buf_u32(out, p, 0x0E); buf_u32(out, p + 4, 32);
+  buf_u32(out, p + 8, 12); // name offset
+  b_append_cstr(out, p + 12, "/usr/lib/dyld");
+  p = p + 32;
+
+  // 7) LC_LOAD_DYLIB (56B, 0x0C) -> "/usr/lib/libSystem.B.dylib"
+  buf_u32(out, p, 0x0C); buf_u32(out, p + 4, 56);
+  buf_u32(out, p + 8, 24);        // name offset
+  buf_u32(out, p + 12, 2);        // timestamp
+  buf_u32(out, p + 16, 0x05270000); // current_version
+  buf_u32(out, p + 20, 0x00010000); // compatibility_version 1.0.0
+  b_append_cstr(out, p + 24, "/usr/lib/libSystem.B.dylib");
+  p = p + 56;
+
+  // 8) LC_CODE_SIGNATURE (16B, 0x1D)
   buf_u32(out, p, 0x1D); buf_u32(out, p + 4, 16);
   buf_u32(out, p + 8, linkedit_off);
   buf_u32(out, p + 12, sig_sz);
 
-  // 7) AArch64 기계어 복사
+  // 9) AArch64 기계어 복사
   i = 0;
   while i < clen { mem_set_u8(out, text_off + i, mem_get_u8(code, i)); i = i + 1; }
 
-  // 8) Ad-Hoc Apple Silicon 코드서명 (CSMAGIC_EMBEDDED_SIGNATURE + CodeDirectory + 실제 SHA-256 해시!)
+  // 10) Ad-Hoc Apple Silicon 다중 페이지 코드서명 (CSMAGIC_EMBEDDED_SIGNATURE + CodeDirectory + 페이지별 SHA-256!)
   let sp = linkedit_off;
   mo_be32(out, sp + 0, 0xFADE0CC0); // CSMAGIC_EMBEDDED_SIGNATURE
   mo_be32(out, sp + 4, sig_sz);
@@ -111,17 +129,23 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   mo_be32(out, cd + 16, 44 + 8);    // hashOffset
   mo_be32(out, cd + 20, 44);        // identOffset
   mo_be32(out, cd + 24, 0);         // nSpecialSlots
-  mo_be32(out, cd + 28, 1);         // nCodeSlots (1 page)
+  mo_be32(out, cd + 28, n_pages);   // nCodeSlots (다중 16KB 페이지!)
   mo_be32(out, cd + 32, linkedit_off); // codeLimit
   mem_set_u8(out, cd + 36, 32);     // hashSize = 32 (SHA-256)
   mem_set_u8(out, cd + 37, 2);      // hashType = SHA-256
   mem_set_u8(out, cd + 39, 14);     // pageSize = 2^14 = 16384
   b_append_cstr(out, cd + 44, "synapse"); // 8B null-terminated ident
-  // 실제 SHA-256(out[0..linkedit_off])를 CodeDirectory 해시 슬롯에 기록!
   let dig = mem_alloc(32);
-  sha256_hash(out, linkedit_off, dig);
-  i = 0;
-  while i < 32 { mem_set_u8(out, cd + 52 + i, mem_get_u8(dig, i)); i = i + 1; }
+  let mut pg = 0;
+  while pg < n_pages {
+    let pg_off = pg * page_sz;
+    let mut pg_len = page_sz;
+    if pg_off + pg_len > linkedit_off { pg_len = linkedit_off - pg_off; }
+    sha256_hash(out + pg_off, pg_len, dig);
+    i = 0;
+    while i < 32 { mem_set_u8(out, cd + 52 + pg * 32 + i, mem_get_u8(dig, i)); i = i + 1; }
+    pg = pg + 1;
+  }
   mem_free(dig);
 
   return total;

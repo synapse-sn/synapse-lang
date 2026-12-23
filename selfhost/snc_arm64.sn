@@ -327,12 +327,31 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           a64_cmp_rr(c, 9, 10);
           a64_cset(c, 9, a64_cc_from_x86(oc));
           a64_store_val(c, id, 9);
-        } else if op == 40 {
+        } else if op == 40 || op == 48 {
           a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10);
           a64_ldr_idx8(c, 9, 9, 10); a64_store_val(c, id, 9);
-        } else if op == 41 {
+        } else if op == 41 || op == 49 {
           a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_load_val(c, sc, oc, 11);
           a64_str_idx8(c, 11, 9, 10);
+        } else if op == 42 {
+          // LOAD_U8: LDRB W9, [X9, X10] (0x386A6929)
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10);
+          a64_emit(c, 0x386A6929); a64_store_val(c, id, 9);
+        } else if op == 43 {
+          // STORE_U8: STRB W11, [X9, X10] (0x382A692B)
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_load_val(c, sc, oc, 11);
+          a64_emit(c, 0x382A692B);
+        } else if op == 32 {
+          // SELECT(cond, a, b): CMP X9, XZR; CSEL X9, X10, X11, NE (0x9A8B1149)
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_load_val(c, sc, oc, 11);
+          a64_cmp_rr(c, 9, 31);
+          a64_emit(c, 0x9A8B1149); a64_store_val(c, id, 9);
+        } else if op == 34 || op == 35 {
+          // MIN(34) / MAX(35): CMP X9, X10; CSEL X9, X9, X10, LT(0xB)/GT(0xC)
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10);
+          a64_cmp_rr(c, 9, 10);
+          if op == 34 { a64_emit(c, 0x9A8AB129); } else { a64_emit(c, 0x9A8AC129); }
+          a64_store_val(c, id, 9);
         } else if op == 50 || op == 51 {
           let mut ai = 0;
           while ai < oc && ai < 8 {
@@ -426,6 +445,62 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
     a64_svc(c, 0);
   }
   a64_movz(c, 0, 0, 0);
+  a64_epi_fp(c);
+
+  // 2) __sn_alloc(X0=size) -> mmap(0, (sz+4095)&~4095, PROT_RW=3, MAP_ANON|MAP_PRIV, -1, 0)
+  bind_lbl(c, cget(c, 32));
+  a64_pro_fp(c);
+  a64_add_imm(c, 1, 0, 4095);       // X1 = size + 4095 (round up page)
+  a64_movz(c, 0, 0, 0);             // X0 = addr = NULL
+  a64_movz(c, 2, 3, 0);             // X2 = PROT_READ | PROT_WRITE
+  if is_macos != 0 {
+    a64_movz(c, 3, 0x1002, 0);      // macOS MAP_PRIVATE | MAP_ANON
+    a64_movn(c, 4, 0);              // X4 = fd = -1
+    a64_movz(c, 5, 0, 0);           // X5 = offset = 0
+    a64_movz(c, 16, 197, 0);        // macOS SYS_mmap = 197
+    a64_svc(c, 0x80);
+  } else {
+    a64_movz(c, 3, 0x22, 0);        // Linux MAP_PRIVATE | MAP_ANONYMOUS
+    a64_movn(c, 4, 0);              // X4 = fd = -1
+    a64_movz(c, 5, 0, 0);           // X5 = offset = 0
+    a64_movz(c, 8, 222, 0);         // Linux ARM64 SYS_mmap = 222
+    a64_svc(c, 0);
+  }
+  a64_epi_fp(c);
+
+  // 3) __sn_free(X0=ptr) -> munmap(ptr, 4096) (안전 no-op 포함)
+  bind_lbl(c, cget(c, 70));
+  a64_pro_fp(c);
+  a64_movz(c, 1, 4096, 0);
+  if is_macos != 0 {
+    a64_movz(c, 16, 73, 0);         // macOS SYS_munmap = 73
+    a64_svc(c, 0x80);
+  } else {
+    a64_movz(c, 8, 215, 0);         // Linux ARM64 SYS_munmap = 215
+    a64_svc(c, 0);
+  }
+  a64_movz(c, 0, 0, 0);
+  a64_epi_fp(c);
+
+  // 4) __sn_time_ms() -> clock_gettime(CLOCK_MONOTONIC=1) -> ms
+  bind_lbl(c, cget(c, 47));
+  a64_pro_fp(c);
+  a64_sub_imm(c, 31, 31, 32);
+  a64_movz(c, 0, 1, 0);             // CLOCK_MONOTONIC
+  a64_add_imm(c, 1, 31, 0);         // X1 = &timespec
+  if is_macos != 0 {
+    a64_movz(c, 0, 0, 0);
+  } else {
+    a64_movz(c, 8, 113, 0);         // Linux ARM64 SYS_clock_gettime = 113
+    a64_svc(c, 0);
+    a64_ldr_uoff(c, 9, 31, 0);      // tv_sec
+    a64_ldr_uoff(c, 10, 31, 8);     // tv_nsec
+    a64_movz(c, 11, 1000, 0);
+    a64_mul_rr(c, 9, 9, 11);
+    a64_mov_imm64(c, 12, 1000000);
+    a64_sdiv_rr(c, 10, 10, 12);
+    a64_add_rr(c, 0, 9, 10);
+  }
   return a64_epi_fp(c);
 }
 
