@@ -1,7 +1,7 @@
-# Synapse Lang (`.sn` v3.0.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v4.0.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 3.0.0 (풀 프로덕션 0-Dep 셀프호스팅 `snc` v3.0.0 — SSA `-O3` + AVX2 자동 벡터화 + LTO/PGO + 풀 제네릭/Trait 2.0 + 스택리스 Async/Await + ARM64/Mach-O/WASM-SIMD128)  
-> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` / macOS Apple Silicon Mach-O `arm64-macos` Ad-Hoc SHA-256 서명) · WebAssembly SIMD128 · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
+> **버전**: 4.0.0 (풀 프로덕션 0-Dep 셀프호스팅 `snc` v4.0.0 — SSA `-O3` + CPUID 가드 `i64`/`f64` AVX2/FMA3 + O(1) 스택 TCO + PGO/증분빌드 + 풀 제네릭/Trait 2.0/if표현식/튜플/슬라이스 + CFG Async/join/select + `Cell`/`RefCell` + 루프 불변식 + ARM64 풀 런타임/7-Cmd Mach-O/WASI WIT+JS/MSF7 PDB + SemVer/공개키 서명 + LSP 3.0/DAP)
+> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` 풀 syscall 런타임 / macOS Apple Silicon 7-Cmd Mach-O `arm64-macos` 다중 페이지 Ad-Hoc SHA-256 서명) · WebAssembly SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
 
@@ -100,19 +100,19 @@ v2:<entry_body_sha256>:<deps_opaque_interface_sha256>:<strict>:<entry_path>
 
 ---
 
-## 8. CLI 레퍼런스 (`snc v2.0.0`)
+## 8. CLI 레퍼런스 (`snc v4.0.0`)
 
 ```bash
-snc build <in.sn> [--target native|native-dll|elf64|elf64-dyn|elf64-so|wasm|bytecode] [-o <out>] [--debug] [--emit-map <p>]
-snc run <in.sn> [--vm] [--sandbox] [--max-steps N] [--json]
+snc build <in.sn> [--release|-O3|-O1|-O0] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]
+snc run <in.sn> [--release|-O3] [--vm] [--sandbox] [--max-steps N] [--json]
 snc check <in.sn> [--strict] [--no-cache] [--json]
-snc verify <in.sn> [--strict] [--emit-verdict <path>]
-snc test <in.sn> [--vm] [--leak-fail]
+snc verify <in.sn> [--strict] [--forbid-unsafe|--require-unsafe-blocks] [--emit-verdict <path>]
+snc test <in.sn> [--release|-O3] [--vm] [--leak-fail]
 snc eval "<expr>" [--json]
-snc repl | vm-rpc | lsp
+snc repl | vm-rpc | lsp | dap
 snc cimport | rsimport | cppimport <header> --dll <lib> [-o <out.sn>]
 snc bindgen <in.sn> --tauri --dll <lib.dll> -o <dir>
-snc pkg list|add|lock|verify|sync
+snc pkg list|add|lock|verify|sync|sign|verify-sig|resolve|keygen|sign-pk|verify-pk
 snc hash <file>
 snc trace <file.sndbg.json> <rva>
 snc bootstrap

@@ -35,6 +35,7 @@ use snc_dwarf_pdb;
 use snc_arm64;
 use snc_macho;
 use snc_ctx;
+use snc_dap;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -5918,7 +5919,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(128);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v3.0.0 (self-hosting, 0-dep, x86-64+ARM64+WASM-SIMD+SSA-O3)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v4.0.0 (self-hosting, 0-dep, x86-64+ARM64+WASM-SIMD+SSA-O3+TCO+LSP3+DAP)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -5927,7 +5928,7 @@ fn say_cli_version() -> i64 effects { io, mem } {
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v3.0.0 (self-hosting, 0-dep, x86-64+ARM64+WASM-SIMD+SSA-O3)\n");
+  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v4.0.0 (self-hosting, 0-dep, x86-64+ARM64+WASM-SIMD+SSA-O3+TCO+LSP3+DAP)\n");
   p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
   p = b_append_cstr(b, p, "Commands:\n");
   p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
@@ -6606,6 +6607,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut use_lto = 0;
   let mut use_pgo_gen = 0;
   let mut use_inc = 0;
+  let mut use_wit = 0;
   let pgo_p = mem_alloc(1024);
   mem_set_u8(pgo_p, 0, 0);
 
@@ -6686,6 +6688,9 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
     } else if al == 13 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'i', 'n', 'c', 'r', 'e', 'm', 'e') {
       use_inc = 1;
       idx = idx + 1;
+    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'e', 'm', 'i', 't') && mem_get_u8(arg, 6) == '-' && eq3(arg, 7, 3, 'w', 'i', 't') {
+      use_wit = 1;
+      idx = idx + 1;
     } else if mem_get_u8(arg, 0) == '-' {
       idx = idx + 1;
     } else {
@@ -6758,6 +6763,9 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   if use_pgo_gen != 0 {
     pgo_emit_profile(c, "snc.prof");
+  }
+  if use_wit != 0 && is_dll == 4 {
+    wasm_emit_wit_and_js(c, entry, out_p);
   }
   let bin_sz = mem_get_i64(sz_box, 0);
   if has_map != 0 {
@@ -7302,6 +7310,9 @@ pub fn main() -> i32
   }
   if eq3(a1, 0, n1, 'l', 's', 'p') {
     return cmd_lsp();
+  }
+  if eq3(a1, 0, n1, 'd', 'a', 'p') {
+    return cmd_dap();
   }
   if eq3(a1, 0, n1, 'r', 'u', 'n') {
     return cmd_run();

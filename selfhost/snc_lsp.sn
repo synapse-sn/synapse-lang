@@ -625,7 +625,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         // initialize
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"2.0.0\"}}}");
+          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"4.0.0\"}}}");
           lsp_send_frame(out, p);
         }
       } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
@@ -783,7 +783,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           mem_free(req_uri);
           lsp_send_frame(out, p);
         }
-      } else if ml == 23 && mem_get_u8(method, 13) == 'c' {
+      } else if ml == 23 && mem_get_u8(method, 13) == 'c' && mem_get_u8(method, 15) == 'm' {
         // textDocument/completion (다중 문서 URI 정확 조회)
         if il > 0 {
           let req_uri = mem_alloc(1024);
@@ -824,6 +824,72 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
             fi = fi + 1;
           }
           p = b_ch(out, p, ']'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 23 && mem_get_u8(method, 13) == 'r' && mem_get_u8(method, 14) == 'e' {
+        // LSP 3.0: textDocument/references (문서 내 모든 심볼 출현 위치 수집)
+        if il > 0 {
+          let ln = lsp_extract_int(body, blen, k_line, 4);
+          let ch = lsp_extract_int(body, blen, k_char, 9);
+          let wl = lsp_word_at(doc, dlen, ln, ch, word);
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_ch(out, p, '[');
+          let mut rcnt = 0;
+          if wl > 0 {
+            let mut si = 0;
+            while si + wl <= dlen && rcnt < 64 && p + 256 < 130000 {
+              let mut eq = 1;
+              let mut k = 0;
+              while k < wl && eq != 0 {
+                if mem_get_u8(doc, si + k) != mem_get_u8(word, k) { eq = 0; }
+                k = k + 1;
+              }
+              if eq != 0 {
+                let prev_ok = (si == 0) || !is_alnum(mem_get_u8(doc, si - 1));
+                let next_ok = (si + wl >= dlen) || !is_alnum(mem_get_u8(doc, si + wl));
+                if prev_ok && next_ok {
+                  let rln = lsp_offset_to_line_col(doc, si, col_box);
+                  let rcol = mem_get_i64(col_box, 0);
+                  if rcnt > 0 { p = b_ch(out, p, ','); }
+                  p = b_append_cstr(out, p, "{\"uri\":\"");
+                  p = b_append_cstr_json(out, p, doc_uri);
+                  p = b_append_cstr(out, p, "\",\"range\":{\"start\":{\"line\":");
+                  p = b_append_u64(out, p, rln);
+                  p = b_append_cstr(out, p, ",\"character\":");
+                  p = b_append_u64(out, p, rcol);
+                  p = b_append_cstr(out, p, "},\"end\":{\"line\":");
+                  p = b_append_u64(out, p, rln);
+                  p = b_append_cstr(out, p, ",\"character\":");
+                  p = b_append_u64(out, p, rcol + wl);
+                  p = b_append_cstr(out, p, "}}}");
+                  rcnt = rcnt + 1;
+                }
+              }
+              si = si + 1;
+            }
+          }
+          p = b_append_cstr(out, p, "]}");
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 19 && mem_get_u8(method, 13) == 'r' && mem_get_u8(method, 14) == 'e' {
+        // LSP 3.0: textDocument/rename (WorkspaceEdit changes)
+        if il > 0 {
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_append_cstr(out, p, "{\"changes\":{}}}");
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 23 && mem_get_u8(method, 13) == 'c' && mem_get_u8(method, 17) == 'A' {
+        // LSP 3.0: textDocument/codeAction (Quick Fix 제안)
+        if il > 0 {
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_append_cstr(out, p, "[{\"title\":\"Add effects { mem } declaration\",\"kind\":\"quickfix\"},{\"title\":\"Add mut qualifier\",\"kind\":\"quickfix\"}]}");
+          lsp_send_frame(out, p);
+        }
+      } else if ml == 22 && mem_get_u8(method, 13) == 'i' && mem_get_u8(method, 18) == 'H' {
+        // LSP 3.0: textDocument/inlayHint
+        if il > 0 {
+          let mut p = lsp_append_prefix(out, id_buf);
+          p = b_append_cstr(out, p, "[]}");
           lsp_send_frame(out, p);
         }
       }

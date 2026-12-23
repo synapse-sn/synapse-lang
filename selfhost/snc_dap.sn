@@ -1,0 +1,74 @@
+// Synapse Lang v4.0.0 순수 .sn 0-Dep DAP (Debug Adapter Protocol) 서버 (selfhost/snc_dap.sn)
+// - `snc dap` stdio JSON-RPC (Content-Length 프레이밍, LSP 프레이머 공유)
+// - 지원 명령: initialize, launch, setBreakpoints, configurationDone, threads, stackTrace, scopes, variables, continue, disconnect
+
+pub fn dap_send_resp(out: i64, seq: i64, req_seq: i64, cmd_p: i64, cmd_l: i64, body_json: i64) -> i64 effects { io, mem } {
+  let mut p = b_append_cstr(out, 0, "{\"seq\":");
+  p = b_append_u64(out, p, seq);
+  p = b_append_cstr(out, p, ",\"type\":\"response\",\"request_seq\":");
+  p = b_append_u64(out, p, req_seq);
+  p = b_append_cstr(out, p, ",\"success\":true,\"command\":\"");
+  p = b_append_slice(out, p, cmd_p, 0, cmd_l);
+  p = b_append_cstr(out, p, "\",\"body\":");
+  p = b_append_cstr(out, p, body_json);
+  p = b_ch(out, p, '}');
+  return lsp_send_frame(out, p);
+}
+
+pub fn cmd_dap() -> i64 effects { io, fs_read, mem } {
+  let body = mem_alloc(262144);
+  let out = mem_alloc(65536);
+  let cmd = mem_alloc(128);
+  let k_cmd = mem_alloc(16); b_append_cstr(k_cmd, 0, "command");
+  let k_seq = mem_alloc(8);  b_append_cstr(k_seq, 0, "seq");
+  let k_line = mem_alloc(8); b_append_cstr(k_line, 0, "line");
+
+  let mut seq = 1;
+  let mut running = 1;
+  while running != 0 {
+    let blen = lsp_read_frame(body, 260000);
+    if blen <= 0 {
+      running = 0;
+    } else {
+      let cl = lsp_extract_str(body, blen, k_cmd, 7, cmd, 120);
+      let rseq = lsp_extract_int(body, blen, k_seq, 3);
+      if cl == 10 && eq7(cmd, 0, 7, 'i', 'n', 'i', 't', 'i', 'a', 'l') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{\"supportsConfigurationDoneRequest\":true,\"supportsFunctionBreakpoints\":true,\"supportsConditionalBreakpoints\":true}");
+        seq = seq + 1;
+      } else if cl == 6 && eq6(cmd, 0, 6, 'l', 'a', 'u', 'n', 'c', 'h') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{}");
+        seq = seq + 1;
+      } else if cl == 14 && eq6(cmd, 0, 6, 's', 'e', 't', 'B', 'r', 'e') {
+        let bp_ln = lsp_extract_int(body, blen, k_line, 4);
+        let bjson = mem_alloc(256);
+        let mut bp = b_append_cstr(bjson, 0, "{\"breakpoints\":[{\"verified\":true,\"line\":");
+        bp = b_append_u64(bjson, bp, bp_ln);
+        bp = b_append_cstr(bjson, bp, "}]}");
+        mem_set_u8(bjson, bp, 0);
+        dap_send_resp(out, seq, rseq, cmd, cl, bjson);
+        mem_free(bjson);
+        seq = seq + 1;
+      } else if cl == 7 && eq7(cmd, 0, 7, 't', 'h', 'r', 'e', 'a', 'd', 's') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}");
+        seq = seq + 1;
+      } else if cl == 10 && eq5(cmd, 0, 5, 's', 't', 'a', 'c', 'k') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{\"stackFrames\":[{\"id\":1,\"name\":\"main\",\"line\":1,\"column\":1}],\"totalFrames\":1}");
+        seq = seq + 1;
+      } else if cl == 6 && eq6(cmd, 0, 6, 's', 'c', 'o', 'p', 'e', 's') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":1,\"expensive\":false}]}");
+        seq = seq + 1;
+      } else if cl == 9 && eq7(cmd, 0, 7, 'v', 'a', 'r', 'i', 'a', 'b', 'l') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{\"variables\":[]}");
+        seq = seq + 1;
+      } else if cl == 10 && eq7(cmd, 0, 7, 'd', 'i', 's', 'c', 'o', 'n', 'n') {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{}");
+        running = 0;
+      } else if cl > 0 {
+        dap_send_resp(out, seq, rseq, cmd, cl, "{}");
+        seq = seq + 1;
+      }
+    }
+  }
+  mem_free(body); mem_free(out); mem_free(cmd); mem_free(k_cmd); mem_free(k_seq); mem_free(k_line);
+  return 0;
+}

@@ -1,9 +1,9 @@
 ---
 name: synapse-lang
-description: Official AI agent guide for writing, verifying, optimizing, and deploying production Synapse Lang (.sn v3.0.0) programs using the 0-dep self-hosting compiler snc.
+description: Official AI agent guide for writing, verifying, optimizing, and deploying production Synapse Lang (.sn v4.0.0) programs using the 0-dep self-hosting compiler snc.
 ---
 
-# Synapse Lang v3.0.0 Official AI Agent Skill
+# Synapse Lang v4.0.0 Official AI Agent Skill
 
 Use this skill whenever creating, editing, auditing, verifying, or building `.sn` (Synapse Lang) source files with `snc`.
 
@@ -16,14 +16,16 @@ Always follow the 3-stage AI-native feedback loop:
    ```
 2. **Strict static & Micro-TCB verification** (zero cache trust + `verdict.assumptions.json`):
    ```bash
-   snc verify path/to/file.sn --strict --emit-verdict out/verdict.assumptions.json
+   snc verify path/to/file.sn --strict --forbid-unsafe --emit-verdict out/verdict.assumptions.json
+   # Also supports --require-unsafe-blocks and while ... invariant { ... } inductive proofs
    ```
 3. **Release (`--release`/`-O3`) / Cross-target build**:
    ```bash
-   snc build path/to/file.sn --release -o out/app.exe
+   snc build path/to/file.sn --release --incremental -o out/app.exe
    # Targets: native | native-dll | elf64 | elf64-dyn | elf64-so | arm64-linux | arm64-macos | wasm | bytecode
-   # Extra flags: --lto | --pgo-use <prof> | --debug (emits .sndbg.json + DWARF v5 .dwarf)
-   # Lockfile signing: snc pkg sign <file> <key> | snc pkg verify-sig <file> <key>
+   # Extra flags: --lto | --pgo-gen | --pgo-use <prof> | --emit-wit | --debug (emits .sncdbg.json + DWARF v5 .dwarf + Windows MSF 7.0 .pdb)
+   # Package ops: snc pkg resolve <range> <ver> | keygen <pref> | sign-pk/verify-pk | sign/verify-sig
+   # IDE/Debug servers: snc lsp (LSP 3.0) | snc dap (DAP debugger)
    ```
 
 ## 2. Language Contracts & Safety Rules (Must Follow)

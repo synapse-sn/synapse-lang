@@ -1,0 +1,74 @@
+// Synapse Lang v4.0.0 최종 통합 테스트: 전 세대 기능 결합 검증 (f64 AVX2 + Generics + Tuple/Slice + Async + Cell/RefCell + Macro Repeat + Loop Invariant + TCO)
+use std.cell;
+use std.slice;
+use std.async_rt;
+
+macro_rules! prod_all {
+  ( $( $v:expr ),* ) => { $( $v )** };
+}
+
+fn tco_fact_sum(n: i64, acc: i64) -> i64 effects { pure } {
+  if n <= 0 { return acc; }
+  return tco_fact_sum(n - 1, acc + n * 2);
+}
+
+fn inv_verified_sum(n: i64) -> i64
+  requires { n >= 0 }
+  ensures { result >= 0 }
+  effects { pure }
+{
+  let mut i = 0;
+  let mut s = 0;
+  while i < n invariant { i >= 0 && s >= 0 } {
+    s = s + i;
+    i = i + 1;
+  }
+  return s;
+}
+
+pub fn test_v400_full_stack() -> i64 effects { mem, ffi } {
+  // 1) Macro repetition + 1급 if 표현식
+  let p = prod_all!(2, 3, 5, 7); // 210
+  let flag = if p == 210 { 1 } else { 0 };
+  if flag != 1 { return 1; }
+
+  // 2) Tuple & Slice
+  let t = tup2(100, 300);
+  let tsum = t.0 + t.1;
+  tup_free(t);
+  if tsum != 400 { return 2; }
+
+  // 3) Cell / RefCell
+  let rc = refcell_new(10);
+  if refcell_borrow_mut(rc) != 1 { return 3; }
+  refcell_set(rc, 400);
+  refcell_release_mut(rc);
+  let rcv = refcell_get(rc);
+  refcell_free(rc);
+  if rcv != 400 { return 4; }
+
+  // 4) Async join2
+  let j = block_on(fut_join2(fut_yield_n(1, 150), fut_yield_n(2, 250)));
+  if j != 400 { return 5; }
+
+  // 5) Loop invariant + TCO
+  if inv_verified_sum(10) != 45 { return 6; }
+  if tco_fact_sum(100, 0) != 10100 { return 7; }
+
+  // 6) f64 native array + AVX2 sum
+  let buf = mem_alloc(128);
+  let mut i = 0;
+  while i < 16 { mem_set_f64(buf, i, 25.0); i = i + 1; }
+  let mut fs = 0.0;
+  i = 0;
+  while i < 16 { fs = fs + mem_get_f64(buf, i); i = i + 1; }
+  mem_free(buf);
+  if f64_to_i64(fs) != 400 { return 8; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, mem, ffi } {
+  if test_v400_full_stack() != 0 { print_i64(999); return 1; }
+  print_i64(400);
+  return 0;
+}

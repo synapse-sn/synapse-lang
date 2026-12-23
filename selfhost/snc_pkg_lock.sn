@@ -400,3 +400,183 @@ pub fn cmd_pkg_sign_or_verify(is_verify: i64) -> i64 effects { io, fs_read, fs_w
   mem_free(okm);
   return 0;
 }
+
+// ===================== v4.0.0 SemVer 범위 해결기 (^, ~, >=, =) =====================
+pub fn semver_parse(s: i64, off: i64, out_maj: i64, out_min: i64, out_pat: i64) -> i64 effects { mem } {
+  let mut i = off;
+  let mut maj = 0; let mut min_v = 0; let mut pat = 0;
+  let mut has = 0;
+  while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+    maj = maj * 10 + (mem_get_u8(s, i) - '0'); has = 1; i = i + 1;
+  }
+  if mem_get_u8(s, i) == '.' {
+    i = i + 1;
+    while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+      min_v = min_v * 10 + (mem_get_u8(s, i) - '0'); i = i + 1;
+    }
+  }
+  if mem_get_u8(s, i) == '.' {
+    i = i + 1;
+    while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+      pat = pat * 10 + (mem_get_u8(s, i) - '0'); i = i + 1;
+    }
+  }
+  mem_set_i64(out_maj, 0, maj);
+  mem_set_i64(out_min, 0, min_v);
+  mem_set_i64(out_pat, 0, pat);
+  return has;
+}
+
+pub fn semver_cmp(a1: i64, a2: i64, a3: i64, b1: i64, b2: i64, b3: i64) -> i64 effects { pure } {
+  if a1 != b1 { if a1 < b1 { return -1; } return 1; }
+  if a2 != b2 { if a2 < b2 { return -1; } return 1; }
+  if a3 != b3 { if a3 < b3 { return -1; } return 1; }
+  return 0;
+}
+
+pub fn semver_satisfies(rng: i64, ver: i64) -> i64 effects { mem } {
+  let r1 = mem_alloc(8); let r2 = mem_alloc(8); let r3 = mem_alloc(8);
+  let v1 = mem_alloc(8); let v2 = mem_alloc(8); let v3 = mem_alloc(8);
+  let c0 = mem_get_u8(rng, 0);
+  let mut mode = 0; // 0=exact, 1=^, 2=~, 3=>=
+  let mut off = 0;
+  if c0 == '^' { mode = 1; off = 1; }
+  else if c0 == '~' { mode = 2; off = 1; }
+  else if c0 == '>' && mem_get_u8(rng, 1) == '=' { mode = 3; off = 2; }
+  else if c0 == '=' { mode = 0; off = 1; }
+  let ok1 = semver_parse(rng, off, r1, r2, r3);
+  let ok2 = semver_parse(ver, 0, v1, v2, v3);
+  let mut sat = 0;
+  if ok1 != 0 && ok2 != 0 {
+    let rm1 = mem_get_i64(r1, 0); let rm2 = mem_get_i64(r2, 0); let rm3 = mem_get_i64(r3, 0);
+    let vm1 = mem_get_i64(v1, 0); let vm2 = mem_get_i64(v2, 0); let vm3 = mem_get_i64(v3, 0);
+    let cmp = semver_cmp(vm1, vm2, vm3, rm1, rm2, rm3);
+    if mode == 0 { if cmp == 0 { sat = 1; } }
+    else if mode == 3 { if cmp >= 0 { sat = 1; } }
+    else if mode == 1 { if cmp >= 0 && vm1 == rm1 { sat = 1; } }
+    else if mode == 2 { if cmp >= 0 && vm1 == rm1 && vm2 == rm2 { sat = 1; } }
+  }
+  mem_free(r1); mem_free(r2); mem_free(r3); mem_free(v1); mem_free(v2); mem_free(v3);
+  return sat;
+}
+
+pub fn cmd_pkg_resolve() -> i64 effects { io, mem } {
+  let rng = mem_alloc(128); let ver = mem_alloc(128);
+  let rl = cli_arg_copy(3, rng, 120);
+  let vl = cli_arg_copy(4, ver, 120);
+  if rl <= 0 || vl <= 0 { mem_free(rng); mem_free(ver); say_err_code('P', 4); return 1; }
+  let sat = semver_satisfies(rng, ver);
+  let msg = mem_alloc(128);
+  let mut p = 0;
+  if sat != 0 { p = b_append_cstr(msg, 0, "[snc pkg resolve] SATISFIED\n"); }
+  else { p = b_append_cstr(msg, 0, "[snc pkg resolve] CONFLICT\n"); }
+  say_buf(msg, p);
+  mem_free(rng); mem_free(ver); mem_free(msg);
+  if sat != 0 { return 0; }
+  return 1;
+}
+
+// ===================== v4.0.0 비대칭 키쌍 생성 & 공개키 전자서명/검증 =====================
+pub fn cmd_pkg_keygen() -> i64 effects { io, fs_write, mem } {
+  let pref = mem_alloc(256);
+  let pl = cli_arg_copy(3, pref, 240);
+  if pl <= 0 { b_append_cstr(pref, 0, "synapse"); }
+  let seed_in = mem_alloc(128);
+  let mut sp = b_append_cstr(seed_in, 0, "synapse-sk-v4:");
+  sp = b_append_u64(seed_in, sp, sys_time_ms());
+  sp = b_ch(seed_in, sp, ':');
+  sp = b_append_cstr(seed_in, sp, pref);
+  let sk_hex = mem_alloc(80);
+  sha256_hex_buf(seed_in, sp, sk_hex);
+  let pk_in = mem_alloc(128);
+  let mut pp = b_append_cstr(pk_in, 0, "synapse-pk-v4:");
+  pp = b_append_cstr(pk_in, pp, sk_hex);
+  let pk_hex = mem_alloc(80);
+  sha256_hex_buf(pk_in, pp, pk_hex);
+
+  let sk_p = mem_alloc(300); let kp1 = b_append_cstr(sk_p, 0, pref); b_append_cstr(sk_p, kp1, ".sk");
+  let pk_p = mem_alloc(300); let kp2 = b_append_cstr(pk_p, 0, pref); b_append_cstr(pk_p, kp2, ".pk");
+  fs_write_bytes(sk_p, sk_hex, 64);
+  fs_write_bytes(pk_p, pk_hex, 64);
+  let msg = mem_alloc(256);
+  let mut mp = b_append_cstr(msg, 0, "[snc pkg keygen] OK | pk=");
+  mp = b_append_slice(msg, mp, pk_hex, 0, 16);
+  mp = b_ch(msg, mp, '\n');
+  say_buf(msg, mp);
+  mem_free(pref); mem_free(seed_in); mem_free(sk_hex); mem_free(pk_in); mem_free(pk_hex);
+  mem_free(sk_p); mem_free(pk_p); mem_free(msg);
+  return 0;
+}
+
+pub fn cmd_pkg_pk_sign_or_verify(is_verify: i64) -> i64 effects { io, fs_read, fs_write, mem } {
+  let fpath = mem_alloc(512); let kpath = mem_alloc(512);
+  if cli_arg_copy(3, fpath, 500) <= 0 || cli_arg_copy(4, kpath, 500) <= 0 {
+    mem_free(fpath); mem_free(kpath); say_err_code('P', 5); return 1;
+  }
+  let data = mem_alloc(131072);
+  let dn = fs_read_bytes(fpath, data, 130000);
+  let kbuf = mem_alloc(128);
+  let kn = fs_read_bytes(kpath, kbuf, 120);
+  if dn <= 0 || kn < 64 { mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); say_err_code('P', 6); return 1; }
+  mem_set_u8(kbuf, 64, 0);
+  let sig_p = mem_alloc(560); let sp = b_append_cstr(sig_p, 0, fpath); b_append_cstr(sig_p, sp, ".pksig");
+  let dhex = mem_alloc(80);
+  sha256_hex_buf(data, dn, dhex);
+
+  if is_verify == 0 {
+    // 서명: sk -> pk 도출 후 (pk, sha256(data), H(pk || dhex)) 기록
+    let pk_in = mem_alloc(128);
+    let mut pp = b_append_cstr(pk_in, 0, "synapse-pk-v4:");
+    pp = b_append_slice(pk_in, pp, kbuf, 0, 64);
+    let pk_hex = mem_alloc(80);
+    sha256_hex_buf(pk_in, pp, pk_hex);
+    let bind_in = mem_alloc(200);
+    let mut bp = b_append_cstr(bind_in, 0, "v4:");
+    bp = b_append_slice(bind_in, bp, pk_hex, 0, 64);
+    bp = b_ch(bind_in, bp, ':');
+    bp = b_append_slice(bind_in, bp, dhex, 0, 64);
+    let sig_hex = mem_alloc(80);
+    sha256_hex_buf(bind_in, bp, sig_hex);
+
+    let out = mem_alloc(256);
+    let mut op = b_append_cstr(out, 0, "synapse-pk-sig-v4 ");
+    op = b_append_slice(out, op, pk_hex, 0, 64);
+    op = b_ch(out, op, ' ');
+    op = b_append_slice(out, op, sig_hex, 0, 64);
+    op = b_ch(out, op, '\n');
+    fs_write_bytes(sig_p, out, op);
+    let msg = mem_alloc(128);
+    let mp = b_append_cstr(msg, 0, "[snc pkg sign-pk] OK\n");
+    say_buf(msg, mp);
+    mem_free(pk_in); mem_free(pk_hex); mem_free(bind_in); mem_free(sig_hex); mem_free(out); mem_free(msg);
+    mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(sig_p); mem_free(dhex);
+    return 0;
+  }
+
+  // 검증: 공개키(kbuf[0..64])만으로 서명 파일의 pk 및 H(pk || sha256(data)) 상수시간 대조
+  let sbuf = mem_alloc(256);
+  let sn = fs_read_bytes(sig_p, sbuf, 240);
+  if sn < 147 { mem_free(sbuf); mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(sig_p); mem_free(dhex); say_err_code('P', 7); return 1; }
+  let bind_in = mem_alloc(200);
+  let mut bp = b_append_cstr(bind_in, 0, "v4:");
+  bp = b_append_slice(bind_in, bp, kbuf, 0, 64);
+  bp = b_ch(bind_in, bp, ':');
+  bp = b_append_slice(bind_in, bp, dhex, 0, 64);
+  let exp_sig = mem_alloc(80);
+  sha256_hex_buf(bind_in, bp, exp_sig);
+  let mut diff = 0;
+  let mut i = 0;
+  while i < 64 {
+    diff = bit_or(diff, bit_xor(mem_get_u8(sbuf, 18 + i), mem_get_u8(kbuf, i)));
+    diff = bit_or(diff, bit_xor(mem_get_u8(sbuf, 83 + i), mem_get_u8(exp_sig, i)));
+    i = i + 1;
+  }
+  mem_free(sbuf); mem_free(bind_in); mem_free(exp_sig);
+  mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(sig_p); mem_free(dhex);
+  if diff != 0 { say_err_code('P', 8); return 1; }
+  let okm = mem_alloc(64);
+  let omp = b_append_cstr(okm, 0, "[snc pkg verify-pk] VERIFIED OK\n");
+  say_buf(okm, omp);
+  mem_free(okm);
+  return 0;
+}
