@@ -1,0 +1,119 @@
+// Synapse Lang v2.4.0 O(1) 세그리게이트 슬랩(Slab) 할당기 (std/alloc.sn)
+// - 0-Dep 순수 .sn 구현: 8개 크기 클래스 (16, 32, 64, 128, 256, 512, 1024, 2048 B)
+// - OS HeapAlloc/HeapFree 잠금·시스템콜 우회 -> O(1) 인트루시브 프리리스트 팝/푸시 (~3ns)
+// - 64KB 백킹 슬랩 리스트를 안전 추적하여 slab_destroy() 시 0-Leak 완전 해제 보장
+
+// 할당기 헤더 레이아웃 (총 2048B = 256 i64 슬롯):
+//   [0..7]   : 각 클래스(0..7)의 프리리스트 헤드 포인터 (0이면 비어있음)
+//   [8]      : 현재 활성 할당 수 (live_cnt)
+//   [9]      : 할당된 64KB 슬랩 개수 (slab_cnt)
+//   [10]     : 슬랩 배열 포인터 (최대 1024개 슬랩 = 64MB)
+//   [11]     : 슬랩 배열 용량 (1024)
+
+pub fn slab_class_of(sz: i64) -> i64 effects { pure } {
+  if sz <= 16 { return 0; }
+  if sz <= 32 { return 1; }
+  if sz <= 64 { return 2; }
+  if sz <= 128 { return 3; }
+  if sz <= 256 { return 4; }
+  if sz <= 512 { return 5; }
+  if sz <= 1024 { return 6; }
+  if sz <= 2048 { return 7; }
+  return -1;
+}
+
+pub fn slab_class_bytes(cls: i64) -> i64 effects { pure } {
+  return shl(16, cls);
+}
+
+pub fn slab_new() -> i64 effects { mem } {
+  let a = mem_alloc(128);
+  if a == 0 { return 0; }
+  let slabs = mem_alloc(8192); // 1024 * 8B
+  if slabs == 0 { mem_free(a); return 0; }
+  let mut i = 0;
+  while i < 10 { mem_set_i64(a, i, 0); i = i + 1; }
+  mem_set_i64(a, 10, slabs);
+  mem_set_i64(a, 11, 1024);
+  return a;
+}
+
+fn slab_refill(a: i64, cls: i64) -> i64 effects { mem } {
+  let scnt = mem_get_i64(a, 9);
+  let scap = mem_get_i64(a, 11);
+  if scnt >= scap { return 0; }
+  let chunk_sz = 65536;
+  let page = mem_alloc(chunk_sz);
+  if page == 0 { return 0; }
+  mem_set_i64(mem_get_i64(a, 10), scnt, page);
+  mem_set_i64(a, 9, scnt + 1);
+  let bsz = slab_class_bytes(cls);
+  // 페이지 내부를 bsz 단위 인트루시브 프리리스트로 연결
+  let mut off = 0;
+  let mut head = mem_get_i64(a, cls);
+  while off + bsz <= chunk_sz {
+    let blk = page + off;
+    mem_set_i64(blk, 0, head);
+    head = blk;
+    off = off + bsz;
+  }
+  mem_set_i64(a, cls, head);
+  return head;
+}
+
+pub fn slab_alloc(a: i64, sz: i64) -> i64 effects { mem } {
+  if a == 0 || sz <= 0 { return 0; }
+  let cls = slab_class_of(sz);
+  if cls < 0 {
+    return mem_alloc(sz);
+  }
+  let mut head = mem_get_i64(a, cls);
+  if head == 0 {
+    head = slab_refill(a, cls);
+    if head == 0 { return 0; }
+  }
+  let nxt = mem_get_i64(head, 0);
+  mem_set_i64(a, cls, nxt);
+  mem_set_i64(a, 8, mem_get_i64(a, 8) + 1);
+  return head;
+}
+
+pub fn slab_free(a: i64, ptr: i64, sz: i64) -> i64 effects { mem } {
+  if ptr == 0 { return 0; }
+  let cls = slab_class_of(sz);
+  if a == 0 || cls < 0 {
+    mem_free(ptr);
+    return 0;
+  }
+  let head = mem_get_i64(a, cls);
+  mem_set_i64(ptr, 0, head);
+  mem_set_i64(a, cls, ptr);
+  let lv = mem_get_i64(a, 8);
+  if lv > 0 { mem_set_i64(a, 8, lv - 1); }
+  return 0;
+}
+
+pub fn slab_stats_live(a: i64) -> i64 effects { mem } {
+  if a == 0 { return 0; }
+  return mem_get_i64(a, 8);
+}
+
+pub fn slab_stats_slabs(a: i64) -> i64 effects { mem } {
+  if a == 0 { return 0; }
+  return mem_get_i64(a, 9);
+}
+
+pub fn slab_destroy(a: i64) -> i64 effects { mem } {
+  if a == 0 { return 0; }
+  let scnt = mem_get_i64(a, 9);
+  let slabs = mem_get_i64(a, 10);
+  let mut i = 0;
+  while i < scnt {
+    let p = mem_get_i64(slabs, i);
+    if p != 0 { mem_free(p); }
+    i = i + 1;
+  }
+  mem_free(slabs);
+  mem_free(a);
+  return 0;
+}

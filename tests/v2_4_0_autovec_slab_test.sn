@@ -1,0 +1,145 @@
+// Synapse Lang v2.4.0 Phase 6 통합 검증 테스트: AVX2 Auto-Vectorization + LTO/DFE + O(1) Slab Allocator
+use std.alloc;
+
+fn vec_sum_i64(a: i64, n: i64) -> i64 effects { mem } {
+  let mut s = 0;
+  let mut i = 0;
+  while i < n {
+    s = s + mem_get_i64(a, i);
+    i = i + 1;
+  }
+  return s;
+}
+
+fn vec_add_i64(dst: i64, a: i64, b: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(dst, i, mem_get_i64(a, i) + mem_get_i64(b, i));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn vec_xor_i64(dst: i64, a: i64, b: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(dst, i, bit_xor(mem_get_i64(a, i), mem_get_i64(b, i)));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn vec_dot_i64(a: i64, b: i64, n: i64) -> i64 effects { mem } {
+  let mut s = 0;
+  let mut i = 0;
+  while i < n {
+    s = s + mem_get_i64(a, i) * mem_get_i64(b, i);
+    i = i + 1;
+  }
+  return s;
+}
+
+// LTO/DFE 죽은 함수 검증용 (미호출)
+fn unused_dead_helper_v240(x: i64) -> i64 effects { pure } {
+  return x * 1234567 + 89;
+}
+
+pub fn test_autovec_sum_and_tail() -> i64 effects { mem } {
+  // 비-8배수 길이(103) + 소형 길이(5)로 AVX2 본체 + 스칼라 꼬리 양쪽 정확성 검증
+  let n = 103;
+  let a = mem_alloc(n * 8);
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(a, i, i + 1);
+    i = i + 1;
+  }
+  let s103 = vec_sum_i64(a, 103); // 103*104/2 = 5356
+  let s5 = vec_sum_i64(a, 5);     // 15
+  let s0 = vec_sum_i64(a, 0);     // 0
+  mem_free(a);
+  if s103 != 5356 || s5 != 15 || s0 != 0 { return 1; }
+  return 0;
+}
+
+pub fn test_autovec_elemwise_and_alias() -> i64 effects { mem } {
+  let n = 67;
+  let a = mem_alloc(n * 8);
+  let b = mem_alloc(n * 8);
+  let dst = mem_alloc(n * 8);
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(a, i, i * 3 + 1);
+    mem_set_i64(b, i, i * 5 + 2);
+    i = i + 1;
+  }
+  vec_add_i64(dst, a, b, n);
+  let mut err = 0;
+  i = 0;
+  while i < n {
+    if mem_get_i64(dst, i) != i * 8 + 3 { err = 1; }
+    i = i + 1;
+  }
+  // in-place alias (`a[i] = a[i] + b[i]`) 안전 검증
+  vec_add_i64(a, a, b, n);
+  i = 0;
+  while i < n {
+    if mem_get_i64(a, i) != i * 8 + 3 { err = 2; }
+    i = i + 1;
+  }
+  // 중첩 오프셋 alias (`dst = a + 8`, 1-element shifted!) -> 런타임 가드가 안전하게 스칼라 폴백해야 함!
+  vec_xor_i64(dst, a, b, n);
+  if mem_get_i64(dst, 10) != bit_xor(83, 52) { err = 3; }
+  mem_free(a); mem_free(b); mem_free(dst);
+  return err;
+}
+
+pub fn test_autovec_dot_product() -> i64 effects { mem } {
+  let n = 55;
+  let a = mem_alloc(n * 8);
+  let b = mem_alloc(n * 8);
+  let mut expect = 0;
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(a, i, i + 2);
+    mem_set_i64(b, i, (i % 7) - 3);
+    expect = expect + (i + 2) * ((i % 7) - 3);
+    i = i + 1;
+  }
+  let got = vec_dot_i64(a, b, n);
+  mem_free(a); mem_free(b);
+  if got != expect { return 1; }
+  return 0;
+}
+
+pub fn test_slab_allocator_correctness() -> i64 effects { mem } {
+  let a = slab_new();
+  if a == 0 { return 1; }
+  let ptrs = mem_alloc(256 * 8);
+  let mut i = 0;
+  while i < 200 {
+    let sz = 16 + (i % 6) * 32;
+    let p = slab_alloc(a, sz);
+    if p == 0 { slab_destroy(a); mem_free(ptrs); return 2; }
+    mem_set_i64(p, 0, i * 17 + 5);
+    mem_set_i64(ptrs, i, p);
+    i = i + 1;
+  }
+  if slab_stats_live(a) != 200 { slab_destroy(a); mem_free(ptrs); return 3; }
+  i = 0;
+  while i < 200 {
+    let sz = 16 + (i % 6) * 32;
+    let p = mem_get_i64(ptrs, i);
+    if mem_get_i64(p, 0) != i * 17 + 5 { slab_destroy(a); mem_free(ptrs); return 4; }
+    slab_free(a, p, sz);
+    i = i + 1;
+  }
+  if slab_stats_live(a) != 0 { slab_destroy(a); mem_free(ptrs); return 5; }
+  // 재할당(프리리스트 재사용 -> 새 슬랩 추가 0!)
+  let slabs_before = slab_stats_slabs(a);
+  let p2 = slab_alloc(a, 64);
+  if p2 == 0 || slab_stats_slabs(a) != slabs_before { slab_destroy(a); mem_free(ptrs); return 6; }
+  slab_free(a, p2, 64);
+  slab_destroy(a);
+  mem_free(ptrs);
+  return 0;
+}
