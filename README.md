@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.3.0
+﻿# ⚡ Synapse Lang (`snc`) v4.5.0
 
-> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/NEON` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `LSP 3.0` + `VM-Backed DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/FMA3/NEON` + `Octagon SMT` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `LSP 3.0 WS` + `Live Breakpoint DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v4.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.3.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v4.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` is a zero-dependency, self-hosting systems programming language that combines **Zero-Lifetime Ownership v2** (`let own`, RAII Auto-Drop, Field Split-Borrow, O(1) `region` Bump Arena), first-class **Effects & Contracts (`requires`/`ensures`/`effects`)**, **SSA-O3 + Contract-Guided Optimization (CGO)**, and **cryptographic supply-chain signing (0-Dep RFC 8032 Ed25519)**.  
 A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.dll`)**, **Linux x86-64 ELF64 (static PIE & dynamic `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64 (`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128 (`.wasm`)**, and **`.snb` bytecode** for instant VM execution.
@@ -12,12 +12,12 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 ## 🚀 Quick Start
 
 ### 1. Single Binary Download
-Download `snc.exe` (`2,089,984 B`, `--release` SSA-O3 3-Stage Fixed Point — **2.46× faster self-compile**) from [v4.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.3.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,840,640 B`, `--release` SSA-O3 3-Stage Fixed Point — **-22.7% smaller & 2.35× faster self-compile vs v4.2.0**) from [v4.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksum (v4.3.0 --release 3-Stage Fixed Point)
+# Verify SHA-256 checksum (v4.5.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: B50790DC3C5F3D970D27F70FE8DFC5C93C8012DD8C4FFEE73DFC5B7BB418A2B4
+# Expected: 19A43098F2E850FBC2D151CB3ABDCE724387521E3971240FBACD8D634ADDD856
 ```
 
 ### 2. Initialize, Verify, Build & Run
@@ -39,15 +39,15 @@ cd my_app
 
 Same-machine Windows x86-64 verification on [`examples/bench_vs_rust.sn`](./examples/bench_vs_rust.sn) (all 4 checksums bit-identical):
 
-| Workload | Synapse `v4.2.0` | **Synapse `v4.3.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | Result |
+| Workload | Synapse `v4.3.0` | **Synapse `v4.5.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | Result |
 | :--- | :---: | :---: | :---: | :---: |
-| **`bench_tight_loop(200M)`** | 16 ms | **15 – 16 ms** (AVX2 8-lane) | 30.3 ms | **2.0× faster** |
-| **`fib(38)`** | 93 ms | **93 – 94 ms** (2-level leaf inline) | 92.9 – 93.3 ms | **Tied (1.00×)** |
-| **`bench_cgo_loop(100M, 7)`** | 110 ms | **94 – 109 ms** (Reg-resident Magic Mul) | 118.8 – 121.5 ms | **1.26× faster** |
+| **`bench_tight_loop(200M)`** | 15 – 16 ms | **15 – 16 ms** (AVX2 8-lane) | 30.3 ms | **2.0× faster** |
+| **`fib(38)`** | 93 – 94 ms | **93 – 94 ms** (2-level leaf inline) | 92.9 – 93.3 ms | **Tied (1.00×)** |
+| **`bench_cgo_loop(100M, 7)`** | 94 – 109 ms | **94 – 109 ms** (Reg-resident Magic Mul) | 118.8 – 121.5 ms | **1.26× faster** |
 | **`tail_sum(100M)`** | 0 ms | **0 ms** (SCEV / TCO) | 0.0 ms | **Tied** |
-| **Total (Best of 3 runs)** | 241.5 ms | **203 ms** | 242.3 ms | **1.19× faster overall** |
-| **Self-Compile (`snc_self.sn`)** | 12,703 ms (`-O1`) | **5,173 ms** (`--release` + O(1) `fn_htab`) | — | **2.46× faster (-12.2% size)** |
-| **SNN v2.0 (`16→16→4, T=8`, 10k)** | — | **110 ms** (`11.0 µs`/infer, ~91k/s) | — | **0-Dep Q16.16 LIF+STDP** |
+| **Total (Best of 3 runs)** | 203 ms | **203 ms** | 242.3 ms | **1.19× faster overall** |
+| **Self-Compile (`snc_self.sn`)** | 5,173 ms (`2.09 MB`) | **5,407 ms (`1.84 MB`, -11.9% smaller)** | — | **SSA-O3 `OP_STR` + 8K tables** |
+| **SNN v2.0 (`16→16→4, T=8`, 10k)** | 110 ms | **94 ms** (`9.4 µs`/infer, **106k/s!**) | — | **4-way unroll + AVX2 zero/copy** |
 
 ---
 
@@ -102,14 +102,18 @@ snc build app.sn --target bytecode -o app.snb
 
 ---
 
-## 🔐 Key Architecture Highlights (v4.0 – v4.3)
+## 🔐 Key Architecture Highlights (v4.0 – v4.5)
 
-- **SSA-O3 & Contract-Guided Optimization (`snc_ssa`, `snc_ssa_opt`, `snc_regalloc`, `snc_autovec`)**:
-  - Braun-et-al. Mem2Reg SSA, SCCP, GVN, LICM, If-Conversion (`cmov`), Linear-Scan Register Allocation (12 GPR + 14 XMM), VEX 3-operand `f64`, TCO, 2-level leaf inlining in associative TRE, `O(1)` FNV-1a function symbol hash table (`fn_htab`).
-  - **CGO Non-Negative Range Proof & Register-Resident Magic Multiplication**: Proves `0 <= iv < lim` to eliminate `abs`/`clamp` guards, lowers `/ 2^k` and `% 2^k` to `shr`/`and`, and keeps loop-invariant `floor(2^64 / d) + 1` in a callee-saved GPR (`0` memory loads per iteration).
-  - **AVX2 / FMA3 & AArch64 NEON (`i64` + `f64`) Auto-Vectorization**: Automatic 256-bit `vpaddq`/`vaddpd`/`vfmadd231pd`/induction-XOR reduction with CPUID runtime fallback, plus AArch64 `X19..X28` register residency and NEON `ADD V0.2D` / `FADD V0.2D` + `FADDP D0, V0.2D`.
-- **Deterministic Q16.16 SNN v2.0 (`std/snn.sn` & `selfhost/snc_snn.sn`)**:
-  - Zero-`idiv` sign-safe `sar 16` Q16 multiplication, row-major `W1`, hoisted loop-invariant input currents `I_in[h]`, 0-alloc compiler inference, true bidirectional temporal LTP/LTD STDP, refractory period + adaptive threshold homeostasis, stateful streaming (`snn_step_stream`), binary `"SNS2"` serialization (`snn_save`/`snn_load`), 1024-slot open-addressing synapse hash table, multi-epoch offline STDP replay (`snc snn train`), and live PGO hot-tier bridge (`pgo_apply_snn_hints`).
+- **Full-Coverage SSA-O3, 8K Capacity & AVX2/FMA3/NEON (`snc_ssa`, `snc_ssa_opt`, `snc_regalloc`, `snc_autovec`, `snc_arm64`)**:
+  - String literals (`OP_STR` RIP-relative LEA / ARM64 `ADR`) and `impl` method calls promoted directly to SSA-O3 + LICM; 4× expanded compiler tables (`8,192` functions/strings/IAT, `16,384`-slot `fn_htab`, multi-error diagnostic collection).
+  - **AVX2 / FMA3 (8 Patterns) & AArch64 NEON (`i64` + `f64` + `FMLA V0.2D`)**: 256-bit `vpaddq`/`vaddpd`/`vfmadd231pd` dot/AXPY, array copy & zero-fill (`vmovdqu`), induction-XOR, plus ARM64 64KB slab small-object pool (W^X RX + RW `.bss`), `arm64-macos` `SYS_gettimeofday` timer, and NEON `FMLA V0.2D` `f64` dot product.
+- **Relational SMT, Live Breakpoint DAP, Cross-File LSP 3.0 & WASM Free-List**:
+  - `snc_verify_smt.sn`: Variable-to-variable difference/relational bound propagation (`var1 <cmp> var2`) and monotone loop invariant preservation (`i = i + k` preserves lower bound).
+  - `snc_dap.sn` + `snc_vm.sn`: True live breakpoint pausing (`setBreakpoints`), line-by-line `next`/`stepIn`/`continue` execution, and real runtime local variable inspection.
+  - `snc_lsp.sn` & `snc_pkg_lock.sn`: Workspace cross-file `references` & `rename` across open documents, plus compound/diamond SemVer constraint resolution (`>=1.2.0,<2.0.0`, `snc pkg resolve <r1> <r2> <v>`).
+  - `snc_wasm.sn`: 16-byte header O(1) free-list allocator (`mem_free` reuses freed blocks without growing linear memory).
+- **Production Standard Library (`std/snn.sn` v2.0, `std/json.sn` v2.0, `std/https_posix.sn`, `std/async_io.sn`)**:
+  - Deterministic Q16.16 SNN v2.0 (`9.4 µs`/infer, bidirectional LTP/LTD STDP, refractory/homeostasis, streaming, `"SNS2"` serialization, PGO hot-tier bridge), nested JSON v2.0 parser (`f64`/objects/arrays) & serializer, POSIX HTTPS client, and `WSAPoll` non-blocking socket Future + `fut_timeout`.
 - **0-Dep Cryptographic Supply Chain (`snc_ed25519.sn`, `snc_pkg_lock.sn`)**:
   - Pure `.sn` FIPS 180-4 SHA-512 + TweetNaCl 16×16-bit $GF(2^{255}-19)$ RFC 8032 Ed25519 verified bit-exact against official RFC 8032 Test Vectors #2 and #3.
 - **Modern Ergonomic Language Features (`snc_generics.sn`, `snc_traits.sn`, `snc_macro.sn`, `snc_async.sn`)**:

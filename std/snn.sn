@@ -282,12 +282,23 @@ pub fn snn_step_stream(net: i64, ticks: i64) -> i64 effects { mem } {
   let mut o = 0;
   while o < n_out { mem_set_i64(oc, o, 0); o = o + 1; }
 
-  // 0) 루프 불변 입력 전류 I_in[h] = sum_i (in[i] * W1[h * n_in + i]) 1회 선계산 (행 우선 캐시 친화)
+  // 0) 루프 불변 입력 전류 I_in[h] = sum_i (in[i] * W1[h * n_in + i]) 1회 선계산 (4-way 언롤 ILP + 행 우선 캐시 친화)
   let mut h = 0;
   while h < n_hid {
     let row = h * n_in;
     let mut sum_i = 0;
     let mut i = 0;
+    while i + 3 < n_in {
+      let iv0 = mem_get_i64(in_b, i);
+      let iv1 = mem_get_i64(in_b, i + 1);
+      let iv2 = mem_get_i64(in_b, i + 2);
+      let iv3 = mem_get_i64(in_b, i + 3);
+      if iv0 != 0 { sum_i = sum_i + snn_q16_mul(iv0, mem_get_i64(w1, row + i)); }
+      if iv1 != 0 { sum_i = sum_i + snn_q16_mul(iv1, mem_get_i64(w1, row + i + 1)); }
+      if iv2 != 0 { sum_i = sum_i + snn_q16_mul(iv2, mem_get_i64(w1, row + i + 2)); }
+      if iv3 != 0 { sum_i = sum_i + snn_q16_mul(iv3, mem_get_i64(w1, row + i + 3)); }
+      i = i + 4;
+    }
     while i < n_in {
       let iv = mem_get_i64(in_b, i);
       if iv != 0 {

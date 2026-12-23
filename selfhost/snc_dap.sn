@@ -112,12 +112,14 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   let var_np = mem_alloc(256); let var_nl = mem_alloc(256); let var_ln = mem_alloc(256);
   let counts = mem_alloc(16);
   mem_set_i64(counts, 0, 0); mem_set_i64(counts, 1, 0);
-  let mut last_bp = 1;
+  let mut last_bp = 0;
   let mut cur_step_idx = 0;
   let mut vm_ran = 0;
   let mut vm_ret = 0;
   let mut vm_steps = 0;
   let mut vm_ec = 0;
+  let mut live_vp = 0;
+  let mut live_vm = 0;
 
   let k_cmd = mem_alloc(16);  b_append_cstr(k_cmd, 0, "command");
   let k_seq = mem_alloc(8);   b_append_cstr(k_seq, 0, "seq");
@@ -148,15 +150,20 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
             slen = rn;
             dap_scan_source(src, slen, fn_np, fn_nl, fn_ln, var_np, var_nl, var_ln, counts);
             cur_step_idx = 0;
-            // 바이트코드 VM으로 실제 프로그램 실행하여 반환값/스텝 수 캡처!
+            if live_vm != 0 { vm_heap_audit_and_cleanup(live_vm); live_vm = 0; }
+            // 바이트코드 VM으로 실제 브레이크포인트/스텝 라이브 디버깅 시작!
             let vp = vm_build_or_load(prog, 0, 0, 1);
             if vp != 0 && mem_get_i64(vp, 17) == 0 && mem_get_i64(vp, 12) >= 0 {
-              let vm = vm_new(vp);
-              mem_set_i64(vm, 17, 1);
-              vm_ec = vm_exec_fn(vm, mem_get_i64(vp, 12), 0, 0);
-              vm_ret = mem_get_i64(vm, 23);
-              vm_steps = mem_get_i64(vm, 8);
-              vm_heap_audit_and_cleanup(vm);
+              live_vp = vp;
+              live_vm = vm_new(vp);
+              mem_set_i64(live_vm, 17, 1);
+              mem_set_i64(live_vm, 37, last_bp);
+              mem_set_i64(live_vm, 45, -1);
+              if last_bp > 0 { mem_set_i64(live_vm, 36, 1); } // 브레이크포인트에서 정지
+              else { mem_set_i64(live_vm, 36, 2); }           // 첫 실행 라인에서 정지
+              vm_ec = vm_exec_fn(live_vm, mem_get_i64(vp, 12), 0, 0);
+              vm_ret = mem_get_i64(live_vm, 23);
+              vm_steps = mem_get_i64(live_vm, 8);
               vm_ran = 1;
             }
           }
@@ -166,6 +173,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
       } else if cl == 14 && eq6(cmd, 0, 6, 's', 'e', 't', 'B', 'r', 'e') {
         let bp_ln = lsp_extract_int(body, blen, k_line, 4);
         if bp_ln > 0 { last_bp = bp_ln; }
+        if live_vm != 0 { mem_set_i64(live_vm, 37, last_bp); }
         let mut bp = b_append_cstr(jbuf, 0, "{\"breakpoints\":[{\"verified\":true,\"line\":");
         bp = b_append_u64(jbuf, bp, bp_ln);
         bp = b_append_cstr(jbuf, bp, "}]}");
@@ -173,8 +181,18 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
         dap_send_resp(out, seq, rseq, cmd, cl, jbuf);
         seq = seq + 1;
       } else if (cl == 4 && eq4(cmd, 0, 4, 'n', 'e', 'x', 't')) || (cl == 6 && eq6(cmd, 0, 6, 's', 't', 'e', 'p', 'I', 'n')) || (cl == 8 && eq7(cmd, 0, 7, 'c', 'o', 'n', 't', 'i', 'n', 'u')) {
-        let vc_s = mem_get_i64(counts, 1);
-        if cur_step_idx + 1 < vc_s { cur_step_idx = cur_step_idx + 1; }
+        let is_cont = cl == 8;
+        if live_vm != 0 && mem_get_i64(live_vm, 38) != 0 {
+          mem_set_i64(live_vm, 37, last_bp);
+          mem_set_i64(live_vm, 45, mem_get_i64(live_vm, 39));
+          if is_cont != 0 { mem_set_i64(live_vm, 36, 1); } else { mem_set_i64(live_vm, 36, 2); }
+          vm_ec = vm_exec_fn(live_vm, mem_get_i64(live_vp, 12), 0, 0);
+          vm_ret = mem_get_i64(live_vm, 23);
+          vm_steps = mem_get_i64(live_vm, 8);
+        } else {
+          let vc_s = mem_get_i64(counts, 1);
+          if cur_step_idx + 1 < vc_s { cur_step_idx = cur_step_idx + 1; }
+        }
         dap_send_resp(out, seq, rseq, cmd, cl, "{\"allThreadsContinued\":false}");
         seq = seq + 1;
       } else if cl == 8 && eq7(cmd, 0, 7, 'e', 'v', 'a', 'l', 'u', 'a', 't') {
@@ -204,7 +222,23 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
         let fc = mem_get_i64(counts, 0);
         let vc_st = mem_get_i64(counts, 1);
         let mut p = b_append_cstr(jbuf, 0, "{\"stackFrames\":[");
-        if fc > 0 {
+        if live_vm != 0 && live_vp != 0 && mem_get_i64(live_vm, 38) != 0 {
+          // 라이브 VM 콜스택 및 현재 정지 소스 라인 반환!
+          let cur_ln = mem_get_i64(live_vm, 39);
+          let cur_fid = mem_get_i64(live_vm, 44);
+          let pool_v = mem_get_i64(live_vp, 13);
+          let foff_v = mem_get_i64(live_vp, 3);
+          let flen_v = mem_get_i64(live_vp, 4);
+          p = b_append_cstr(jbuf, p, "{\"id\":1,\"name\":\"");
+          if cur_fid >= 0 && cur_fid < mem_get_i64(live_vp, 11) {
+            p = b_append_slice(jbuf, p, pool_v, mem_get_i64(foff_v, cur_fid), mem_get_i64(flen_v, cur_fid));
+          } else {
+            p = b_append_cstr(jbuf, p, "main");
+          }
+          p = b_append_cstr(jbuf, p, "\",\"line\":");
+          p = b_append_u64(jbuf, p, cur_ln);
+          p = b_append_cstr(jbuf, p, ",\"column\":1}],\"totalFrames\":1}");
+        } else if fc > 0 {
           let mut fi = 0;
           while fi < fc && p + 256 < 16000 {
             if fi > 0 { p = b_ch(jbuf, p, ','); }
@@ -238,7 +272,14 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
         let mut p = b_append_cstr(jbuf, 0, "{\"variables\":[");
         let mut emitted = 0;
         if vm_ran != 0 {
-          p = b_append_cstr(jbuf, p, "{\"name\":\"__vm_return\",\"value\":\"");
+          let mut paused_v = 0;
+          let mut cur_ln_v = 0;
+          if live_vm != 0 { paused_v = mem_get_i64(live_vm, 38); cur_ln_v = mem_get_i64(live_vm, 39); }
+          p = b_append_cstr(jbuf, p, "{\"name\":\"__vm_paused\",\"value\":\"");
+          p = b_append_u64(jbuf, p, paused_v);
+          p = b_append_cstr(jbuf, p, "\",\"type\":\"bool\",\"variablesReference\":0},{\"name\":\"__vm_line\",\"value\":\"");
+          p = b_append_u64(jbuf, p, cur_ln_v);
+          p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_return\",\"value\":\"");
           if vm_ret < 0 { p = b_ch(jbuf, p, '-'); p = b_append_u64(jbuf, p, 0 - vm_ret); }
           else { p = b_append_u64(jbuf, p, vm_ret); }
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_steps\",\"value\":\"");
@@ -246,15 +287,25 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_exit\",\"value\":\"");
           p = b_append_u64(jbuf, p, vm_ec);
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i32\",\"variablesReference\":0}");
-          emitted = 3;
+          emitted = 5;
         }
         let mut vi = 0;
+        let mut live_locs = 0;
+        let mut live_bp = 0;
+        if live_vm != 0 { live_locs = mem_get_i64(live_vm, 7); live_bp = mem_get_i64(live_vm, 43); }
         while vi < vc && p + 256 < 16000 {
           if emitted > 0 { p = b_ch(jbuf, p, ','); }
           p = b_append_cstr(jbuf, p, "{\"name\":\"");
           p = b_append_slice(jbuf, p, src, mem_get_i64(var_np, vi), mem_get_i64(var_nl, vi));
-          p = b_append_cstr(jbuf, p, "\",\"value\":\"line ");
-          p = b_append_u64(jbuf, p, mem_get_i64(var_ln, vi));
+          p = b_append_cstr(jbuf, p, "\",\"value\":\"");
+          if live_locs != 0 {
+            let lv = mem_get_i64(live_locs, live_bp + vi);
+            if lv < 0 { p = b_ch(jbuf, p, '-'); p = b_append_u64(jbuf, p, 0 - lv); }
+            else { p = b_append_u64(jbuf, p, lv); }
+          } else {
+            p = b_append_cstr(jbuf, p, "line ");
+            p = b_append_u64(jbuf, p, mem_get_i64(var_ln, vi));
+          }
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0}");
           emitted = emitted + 1;
           vi = vi + 1;
@@ -264,6 +315,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
         dap_send_resp(out, seq, rseq, cmd, cl, jbuf);
         seq = seq + 1;
       } else if cl == 10 && eq7(cmd, 0, 7, 'd', 'i', 's', 'c', 'o', 'n', 'n') {
+        if live_vm != 0 { vm_heap_audit_and_cleanup(live_vm); live_vm = 0; }
         dap_send_resp(out, seq, rseq, cmd, cl, "{}");
         running = 0;
       } else if cl > 0 {

@@ -1,6 +1,10 @@
-// Synapse Lang v3.1.0 논블로킹 비동기 I/O & 타이머 & 채널 폴러 (std/async_io.sn)
+// Synapse Lang v4.5.0 논블로킹 비동기 I/O · OS 소켓 폴러(WSAPoll) · 타임아웃 조합기 · 채널 폴러 (std/async_io.sn)
 use std.async_rt;
 use std.sync;
+
+extern "C" from "ws2_32.dll" {
+  pub fn __sn_wsapoll(fds: i64, nfds: i32, timeout_ms: i32) -> i32 as "WSAPoll";
+}
 
 fn __poll_sleep_ms(f: i64) -> i64 effects { io, mem } {
   let deadline = mem_get_i64(f, 4);
@@ -50,4 +54,53 @@ pub fn fut_chan_recv(ch: i64) -> i64 effects { mem } {
   mem_set_i64(f, 4, ch);
   mem_set_i64(f, 5, mem_alloc(8));
   return f;
+}
+
+// WSAPOLLFD (16B): [0..7]=SOCKET fd, [8..9]=events (POLLRDNORM=0x0100), [10..11]=revents
+fn __poll_sock_ready(f: i64) -> i64 effects { ffi, mem } {
+  let pfd = mem_get_i64(f, 4);
+  mem_set_u8(pfd, 10, 0); mem_set_u8(pfd, 11, 0);
+  let rc = __sn_wsapoll(pfd, 1, 0);
+  if rc > 0 {
+    let rev = mem_get_u8(pfd, 10) + shl(mem_get_u8(pfd, 11), 8);
+    mem_set_i64(f, 1, rev);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  if rc < 0 {
+    mem_set_i64(f, 1, -1);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  return 0;
+}
+
+// OS WSAPoll 기반 논블로킹 소켓 읽기 가능(POLLRDNORM=0x0100) 대기 Future
+pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
+  let f = mem_alloc(40);
+  let pfd = mem_alloc(16);
+  if f == 0 || pfd == 0 {
+    if f != 0 { mem_free(f); }
+    if pfd != 0 { mem_free(pfd); }
+    return 0;
+  }
+  mem_set_i64(pfd, 0, sock_fd);
+  mem_set_i64(pfd, 1, 0x0100); // POLLRDNORM
+  mem_set_i64(f, 0, 0);
+  mem_set_i64(f, 1, 0);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_sock_ready));
+  mem_set_i64(f, 4, pfd);
+  return f;
+}
+
+// 타임아웃 조합기: inner가 ms 내 완료되면 inner 결과, 초과 시 -1 반환
+pub fn fut_timeout(inner_fut: i64, ms: i64) -> i64 effects { io, mem } {
+  return fut_select2(inner_fut, fut_sleep_ms(ms));
 }

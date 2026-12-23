@@ -1,0 +1,162 @@
+// Synapse Lang v4.5.0 10대 핵심 업그레이드 종합 검증 스위트 (tests/v4_5_0_all10_test.sn)
+// 검증 항목:
+//  1) SSA-O3 문자열 리터럴(OP_STR) + 메서드 호출(obj.meth) 네이티브 컴파일 & 실행
+//  2) AVX2 패턴 7 (배열 복사 / 상수 0 채우기) + 패턴 8 (f64 FMA3 AXPY: dst[i] = a[i]*scale + b[i])
+//  3) SMT 관계형 제약(var1 < var2) + 단조 루프 불변식(invariant { i >= 0 && i <= n })
+//  4) std/json.sn v2.0 (중첩 객체/배열 순회, f64 파싱, JSON 직렬화 빌더 + 이스케이프 라운드트립)
+//  5) std/async_io.sn (fut_timeout 조합기 + fut_sleep_ms + fut_chan_recv)
+use std.json;
+use std.async_rt;
+use std.async_io;
+
+struct Counter {
+  val: i64,
+  step: i64,
+}
+
+impl Counter {
+  pub fn add_n(self: Counter, k: i64) -> i64 effects { mem } {
+    return self.val + self.step * k;
+  }
+}
+
+// SSA-O3에서 문자열 리터럴 + 메서드 호출 동시 사용 테스트
+pub fn test_ssa_str_and_method() -> i64 effects { mem } {
+  let msg = "Synapse-v4.5.0-SSA";
+  let c0 = mem_get_u8(msg, 0);
+  let c8 = mem_get_u8(msg, 8);
+  let ct = Counter { val: 10, step: 7 };
+  let r = ct.add_n(5); // 10 + 35 = 45
+  if c0 != 'S' || c8 != 'v' || r != 45 { return 1; }
+  return 0;
+}
+
+// AVX2 패턴 7 (배열 복사 + 0 채우기) & 패턴 8 (f64 FMA3 AXPY)
+pub fn vec_copy_i64(dst: i64, src: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(dst, i, mem_get_i64(src, i));
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn vec_zero_i64(dst: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(dst, i, 0);
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn vec_axpy_f64(dst: i64, a: i64, b: i64, scale: f64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    mem_set_f64(dst, i, mem_get_f64(a, i) * scale + mem_get_f64(b, i));
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn test_avx2_copy_zero_axpy() -> i64 effects { mem } {
+  let n = 19; // 4-lane * 4 + 3 odd tail!
+  let s = mem_alloc(n * 8);
+  let d = mem_alloc(n * 8);
+  let a = mem_alloc(n * 8);
+  let b = mem_alloc(n * 8);
+  let r = mem_alloc(n * 8);
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(s, i, i * 3 + 1);
+    mem_set_i64(d, i, 999);
+    mem_set_f64(a, i, f64_from_i64(i + 1));
+    mem_set_f64(b, i, 0.5);
+    i = i + 1;
+  }
+  vec_zero_i64(d, n);
+  let mut ok = 1;
+  i = 0;
+  while i < n { if mem_get_i64(d, i) != 0 { ok = 0; } i = i + 1; }
+  vec_copy_i64(d, s, n);
+  i = 0;
+  while i < n { if mem_get_i64(d, i) != i * 3 + 1 { ok = 0; } i = i + 1; }
+  vec_axpy_f64(r, a, b, 2.0, n);
+  // sum_{i=0..18} (2*(i+1) + 0.5) = 2*190 + 9.5 = 389.5 -> *2 = 779
+  let mut acc = 0.0;
+  i = 0;
+  while i < n { acc = acc + mem_get_f64(r, i); i = i + 1; }
+  mem_free(s); mem_free(d); mem_free(a); mem_free(b); mem_free(r);
+  if ok == 0 || f64_to_i64(acc * 2.0 + 0.5) != 779 { return 1; }
+  return 0;
+}
+
+// SMT 관계형 차이 제약 + 단조 루프 불변식 검증 대상 함수
+pub fn smt_relational_sum(n: i64) -> i64
+  requires { n >= 0 && n <= 100 }
+  effects { pure }
+{
+  let mut i = 0;
+  let mut s = 0;
+  while i < n invariant { i >= 0 && i <= n } {
+    s = s + i;
+    i = i + 1;
+  }
+  return s;
+}
+
+// std/json.sn v2.0 중첩 객체/배열 + f64 + 직렬화 빌더 라운드트립
+pub fn test_json_v2() -> i64 effects { mem } {
+  let jb = mem_alloc(512);
+  let mut p = 0;
+  p = json_b_ch(jb, p, 512, '{');
+  p = json_b_key(jb, p, 512, "name", 0);
+  p = json_b_str(jb, p, 512, "syn\"v45");
+  p = json_b_key(jb, p, 512, "ok", 1);
+  p = json_b_bool(jb, p, 512, 1);
+  p = json_b_key(jb, p, 512, "meta", 1);
+  p = json_b_raw(jb, p, 512, "{\"score\":-12.75,\"items\":[10,20,30]}");
+  p = json_b_ch(jb, p, 512, '}');
+
+  let name_out = mem_alloc(64);
+  let nl = json_get_str(jb, p, "name", name_out, 64);
+  let ok_b = json_get_bool(jb, p, "ok", 0);
+  let m_off = mem_alloc(8);
+  let m_len = mem_alloc(8);
+  let has_m = json_get_slice(jb, p, "meta", m_off, m_len);
+  let mo = mem_get_i64(m_off, 0);
+  let ml = mem_get_i64(m_len, 0);
+  let sc = json_get_f64(jb + mo, ml, "score", 0.0);
+  let sc_x100 = f64_to_i64(sc * 100.0 - 0.5); // -1275
+
+  let a_off = mem_alloc(8);
+  let a_len = mem_alloc(8);
+  let has_a = json_get_slice(jb + mo, ml, "items", a_off, a_len);
+  let ao = mo + mem_get_i64(a_off, 0);
+  let al = mem_get_i64(a_len, 0);
+  let acnt = json_arr_len(jb + ao, al);
+  let e_off = mem_alloc(8);
+  let e_len = mem_alloc(8);
+  let has_e = json_arr_get(jb + ao, al, 2, e_off, e_len);
+  let e2_c0 = mem_get_u8(jb + ao + mem_get_i64(e_off, 0), 0); // '3' from "30"
+
+  mem_free(jb); mem_free(name_out); mem_free(m_off); mem_free(m_len);
+  mem_free(a_off); mem_free(a_len); mem_free(e_off); mem_free(e_len);
+  if nl != 7 || ok_b != 1 || has_m == 0 || sc_x100 != -1275 || has_a == 0 || acnt != 3 || has_e == 0 || e2_c0 != '3' {
+    return 1;
+  }
+  return 0;
+}
+
+fn main() -> i64 effects { io, mem, ffi } {
+  if test_ssa_str_and_method() != 0 { print_i64(101); return 1; }
+  if test_avx2_copy_zero_axpy() != 0 { print_i64(102); return 2; }
+  if smt_relational_sum(10) != 45 { print_i64(103); return 3; }
+  if test_json_v2() != 0 { print_i64(104); return 4; }
+  // fut_timeout: 즉시 완료 Future(42)가 50ms 타임아웃보다 먼저 이겨야 함 (block_on이 내부 fut_free 수행)
+  let f = fut_timeout(fut_ready(42), 50);
+  let rv = block_on(f);
+  if rv != 42 { print_i64(105); return 5; }
+  print_i64(450);
+  return 0;
+}

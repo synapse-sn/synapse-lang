@@ -734,5 +734,148 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
     }
   }
 
+  // ===== 패턴 7: 배열 복사 (`dst[i] = src[i]`) & 상수 채우기 (`dst[i] = val`) — i64/f64 공용 =====
+  // AVX2 256-bit 4-lane (32B/iter) vmovdqu + Alias/CPUID 가드
+  if phi_cnt == 1 && store0 >= 0 && load1 < 0 && alu0 < 0 && alu1 < 0 {
+    let sop = mem_get_i64(ops, store0);
+    if (sop == 41 || sop == 49) && mem_get_i64(b_arr, store0) == iv_phi {
+      let val_v = mem_get_i64(cop_arr, store0);
+      let r_dst = mem_get_i64(reg_of, mem_get_i64(a_arr, store0));
+      if r_dst >= 0 && r_dst < 16 && r_dst != r_iv {
+        // 7a) 배열 복사: dst[i] = src[i]
+        if load0 >= 0 && val_v == load0 && (mem_get_i64(ops, load0) == 40 || mem_get_i64(ops, load0) == 48)
+          && mem_get_i64(b_arr, load0) == iv_phi
+        {
+          let r_src = mem_get_i64(reg_of, mem_get_i64(a_arr, load0));
+          if r_src >= 0 && r_src < 16 && r_src != r_iv {
+            let l_skip = new_lbl(c);
+            let l_vloop = new_lbl(c);
+            emit_check_feat_keep_rax(c, 8, l_skip);
+            // Alias 검사 (dst == src || |dst - src| >= 32)
+            e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_src);
+            e_cmp_ri(c, 10, 0);
+            let l_ok = new_lbl(c);
+            e_jcc(c, 0x4, l_ok);
+            e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok);
+            e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok);
+            e_jmp(c, l_skip);
+            bind_lbl(c, l_ok);
+            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
+            e_sub_rr(c, 11, r_iv);
+            e_cmp_ri(c, 11, 4);
+            e_jcc(c, 0xC, l_skip);
+            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+            ra_e_align16(c);
+            bind_lbl(c, l_vloop);
+            av_vmovdqu_load_sib(c, 0, r_src, r_iv, 0);
+            av_vmovdqu_store_sib(c, r_dst, r_iv, 0, 0);
+            e_add_ri32(c, r_iv, 4);
+            e_cmp_rr(c, r_iv, 11);
+            e_jcc(c, 0xE, l_vloop);
+            av_vzeroupper(c);
+            bind_lbl(c, l_skip);
+            return 1;
+          }
+        }
+        // 7b) 상수 0/불변값 채우기: dst[i] = val (i64/f64 0 또는 레지스터 불변값)
+        if load0 < 0 && val_v >= 0 && mem_get_i64(mem_get_i64(sc, 8), val_v) != back_bb {
+          let is_zero_c = (ssa_is_const_i(sc, val_v) != 0 && ssa_const_i_val(sc, val_v) == 0)
+            || (mem_get_i64(ops, val_v) == 2 && mem_get_i64(mem_get_i64(sc, 7), val_v) == 0);
+          let r_val = mem_get_i64(reg_of, val_v);
+          if is_zero_c != 0 || (r_val >= 0 && r_val < 16) {
+            let l_skip = new_lbl(c);
+            let l_vloop = new_lbl(c);
+            emit_check_feat_keep_rax(c, 8, l_skip);
+            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
+            e_sub_rr(c, 11, r_iv);
+            e_cmp_ri(c, 11, 4);
+            e_jcc(c, 0xC, l_skip);
+            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+            if is_zero_c != 0 {
+              av_vpxor_zero(c, 0);
+            } else {
+              av_vpinsrq(c, 0, 0, r_val, 0);
+              av_vpbroadcastq(c, 0, 0);
+            }
+            ra_e_align16(c);
+            bind_lbl(c, l_vloop);
+            av_vmovdqu_store_sib(c, r_dst, r_iv, 0, 0);
+            e_add_ri32(c, r_iv, 4);
+            e_cmp_rr(c, r_iv, 11);
+            e_jcc(c, 0xE, l_vloop);
+            av_vzeroupper(c);
+            bind_lbl(c, l_skip);
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
+  // ===== 패턴 8: f64 AXPY (`dst[i] = a[i] * scale + b[i]` — AVX2 + FMA3 vfmadd231pd 4-lane!) =====
+  if phi_cnt == 1 && store0 >= 0 && load0 >= 0 && load1 >= 0 && alu0 >= 0 && alu1 >= 0 {
+    if mem_get_i64(ops, store0) == 49 && mem_get_i64(ops, load0) == 48 && mem_get_i64(ops, load1) == 48
+      && mem_get_i64(b_arr, store0) == iv_phi && mem_get_i64(b_arr, load0) == iv_phi && mem_get_i64(b_arr, load1) == iv_phi
+    {
+      let mut mul_id = -1;
+      let mut add_id = -1;
+      if mem_get_i64(ops, alu0) == 23 && mem_get_i64(ops, alu1) == 21 { mul_id = alu0; add_id = alu1; }
+      else if mem_get_i64(ops, alu1) == 23 && mem_get_i64(ops, alu0) == 21 { mul_id = alu1; add_id = alu0; }
+      if mul_id >= 0 && mem_get_i64(cop_arr, store0) == add_id {
+        let mut ld_a = -1;
+        let mut sc_v = -1;
+        let ma = mem_get_i64(a_arr, mul_id);
+        let mb = mem_get_i64(b_arr, mul_id);
+        if ma == load0 || ma == load1 { ld_a = ma; sc_v = mb; }
+        else if mb == load0 || mb == load1 { ld_a = mb; sc_v = ma; }
+        let mut ld_b = -1;
+        if ld_a == load0 { ld_b = load1; } else if ld_a == load1 { ld_b = load0; }
+        let add_ok = ld_b >= 0 && ((mem_get_i64(a_arr, add_id) == mul_id && mem_get_i64(b_arr, add_id) == ld_b)
+          || (mem_get_i64(b_arr, add_id) == mul_id && mem_get_i64(a_arr, add_id) == ld_b));
+        if add_ok != 0 && sc_v >= 0 && mem_get_i64(mem_get_i64(sc, 8), sc_v) != back_bb {
+          let r_dst = mem_get_i64(reg_of, mem_get_i64(a_arr, store0));
+          let r_a = mem_get_i64(reg_of, mem_get_i64(a_arr, ld_a));
+          let r_b = mem_get_i64(reg_of, mem_get_i64(a_arr, ld_b));
+          let r_sc_raw = mem_get_i64(reg_of, sc_v);
+          if r_dst >= 0 && r_dst < 16 && r_a >= 0 && r_a < 16 && r_b >= 0 && r_b < 16 && r_sc_raw >= 102 && r_sc_raw < 116 {
+            let r_sc_x = r_sc_raw - 100;
+            let l_skip = new_lbl(c);
+            let l_vloop = new_lbl(c);
+            emit_check_feat_keep_rax(c, 12, l_skip); // AVX2(8) | FMA3(4)
+            // Alias 검사
+            e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_a);
+            e_cmp_ri(c, 10, 0); let l_ok1 = new_lbl(c);
+            e_jcc(c, 0x4, l_ok1); e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok1); e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok1);
+            e_jmp(c, l_skip); bind_lbl(c, l_ok1);
+            e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_b);
+            e_cmp_ri(c, 10, 0); let l_ok2 = new_lbl(c);
+            e_jcc(c, 0x4, l_ok2); e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok2); e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok2);
+            e_jmp(c, l_skip); bind_lbl(c, l_ok2);
+            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
+            e_sub_rr(c, 11, r_iv);
+            e_cmp_ri(c, 11, 4);
+            e_jcc(c, 0xC, l_skip);
+            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+            // vbroadcastsd ymm1, xmm(r_sc_x) (VEX.256.66.0F38.W0 19 /r: C4 E2 7D 19 modrm(3, 1, r_sc_x))
+            let b_inv = 1 - shr(r_sc_x, 3);
+            e4(c, 0xC4, 192 + shl(b_inv, 5) + 2, 0x7D, 0x19);
+            e1(c, modrm(3, 1, bit_and(r_sc_x, 7)));
+            ra_e_align16(c);
+            bind_lbl(c, l_vloop);
+            av_vmovupd_load_sib(c, 0, r_b, r_iv, 0);       // ymm0 = b[i..i+3]
+            av_vfmadd231pd_sib(c, 0, 1, r_a, r_iv, 0);     // ymm0 += ymm1(scale) * a[i..i+3]
+            av_vmovupd_store_sib(c, r_dst, r_iv, 0, 0);    // dst[i..i+3] = ymm0
+            e_add_ri32(c, r_iv, 4);
+            e_cmp_rr(c, r_iv, 11);
+            e_jcc(c, 0xE, l_vloop);
+            av_vzeroupper(c);
+            bind_lbl(c, l_skip);
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
   return 0;
 }

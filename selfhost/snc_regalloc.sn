@@ -1117,6 +1117,19 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     return ra_store_i_from(c, sc, id, 10, ngpr);
   }
 
+  // OP_STR(6): 문자열 리터럴 RIP-상대 주소 로드 (`lea dst, [rip + disp32]`)
+  if op == 6 {
+    let dst = ra_pick_gpr(mem_get_i64(reg_of, id));
+    let slbl = mem_get_i64(imm_arr, id);
+    e_rex(c, 1, shr(dst, 3), 0, 0);
+    e1(c, 0x8D);
+    e1(c, shl(bit_and(dst, 7), 3) + 5);
+    let fp = cget(c, 9);
+    e_u32(c, 0);
+    add_fix(c, fp, cget(c, 9), slbl);
+    return ra_store_i_from(c, sc, id, dst, ngpr);
+  }
+
   let oa = mem_get_i64(a_arr, id);
   let ob = mem_get_i64(b_arr, id);
   let oc = mem_get_i64(cop_arr, id);
@@ -2189,13 +2202,17 @@ pub fn ssa_try_compile_fn(c: i64, bt: i64, p_pos_arr: i64, p_len_arr: i64, p_ty_
   let save_code = cget(c, 9);
   let save_lbl = cget(c, 11);
   let save_fix = cget(c, 15);
+  let save_str = cget(c, 75);
+  let save_ec = cget(c, 187);
   let sc = ssa_build_fn(c, bt, p_pos_arr, p_len_arr, p_ty_arr, p_i32_arr, pidx, ret_ty, eff_mask, fn_idx);
   if sc == 0 || cget(c, 30) != 0 {
-    // 안전 롤백 후 레거시 코드젠으로 폴백!
+    // 안전 롤백 후 레거시 코드젠으로 폴백! (문자열 리터럴 풀 str_count 포함 완벽 복원!)
     cset(c, 7, save_ti);
     cset(c, 9, save_code);
     cset(c, 11, save_lbl);
     cset(c, 15, save_fix);
+    cset(c, 75, save_str);
+    cset(c, 187, save_ec);
     cset(c, 30, 0);
     return 0;
   }
@@ -2206,6 +2223,8 @@ pub fn ssa_try_compile_fn(c: i64, bt: i64, p_pos_arr: i64, p_len_arr: i64, p_ty_
     cset(c, 9, save_code);
     cset(c, 11, save_lbl);
     cset(c, 15, save_fix);
+    cset(c, 75, save_str);
+    cset(c, 187, save_ec);
     cset(c, 30, 0);
     return 0;
   }

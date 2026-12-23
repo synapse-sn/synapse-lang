@@ -528,8 +528,9 @@ pub fn ssa_check_var_sroa_safe(c: i64, bt: i64, vp: i64, vl: i64) -> i64 effects
       let prev_dot = pk == 4 && tk_val(c, ti - 1) == '.';
       let next_colon = nk == 4 && nv == ':';
       if !is_decl && !prev_dot && !next_colon {
-        // v.field 접근만 허용! 그 외(v를 인자로 전달, return v, let w = v 등)는 탈출 판정
+        // v.field 접근만 허용! 메서드 호출(`v.meth(...)`)이나 단독 참조는 탈출 판정 -> 힙 struct 유지
         if !(nk == 4 && nv == '.') { return 0; }
+        if tk_kind(c, ti + 3) == 4 && tk_val(c, ti + 3) == '(' { return 0; }
       }
     }
     ti = ti + 1;
@@ -559,7 +560,7 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
   while tk_kind(c, ti) != 5 {
     let k = tk_kind(c, ti);
     let v = tk_val(c, ti);
-    if k == 3 { return 0; } // 문자열 리터럴(RVA 데이터 참조)은 레거시 폴백
+    // 문자열 리터럴(k == 3)은 OP_STR(6)으로 SSA-O3 네이티브 지원!
     if k == 4 {
       if v == '{' { depth = depth + 1; }
       else if v == '}' {
@@ -594,15 +595,34 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
           let ok_b = (bid >= 1 && bid <= 16) || (bid >= 19 && bid <= 23) || bid == 26 || (bid >= 34 && bid <= 44) || bid == 54 || bid == 55 || bid == 75 || bid == 76 || bid == 86 || bid == 90 || bid == 91;
           if !ok_b { return 0; }
         } else {
-          // 메서드 호출(`obj.meth(...)`)은 레거시 폴백
-          if tk_kind(c, ti - 1) == 4 && tk_val(c, ti - 1) == '.' { return 0; }
-          // 사용자 함수 검증: 제네릭/보안태그/미지원 반환형이면 폴백
-          let fidx = find_fn_idx(c, tp, tl);
-          if fidx < 0 { return 0; }
-          if mem_get_i64(cget(c, 158), fidx) != 0 { return 0; }
-          if mem_get_i64(cget(c, 132), fidx) != 0 { return 0; }
-          let rty = mem_get_i64(cget(c, 91), fidx);
-          if rty != 0 && rty != 1 { return 0; }
+          // 메서드 호출(`obj.meth(...)`): impl 테이블에 등록된 안전 메서드면 SSA 허용
+          if tk_kind(c, ti - 1) == 4 && tk_val(c, ti - 1) == '.' {
+            let im_cnt = cget(c, 116);
+            let im_mp = cget(c, 113);
+            let im_ml = cget(c, 114);
+            let im_fi = cget(c, 115);
+            let mut mi = 0;
+            let mut m_ok = 0;
+            while mi < im_cnt {
+              if eq_slice(s, mem_get_i64(im_mp, mi), mem_get_i64(im_ml, mi), tp, tl) {
+                let mfi = mem_get_i64(im_fi, mi);
+                if mfi >= 0 && mem_get_i64(cget(c, 158), mfi) == 0 && mem_get_i64(cget(c, 132), mfi) == 0 {
+                  let mrty = mem_get_i64(cget(c, 91), mfi);
+                  if mrty == 0 || mrty == 1 { m_ok = 1; }
+                }
+              }
+              mi = mi + 1;
+            }
+            if m_ok == 0 { return 0; }
+          } else {
+            // 사용자 함수 검증: 제네릭/보안태그/미지원 반환형이면 폴백
+            let fidx = find_fn_idx(c, tp, tl);
+            if fidx < 0 { return 0; }
+            if mem_get_i64(cget(c, 158), fidx) != 0 { return 0; }
+            if mem_get_i64(cget(c, 132), fidx) != 0 { return 0; }
+            let rty = mem_get_i64(cget(c, 91), fidx);
+            if rty != 0 && rty != 1 { return 0; }
+          }
         }
       }
     }
@@ -883,6 +903,11 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
     let fv = cur_v(c); adv(c);
     return ssa_emit_const_f(sc, fv);
   }
+  if k == 3 {
+    let slbl = add_str_lit(c, cur_p(c), cur_l(c));
+    adv(c);
+    return ssa_emit(sc, 6, 0, 0, 0, 0, slbl); // OP_STR
+  }
   if is_sym(c, '(') {
     adv(c);
     let r = ssa_lower_expr(sc);
@@ -1032,6 +1057,49 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
     if is_sym(c, '.') {
       adv(c);
       let fnp = cur_p(c); let fnl = cur_l(c); adv(c);
+      // 메서드 호출 `obj.meth(args...)` -> `self`를 0번 인자로 직접 SSA CALL/인라이닝!
+      if is_sym(c, '(') {
+        adv(c);
+        let hsid_m = mem_get_i64(mem_get_i64(sc, 67), vid);
+        if hsid_m < 0 { return ssa_fail(sc, 114); }
+        let st_p = mem_get_i64(cget(c, 93), hsid_m);
+        let st_l = mem_get_i64(cget(c, 94), hsid_m);
+        let mfidx = find_impl_method(c, st_p, st_l, fnp, fnl);
+        if mfidx < 0 { return ssa_fail(sc, 114); }
+        require_eff_mask(c, mem_get_i64(cget(c, 60), mfidx));
+        let avals = mem_alloc(128);
+        mem_set_i64(avals, 0, ssa_read_var(sc, mem_get_i64(sc, 18), vid));
+        let mut argc = 1;
+        if !is_sym(c, ')') {
+          mem_set_i64(avals, argc, ssa_lower_expr(sc));
+          argc = argc + 1;
+          while is_sym(c, ',') && argc < 12 {
+            adv(c);
+            mem_set_i64(avals, argc, ssa_lower_expr(sc));
+            argc = argc + 1;
+          }
+        }
+        expect_sym(c, ')');
+        if argc != mem_get_i64(cget(c, 57), mfidx) { mem_free(avals); return ssa_fail(sc, 111); }
+        let inl_res = ssa_try_inline_call(sc, mfidx, avals, argc);
+        if inl_res >= 0 { mem_free(avals); return inl_res; }
+        mem_set_i64(sc, 41, 1);
+        let cs = mem_get_i64(sc, 32);
+        if cs + argc >= 4090 { mem_free(avals); return ssa_fail(sc, 107); }
+        let pool = mem_get_i64(sc, 31);
+        let mut ai = 0;
+        while ai < argc { mem_set_i64(pool, cs + ai, mem_get_i64(avals, ai)); ai = ai + 1; }
+        mem_set_i64(sc, 32, cs + argc);
+        mem_free(avals);
+        if argc > mem_get_i64(sc, 62) { mem_set_i64(sc, 62, argc); }
+        let flbl = mem_get_i64(cget(c, 22), mfidx);
+        let rty = mem_get_i64(cget(c, 91), mfidx);
+        let mut ssa_rty = 0;
+        if rty == 1 { ssa_rty = 1; }
+        let cid = ssa_emit(sc, 50, ssa_rty, flbl, cs, argc, mfidx);
+        if mem_get_i64(cget(c, 60), mfidx) == 1 { mem_set_i64(mem_get_i64(sc, 9), cid, 8); }
+        return cid;
+      }
       if vty >= 100 && vty < 200 {
         // SROA 스칼라 필드 직결 읽기 (메모리 접근 0회!)
         let sid = vty - 100;

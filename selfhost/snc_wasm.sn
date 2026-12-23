@@ -71,38 +71,69 @@ pub fn w_add_loc(wc: i64, p: i64, l: i64) -> i64 effects { mem } {
   return n;
 }
 
-// 동적 memory.grow 지원 선형 메모리 범프 할당
+// 동적 memory.grow + O(1) 프리리스트 재사용 할당기 (16B 헤더: [blk+0]=payload_sz, [blk+8]=next_free, [8]=free_head)
 pub fn w_emit_dyn_alloc_locals(wc: i64, tcur: i64, tsz: i64) -> i64 effects { mem } {
   let tnext = w_add_loc(wc, 0, 0);
   let tlim = w_add_loc(wc, 0, 0);
-  w_op_s(wc, 0x41, 0); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // i64.load [0]
+  let ttot = w_add_loc(wc, 0, 0);
+  // 1) 프리리스트 [8]에서 크기 충족 블록 O(1) 팝 시도
+  w_op_s(wc, 0x41, 8); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // i64.load [8]
   w_op_u(wc, 0x22, tcur);
-  w_op_s(wc, 0x42, 64); w_op(wc, 0x53); // cur < 64
-  w_op(wc, 0x04); w_op(wc, 0x40);
-  w_op_s(wc, 0x42, 64); w_op_u(wc, 0x21, tcur);
-  w_op(wc, 0x0B);
-  w_op_u(wc, 0x20, tcur); w_op_u(wc, 0x20, tsz); w_op(wc, 0x7C);
-  w_op_u(wc, 0x22, tnext);
-  w_op(wc, 0x3F); w_op(wc, 0x00); w_op(wc, 0xAD); // memory.size -> i64
-  w_op_s(wc, 0x42, 16); w_op(wc, 0x86); // << 16
-  w_op_u(wc, 0x22, tlim);
-  w_op(wc, 0x56); // next > lim (i64.gt_u)
+  w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // tcur != 0
   w_op(wc, 0x04); w_op(wc, 0x7E); // if (result i64)
-  w_op_u(wc, 0x20, tnext); w_op_u(wc, 0x20, tlim); w_op(wc, 0x7D);
-  w_op_s(wc, 0x42, 65535); w_op(wc, 0x7C);
-  w_op_s(wc, 0x42, 16); w_op(wc, 0x88);
-  w_op(wc, 0xA7);
-  w_op(wc, 0x40); w_op(wc, 0x00); // memory.grow
-  w_op_s(wc, 0x41, -1); w_op(wc, 0x46);
-  w_op(wc, 0x04); w_op(wc, 0x7E);
-  w_op_s(wc, 0x42, 0);
+    w_op_u(wc, 0x20, tcur); w_op(wc, 0xA7); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // [tcur+0] = blk_sz
+    w_op_u(wc, 0x20, tsz); w_op(wc, 0x5A); // blk_sz >= tsz (i64.ge_u)
+    w_op(wc, 0x04); w_op(wc, 0x7E); // if (result i64) -> 재사용 히트!
+      // [8] = [tcur + 8]
+      w_op_s(wc, 0x41, 8);
+      w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 8); w_op(wc, 0x7C); w_op(wc, 0xA7);
+      w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00);
+      w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+      w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 16); w_op(wc, 0x7C); // return tcur + 16
+    w_op(wc, 0x05);
+      w_op_s(wc, 0x42, 0); // miss sentinel
+    w_op(wc, 0x0B);
   w_op(wc, 0x05);
-  w_op_s(wc, 0x41, 0); w_op_u(wc, 0x20, tnext); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
-  w_op_u(wc, 0x20, tcur);
+    w_op_s(wc, 0x42, 0);
   w_op(wc, 0x0B);
+  w_op_u(wc, 0x22, ttot); // reuse_ptr (0이면 범프 할당)
+  w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // reuse_ptr != 0
+  w_op(wc, 0x04); w_op(wc, 0x7E);
+    w_op_u(wc, 0x20, ttot);
   w_op(wc, 0x05);
-  w_op_s(wc, 0x41, 0); w_op_u(wc, 0x20, tnext); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
-  w_op_u(wc, 0x20, tcur);
+    // 2) 범프 할당 (헤더 16B 포함: ttot = tsz + 16)
+    w_op_u(wc, 0x20, tsz); w_op_s(wc, 0x42, 16); w_op(wc, 0x7C); w_op_u(wc, 0x21, ttot);
+    w_op_s(wc, 0x41, 0); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // i64.load [0]
+    w_op_u(wc, 0x22, tcur);
+    w_op_s(wc, 0x42, 64); w_op(wc, 0x53); // cur < 64
+    w_op(wc, 0x04); w_op(wc, 0x40);
+      w_op_s(wc, 0x42, 64); w_op_u(wc, 0x21, tcur);
+    w_op(wc, 0x0B);
+    w_op_u(wc, 0x20, tcur); w_op_u(wc, 0x20, ttot); w_op(wc, 0x7C);
+    w_op_u(wc, 0x22, tnext);
+    w_op(wc, 0x3F); w_op(wc, 0x00); w_op(wc, 0xAD); // memory.size -> i64
+    w_op_s(wc, 0x42, 16); w_op(wc, 0x86); // << 16
+    w_op_u(wc, 0x22, tlim);
+    w_op(wc, 0x56); // next > lim (i64.gt_u)
+    w_op(wc, 0x04); w_op(wc, 0x7E); // if (result i64)
+      w_op_u(wc, 0x20, tnext); w_op_u(wc, 0x20, tlim); w_op(wc, 0x7D);
+      w_op_s(wc, 0x42, 65535); w_op(wc, 0x7C);
+      w_op_s(wc, 0x42, 16); w_op(wc, 0x88);
+      w_op(wc, 0xA7);
+      w_op(wc, 0x40); w_op(wc, 0x00); // memory.grow
+      w_op_s(wc, 0x41, -1); w_op(wc, 0x46);
+      w_op(wc, 0x04); w_op(wc, 0x7E);
+        w_op_s(wc, 0x42, 0);
+      w_op(wc, 0x05);
+        w_op_s(wc, 0x41, 0); w_op_u(wc, 0x20, tnext); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+        w_op_u(wc, 0x20, tcur); w_op(wc, 0xA7); w_op_u(wc, 0x20, tsz); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+        w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 16); w_op(wc, 0x7C);
+      w_op(wc, 0x0B);
+    w_op(wc, 0x05);
+      w_op_s(wc, 0x41, 0); w_op_u(wc, 0x20, tnext); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+      w_op_u(wc, 0x20, tcur); w_op(wc, 0xA7); w_op_u(wc, 0x20, tsz); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+      w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 16); w_op(wc, 0x7C);
+    w_op(wc, 0x0B);
   w_op(wc, 0x0B);
   return 0;
 }
@@ -297,9 +328,21 @@ pub fn w_prim(wc: i64) -> i64 effects { mem } {
         mem_set_i64(wc, 13, 0);
         return w_emit_dyn_alloc_locals(wc, tcur_r, tsz_r);
       }
-      if bid == 34 { // mem_free(p) -> linear bump no-op
+      if bid == 34 { // mem_free(p) -> O(1) 프리리스트 [8]에 블록 회수!
         w_expr(wc); expect_sym(c, ')');
-        w_op(wc, 0x1A);
+        let tp = w_add_loc(wc, 0, 0);
+        let tblk = w_add_loc(wc, 0, 0);
+        w_op_u(wc, 0x22, tp);
+        w_op_s(wc, 0x42, 64); w_op(wc, 0x55); // p > 64 (i64.gt_s)
+        w_op(wc, 0x04); w_op(wc, 0x40);
+          w_op_u(wc, 0x20, tp); w_op_s(wc, 0x42, 16); w_op(wc, 0x7D); w_op_u(wc, 0x22, tblk); // blk = p - 16
+          // [blk + 8] = [8] (old free_head)
+          w_op_s(wc, 0x42, 8); w_op(wc, 0x7C); w_op(wc, 0xA7);
+          w_op_s(wc, 0x41, 8); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00);
+          w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+          // [8] = blk
+          w_op_s(wc, 0x41, 8); w_op_u(wc, 0x20, tblk); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+        w_op(wc, 0x0B);
         return w_op_s(wc, 0x42, 0);
       }
       if bid == 13 { // mem_get_u8(ptr, off)

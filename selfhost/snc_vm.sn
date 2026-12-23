@@ -1423,7 +1423,7 @@ pub fn vp_load_snb(path: i64, expect_h1: i64, expect_h2: i64) -> i64 effects { f
 // 33: out_buf (65536B)   34: out_len            35: rng_state
 
 pub fn vm_new(vp: i64) -> i64 effects { mem } {
-  let vm = mem_alloc(320);
+  let vm = mem_alloc(384);
   mem_set_i64(vm, 0, vp);
   mem_set_i64(vm, 1, mem_alloc(65536));
   mem_set_i64(vm, 2, 0);
@@ -1460,6 +1460,9 @@ pub fn vm_new(vp: i64) -> i64 effects { mem } {
   mem_set_i64(vm, 33, mem_alloc(65536));
   mem_set_i64(vm, 34, 0);
   mem_set_i64(vm, 35, 123456789);
+  // 36..45: 라이브 DAP 브레이크포인트/스텝 디버거 상태
+  let mut di = 36;
+  while di < 46 { mem_set_i64(vm, di, 0); di = di + 1; }
   return vm;
 }
 
@@ -2091,17 +2094,46 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
   let mut pc = mem_get_i64(fn_entry, entry_fid);
   let mut steps = mem_get_i64(vm, 8);
 
-  mem_set_i64(f_pc, 0, -1);
-  mem_set_i64(f_bp, 0, 0);
-  mem_set_i64(f_fn, 0, entry_fid);
+  if mem_get_i64(vm, 38) != 0 {
+    // 라이브 브레이크포인트/스텝 재개!
+    mem_set_i64(vm, 38, 0);
+    pc = mem_get_i64(vm, 40);
+    sp = mem_get_i64(vm, 41);
+    fp = mem_get_i64(vm, 42);
+    bp = mem_get_i64(vm, 43);
+    cur_fn = mem_get_i64(vm, 44);
+  } else {
+    mem_set_i64(f_pc, 0, -1);
+    mem_set_i64(f_bp, 0, 0);
+    mem_set_i64(f_fn, 0, entry_fid);
 
-  let mut ai = 0;
-  while ai < arg_cnt && ai < 32 {
-    mem_set_i64(locs, ai, mem_get_i64(init_args, ai));
-    ai = ai + 1;
+    let mut ai = 0;
+    while ai < arg_cnt && ai < 32 {
+      mem_set_i64(locs, ai, mem_get_i64(init_args, ai));
+      ai = ai + 1;
+    }
   }
 
+  let dbg_m = mem_get_i64(vm, 36);
+  let dbg_bp = mem_get_i64(vm, 37);
+  let dbg_stln = mem_get_i64(vm, 45);
+
   while pc >= 0 && pc < bcnt && mem_get_i64(vm, 18) == 0 {
+    if dbg_m != 0 {
+      let cur_ln = shr(mem_get_i64(bc_meta, pc), 24);
+      if cur_ln > 0 && cur_ln != dbg_stln {
+        if dbg_m == 2 || (dbg_m == 1 && dbg_bp > 0 && cur_ln == dbg_bp) {
+          mem_set_i64(vm, 38, 1);
+          mem_set_i64(vm, 39, cur_ln);
+          mem_set_i64(vm, 40, pc);
+          mem_set_i64(vm, 41, sp);
+          mem_set_i64(vm, 42, fp);
+          mem_set_i64(vm, 43, bp);
+          mem_set_i64(vm, 44, cur_fn);
+          break;
+        }
+      }
+    }
     steps = steps + 1;
     if steps > max_st {
       vm_trap(vm, 104, shr(mem_get_i64(bc_meta, pc), 24), 0, 0, cur_fn);

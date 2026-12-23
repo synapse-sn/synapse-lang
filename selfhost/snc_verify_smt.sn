@@ -582,10 +582,11 @@ pub fn smt_env_join(dst: i64, a: i64, b: i64, base_cnt: i64) -> i64 effects { me
   return 0;
 }
 
-// 조건식 [cs, ce)에서 `var <cmp> const` 형태를 추출하여 env 구간 정밀화 (negate=1이면 반전)
+// 조건식 [cs, ce)에서 `var <cmp> const` 및 `var1 <cmp> var2` (관계형 차이 제약!) 추출하여 env 구간 정밀화
 pub fn smt_refine_cond(c: i64, env: i64, cs: i64, ce: i64, negate: i64) -> i64 effects { mem } {
   let cbox = mem_alloc(8);
   let iv = mem_alloc(80);
+  let iv2 = mem_alloc(80);
   // OR(||) 포함 시 보수적 스킵 (negate==0), AND(&&) 포함 시 부정에서 보수적 스킵 (negate==1)
   let mut has_or = 0;
   let mut has_and = 0;
@@ -598,7 +599,7 @@ pub fn smt_refine_cond(c: i64, env: i64, cs: i64, ce: i64, negate: i64) -> i64 e
     t = t + 1;
   }
   if has_not != 0 || (negate == 0 && has_or != 0) || (negate != 0 && has_and != 0) {
-    mem_free(cbox); mem_free(iv);
+    mem_free(cbox); mem_free(iv); mem_free(iv2);
     return 0;
   }
   let mut k = cs;
@@ -617,11 +618,46 @@ pub fn smt_refine_cond(c: i64, env: i64, cs: i64, ce: i64, negate: i64) -> i64 e
           k = nxt;
           continue;
         }
+        // 관계형 차이 제약 전파: `v1 <cmp> v2` -> 양측 구간 상/하한 상호 정밀화!
+        if tk_kind(c, k + 2) == 2 {
+          if negate != 0 { cop = smt_negate_cmp(cop); }
+          let vp1 = tk_pos(c, k); let vl1 = tk_len(c, k);
+          let vp2 = tk_pos(c, k + 2); let vl2 = tk_len(c, k + 2);
+          let i1 = smt_env_find(c, env, vp1, vl1);
+          let i2 = smt_env_find(c, env, vp2, vl2);
+          if i1 >= 0 && i2 >= 0 {
+            smt_env_get(env, i1, iv);
+            smt_env_get(env, i2, iv2);
+            // iv[0]=has_lo, iv[1]=lo, iv[2]=has_hi, iv[3]=hi
+            if cop == 1 { // v1 < v2 -> v1.hi <= v2.hi - 1, v2.lo >= v1.lo + 1
+              if mem_get_i64(iv2, 2) != 0 { smt_apply_const_bound(iv, 1, mem_get_i64(iv2, 3)); }
+              if mem_get_i64(iv, 0) != 0 { smt_apply_const_bound(iv2, 3, mem_get_i64(iv, 1)); }
+            } else if cop == 2 { // v1 <= v2
+              if mem_get_i64(iv2, 2) != 0 { smt_apply_const_bound(iv, 2, mem_get_i64(iv2, 3)); }
+              if mem_get_i64(iv, 0) != 0 { smt_apply_const_bound(iv2, 4, mem_get_i64(iv, 1)); }
+            } else if cop == 3 { // v1 > v2
+              if mem_get_i64(iv2, 0) != 0 { smt_apply_const_bound(iv, 3, mem_get_i64(iv2, 1)); }
+              if mem_get_i64(iv, 2) != 0 { smt_apply_const_bound(iv2, 1, mem_get_i64(iv, 3)); }
+            } else if cop == 4 { // v1 >= v2
+              if mem_get_i64(iv2, 0) != 0 { smt_apply_const_bound(iv, 4, mem_get_i64(iv2, 1)); }
+              if mem_get_i64(iv, 2) != 0 { smt_apply_const_bound(iv2, 2, mem_get_i64(iv, 3)); }
+            } else if cop == 5 { // v1 == v2
+              if mem_get_i64(iv2, 0) != 0 { smt_apply_const_bound(iv, 4, mem_get_i64(iv2, 1)); }
+              if mem_get_i64(iv2, 2) != 0 { smt_apply_const_bound(iv, 2, mem_get_i64(iv2, 3)); }
+              if mem_get_i64(iv, 0) != 0 { smt_apply_const_bound(iv2, 4, mem_get_i64(iv, 1)); }
+              if mem_get_i64(iv, 2) != 0 { smt_apply_const_bound(iv2, 2, mem_get_i64(iv, 3)); }
+            }
+            smt_env_set(c, env, vp1, vl1, iv);
+            smt_env_set(c, env, vp2, vl2, iv2);
+          }
+          k = k + 3;
+          continue;
+        }
       }
     }
     k = k + 1;
   }
-  mem_free(cbox); mem_free(iv);
+  mem_free(cbox); mem_free(iv); mem_free(iv2);
   return 0;
 }
 
@@ -646,9 +682,10 @@ pub fn smt_block_ends_return(c: i64, open_b: i64, close_b: i64) -> i64 effects {
   return 0;
 }
 
-// 루프 불변식 `invariant { cond }` 기저/귀납 조건 검증 (위반 시 ERR V=74)
+// 루프 불변식 `invariant { cond }` 기저/귀납 조건 검증 (`var <cmp> const` + `var1 <cmp> var2`, 위반 시 ERR V=74)
 pub fn smt_check_invariant(c: i64, env: i64, inv_s: i64, inv_e: i64, strict: i64) -> i64 effects { mem } {
-  let iv = mem_alloc(72);
+  let iv = mem_alloc(80);
+  let iv2 = mem_alloc(80);
   let cv_box = mem_alloc(8);
   let mut k = inv_s;
   while k + 2 < inv_e {
@@ -664,43 +701,96 @@ pub fn smt_check_invariant(c: i64, env: i64, inv_s: i64, inv_e: i64, strict: i64
           if ei >= 0 {
             smt_env_get(env, ei, iv);
             if smt_req_violated(iv, cop, rv) != 0 {
-              mem_free(iv); mem_free(cv_box);
+              mem_free(iv); mem_free(iv2); mem_free(cv_box);
               return 74;
             }
             if strict != 0 && smt_req_proved(iv, cop, rv) == 0 {
-              mem_free(iv); mem_free(cv_box);
+              mem_free(iv); mem_free(iv2); mem_free(cv_box);
               return 74;
             }
           }
           k = nxt;
           continue;
         }
+        // 관계형 불변식 `v1 <cmp> v2` 검증
+        if tk_kind(c, k + 2) == 2 {
+          let e1 = smt_env_find(c, env, vp, vl);
+          let e2 = smt_env_find(c, env, tk_pos(c, k + 2), tk_len(c, k + 2));
+          if e1 >= 0 && e2 >= 0 {
+            smt_env_get(env, e1, iv);
+            smt_env_get(env, e2, iv2);
+            let mut viol = 0;
+            if cop == 1 && mem_get_i64(iv, 0) != 0 && mem_get_i64(iv2, 2) != 0 && mem_get_i64(iv, 1) >= mem_get_i64(iv2, 3) { viol = 1; }
+            if cop == 2 && mem_get_i64(iv, 0) != 0 && mem_get_i64(iv2, 2) != 0 && mem_get_i64(iv, 1) > mem_get_i64(iv2, 3) { viol = 1; }
+            if cop == 3 && mem_get_i64(iv, 2) != 0 && mem_get_i64(iv2, 0) != 0 && mem_get_i64(iv, 3) <= mem_get_i64(iv2, 1) { viol = 1; }
+            if cop == 4 && mem_get_i64(iv, 2) != 0 && mem_get_i64(iv2, 0) != 0 && mem_get_i64(iv, 3) < mem_get_i64(iv2, 1) { viol = 1; }
+            if viol != 0 {
+              mem_free(iv); mem_free(iv2); mem_free(cv_box);
+              return 74;
+            }
+          }
+          k = k + 3;
+          continue;
+        }
       }
     }
     k = k + 1;
   }
-  mem_free(iv); mem_free(cv_box);
+  mem_free(iv); mem_free(iv2); mem_free(cv_box);
   return 0;
 }
 
-// 블록 [start_ti, bend) 재귀 검증: let/assign/if-정밀화/while-invariant/return-ensures
-// ens_box (10 * 8): [0]=has_u,[1]=u_const,[2]=u_val,[3]=u_p,[4]=u_l,[5]=has_l,[6]=l_const,[7]=l_val,[8]=l_p,[9]=l_l
-// 루프 본문 내 대입(변이)되는 변수를 env에서 건전하게 top으로 와이드닝
+// 루프 본문 내 대입 변이 와이드닝: 단조 증가(`v = v + k`)는 하한 보존, 단조 감소(`v = v - k`)는 상한 보존!
 pub fn smt_widen_loop_muts(c: i64, env: i64, start_ti: i64, end_ti: i64) -> i64 effects { mem } {
   let iv = mem_alloc(80);
-  smt_iv_top(iv);
+  let cur_iv = mem_alloc(80);
+  let s = cget(c, 0);
   let mut t = start_ti;
   while t + 1 < end_ti {
     if tk_kind(c, t) == 2 && tk_kind(c, t + 1) == 4 && tk_val(c, t + 1) == '=' {
       let vp = tk_pos(c, t);
       let vl = tk_len(c, t);
-      if smt_env_find(c, env, vp, vl) >= 0 {
+      let eidx = smt_env_find(c, env, vp, vl);
+      if eidx >= 0 {
+        smt_env_get(env, eidx, cur_iv);
+        smt_iv_top(iv);
+        // 단조 증가/감소 패턴 `v = v + pos_const;` / `v = v - pos_const;` 감지
+        let mut mono = 0; // 1=단조증가, -1=단조감소
+        if t + 5 < end_ti && tk_kind(c, t + 2) == 2 && eq_slice(s, tk_pos(c, t + 2), tk_len(c, t + 2), vp, vl)
+          && tk_kind(c, t + 3) == 4 && tk_kind(c, t + 4) == 1 && tk_val(c, t + 4) > 0
+          && tk_kind(c, t + 5) == 4 && tk_val(c, t + 5) == ';'
+        {
+          if tk_val(c, t + 3) == '+' { mono = 1; }
+          else if tk_val(c, t + 3) == '-' { mono = -1; }
+        }
+        // 본문에 같은 변수의 다른 대입이 없을 때만 단조 하한/상한 보존 (건전성 100% 보장)
+        if mono != 0 {
+          let mut other_assign = 0;
+          let mut u = start_ti;
+          while u + 1 < end_ti {
+            if u != t && tk_kind(c, u) == 2 && tk_kind(c, u + 1) == 4 && tk_val(c, u + 1) == '='
+              && eq_slice(s, tk_pos(c, u), tk_len(c, u), vp, vl)
+            { other_assign = 1; }
+            u = u + 1;
+          }
+          if other_assign == 0 {
+            if mono == 1 && mem_get_i64(cur_iv, 0) != 0 {
+              mem_set_i64(iv, 0, 1);
+              mem_set_i64(iv, 1, mem_get_i64(cur_iv, 1));
+              if mem_get_i64(cur_iv, 1) > 0 { mem_set_i64(iv, 4, 1); }
+            } else if mono == -1 && mem_get_i64(cur_iv, 2) != 0 {
+              mem_set_i64(iv, 2, 1);
+              mem_set_i64(iv, 3, mem_get_i64(cur_iv, 3));
+              if mem_get_i64(cur_iv, 3) < 0 { mem_set_i64(iv, 4, 1); }
+            }
+          }
+        }
         smt_env_set(c, env, vp, vl, iv);
       }
     }
     t = t + 1;
   }
-  mem_free(iv);
+  mem_free(iv); mem_free(cur_iv);
   return 0;
 }
 

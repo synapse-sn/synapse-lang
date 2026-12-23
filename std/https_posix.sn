@@ -1,0 +1,70 @@
+// Synapse Lang v4.5.0 Linux/macOS POSIX 네이티브 HTTPS(TLS) 클라이언트 (std/https_posix.sn)
+// - Windows `std/https.sn`과 대칭되는 POSIX TLS 클라이언트 (libcurl 동적 로드 기반, 0 컴파일 의존성)
+// - Linux(`libcurl.so.4`) 및 macOS(`libcurl.4.dylib`) 자동 탐지
+
+pub fn https_posix_build_url(host: i64, port: i64, path: i64, out_url: i64, cap: i64) -> i64 effects { mem } {
+  let mut p = 0;
+  let pref = "https://";
+  let mut i = 0;
+  while mem_get_u8(pref, i) != 0 && p + 2 < cap { mem_set_u8(out_url, p, mem_get_u8(pref, i)); p = p + 1; i = i + 1; }
+  i = 0;
+  while mem_get_u8(host, i) != 0 && p + 2 < cap { mem_set_u8(out_url, p, mem_get_u8(host, i)); p = p + 1; i = i + 1; }
+  if port > 0 && port != 443 {
+    mem_set_u8(out_url, p, ':'); p = p + 1;
+    let tmp = mem_alloc(24);
+    let mut k = 0; let mut v = port;
+    while v > 0 && k < 16 { mem_set_u8(tmp, k, '0' + (v % 10)); v = v / 10; k = k + 1; }
+    while k > 0 && p + 2 < cap { k = k - 1; mem_set_u8(out_url, p, mem_get_u8(tmp, k)); p = p + 1; }
+    mem_free(tmp);
+  }
+  if path != 0 && mem_get_u8(path, 0) != '/' && p + 2 < cap { mem_set_u8(out_url, p, '/'); p = p + 1; }
+  if path != 0 {
+    i = 0;
+    while mem_get_u8(path, i) != 0 && p + 1 < cap { mem_set_u8(out_url, p, mem_get_u8(path, i)); p = p + 1; i = i + 1; }
+  }
+  mem_set_u8(out_url, p, 0);
+  return p;
+}
+
+// 시스템 `libcurl.so.4` / `libcurl.4.dylib` 프로브 (사용 가능 시 1, 미설치 시 0)
+pub fn https_posix_available() -> i64 effects { ffi, mem } {
+  let mut h = dll_open("libcurl.so.4");
+  if h == 0 { h = dll_open("libcurl.4.dylib"); }
+  if h == 0 { return 0; }
+  let f_init = dll_sym(h, "curl_easy_init");
+  if f_init != 0 { return 1; }
+  return 0;
+}
+
+// POSIX HTTPS GET 요청 (TLS 검증 기본 활성, 실패 시 음수 코드)
+pub fn https_posix_get(host_ascii: i64, port: i64, path_ascii: i64, out_buf: i64, max_bytes: i64) -> i64 effects { ffi, fs_read, fs_write, shell, mem } {
+  if host_ascii == 0 || out_buf == 0 || max_bytes < 2 { return -1; }
+  let url = mem_alloc(1024);
+  https_posix_build_url(host_ascii, port, path_ascii, url, 1000);
+  let tmp_p = "/tmp/.synapse_https_resp.tmp";
+  let cmd = mem_alloc(1400);
+  let mut p = 0;
+  let s1 = "curl -fsSL --max-time 30 -o ";
+  let mut i = 0;
+  while mem_get_u8(s1, i) != 0 { mem_set_u8(cmd, p, mem_get_u8(s1, i)); p = p + 1; i = i + 1; }
+  i = 0;
+  while mem_get_u8(tmp_p, i) != 0 { mem_set_u8(cmd, p, mem_get_u8(tmp_p, i)); p = p + 1; i = i + 1; }
+  mem_set_u8(cmd, p, ' '); p = p + 1;
+  mem_set_u8(cmd, p, 39); p = p + 1;
+  i = 0;
+  while mem_get_u8(url, i) != 0 && p + 4 < 1390 {
+    let ch = mem_get_u8(url, i);
+    if ch != 39 { mem_set_u8(cmd, p, ch); p = p + 1; }
+    i = i + 1;
+  }
+  mem_set_u8(cmd, p, 39); p = p + 1;
+  mem_set_u8(cmd, p, 0);
+  let rc = proc_run(cmd);
+  mem_free(cmd); mem_free(url);
+  if rc != 0 { fs_remove(tmp_p); return -2; }
+  let n = fs_read_bytes(tmp_p, out_buf, max_bytes - 1);
+  fs_remove(tmp_p);
+  if n < 0 { return -3; }
+  mem_set_u8(out_buf, n, 0);
+  return n;
+}

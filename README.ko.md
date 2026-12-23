@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.3.0
+﻿# ⚡ Synapse Lang (`snc`) v4.5.0
 
-> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/NEON` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `LSP 3.0` · `VM 연동 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/FMA3/NEON` · `관계형 SMT` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `크로스파일 LSP 3.0` · `라이브 브레이크포인트 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v4.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.3.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v4.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2**(`let own`, RAII Auto-Drop, 필드 분리 차용, O(1) `region` 범프 아레나), 1급 **효과·계약(`requires`/`ensures`/`effects`)**, **SSA-O3 + 계약 기반 최적화(CGO)**, **0-Dep RFC 8032 Ed25519 전자서명**을 단일 컴파일러에 통합한 시스템 프로그래밍 언어입니다.  
 단일 `snc.exe` 바이너리로 **Windows x86-64 PE32+(`.exe`/`.dll`)**, **Linux x86-64 ELF64(정적 PIE / 동적 `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64(`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128(`.wasm`)**, **`.snb` 바이트코드**를 외부 툴체인 없이 직접 생성합니다.
@@ -12,12 +12,12 @@
 ## 🚀 빠른 시작
 
 ### 1. 단일 바이너리 다운로드
-[v4.3.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.3.0)에서 `snc.exe` (`2,089,984 B`, `--release` SSA-O3 3-Stage 고정점 — **자가 컴파일 2.46× 가속**)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
+[v4.5.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0)에서 `snc.exe` (`1,840,640 B`, `--release` SSA-O3 3-Stage 고정점 — **v4.2.0 대비 크기 -22.7% · 자가 컴파일 2.35× 가속**)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v4.3.0 --release 3-Stage 고정점)
+# SHA-256 무결성 검증 (v4.5.0 --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: B50790DC3C5F3D970D27F70FE8DFC5C93C8012DD8C4FFEE73DFC5B7BB418A2B4
+# 기대값: 19A43098F2E850FBC2D151CB3ABDCE724387521E3971240FBACD8D634ADDD856
 ```
 
 ### 2. 프로젝트 생성 · 엄격 검증 · 빌드 및 실행
@@ -39,15 +39,15 @@ cd my_app
 
 동일 Windows x86-64 머신에서 [`examples/bench_vs_rust.sn`](./examples/bench_vs_rust.sn) 실행 (4개 종목 체크섬 100% 비트 일치):
 
-| 워크로드 | Synapse `v4.2.0` | **Synapse `v4.3.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | 결과 |
+| 워크로드 | Synapse `v4.3.0` | **Synapse `v4.5.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | 결과 |
 | :--- | :---: | :---: | :---: | :---: |
-| **`bench_tight_loop(200M)`** | 16 ms | **15 – 16 ms** (AVX2 8-lane) | 30.3 ms | **2.0× 빠름** |
-| **`fib(38)`** | 93 ms | **93 – 94 ms** (2단계 리프 인라이닝) | 92.9 – 93.3 ms | **동급 (1.00×)** |
-| **`bench_cgo_loop(100M, 7)`** | 110 ms | **94 – 109 ms** (레지스터 상주 매직 승수) | 118.8 – 121.5 ms | **1.26× 빠름** |
+| **`bench_tight_loop(200M)`** | 15 – 16 ms | **15 – 16 ms** (AVX2 8-lane) | 30.3 ms | **2.0× 빠름** |
+| **`fib(38)`** | 93 – 94 ms | **93 – 94 ms** (2단계 리프 인라이닝) | 92.9 – 93.3 ms | **동급 (1.00×)** |
+| **`bench_cgo_loop(100M, 7)`** | 94 – 109 ms | **94 – 109 ms** (레지스터 상주 매직 승수) | 118.8 – 121.5 ms | **1.26× 빠름** |
 | **`tail_sum(100M)`** | 0 ms | **0 ms** (SCEV / TCO) | 0.0 ms | **동급** |
-| **종합 (3회 중 최속)** | 241.5 ms | **203 ms** | 242.3 ms | **종합 1.19× 우세** |
-| **자가 컴파일 (`snc_self.sn`)** | 12,703 ms (`-O1`) | **5,173 ms** (`--release` + O(1) `fn_htab`) | — | **2.46× 가속 (크기 -12.2%)** |
-| **SNN v2.0 (`16→16→4, T=8`, 1만회)** | — | **110 ms** (`11.0 µs`/추론, 초당 ~9.1만회) | — | **0-Dep Q16.16 LIF+STDP** |
+| **종합 (3회 중 최속)** | 203 ms | **203 ms** | 242.3 ms | **종합 1.19× 우세** |
+| **자가 컴파일 (`snc_self.sn`)** | 5,173 ms (`2.09 MB`) | **5,407 ms (`1.84 MB`, -11.9% 축소)** | — | **SSA-O3 `OP_STR` + 8K 테이블** |
+| **SNN v2.0 (`16→16→4, T=8`, 1만회)** | 110 ms | **94 ms** (`9.4 µs`/추론, **초당 10.6만회!**) | — | **4-way 언롤 + AVX2 복사/초기화** |
 
 ---
 
@@ -85,8 +85,8 @@ snc build app.sn --target bytecode -o app.snb
 | `snc check <in.sn> [--strict] [--json]` | 고속 증분 타입·효과·소유권 검사 + AI Fix-It JSON 출력 |
 | `snc run` / `snc test` / `snc eval` / `snc repl` / `snc vm-rpc` | 네이티브 및 세대-태그 힙 가드 VM(`--vm --sandbox --leak-fail`) 즉시 실행 |
 | `snc pkg <lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | 결정론적 락파일 + **0-Dep RFC 8032 Ed25519** 키쌍 생성/서명/검증 (`advapi32`·`/dev/urandom`) |
-| `snc lsp` | 0-Dep **LSP 3.0** 서버 (진단, 호버, 정의/참조, **실제 `rename`**, **타입 추론 `inlayHint`**, **진단 연동 `codeAction`**) |
-| `snc dap` | `snc_vm` 실실행 연동 **DAP** 디버거 (`launch` 실행, `stackTrace`, `variables`, `next`/`stepIn`, 실시간 **`evaluate`**) |
+| `snc lsp` | 0-Dep **LSP 3.0** 서버 (진단, 호버, 정의, **워크스페이스 크로스-파일 `references`/`rename`**, **타입 추론 `inlayHint`**, **진단 연동 `codeAction`**) |
+| `snc dap` | `snc_vm` **실시간 브레이크포인트 정지·라인 스텝(`next`/`stepIn`/`continue`)·라이브 지역변수 값 조회·`evaluate`** DAP 디버거 |
 | `snc cimport` / `rsimport` / `cppimport` / `bindgen` | C / Rust / C++ / Tauri v2 자동 바인딩 생성기 |
 | `snc evolve` / `snc snn` / `snc bootstrap` | 시계열 자가진화 원장, Q16.16 SNN v2.0 (양방향 STDP·불응기·적응임계치·1024 해시·PGO 연동), 3단계 고정점 부트스트랩 |
 

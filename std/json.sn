@@ -1,5 +1,58 @@
-// Synapse Lang 표준 라이브러리 — 0-Dep 순수 .sn JSON 파서 & 빌더 (std/json.sn)
-// Windows / Linux / VM 전 플랫폼 100% 호환
+// Synapse Lang 표준 라이브러리 v2.0 — 0-Dep 순수 .sn JSON 파서(중첩 객체/배열/f64) & 직렬화 빌더 (std/json.sn)
+// Windows / Linux / macOS / VM 전 플랫폼 100% 호환
+
+pub fn json_skip_ws(buf: i64, len: i64, pos: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  while p < len {
+    let ch = mem_get_u8(buf, p);
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { p = p + 1; }
+    else { break; }
+  }
+  return p;
+}
+
+// 현재 위치(pos)의 JSON 값(객체/배열/문자열/숫자/리터럴)의 끝 오프셋 반환
+pub fn json_skip_value(buf: i64, len: i64, pos: i64) -> i64 effects { mem } {
+  let mut p = json_skip_ws(buf, len, pos);
+  if p >= len { return p; }
+  let ch = mem_get_u8(buf, p);
+  if ch == '"' {
+    p = p + 1;
+    while p < len {
+      let c = mem_get_u8(buf, p);
+      if c == '\\' && p + 1 < len { p = p + 2; continue; }
+      if c == '"' { return p + 1; }
+      p = p + 1;
+    }
+    return p;
+  }
+  if ch == '{' || ch == '[' {
+    let mut depth = 0;
+    let mut in_str = 0;
+    while p < len {
+      let c = mem_get_u8(buf, p);
+      if in_str != 0 {
+        if c == '\\' && p + 1 < len { p = p + 2; continue; }
+        if c == '"' { in_str = 0; }
+      } else {
+        if c == '"' { in_str = 1; }
+        else if c == '{' || c == '[' { depth = depth + 1; }
+        else if c == '}' || c == ']' {
+          depth = depth - 1;
+          if depth <= 0 { return p + 1; }
+        }
+      }
+      p = p + 1;
+    }
+    return p;
+  }
+  while p < len {
+    let c = mem_get_u8(buf, p);
+    if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' { break; }
+    p = p + 1;
+  }
+  return p;
+}
 
 pub fn json_find_key_val(buf: i64, len: i64, key_cstr: i64) -> i64 effects { mem } {
   if buf == 0 || key_cstr == 0 || len <= 0 { return -1; }
@@ -19,7 +72,6 @@ pub fn json_find_key_val(buf: i64, len: i64, key_cstr: i64) -> i64 effects { mem
     if ch == '{' || ch == '[' { depth = depth + 1; i = i + 1; continue; }
     if ch == '}' || ch == ']' { if depth > 0 { depth = depth - 1; } i = i + 1; continue; }
     if ch == '"' {
-      // 최상위 객체(depth <= 1)에서만 키 매칭 검사 (중첩 객체 동명 키 오탐 방지)
       let ks = i + 1;
       let mut ke = ks;
       while ke < len {
@@ -36,12 +88,9 @@ pub fn json_find_key_val(buf: i64, len: i64, key_cstr: i64) -> i64 effects { mem
           j = j + 1;
         }
         if eq != 0 {
-          let mut p = ke + 1;
-          while p < len && (mem_get_u8(buf, p) == ' ' || mem_get_u8(buf, p) == '\t' || mem_get_u8(buf, p) == '\r' || mem_get_u8(buf, p) == '\n') { p = p + 1; }
+          let p = json_skip_ws(buf, len, ke + 1);
           if p < len && mem_get_u8(buf, p) == ':' {
-            p = p + 1;
-            while p < len && (mem_get_u8(buf, p) == ' ' || mem_get_u8(buf, p) == '\t' || mem_get_u8(buf, p) == '\r' || mem_get_u8(buf, p) == '\n') { p = p + 1; }
-            return p;
+            return json_skip_ws(buf, len, p + 1);
           }
         }
       }
@@ -69,6 +118,57 @@ pub fn json_get_i64(buf: i64, len: i64, key_cstr: i64, def: i64) -> i64 effects 
   if any == 0 { return def; }
   if neg != 0 { return 0 - v; }
   return v;
+}
+
+// IEEE-754 f64 실수 파싱 (부호 + 정수부 + 소수부 + 선택적 지수부 e/E)
+pub fn json_get_f64(buf: i64, len: i64, key_cstr: i64, def: f64) -> f64 effects { mem } {
+  let vp = json_find_key_val(buf, len, key_cstr);
+  if vp < 0 || vp >= len { return def; }
+  let mut i = vp;
+  let mut neg = 0;
+  if mem_get_u8(buf, i) == '-' { neg = 1; i = i + 1; }
+  let mut any = 0;
+  let mut r = 0.0;
+  while i < len {
+    let ch = mem_get_u8(buf, i);
+    if ch >= '0' && ch <= '9' {
+      r = r * 10.0 + f64_from_i64(ch - '0');
+      any = 1;
+      i = i + 1;
+    } else { break; }
+  }
+  if i < len && mem_get_u8(buf, i) == '.' {
+    i = i + 1;
+    let mut scale = 0.1;
+    while i < len {
+      let ch = mem_get_u8(buf, i);
+      if ch >= '0' && ch <= '9' {
+        r = r + f64_from_i64(ch - '0') * scale;
+        scale = scale * 0.1;
+        any = 1;
+        i = i + 1;
+      } else { break; }
+    }
+  }
+  if any == 0 { return def; }
+  if i < len && (mem_get_u8(buf, i) == 'e' || mem_get_u8(buf, i) == 'E') {
+    i = i + 1;
+    let mut eneg = 0;
+    if i < len && mem_get_u8(buf, i) == '-' { eneg = 1; i = i + 1; }
+    else if i < len && mem_get_u8(buf, i) == '+' { i = i + 1; }
+    let mut ev = 0;
+    while i < len && mem_get_u8(buf, i) >= '0' && mem_get_u8(buf, i) <= '9' {
+      ev = ev * 10 + (mem_get_u8(buf, i) - '0');
+      i = i + 1;
+    }
+    let mut ek = 0;
+    while ek < ev && ek < 308 {
+      if eneg != 0 { r = r * 0.1; } else { r = r * 10.0; }
+      ek = ek + 1;
+    }
+  }
+  if neg != 0 { return 0.0 - r; }
+  return r;
 }
 
 pub fn json_get_bool(buf: i64, len: i64, key_cstr: i64, def: i64) -> i64 effects { mem } {
@@ -111,4 +211,125 @@ pub fn json_get_str(buf: i64, len: i64, key_cstr: i64, out: i64, max_out: i64) -
   }
   mem_set_u8(out, op, 0);
   return op;
+}
+
+// 중첩 객체/배열 슬라이스 추출: out_off_box[0]=시작 오프셋, out_len_box[0]=길이 (성공=1, 실패=0)
+pub fn json_get_slice(buf: i64, len: i64, key_cstr: i64, out_off_box: i64, out_len_box: i64) -> i64 effects { mem } {
+  let vp = json_find_key_val(buf, len, key_cstr);
+  if vp < 0 || vp >= len { return 0; }
+  let ve = json_skip_value(buf, len, vp);
+  mem_set_i64(out_off_box, 0, vp);
+  mem_set_i64(out_len_box, 0, ve - vp);
+  return 1;
+}
+
+// JSON 배열 원소 개수 반환
+pub fn json_arr_len(buf: i64, len: i64) -> i64 effects { mem } {
+  let mut p = json_skip_ws(buf, len, 0);
+  if p >= len || mem_get_u8(buf, p) != '[' { return 0; }
+  p = json_skip_ws(buf, len, p + 1);
+  if p >= len || mem_get_u8(buf, p) == ']' { return 0; }
+  let mut cnt = 0;
+  while p < len {
+    let ve = json_skip_value(buf, len, p);
+    if ve <= p { break; }
+    cnt = cnt + 1;
+    p = json_skip_ws(buf, len, ve);
+    if p < len && mem_get_u8(buf, p) == ',' { p = json_skip_ws(buf, len, p + 1); }
+    else { break; }
+  }
+  return cnt;
+}
+
+// JSON 배열 idx번째 원소 슬라이스 추출 (성공=1, 실패=0)
+pub fn json_arr_get(buf: i64, len: i64, idx: i64, out_off_box: i64, out_len_box: i64) -> i64 effects { mem } {
+  if idx < 0 { return 0; }
+  let mut p = json_skip_ws(buf, len, 0);
+  if p >= len || mem_get_u8(buf, p) != '[' { return 0; }
+  p = json_skip_ws(buf, len, p + 1);
+  if p >= len || mem_get_u8(buf, p) == ']' { return 0; }
+  let mut cur = 0;
+  while p < len {
+    let ve = json_skip_value(buf, len, p);
+    if ve <= p { break; }
+    if cur == idx {
+      mem_set_i64(out_off_box, 0, p);
+      mem_set_i64(out_len_box, 0, ve - p);
+      return 1;
+    }
+    cur = cur + 1;
+    p = json_skip_ws(buf, len, ve);
+    if p < len && mem_get_u8(buf, p) == ',' { p = json_skip_ws(buf, len, p + 1); }
+    else { break; }
+  }
+  return 0;
+}
+
+// ===================== JSON 직렬화 빌더 (0-Dep 이스케이프 안전) =====================
+
+pub fn json_b_ch(out: i64, pos: i64, cap: i64, ch: i64) -> i64 effects { mem } {
+  if pos + 1 >= cap { return pos; }
+  mem_set_u8(out, pos, ch);
+  mem_set_u8(out, pos + 1, 0);
+  return pos + 1;
+}
+
+pub fn json_b_raw(out: i64, pos: i64, cap: i64, cstr: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut i = 0;
+  while mem_get_u8(cstr, i) != 0 && p + 1 < cap {
+    mem_set_u8(out, p, mem_get_u8(cstr, i));
+    p = p + 1;
+    i = i + 1;
+  }
+  if p < cap { mem_set_u8(out, p, 0); }
+  return p;
+}
+
+pub fn json_b_str(out: i64, pos: i64, cap: i64, cstr: i64) -> i64 effects { mem } {
+  let mut p = json_b_ch(out, pos, cap, '"');
+  let mut i = 0;
+  while mem_get_u8(cstr, i) != 0 && p + 3 < cap {
+    let ch = mem_get_u8(cstr, i);
+    if ch == '"' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, '"'); }
+    else if ch == '\\' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, '\\'); }
+    else if ch == '\n' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 'n'); }
+    else if ch == '\r' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 'r'); }
+    else if ch == '\t' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 't'); }
+    else { p = json_b_ch(out, p, cap, ch); }
+    i = i + 1;
+  }
+  return json_b_ch(out, p, cap, '"');
+}
+
+pub fn json_b_i64(out: i64, pos: i64, cap: i64, val: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut v = val;
+  if v < 0 { p = json_b_ch(out, p, cap, '-'); v = 0 - v; }
+  if v == 0 { return json_b_ch(out, p, cap, '0'); }
+  let tmp = mem_alloc(32);
+  let mut k = 0;
+  while v > 0 && k < 24 {
+    mem_set_u8(tmp, k, '0' + (v % 10));
+    v = v / 10;
+    k = k + 1;
+  }
+  while k > 0 {
+    k = k - 1;
+    p = json_b_ch(out, p, cap, mem_get_u8(tmp, k));
+  }
+  mem_free(tmp);
+  return p;
+}
+
+pub fn json_b_bool(out: i64, pos: i64, cap: i64, b: i64) -> i64 effects { mem } {
+  if b != 0 { return json_b_raw(out, pos, cap, "true"); }
+  return json_b_raw(out, pos, cap, "false");
+}
+
+pub fn json_b_key(out: i64, pos: i64, cap: i64, key_cstr: i64, need_comma: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  if need_comma != 0 { p = json_b_ch(out, p, cap, ','); }
+  p = json_b_str(out, p, cap, key_cstr);
+  return json_b_ch(out, p, cap, ':');
 }
