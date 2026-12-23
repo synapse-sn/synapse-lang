@@ -147,6 +147,7 @@ pub fn own_code_name(code: i64) -> i64 effects { mem } {
   if code == 76 { return "E_OWN_MUTATE_WHILE_BORROWED"; }
   if code == 77 { return "E_OWN_REGION_ESCAPE"; }
   if code == 78 { return "E_OWN_MAYBE_MOVED"; }
+  if code == 79 { return "E_OWN_DANGLING_RETURN_REF"; }
   return "E_OWN_UNKNOWN";
 }
 
@@ -159,6 +160,7 @@ pub fn own_fix_hint(code: i64) -> i64 effects { mem } {
   if code == 76 { return "wait_until_borrow_ends"; }
   if code == 77 { return "copy_out_or_promote_to_outer_region"; }
   if code == 78 { return "handle_move_in_all_branches_or_borrow"; }
+  if code == 79 { return "return_owned_value_instead_of_local_ref"; }
   return "review_ownership_scope";
 }
 
@@ -962,6 +964,31 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       oc_check_block(oc, i, nb_end);
       i = nb_end + 1;
       continue;
+    }
+
+    // 5.5) Polonius NLL v3: `return &local;` 또는 로컬 차용 변수 반환(Dangling Reference 탈출) 차단!
+    if k == 2 && eq6(s, tk_pos(c, i), tk_len(c, i), 'r', 'e', 't', 'u', 'r', 'n') {
+      let semi_r = oc_find_semi(c, i + 1, close_ti);
+      if i + 2 < semi_r && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '&' {
+        let mut ti_t = i + 2;
+        if ti_t < semi_r && tk_kind(c, ti_t) == 2 && eq3(s, tk_pos(c, ti_t), tk_len(c, ti_t), 'm', 'u', 't') { ti_t = ti_t + 1; }
+        if ti_t < semi_r && tk_kind(c, ti_t) == 2 {
+          let rvid = oc_find_var(oc, tk_pos(c, ti_t), tk_len(c, ti_t));
+          if rvid >= 0 && mem_get_i64(mem_get_i64(oc, 14), rvid) >= 1 {
+            oc_set_err(oc, 79, tk_pos(c, ti_t), tk_len(c, ti_t), 0, 0, mem_get_i64(mem_get_i64(oc, 17), rvid), oc_tok_line(oc, i), oc_tok_line(oc, i));
+            break;
+          }
+        }
+      } else if i + 1 < semi_r && i + 2 == semi_r && tk_kind(c, i + 1) == 2 {
+        let rvid = oc_find_var(oc, tk_pos(c, i + 1), tk_len(c, i + 1));
+        if rvid >= 0 {
+          let bof = mem_get_i64(mem_get_i64(oc, 20), rvid);
+          if bof >= 0 && mem_get_i64(mem_get_i64(oc, 14), bof) >= 1 {
+            oc_set_err(oc, 79, tk_pos(c, i + 1), tk_len(c, i + 1), 0, 0, mem_get_i64(mem_get_i64(oc, 17), bof), oc_tok_line(oc, i), oc_tok_line(oc, i));
+            break;
+          }
+        }
+      }
     }
 
     // 5a) 역참조 대입 *ptr = expr; 또는 배열/중첩 필드 대입 arr[idx] = expr; / s.a.b = expr; 리전 탈출 차단

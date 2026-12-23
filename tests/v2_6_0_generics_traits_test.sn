@@ -1,0 +1,153 @@
+// Synapse Lang v2.6.0 Phase 7 통합 검증: 풀 제네릭 모노모피제이션 + Trait 2.0(Bounds/Assoc/dyn Trait) + `?`/`if let`/`while let` + `'a` NLL
+use std.option;
+use std.result;
+use std.iter;
+
+// 1) 제네릭 Struct (1-인자 & 2-인자)
+struct Pair<A, B> {
+  first: A,
+  second: B,
+}
+
+// 2) 제네릭 함수 (i64 / f64 모노모피제이션)
+fn gen_add<T>(a: T, b: T) -> T effects { pure } {
+  return a + b;
+}
+
+// 3) Trait System 2.0: Associated Type + Trait Bounds + `dyn Trait` Vtable Dispatch
+trait Shape {
+  type Out;
+  fn area(self: i64) -> i64;
+}
+
+struct Rect {
+  w: i64,
+  h: i64,
+}
+
+struct Square {
+  side: i64,
+}
+
+impl Shape for Rect {
+  type Out = i64;
+  fn area(self: Rect) -> Self::Out effects { mem } {
+    return self.w * self.h;
+  }
+}
+
+impl Shape for Square {
+  type Out = i64;
+  fn area(self: Square) -> Self::Out effects { mem } {
+    return self.side * self.side;
+  }
+}
+
+fn calc_double_area<T: Shape>(s: T) -> i64 effects { mem } {
+  return s.area() * 2;
+}
+
+// 4) `?` 전파 연산자 헬퍼
+fn checked_pos(x: i64) -> i64 effects { mem } {
+  if x <= 0 { return res_err(-10); }
+  return res_ok(x * 3);
+}
+
+fn pipeline_try(a: i64, b: i64) -> i64 effects { mem } {
+  let x = checked_pos(a)?;
+  let y = checked_pos(b)?;
+  return res_ok(x + y);
+}
+
+// 5) 명시적 수명 `'a` 함수 시그니처
+fn deref_max<'a>(x: &'a i64, y: &'a i64) -> i64 effects { mem } {
+  let a = *x;
+  let b = *y;
+  if a > b { return a; }
+  return b;
+}
+
+pub fn test_generic_struct_monomorph() -> i64 effects { mem } {
+  let p1 = Pair<i64, i64> { first: 11, second: 31 };
+  let p2 = Pair<i64, f64> { first: 5, second: 2.5 };
+  let s1 = p1.first + p1.second;
+  let s2 = f64_to_i64(f64_from_i64(p2.first) * p2.second * 10.0);
+  if s1 != 42 || s2 != 125 { return 1; }
+  return 0;
+}
+
+pub fn test_generic_fn_and_trait_bound() -> i64 effects { mem } {
+  let ri = gen_add::<i64>(19, 23);
+  let rf = gen_add::<f64>(1.25, 2.75);
+  if ri != 42 || f64_to_i64(rf * 100.0) != 400 { return 1; }
+  let r = Rect { w: 6, h: 7 };
+  let sq = Square { side: 5 };
+  let da1 = calc_double_area::<Rect>(r);
+  let da2 = calc_double_area::<Square>(sq);
+  if da1 != 84 || da2 != 50 { return 2; }
+  return 0;
+}
+
+pub fn test_dyn_trait_vtable_dispatch() -> i64 effects { mem, ffi } {
+  let r = Rect { w: 4, h: 9 };
+  let sq = Square { side: 8 };
+  let s1: dyn Shape = dyn_box::<Shape, Rect>(r);
+  let s2: dyn Shape = dyn_box::<Shape, Square>(sq);
+  let a1 = s1.area();
+  let a2 = s2.area();
+  // 팻 포인터 & vtable 해제
+  mem_free(mem_get_i64(s1, 1)); mem_free(s1);
+  mem_free(mem_get_i64(s2, 1)); mem_free(s2);
+  if a1 != 36 || a2 != 64 { return 1; }
+  return 0;
+}
+
+pub fn test_question_mark_and_if_let() -> i64 effects { mem } {
+  let r_ok = pipeline_try(4, 5);
+  let mut got_ok = 0;
+  if let Ok(v) = r_ok {
+    got_ok = v;
+  }
+  res_free(r_ok);
+  if got_ok != 27 { return 1; }
+
+  let r_err = pipeline_try(4, -3);
+  let mut got_err = 0;
+  if let Err(code) = r_err {
+    got_err = code;
+  }
+  res_free(r_err);
+  if got_err != -10 { return 2; }
+
+  let o = opt_some(77);
+  let mut got_opt = 0;
+  if let Some(val) = o {
+    got_opt = val;
+  }
+  opt_free(o);
+  if got_opt != 77 { return 3; }
+  return 0;
+}
+
+pub fn test_while_let_iterator() -> i64 effects { mem } {
+  let it = range_iter_new(1, 11, 1);
+  let mut sum = 0;
+  while let Some(x) = range_iter_next(it) {
+    sum = sum + x;
+  }
+  range_iter_free(it);
+  if sum != 55 { return 1; }
+  return 0;
+}
+
+pub fn test_explicit_lifetimes_nll() -> i64 effects { mem } {
+  let mut a: i64 = 15;
+  let mut b: i64 = 29;
+  let m1 = deref_max(&a, &b);
+  // Polonius NLL: 이전 불변 차용 종료 후 즉시 가변 차용/변경 허용!
+  let pa = &mut a;
+  *pa = 100;
+  let m2 = deref_max(&a, &b);
+  if m1 != 29 || m2 != 100 { return 1; }
+  return 0;
+}
