@@ -22,6 +22,9 @@ use snc_snn;
 use snc_simd;
 use snc_opt;
 use snc_tcb_kernel;
+use snc_ssa;
+use snc_ssa_opt;
+use snc_regalloc;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -203,6 +206,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 174, 3264);              // 174: frame_sz (동적 스택 프레임 크기)
   mem_set_i64(c, 175, 0);                 // 175: xmm_save_cnt (0..6 -> xmm6..xmm11)
   mem_set_i64(c, 176, 0);                 // 176: ra_xmm_used
+  mem_set_i64(c, 177, 0);                 // 177: ssa_ctx (지연 초기화 재사용 아레나)
   return c;
 }
 
@@ -4881,6 +4885,9 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
       } else if eff_mask == 1 && pidx == 1 && try_emit_assoc_tre(c, bt, fp, fl, flbl, mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0), mem_get_i64(p_i32_arr, 0)) != 0 {
         // 2) 순수 1인자 결합 법칙 이진 재귀 TRE (Frameless)
         skip_braces(c);
+      } else if cget(c, 170) >= 3 && ssa_try_compile_fn(c, bt, p_pos_arr, p_len_arr, p_ty_arr, p_i32_arr, p_sec_arr, pidx, cget(c, 135), cget(c, 136), eff_mask, cur_fi) != 0 {
+        // 2.5) Phase 5 SSA IR + GVN/LICM/SROA + 전역 선형 스캔 RegAlloc + Leaf Frameless/Shrink-Wrap (-O3 / --release)
+        let ssa_ok = 1;
       } else {
         // 3) 일반 함수 프롤로그 + 루프 가중치 GPR/XMM 레지스터 할당 계획 + Callee-Saved 레지스터 보존
         opt_plan_regs(c, p_pos_arr, p_len_arr, p_ty_arr, pidx, bt);
@@ -5870,7 +5877,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(128);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v2.0.0 (self-hosting, 0-dep)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v2.2.0 (self-hosting, 0-dep, SSA-O3)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -5879,12 +5886,12 @@ fn say_cli_version() -> i64 effects { io, mem } {
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v2.0.0 (self-hosting, 0-dep)\n");
+  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v2.2.0 (self-hosting, 0-dep, SSA-O3)\n");
   p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
   p = b_append_cstr(b, p, "Commands:\n");
   p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
-  p = b_append_cstr(b, p, "  build <in.sn> [--target T] [-o] [--debug] Build native/dll/elf64/elf64-dyn/elf64-so/wasm/bytecode\n");
-  p = b_append_cstr(b, p, "  run <in.sn> [--vm] [--sandbox]          Run native binary or generational-heap VM\n");
+  p = b_append_cstr(b, p, "  build <in.sn> [--release|-O3] [--target T] [-o] [--debug] Build optimized native/dll/elf64/wasm\n");
+  p = b_append_cstr(b, p, "  run <in.sn> [--release|-O3] [--vm]      Run native binary or generational-heap VM\n");
   p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--no-cache]   Opaque dual-hash check (type/effect/taint/ownership v2)\n");
   p = b_append_cstr(b, p, "  verify <in.sn> [--strict] [--emit-verdict <p>] Micro-TCB independent verification & verdict JSON\n");
   p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail]       Run test_* functions with leak audit\n");
@@ -6532,6 +6539,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut has_map = 0;
   let mut has_dbg = 0;
   let mut is_dll = 0;
+  let mut opt_lvl = 1;
 
   // 기본 out_dir = "out", pkg = "app"
   b_ch(out_dir, 0, 'o'); b_ch(out_dir, 1, 'u'); b_ch(out_dir, 2, 't'); mem_set_u8(out_dir, 3, 0);
@@ -6584,6 +6592,15 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
     } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'd' && mem_get_u8(arg, 3) == 'l' && mem_get_u8(arg, 4) == 'l' {
       is_dll = 1;
       idx = idx + 1;
+    } else if (al == 9 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (al == 3 && eq3(arg, 0, 3, '-', 'O', '3')) {
+      opt_lvl = 3;
+      idx = idx + 1;
+    } else if al == 3 && eq3(arg, 0, 3, '-', 'O', '1') {
+      opt_lvl = 1;
+      idx = idx + 1;
+    } else if al == 3 && eq3(arg, 0, 3, '-', 'O', '0') {
+      opt_lvl = 0;
+      idx = idx + 1;
     } else if mem_get_u8(arg, 0) == '-' {
       idx = idx + 1;
     } else {
@@ -6603,6 +6620,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   let sz_box = mem_alloc(16);
   let c = ctx_new();
+  cset(c, 170, opt_lvl);
   let rc = compile_file_ctx(c, entry, out_p, sz_box, is_dll);
   if rc != 0 {
     say_err_ctx(c, 'B', rc);
@@ -6629,11 +6647,23 @@ fn cmd_run() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   let pkg = mem_alloc(256);
   let out_dir = mem_alloc(256);
   let mut has_entry = 0;
-
-  let al = cli_arg_copy(2, entry, 1020);
-  if al > 0 && mem_get_u8(entry, 0) != '-' {
-    has_entry = 1;
-  } else {
+  let mut opt_lvl = 1;
+  let rarg = mem_alloc(1024);
+  let mut ridx = 2;
+  while ridx < 8 {
+    let ral = cli_arg_copy(ridx, rarg, 1020);
+    if ral <= 0 { ridx = 8; }
+    else if (ral == 9 && mem_get_u8(rarg, 0) == '-' && mem_get_u8(rarg, 1) == '-' && eq7(rarg, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (ral == 3 && eq3(rarg, 0, 3, '-', 'O', '3')) {
+      opt_lvl = 3; ridx = ridx + 1;
+    } else if ral == 3 && eq3(rarg, 0, 3, '-', 'O', '0') {
+      opt_lvl = 0; ridx = ridx + 1;
+    } else if mem_get_u8(rarg, 0) == '-' {
+      ridx = ridx + 1;
+    } else {
+      cstr_copy(entry, rarg); has_entry = 1; ridx = ridx + 1;
+    }
+  }
+  if has_entry == 0 {
     let toml_p = mem_alloc(32);
     fill_toml_path(toml_p);
     let tbuf = mem_alloc(16384);
@@ -6650,6 +6680,7 @@ fn cmd_run() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   let tmp_exe = mem_alloc(64);
   fill_tmp_name(tmp_exe, 0, sys_time_ms());
   let rc_ctx = ctx_new();
+  cset(rc_ctx, 170, opt_lvl);
   let rc = compile_file_ctx(rc_ctx, entry, tmp_exe, 0, 0);
   if rc != 0 {
     say_err_ctx(rc_ctx, 'R', rc);
@@ -6831,8 +6862,23 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   let tpath = mem_alloc(1024);
   let src = mem_alloc(1048576);
   let mut n = 0;
+  let mut opt_lvl = 1;
+  let targ = mem_alloc(1024);
+  let mut tidx = 2;
+  let mut has_tpath = 0;
+  while tidx < 8 {
+    let tal = cli_arg_copy(tidx, targ, 1020);
+    if tal <= 0 { tidx = 8; }
+    else if (tal == 9 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq7(targ, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (tal == 3 && eq3(targ, 0, 3, '-', 'O', '3')) {
+      opt_lvl = 3; tidx = tidx + 1;
+    } else if mem_get_u8(targ, 0) == '-' {
+      tidx = tidx + 1;
+    } else {
+      cstr_copy(tpath, targ); has_tpath = 1; tidx = tidx + 1;
+    }
+  }
 
-  if cli_arg_copy(2, tpath, 1020) > 0 {
+  if has_tpath != 0 {
     n = fs_read_bytes(tpath, src, 1000000);
   } else {
     let mut p = 0;
@@ -6924,7 +6970,9 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   fill_tmp_name(tmp_src, 2, t0);
   fill_tmp_name(tmp_exe, 1, t0);
   fs_write_bytes(tmp_src, src, wlen);
-  let crc = compile_file(tmp_src, tmp_exe, 0, 0);
+  let t_ctx = ctx_new();
+  cset(t_ctx, 170, opt_lvl);
+  let crc = compile_file_ctx(t_ctx, tmp_src, tmp_exe, 0, 0);
   if crc != 0 {
     fs_remove(tmp_src);
     say_err_code('T', crc);
