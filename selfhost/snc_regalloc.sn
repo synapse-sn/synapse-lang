@@ -1821,6 +1821,66 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
   let mut frame_sz = 0;
   let mut xmm_base = 0;
 
+  // Early-Exit Shrink-Wrap (v4.1.0): 1-인자 재귀/호출 함수의 리프 기저 조건(`if arg0 <= K { return arg0 | R; }`)을
+  // 프레임 프롤로그(push rbp / sub rsp / callee-saved 저장) 이전에 4명령어 fast-path로 즉시 반환!
+  if mode == 2 && has_call != 0 && pidx == 1 {
+    let heads_e = mem_get_i64(sc, 45);
+    let inext_e = mem_get_i64(sc, 47);
+    let ops_e = mem_get_i64(sc, 2);
+    let a_e = mem_get_i64(sc, 4);
+    let b_e = mem_get_i64(sc, 5);
+    let cop_e = mem_get_i64(sc, 6);
+    let flg_e = mem_get_i64(sc, 9);
+    let terms_e = mem_get_i64(sc, 61);
+    let br0 = mem_get_i64(terms_e, 0);
+    if br0 >= 0 && mem_get_i64(ops_e, br0) == 61 {
+      let cmp0 = mem_get_i64(a_e, br0);
+      let tbb0 = mem_get_i64(b_e, br0);
+      if cmp0 >= 0 && mem_get_i64(ops_e, cmp0) == 30 && tbb0 > 0 && ra_has_edge_phis(sc, 0, tbb0) == 0 {
+        let mut arg0_id = -1;
+        let mut bb0_clean = 1;
+        let mut cur0 = mem_get_i64(heads_e, 0);
+        while cur0 >= 0 {
+          if bit_and(mem_get_i64(flg_e, cur0), 1) == 0 {
+            let op0 = mem_get_i64(ops_e, cur0);
+            if op0 == 3 { arg0_id = cur0; }
+            else if op0 != 1 && cur0 != cmp0 && cur0 != br0 { bb0_clean = 0; }
+          }
+          cur0 = mem_get_i64(inext_e, cur0);
+        }
+        if bb0_clean != 0 && arg0_id >= 0 && mem_get_i64(a_e, cmp0) == arg0_id && ssa_is_const_i(sc, mem_get_i64(b_e, cmp0)) != 0 {
+          let kv0 = ssa_const_i_val(sc, mem_get_i64(b_e, cmp0));
+          if kv0 >= -128 && kv0 <= 127 {
+            let mut tbb_clean = 1;
+            let mut ret_id0 = -1;
+            let mut curt = mem_get_i64(heads_e, tbb0);
+            while curt >= 0 {
+              if bit_and(mem_get_i64(flg_e, curt), 1) == 0 {
+                let opt = mem_get_i64(ops_e, curt);
+                if opt == 62 { ret_id0 = curt; }
+                else if opt != 1 { tbb_clean = 0; }
+              }
+              curt = mem_get_i64(inext_e, curt);
+            }
+            if tbb_clean != 0 && ret_id0 >= 0 {
+              let rv0 = mem_get_i64(a_e, ret_id0);
+              if rv0 == arg0_id || ssa_is_const_i(sc, rv0) != 0 {
+                let l_slow = new_lbl(c);
+                let ar0 = arg_reg_of(0);
+                e_cmp_ri(c, ar0, kv0);
+                e_jcc(c, ra_invert_cc(mem_get_i64(cop_e, cmp0)), l_slow);
+                if rv0 == arg0_id { e_mov_rr(c, 0, ar0); }
+                else { e_mov_imm(c, 0, ssa_const_i_val(sc, rv0)); }
+                e1(c, 0xC3);
+                bind_lbl(c, l_slow);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   if mode == 1 {
     let mut k = 0;
     while k < ngpr { e_push(c, mem_get_i64(saved_gprs, k)); k = k + 1; }

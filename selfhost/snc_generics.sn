@@ -56,6 +56,11 @@ pub fn gen_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
       if tr_match_kw(s, n, j, "mut") != 0 { j = tr_skip_ws(s, n, j + 3); }
       while j < n && tr_is_id_ch(mem_get_u8(s, j)) != 0 { j = j + 1; }
       j = tr_skip_ws(s, n, j);
+      if j < n && mem_get_u8(s, j) == ':' {
+        j = tr_skip_ws(s, n, j + 1);
+        while j < n && tr_is_id_ch(mem_get_u8(s, j)) != 0 { j = j + 1; }
+        j = tr_skip_ws(s, n, j);
+      }
       if j < n && mem_get_u8(s, j) == '=' {
         let j2 = tr_skip_ws(s, n, j + 1);
         if tr_match_kw(s, n, j2, "if") != 0 { return 1; }
@@ -95,6 +100,87 @@ pub fn gc_new() -> i64 effects { mem } {
   mem_set_i64(gc, 30, mem_alloc(2048));
   mem_set_i64(gc, 31, mem_alloc(2048));
   return gc;
+}
+
+pub fn gc_free(gc: i64) -> i64 effects { mem } {
+  if gc == 0 { return 0; }
+  let mut k = 1;
+  while k <= 10 { mem_free(mem_get_i64(gc, k)); k = k + 1; }
+  k = 12;
+  while k <= 22 { mem_free(mem_get_i64(gc, k)); k = k + 1; }
+  k = 24;
+  while k <= 31 { mem_free(mem_get_i64(gc, k)); k = k + 1; }
+  mem_free(gc);
+  return 0;
+}
+
+// 1급 `if` 표현식 블록 내부(`[bs..be]`)에서 다중 문장 + 마지막 표현식을 `<v> = <expr>;`로 방출
+pub fn gc_emit_if_branch_assign(s: i64, bs: i64, be: i64, vp: i64, vl: i64, out: i64, op0: i64) -> i64 effects { mem } {
+  let mut op = op0;
+  let mut a = bs;
+  let mut b = be;
+  while a < b && (mem_get_u8(s, a) == ' ' || mem_get_u8(s, a) == '\t' || mem_get_u8(s, a) == '\n' || mem_get_u8(s, a) == '\r') { a = a + 1; }
+  while b > a && (mem_get_u8(s, b - 1) == ' ' || mem_get_u8(s, b - 1) == '\t' || mem_get_u8(s, b - 1) == '\n' || mem_get_u8(s, b - 1) == '\r') { b = b - 1; }
+  if b > a && mem_get_u8(s, b - 1) == ';' {
+    b = b - 1;
+    while b > a && (mem_get_u8(s, b - 1) == ' ' || mem_get_u8(s, b - 1) == '\t' || mem_get_u8(s, b - 1) == '\n' || mem_get_u8(s, b - 1) == '\r') { b = b - 1; }
+  }
+  let mut last_sc = -1;
+  let mut dp = 0;
+  let mut k = a;
+  while k < b {
+    let c = mem_get_u8(s, k);
+    if c == '"' {
+      k = k + 1;
+      while k < b && mem_get_u8(s, k) != '"' { if mem_get_u8(s, k) == '\\' { k = k + 1; } k = k + 1; }
+    } else if c == '{' || c == '(' || c == '[' {
+      dp = dp + 1;
+    } else if c == '}' || c == ')' || c == ']' {
+      dp = dp - 1;
+    } else if c == ';' && dp == 0 {
+      last_sc = k;
+    }
+    k = k + 1;
+  }
+  if last_sc >= a {
+    op = b_append_slice(out, op, s, a, last_sc - a + 1);
+    op = b_ch(out, op, ' ');
+    let mut ea = last_sc + 1;
+    while ea < b && (mem_get_u8(s, ea) == ' ' || mem_get_u8(s, ea) == '\t' || mem_get_u8(s, ea) == '\n' || mem_get_u8(s, ea) == '\r') { ea = ea + 1; }
+    if ea < b {
+      op = b_append_slice(out, op, s, vp, vl);
+      op = b_append_cstr(out, op, " = ");
+      op = b_append_slice(out, op, s, ea, b - ea);
+      op = b_ch(out, op, ';');
+    }
+  } else if a < b {
+    op = b_append_slice(out, op, s, vp, vl);
+    op = b_append_cstr(out, op, " = ");
+    op = b_append_slice(out, op, s, a, b - a);
+    op = b_ch(out, op, ';');
+  }
+  return op;
+}
+
+pub fn gc_slice_looks_f64(s: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let mut k = a;
+  while k < b {
+    let c = mem_get_u8(s, k);
+    if c == '"' {
+      k = k + 1;
+      while k < b && mem_get_u8(s, k) != '"' { if mem_get_u8(s, k) == '\\' { k = k + 1; } k = k + 1; }
+    } else if c == '.' && k > a && k + 1 < b {
+      let prev = mem_get_u8(s, k - 1);
+      let next = mem_get_u8(s, k + 1);
+      if prev >= '0' && prev <= '9' && next >= '0' && next <= '9' { return 1; }
+    } else if c == 'i' && k + 10 <= b && tr_match_kw(s, b, k, "i64_to_f64") != 0 {
+      return 1;
+    } else if c == 'f' && k + 4 <= b && mem_get_u8(s, k + 1) == '6' && mem_get_u8(s, k + 2) == '4' && mem_get_u8(s, k + 3) == '_' {
+      return 1;
+    }
+    k = k + 1;
+  }
+  return 0;
 }
 
 pub fn gc_find_struct(gc: i64, s: i64, p: i64, l: i64) -> i64 effects { mem } {
@@ -631,44 +717,113 @@ pub fn gen_expand_source(c: i64) -> i64 effects { mem } {
           continue;
         }
       }
-      // 2) `let [mut] v = if cond { a } else { b };` 1급 if 표현식 하향!
-      if j2 < n && mem_get_u8(s, j2) == '=' {
-        let es = tr_skip_ws(s, n, j2 + 1);
+      // 2) `let [mut] v [: ty] = if c1 { ... } [else if c2 { ... }]* else { ... };` 1급 if 표현식 하향!
+      let mut if_is_f64 = 0;
+      let mut j_eq = j2;
+      if j_eq < n && mem_get_u8(s, j_eq) == ':' {
+        let jt = tr_skip_ws(s, n, j_eq + 1);
+        let jt2 = tr_read_id(s, n, jt, pbox, lbox);
+        let t_p = mem_get_i64(pbox, 0); let t_l = mem_get_i64(lbox, 0);
+        if t_l == 3 && mem_get_u8(s, t_p) == 'f' && mem_get_u8(s, t_p + 1) == '6' && mem_get_u8(s, t_p + 2) == '4' {
+          if_is_f64 = 1;
+        }
+        j_eq = tr_skip_ws(s, n, jt2);
+      }
+      if j_eq < n && mem_get_u8(s, j_eq) == '=' {
+        let es = tr_skip_ws(s, n, j_eq + 1);
         if tr_match_kw(s, n, es, "if") != 0 {
-          let mut ce = es + 2;
-          let mut pd0 = 0;
-          while ce < n && !(pd0 == 0 && mem_get_u8(s, ce) == '{') {
-            let c2 = mem_get_u8(s, ce);
-            if c2 == '(' { pd0 = pd0 + 1; } else if c2 == ')' { pd0 = pd0 - 1; }
-            ce = ce + 1;
-          }
-          if ce < n && mem_get_u8(s, ce) == '{' {
-            let tb_e = tr_skip_balanced(s, n, ce, '{', '}');
-            let j_el = tr_skip_ws(s, n, tb_e);
-            if tr_match_kw(s, n, j_el, "else") != 0 {
-              let j_eb = tr_skip_ws(s, n, j_el + 4);
-              if j_eb < n && mem_get_u8(s, j_eb) == '{' {
-                let eb_e = tr_skip_balanced(s, n, j_eb, '{', '}');
-                let j_sc = tr_skip_ws(s, n, eb_e);
-                if j_sc < n && mem_get_u8(s, j_sc) == ';' {
-                  op = b_append_cstr(out, op, "let mut ");
-                  op = b_append_slice(out, op, s, vp, vl);
-                  op = b_append_cstr(out, op, " = 0; if ");
-                  op = b_append_slice(out, op, s, es + 2, ce - (es + 2));
-                  op = b_append_cstr(out, op, "{ ");
-                  op = b_append_slice(out, op, s, vp, vl);
-                  op = b_append_cstr(out, op, " = ");
-                  op = b_append_slice(out, op, s, ce + 1, tb_e - ce - 2);
-                  op = b_append_cstr(out, op, "; } else { ");
-                  op = b_append_slice(out, op, s, vp, vl);
-                  op = b_append_cstr(out, op, " = ");
-                  op = b_append_slice(out, op, s, j_eb + 1, eb_e - j_eb - 2);
-                  op = b_append_cstr(out, op, "; }");
-                  i = j_sc + 1;
-                  continue;
-                }
+          // 1차 검증 패스: if / else if* / else ... ; 체인 전체 범위와 f64 여부 확인
+          let mut cur = es;
+          let mut chain_ok = 0;
+          let mut end_sc = -1;
+          let mut br_cnt = 0;
+          let mut br_cs = mem_alloc(128);
+          let mut br_ce = mem_alloc(128);
+          let mut br_bs = mem_alloc(128);
+          let mut br_be = mem_alloc(128);
+          let mut br_is_else = mem_alloc(128);
+          let mut scanning = 1;
+          while scanning != 0 && br_cnt < 16 {
+            if tr_match_kw(s, n, cur, "if") != 0 {
+              let mut ce = cur + 2;
+              let mut pd0 = 0;
+              while ce < n && !(pd0 == 0 && mem_get_u8(s, ce) == '{') {
+                let c2 = mem_get_u8(s, ce);
+                if c2 == '(' { pd0 = pd0 + 1; } else if c2 == ')' { pd0 = pd0 - 1; }
+                ce = ce + 1;
               }
+              if ce < n && mem_get_u8(s, ce) == '{' {
+                let be = tr_skip_balanced(s, n, ce, '{', '}');
+                mem_set_i64(br_cs, br_cnt, cur + 2);
+                mem_set_i64(br_ce, br_cnt, ce);
+                mem_set_i64(br_bs, br_cnt, ce + 1);
+                mem_set_i64(br_be, br_cnt, be - 1);
+                mem_set_i64(br_is_else, br_cnt, 0);
+                if if_is_f64 == 0 && gc_slice_looks_f64(s, ce + 1, be - 1) != 0 { if_is_f64 = 1; }
+                br_cnt = br_cnt + 1;
+                let j_el = tr_skip_ws(s, n, be);
+                if tr_match_kw(s, n, j_el, "else") != 0 {
+                  let j_nx = tr_skip_ws(s, n, j_el + 4);
+                  if tr_match_kw(s, n, j_nx, "if") != 0 {
+                    cur = j_nx;
+                  } else if j_nx < n && mem_get_u8(s, j_nx) == '{' {
+                    let ebe = tr_skip_balanced(s, n, j_nx, '{', '}');
+                    let j_sc = tr_skip_ws(s, n, ebe);
+                    if j_sc < n && mem_get_u8(s, j_sc) == ';' {
+                      mem_set_i64(br_cs, br_cnt, 0);
+                      mem_set_i64(br_ce, br_cnt, 0);
+                      mem_set_i64(br_bs, br_cnt, j_nx + 1);
+                      mem_set_i64(br_be, br_cnt, ebe - 1);
+                      mem_set_i64(br_is_else, br_cnt, 1);
+                      if if_is_f64 == 0 && gc_slice_looks_f64(s, j_nx + 1, ebe - 1) != 0 { if_is_f64 = 1; }
+                      br_cnt = br_cnt + 1;
+                      end_sc = j_sc;
+                      chain_ok = 1;
+                    }
+                    scanning = 0;
+                  } else {
+                    scanning = 0;
+                  }
+                } else {
+                  scanning = 0;
+                }
+              } else {
+                scanning = 0;
+              }
+            } else {
+              scanning = 0;
             }
+          }
+          if chain_ok != 0 && end_sc >= 0 {
+            op = b_append_cstr(out, op, "let mut ");
+            op = b_append_slice(out, op, s, vp, vl);
+            if if_is_f64 != 0 {
+              op = b_append_cstr(out, op, ": f64 = 0.0; ");
+            } else {
+              op = b_append_cstr(out, op, " = 0; ");
+            }
+            let mut bi = 0;
+            while bi < br_cnt {
+              if bi == 0 {
+                op = b_append_cstr(out, op, "if ");
+                op = b_append_slice(out, op, s, mem_get_i64(br_cs, bi), mem_get_i64(br_ce, bi) - mem_get_i64(br_cs, bi));
+                op = b_append_cstr(out, op, " { ");
+              } else if mem_get_i64(br_is_else, bi) == 0 {
+                op = b_append_cstr(out, op, " else if ");
+                op = b_append_slice(out, op, s, mem_get_i64(br_cs, bi), mem_get_i64(br_ce, bi) - mem_get_i64(br_cs, bi));
+                op = b_append_cstr(out, op, " { ");
+              } else {
+                op = b_append_cstr(out, op, " else { ");
+              }
+              op = gc_emit_if_branch_assign(s, mem_get_i64(br_bs, bi), mem_get_i64(br_be, bi), vp, vl, out, op);
+              op = b_append_cstr(out, op, " }");
+              bi = bi + 1;
+            }
+          }
+          mem_free(br_cs); mem_free(br_ce); mem_free(br_bs); mem_free(br_be); mem_free(br_is_else);
+          if chain_ok != 0 && end_sc >= 0 {
+            i = end_sc + 1;
+            continue;
           }
         }
       }
@@ -892,6 +1047,7 @@ pub fn gen_expand_source(c: i64) -> i64 effects { mem } {
   mem_set_u8(s, op, 0);
   cset(c, 1, op);
 
+  tr_ctx_free(tc); gc_free(gc);
   mem_free(out); mem_free(pbox); mem_free(lbox); mem_free(tpa);
   mem_free(dv_np); mem_free(dv_nl); mem_free(dv_tp); mem_free(dv_tl);
   return 0;

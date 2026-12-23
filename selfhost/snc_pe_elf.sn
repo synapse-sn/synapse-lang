@@ -1,0 +1,660 @@
+// Synapse Lang v4.1.0 PE32+ (.exe/.dll) 및 Linux ELF64 정적 PIE 바이너리 조립 모듈 (selfhost/snc_pe_elf.sn)
+// - Windows PE32+ ASLR/DEP/HighEntropyVA (.exe / 4섹션 .dll .edata+.idata+.reloc)
+// - Linux x86-64 ELF64 정적 PIE (ET_DYN + PT_GNU_STACK NX)
+
+pub fn align_up(v: i64, a: i64) -> i64
+  requires { a > 0 }
+  effects { pure }
+{
+  let r = v % a;
+  if r == 0 { return v; }
+  return v + (a - r);
+}
+
+pub fn put_cstr(buf: i64, off: i64, p: i64, src: i64, len: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < len {
+    mem_set_u8(buf, off + i, mem_get_u8(src, p + i));
+    i = i + 1;
+  }
+  mem_set_u8(buf, off + len, 0);
+  return off + len + 1;
+}
+
+pub fn idata_put_sym(buf: i64, pos: i64, idata_rva: i64, ilt_off: i64, iat_off: i64, idx: i64, name: i64, nlen: i64) -> i64 effects { mem } {
+  let hn_rva = idata_rva + pos;
+  buf_u16(buf, pos, 0);
+  let mut i = 0;
+  while i < nlen {
+    mem_set_u8(buf, pos + 2 + i, mem_get_u8(name, i));
+    i = i + 1;
+  }
+  let mut np = pos + 2 + nlen + 1;
+  if (np % 2) != 0 { np = np + 1; }
+  buf_u64(buf, ilt_off + idx * 8, hn_rva);
+  buf_u64(buf, iat_off + idx * 8, hn_rva);
+  return np;
+}
+
+// 공용 PE32+ .idata 빌더: KERNEL32.dll(19개 기본 런타임) + extern "C" 다중 DLL + cpu_feat_cache(8B)
+// out_meta: [0]=idata_vsize, [1]=iat_block_start, [2]=iat_block_size, [3]=cpu_cache_off
+pub fn build_pe64_idata(c: i64, idata: i64, idata_rva: i64, sym_iat_off: i64, out_meta: i64) -> i64 effects { mem } {
+  let ext_dcnt = cget(c, 78);
+  let ext_fcnt = cget(c, 86);
+  let total_dlls = 1 + ext_dcnt;
+  let dll_scnt = mem_alloc(512);
+  let dll_ilt_arr = mem_alloc(512);
+  let dll_iat_arr = mem_alloc(512);
+
+  mem_set_i64(dll_scnt, 0, 19);
+  let mut di = 0;
+  while di < ext_dcnt {
+    let mut sc = 0;
+    let mut fi = 0;
+    while fi < ext_fcnt {
+      if mem_get_i64(cget(c, 83), fi) == di { sc = sc + 1; }
+      fi = fi + 1;
+    }
+    mem_set_i64(dll_scnt, 1 + di, sc);
+    di = di + 1;
+  }
+
+  let mut cur = align_up((total_dlls + 1) * 20, 8);
+  let mut d0 = 0;
+  while d0 < total_dlls {
+    mem_set_i64(dll_ilt_arr, d0, cur);
+    cur = cur + (mem_get_i64(dll_scnt, d0) + 1) * 8;
+    d0 = d0 + 1;
+  }
+  let iat_block_start = cur;
+  let mut d1 = 0;
+  while d1 < total_dlls {
+    mem_set_i64(dll_iat_arr, d1, cur);
+    if d1 == 0 {
+      let mut ks = 0;
+      while ks < 19 {
+        mem_set_i64(sym_iat_off, ks, cur + ks * 8);
+        ks = ks + 1;
+      }
+    } else {
+      let mut loc_k = 0;
+      let mut fi = 0;
+      while fi < ext_fcnt {
+        if mem_get_i64(cget(c, 83), fi) == d1 - 1 {
+          mem_set_i64(sym_iat_off, 19 + fi, cur + loc_k * 8);
+          loc_k = loc_k + 1;
+        }
+        fi = fi + 1;
+      }
+    }
+    cur = cur + (mem_get_i64(dll_scnt, d1) + 1) * 8;
+    d1 = d1 + 1;
+  }
+  let iat_block_size = cur - iat_block_start;
+  let ilt_off = mem_get_i64(dll_ilt_arr, 0);
+  let iat_off = mem_get_i64(dll_iat_arr, 0);
+
+  let dll_rva = idata_rva + cur;
+  let kname = mem_alloc(16);
+  mem_set_u8(kname, 0, 'K'); mem_set_u8(kname, 1, 'E'); mem_set_u8(kname, 2, 'R'); mem_set_u8(kname, 3, 'N');
+  mem_set_u8(kname, 4, 'E'); mem_set_u8(kname, 5, 'L'); mem_set_u8(kname, 6, '3'); mem_set_u8(kname, 7, '2');
+  mem_set_u8(kname, 8, '.'); mem_set_u8(kname, 9, 'd'); mem_set_u8(kname, 10, 'l'); mem_set_u8(kname, 11, 'l');
+  cur = put_cstr(idata, cur, 0, kname, 12);
+  if (cur % 2) != 0 { cur = cur + 1; }
+
+  let sbuf = mem_alloc(32);
+  // 0: ExitProcess
+  mem_set_u8(sbuf, 0, 'E'); mem_set_u8(sbuf, 1, 'x'); mem_set_u8(sbuf, 2, 'i'); mem_set_u8(sbuf, 3, 't');
+  mem_set_u8(sbuf, 4, 'P'); mem_set_u8(sbuf, 5, 'r'); mem_set_u8(sbuf, 6, 'o'); mem_set_u8(sbuf, 7, 'c');
+  mem_set_u8(sbuf, 8, 'e'); mem_set_u8(sbuf, 9, 's'); mem_set_u8(sbuf, 10, 's');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 0, sbuf, 11);
+  // 1: GetStdHandle
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'S');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'd'); mem_set_u8(sbuf, 6, 'H'); mem_set_u8(sbuf, 7, 'a');
+  mem_set_u8(sbuf, 8, 'n'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'l'); mem_set_u8(sbuf, 11, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 1, sbuf, 12);
+  // 2: WriteFile
+  mem_set_u8(sbuf, 0, 'W'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'i'); mem_set_u8(sbuf, 3, 't');
+  mem_set_u8(sbuf, 4, 'e'); mem_set_u8(sbuf, 5, 'F'); mem_set_u8(sbuf, 6, 'i'); mem_set_u8(sbuf, 7, 'l');
+  mem_set_u8(sbuf, 8, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 2, sbuf, 9);
+  // 3: GetProcessHeap
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'P');
+  mem_set_u8(sbuf, 4, 'r'); mem_set_u8(sbuf, 5, 'o'); mem_set_u8(sbuf, 6, 'c'); mem_set_u8(sbuf, 7, 'e');
+  mem_set_u8(sbuf, 8, 's'); mem_set_u8(sbuf, 9, 's'); mem_set_u8(sbuf, 10, 'H'); mem_set_u8(sbuf, 11, 'e');
+  mem_set_u8(sbuf, 12, 'a'); mem_set_u8(sbuf, 13, 'p');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 3, sbuf, 14);
+  // 4: HeapAlloc
+  mem_set_u8(sbuf, 0, 'H'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'p');
+  mem_set_u8(sbuf, 4, 'A'); mem_set_u8(sbuf, 5, 'l'); mem_set_u8(sbuf, 6, 'l'); mem_set_u8(sbuf, 7, 'o');
+  mem_set_u8(sbuf, 8, 'c');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 4, sbuf, 9);
+  // 5: CreateFileA
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'e'); mem_set_u8(sbuf, 3, 'a');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'F'); mem_set_u8(sbuf, 7, 'i');
+  mem_set_u8(sbuf, 8, 'l'); mem_set_u8(sbuf, 9, 'e'); mem_set_u8(sbuf, 10, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 5, sbuf, 11);
+  // 6: ReadFile
+  mem_set_u8(sbuf, 0, 'R'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'd');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 'l'); mem_set_u8(sbuf, 7, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 6, sbuf, 8);
+  // 7: CloseHandle
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'l'); mem_set_u8(sbuf, 2, 'o'); mem_set_u8(sbuf, 3, 's');
+  mem_set_u8(sbuf, 4, 'e'); mem_set_u8(sbuf, 5, 'H'); mem_set_u8(sbuf, 6, 'a'); mem_set_u8(sbuf, 7, 'n');
+  mem_set_u8(sbuf, 8, 'd'); mem_set_u8(sbuf, 9, 'l'); mem_set_u8(sbuf, 10, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 7, sbuf, 11);
+  // 8: GetCommandLineA
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'C');
+  mem_set_u8(sbuf, 4, 'o'); mem_set_u8(sbuf, 5, 'm'); mem_set_u8(sbuf, 6, 'm'); mem_set_u8(sbuf, 7, 'a');
+  mem_set_u8(sbuf, 8, 'n'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'L'); mem_set_u8(sbuf, 11, 'i');
+  mem_set_u8(sbuf, 12, 'n'); mem_set_u8(sbuf, 13, 'e'); mem_set_u8(sbuf, 14, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 8, sbuf, 15);
+  // 9: CreateDirectoryA
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'e'); mem_set_u8(sbuf, 3, 'a');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'D'); mem_set_u8(sbuf, 7, 'i');
+  mem_set_u8(sbuf, 8, 'r'); mem_set_u8(sbuf, 9, 'e'); mem_set_u8(sbuf, 10, 'c'); mem_set_u8(sbuf, 11, 't');
+  mem_set_u8(sbuf, 12, 'o'); mem_set_u8(sbuf, 13, 'r'); mem_set_u8(sbuf, 14, 'y'); mem_set_u8(sbuf, 15, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 9, sbuf, 16);
+  // 10: DeleteFileA
+  mem_set_u8(sbuf, 0, 'D'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'l'); mem_set_u8(sbuf, 3, 'e');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'F'); mem_set_u8(sbuf, 7, 'i');
+  mem_set_u8(sbuf, 8, 'l'); mem_set_u8(sbuf, 9, 'e'); mem_set_u8(sbuf, 10, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 10, sbuf, 11);
+  // 11: MoveFileExA
+  mem_set_u8(sbuf, 0, 'M'); mem_set_u8(sbuf, 1, 'o'); mem_set_u8(sbuf, 2, 'v'); mem_set_u8(sbuf, 3, 'e');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 'l'); mem_set_u8(sbuf, 7, 'e');
+  mem_set_u8(sbuf, 8, 'E'); mem_set_u8(sbuf, 9, 'x'); mem_set_u8(sbuf, 10, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 11, sbuf, 11);
+  // 12: CreateProcessA
+  mem_set_u8(sbuf, 0, 'C'); mem_set_u8(sbuf, 1, 'r'); mem_set_u8(sbuf, 2, 'e'); mem_set_u8(sbuf, 3, 'a');
+  mem_set_u8(sbuf, 4, 't'); mem_set_u8(sbuf, 5, 'e'); mem_set_u8(sbuf, 6, 'P'); mem_set_u8(sbuf, 7, 'r');
+  mem_set_u8(sbuf, 8, 'o'); mem_set_u8(sbuf, 9, 'c'); mem_set_u8(sbuf, 10, 'e'); mem_set_u8(sbuf, 11, 's');
+  mem_set_u8(sbuf, 12, 's'); mem_set_u8(sbuf, 13, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 12, sbuf, 14);
+  // 13: WaitForSingleObject
+  mem_set_u8(sbuf, 0, 'W'); mem_set_u8(sbuf, 1, 'a'); mem_set_u8(sbuf, 2, 'i'); mem_set_u8(sbuf, 3, 't');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'o'); mem_set_u8(sbuf, 6, 'r'); mem_set_u8(sbuf, 7, 'S');
+  mem_set_u8(sbuf, 8, 'i'); mem_set_u8(sbuf, 9, 'n'); mem_set_u8(sbuf, 10, 'g'); mem_set_u8(sbuf, 11, 'l');
+  mem_set_u8(sbuf, 12, 'e'); mem_set_u8(sbuf, 13, 'O'); mem_set_u8(sbuf, 14, 'b'); mem_set_u8(sbuf, 15, 'j');
+  mem_set_u8(sbuf, 16, 'e'); mem_set_u8(sbuf, 17, 'c'); mem_set_u8(sbuf, 18, 't');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 13, sbuf, 19);
+  // 14: GetExitCodeProcess
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'E');
+  mem_set_u8(sbuf, 4, 'x'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 't'); mem_set_u8(sbuf, 7, 'C');
+  mem_set_u8(sbuf, 8, 'o'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'e'); mem_set_u8(sbuf, 11, 'P');
+  mem_set_u8(sbuf, 12, 'r'); mem_set_u8(sbuf, 13, 'o'); mem_set_u8(sbuf, 14, 'c'); mem_set_u8(sbuf, 15, 'e');
+  mem_set_u8(sbuf, 16, 's'); mem_set_u8(sbuf, 17, 's');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 14, sbuf, 18);
+  // 15: GetTickCount64
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'T');
+  mem_set_u8(sbuf, 4, 'i'); mem_set_u8(sbuf, 5, 'c'); mem_set_u8(sbuf, 6, 'k'); mem_set_u8(sbuf, 7, 'C');
+  mem_set_u8(sbuf, 8, 'o'); mem_set_u8(sbuf, 9, 'u'); mem_set_u8(sbuf, 10, 'n'); mem_set_u8(sbuf, 11, 't');
+  mem_set_u8(sbuf, 12, '6'); mem_set_u8(sbuf, 13, '4');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 15, sbuf, 14);
+  // 16: LoadLibraryA
+  mem_set_u8(sbuf, 0, 'L'); mem_set_u8(sbuf, 1, 'o'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'd');
+  mem_set_u8(sbuf, 4, 'L'); mem_set_u8(sbuf, 5, 'i'); mem_set_u8(sbuf, 6, 'b'); mem_set_u8(sbuf, 7, 'r');
+  mem_set_u8(sbuf, 8, 'a'); mem_set_u8(sbuf, 9, 'r'); mem_set_u8(sbuf, 10, 'y'); mem_set_u8(sbuf, 11, 'A');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 16, sbuf, 12);
+  // 17: GetProcAddress
+  mem_set_u8(sbuf, 0, 'G'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 't'); mem_set_u8(sbuf, 3, 'P');
+  mem_set_u8(sbuf, 4, 'r'); mem_set_u8(sbuf, 5, 'o'); mem_set_u8(sbuf, 6, 'c'); mem_set_u8(sbuf, 7, 'A');
+  mem_set_u8(sbuf, 8, 'd'); mem_set_u8(sbuf, 9, 'd'); mem_set_u8(sbuf, 10, 'r'); mem_set_u8(sbuf, 11, 'e');
+  mem_set_u8(sbuf, 12, 's'); mem_set_u8(sbuf, 13, 's');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 17, sbuf, 14);
+  // 18: HeapFree
+  mem_set_u8(sbuf, 0, 'H'); mem_set_u8(sbuf, 1, 'e'); mem_set_u8(sbuf, 2, 'a'); mem_set_u8(sbuf, 3, 'p');
+  mem_set_u8(sbuf, 4, 'F'); mem_set_u8(sbuf, 5, 'r'); mem_set_u8(sbuf, 6, 'e'); mem_set_u8(sbuf, 7, 'e');
+  cur = idata_put_sym(idata, cur, idata_rva, ilt_off, iat_off, 18, sbuf, 8);
+
+  buf_u32(idata, 0, idata_rva + ilt_off);
+  buf_u32(idata, 12, dll_rva);
+  buf_u32(idata, 16, idata_rva + iat_off);
+
+  let src_i = cget(c, 0);
+  let esbuf = mem_alloc(512);
+  let mut ed = 0;
+  while ed < ext_dcnt {
+    let ed_rva = idata_rva + cur;
+    let dp_off = mem_get_i64(cget(c, 76), ed);
+    let dl_len = mem_get_i64(cget(c, 77), ed);
+    cur = put_cstr(idata, cur, dp_off, src_i, dl_len);
+    if (cur % 2) != 0 { cur = cur + 1; }
+    let e_ilt = mem_get_i64(dll_ilt_arr, 1 + ed);
+    let e_iat = mem_get_i64(dll_iat_arr, 1 + ed);
+    let mut loc_k = 0;
+    let mut fi = 0;
+    while fi < ext_fcnt {
+      if mem_get_i64(cget(c, 83), fi) == ed {
+        let sp = mem_get_i64(cget(c, 81), fi);
+        let sl = mem_get_i64(cget(c, 82), fi);
+        let mut ci = 0;
+        while ci < sl && ci < 500 {
+          mem_set_u8(esbuf, ci, mem_get_u8(src_i, sp + ci));
+          ci = ci + 1;
+        }
+        cur = idata_put_sym(idata, cur, idata_rva, e_ilt, e_iat, loc_k, esbuf, ci);
+        loc_k = loc_k + 1;
+      }
+      fi = fi + 1;
+    }
+    let dir_off = (1 + ed) * 20;
+    buf_u32(idata, dir_off, idata_rva + e_ilt);
+    buf_u32(idata, dir_off + 12, ed_rva);
+    buf_u32(idata, dir_off + 16, idata_rva + e_iat);
+    ed = ed + 1;
+  }
+
+  let cpu_cache_off = align_up(cur, 8);
+  cur = cpu_cache_off + 8;
+  mem_set_i64(out_meta, 0, cur);
+  mem_set_i64(out_meta, 1, iat_block_start);
+  mem_set_i64(out_meta, 2, iat_block_size);
+  mem_set_i64(out_meta, 3, cpu_cache_off);
+  mem_free(dll_scnt); mem_free(dll_ilt_arr); mem_free(dll_iat_arr);
+  mem_free(kname); mem_free(sbuf); mem_free(esbuf);
+  return cur;
+}
+
+pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let text_rsize = align_up(clen, 0x200);
+  let idata_rva = 0x1000 + align_up(clen, 0x1000);
+  let pe = cget(c, 41);
+
+  let idata = mem_alloc(65536);
+  let sym_iat_off = mem_alloc(8192);
+  let imeta = mem_alloc(32);
+  let idata_vsize = build_pe64_idata(c, idata, idata_rva, sym_iat_off, imeta);
+  let iat_block_start = mem_get_i64(imeta, 1);
+  let iat_block_size = mem_get_i64(imeta, 2);
+  let cpu_cache_off = mem_get_i64(imeta, 3);
+
+  let idata_rsize = align_up(idata_vsize, 0x200);
+  let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
+  let reloc_vsize = 12;
+  let reloc_rsize = 0x200;
+  let total_exe = 0x200 + text_rsize + idata_rsize + reloc_rsize;
+  if total_exe > 6291456 {
+    mem_free(idata); mem_free(sym_iat_off); mem_free(imeta);
+    return -1;
+  }
+  let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
+
+  // IAT + CPUID 캐시 슬롯 재배치 패치 (sid == -1 -> cpu_feat_cache)
+  let ni = cget(c, 19);
+  let mut ri = 0;
+  while ri < ni {
+    let ppos = mem_get_i64(cget(c, 16), ri);
+    let nrip = mem_get_i64(cget(c, 17), ri);
+    let sid = mem_get_i64(cget(c, 18), ri);
+    let mut target_rva = idata_rva + cpu_cache_off;
+    if sid >= 0 { target_rva = idata_rva + mem_get_i64(sym_iat_off, sid); }
+    buf_u32(code, ppos, target_rva - (0x1000 + nrip));
+    ri = ri + 1;
+  }
+
+  // DOS + PE/COFF + OptionalHeader64 (DEP + ASLR + HighEntropyVA)
+  mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
+  buf_u32(pe, 0x3C, 0x80);
+  mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
+  buf_u16(pe, 0x84, 0x8664); // AMD64
+  buf_u16(pe, 0x86, 3);      // NumberOfSections (.text + .idata + .reloc)
+  buf_u16(pe, 0x94, 240);    // SizeOfOptionalHeader
+  buf_u16(pe, 0x96, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+  let opt = 0x98;
+  buf_u16(pe, opt, 0x020B);        // PE32+
+  mem_set_u8(pe, opt + 2, 1);
+  buf_u32(pe, opt + 4, text_rsize);
+  buf_u32(pe, opt + 8, idata_rsize + reloc_rsize);
+  buf_u32(pe, opt + 16, 0x1000);   // AddressOfEntryPoint
+  buf_u32(pe, opt + 20, 0x1000);   // BaseOfCode
+  buf_u64(pe, opt + 24, 0x140000000); // ImageBase
+  buf_u32(pe, opt + 32, 0x1000);   // SectionAlignment
+  buf_u32(pe, opt + 36, 0x200);    // FileAlignment
+  buf_u16(pe, opt + 40, 6);
+  buf_u16(pe, opt + 48, 6);
+  buf_u32(pe, opt + 56, size_of_image);
+  buf_u32(pe, opt + 60, 0x200);    // SizeOfHeaders
+  buf_u16(pe, opt + 68, 3);        // CUI
+  buf_u16(pe, opt + 70, 0x0160);   // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
+  buf_u64(pe, opt + 72, 0x400000); // StackReserve (4MB)
+  buf_u64(pe, opt + 80, 0x40000);  // StackCommit (256KB)
+  buf_u64(pe, opt + 88, 0x100000); // HeapReserve
+  buf_u64(pe, opt + 96, 0x10000);  // HeapCommit
+  buf_u32(pe, opt + 108, 16);      // NumberOfRvaAndSizes
+  buf_u32(pe, opt + 120, idata_rva);   // DataDirectory[1] Import
+  buf_u32(pe, opt + 124, idata_vsize);
+  buf_u32(pe, opt + 152, reloc_rva);   // DataDirectory[5] BaseReloc
+  buf_u32(pe, opt + 156, reloc_vsize);
+  buf_u32(pe, opt + 208, idata_rva + iat_block_start); // DataDirectory[12] IAT
+  buf_u32(pe, opt + 212, iat_block_size);
+
+  // .text 섹션 헤더
+  let s1 = 0x188;
+  mem_set_u8(pe, s1, '.'); mem_set_u8(pe, s1 + 1, 't'); mem_set_u8(pe, s1 + 2, 'e');
+  mem_set_u8(pe, s1 + 3, 'x'); mem_set_u8(pe, s1 + 4, 't');
+  buf_u32(pe, s1 + 8, clen);
+  buf_u32(pe, s1 + 12, 0x1000);
+  buf_u32(pe, s1 + 16, text_rsize);
+  buf_u32(pe, s1 + 20, 0x200);
+  buf_u32(pe, s1 + 36, 0x60000020);
+
+  // .idata 섹션 헤더
+  let s2 = 0x1B0;
+  mem_set_u8(pe, s2, '.'); mem_set_u8(pe, s2 + 1, 'i'); mem_set_u8(pe, s2 + 2, 'd');
+  mem_set_u8(pe, s2 + 3, 'a'); mem_set_u8(pe, s2 + 4, 't'); mem_set_u8(pe, s2 + 5, 'a');
+  buf_u32(pe, s2 + 8, idata_vsize);
+  buf_u32(pe, s2 + 12, idata_rva);
+  buf_u32(pe, s2 + 16, idata_rsize);
+  buf_u32(pe, s2 + 20, 0x200 + text_rsize);
+  buf_u32(pe, s2 + 36, 0xC0000040);
+
+  // .reloc 섹션 헤더 (ASLR)
+  let s3 = 0x1D8;
+  mem_set_u8(pe, s3, '.'); mem_set_u8(pe, s3 + 1, 'r'); mem_set_u8(pe, s3 + 2, 'e');
+  mem_set_u8(pe, s3 + 3, 'l'); mem_set_u8(pe, s3 + 4, 'o'); mem_set_u8(pe, s3 + 5, 'c');
+  buf_u32(pe, s3 + 8, reloc_vsize);
+  buf_u32(pe, s3 + 12, reloc_rva);
+  buf_u32(pe, s3 + 16, reloc_rsize);
+  buf_u32(pe, s3 + 20, 0x200 + text_rsize + idata_rsize);
+  buf_u32(pe, s3 + 36, 0x42000040);
+
+  // 섹션 본문 복사
+  let mut bi = 0;
+  while bi < clen {
+    mem_set_u8(pe, 0x200 + bi, mem_get_u8(code, bi));
+    bi = bi + 1;
+  }
+  let mut ii = 0;
+  while ii < idata_vsize {
+    mem_set_u8(pe, 0x200 + text_rsize + ii, mem_get_u8(idata, ii));
+    ii = ii + 1;
+  }
+  let roff = 0x200 + text_rsize + idata_rsize;
+  buf_u32(pe, roff, 0x1000);
+  buf_u32(pe, roff + 4, 12);
+  buf_u16(pe, roff + 8, 0);
+  buf_u16(pe, roff + 10, 0);
+
+  mem_free(idata); mem_free(sym_iat_off); mem_free(imeta);
+  return total_exe;
+}
+
+// ===================== Linux ELF64 (x86-64) 정적 PIE (ASLR) 실행 파일 조립 =====================
+
+pub fn build_elf64_exe(c: i64) -> i64 effects { mem } {
+  if cget(c, 86) > 0 { return -1; }
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let elf = cget(c, 41);
+  // 64B Ehdr + 2 * 56B Phdr (PT_LOAD + PT_GNU_STACK NX) = 176B
+  let text_off = 176;
+  let total = text_off + clen;
+  if total > 4194304 { return -1; }
+  cset(c, 137, text_off);
+
+  let mut zi = 0;
+  while zi < text_off {
+    mem_set_u8(elf, zi, 0);
+    zi = zi + 1;
+  }
+
+  // e_ident (16B)
+  mem_set_u8(elf, 0, 0x7F);
+  mem_set_u8(elf, 1, 'E');
+  mem_set_u8(elf, 2, 'L');
+  mem_set_u8(elf, 3, 'F');
+  mem_set_u8(elf, 4, 2); // ELFCLASS64
+  mem_set_u8(elf, 5, 1); // ELFDATA2LSB
+  mem_set_u8(elf, 6, 1); // EV_CURRENT
+
+  buf_u16(elf, 16, 3);        // ET_DYN (정적 PIE / ASLR)
+  buf_u16(elf, 18, 62);       // EM_X86_64
+  buf_u32(elf, 20, 1);        // EV_CURRENT
+  buf_u64(elf, 24, text_off); // e_entry (PIE offset 0xB0)
+  buf_u64(elf, 32, 64);       // e_phoff
+  buf_u64(elf, 40, 0);        // e_shoff
+  buf_u32(elf, 48, 0);        // e_flags
+  buf_u16(elf, 52, 64);       // e_ehsize
+  buf_u16(elf, 54, 56);       // e_phentsize
+  buf_u16(elf, 56, 2);        // e_phnum = 2 (PT_LOAD + PT_GNU_STACK)
+
+  // PHDR 0: PT_LOAD (56B)
+  buf_u32(elf, 64, 1);        // PT_LOAD
+  buf_u32(elf, 68, 5);        // PF_R | PF_X
+  buf_u64(elf, 72, 0);        // p_offset
+  buf_u64(elf, 80, 0);        // p_vaddr (PIE base 0)
+  buf_u64(elf, 88, 0);        // p_paddr
+  buf_u64(elf, 96, total);    // p_filesz
+  buf_u64(elf, 104, total);   // p_memsz
+  buf_u64(elf, 112, 0x1000);  // p_align
+
+  // PHDR 1: PT_GNU_STACK (0x6474e551, PF_R | PF_W = 6, 비실행 스택 NX 강제)
+  buf_u32(elf, 120, 0x6474E551);
+  buf_u32(elf, 124, 6);       // PF_R | PF_W (NO PF_X)
+  buf_u64(elf, 128, 0); buf_u64(elf, 136, 0); buf_u64(elf, 144, 0);
+  buf_u64(elf, 152, 0); buf_u64(elf, 160, 0); buf_u64(elf, 168, 16);
+
+  let mut bi = 0;
+  while bi < clen {
+    mem_set_u8(elf, text_off + bi, mem_get_u8(code, bi));
+    bi = bi + 1;
+  }
+  return total;
+}
+
+// ===================== PE32+ (.dll) 바이너리 조립 (ASCII 정렬 .edata export) =====================
+
+pub fn cmp_slice_ascii(s: i64, p1: i64, l1: i64, p2: i64, l2: i64) -> i64 effects { mem } {
+  let mut m = l1;
+  if l2 < m { m = l2; }
+  let mut i = 0;
+  while i < m {
+    let a = mem_get_u8(s, p1 + i);
+    let b = mem_get_u8(s, p2 + i);
+    if a < b { return -1; }
+    if a > b { return 1; }
+    i = i + 1;
+  }
+  if l1 < l2 { return -1; }
+  if l1 > l2 { return 1; }
+  return 0;
+}
+
+pub fn build_pe64_dll(c: i64, dll_name: i64) -> i64 effects { mem } {
+  let src = cget(c, 0);
+  let fn_pos = cget(c, 20);
+  let fn_len = cget(c, 21);
+  let fn_lbl = cget(c, 22);
+  let fn_pub = cget(c, 55);
+  let lbl_off = cget(c, 10);
+  let fn_cnt = cget(c, 23);
+
+  // pub && name != "main" 함수 수집
+  let exp = mem_alloc(8192);
+  let mut n = 0;
+  let mut idx = 0;
+  while idx < fn_cnt {
+    if mem_get_i64(fn_pub, idx) != 0 {
+      let fp = mem_get_i64(fn_pos, idx);
+      let fl = mem_get_i64(fn_len, idx);
+      if !eq4(src, fp, fl, 'm', 'a', 'i', 'n') {
+        mem_set_i64(exp, n, idx);
+        n = n + 1;
+      }
+    }
+    idx = idx + 1;
+  }
+  if n == 0 { mem_free(exp); return -1; }
+
+  // GetProcAddress 이진 탐색을 위한 ASCII 사전순 삽입 정렬
+  let mut si = 1;
+  while si < n {
+    let key = mem_get_i64(exp, si);
+    let kp = mem_get_i64(fn_pos, key);
+    let kl = mem_get_i64(fn_len, key);
+    let mut j = si - 1;
+    let mut done_sort = 0;
+    while j >= 0 && done_sort == 0 {
+      let cur_idx = mem_get_i64(exp, j);
+      if cmp_slice_ascii(src, mem_get_i64(fn_pos, cur_idx), mem_get_i64(fn_len, cur_idx), kp, kl) > 0 {
+        mem_set_i64(exp, j + 1, cur_idx);
+        j = j - 1;
+      } else {
+        done_sort = 1;
+      }
+    }
+    mem_set_i64(exp, j + 1, key);
+    si = si + 1;
+  }
+
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let text_rsize = align_up(clen, 0x200);
+  let edata_rva = 0x1000 + align_up(clen, 0x1000);
+  let pe = cget(c, 41);
+
+  let eat_off = 40;
+  let npt_off = eat_off + n * 4;
+  let ord_off = npt_off + n * 4;
+  let mut cur = ord_off + n * 2;
+  let edata = mem_alloc(32768);
+
+  let dll_name_rva = edata_rva + cur;
+  let dlen = cstr_len(dll_name);
+  cur = put_cstr(edata, cur, 0, dll_name, dlen);
+
+  let mut ei = 0;
+  while ei < n {
+    let fidx = mem_get_i64(exp, ei);
+    let flbl = mem_get_i64(fn_lbl, fidx);
+    let fn_rva = 0x1000 + mem_get_i64(lbl_off, flbl);
+    let name_rva = edata_rva + cur;
+    cur = put_cstr(edata, cur, mem_get_i64(fn_pos, fidx), src, mem_get_i64(fn_len, fidx));
+    buf_u32(edata, eat_off + ei * 4, fn_rva);
+    buf_u32(edata, npt_off + ei * 4, name_rva);
+    buf_u16(edata, ord_off + ei * 2, ei);
+    ei = ei + 1;
+  }
+
+  // IMAGE_EXPORT_DIRECTORY (40바이트)
+  buf_u32(edata, 12, dll_name_rva);
+  buf_u32(edata, 16, 1);
+  buf_u32(edata, 20, n);
+  buf_u32(edata, 24, n);
+  buf_u32(edata, 28, edata_rva + eat_off);
+  buf_u32(edata, 32, edata_rva + npt_off);
+  buf_u32(edata, 36, edata_rva + ord_off);
+
+  let edata_vsize = cur;
+  let edata_rsize = align_up(edata_vsize, 0x200);
+
+  // 항상 4섹션 PE32+ DLL (.text + .edata + .idata + .reloc)
+  let idata_rva = edata_rva + align_up(edata_vsize, 0x1000);
+  let idata = mem_alloc(65536);
+  let sym_iat_off = mem_alloc(8192);
+  let imeta = mem_alloc(32);
+  let idata_vsize = build_pe64_idata(c, idata, idata_rva, sym_iat_off, imeta);
+  let iat_bstart = mem_get_i64(imeta, 1);
+  let iat_bsize = mem_get_i64(imeta, 2);
+  let cpu_cache_off = mem_get_i64(imeta, 3);
+  let idata_rsize = align_up(idata_vsize, 0x200);
+  let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
+  let reloc_vsize = 12;
+  let reloc_rsize = 0x200;
+  let hdr_sz = 0x400;
+  let total_dll = hdr_sz + text_rsize + edata_rsize + idata_rsize + reloc_rsize;
+  if total_dll > 6291456 {
+    mem_free(exp); mem_free(edata); mem_free(idata); mem_free(sym_iat_off); mem_free(imeta);
+    return -1;
+  }
+  let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
+
+  // IAT + CPUID 캐시 슬롯 재배치 패치 (KERNEL32 0..18 + extern "C" 19.. + sid=-1)
+  let ni = cget(c, 19);
+  let mut ri = 0;
+  while ri < ni {
+    let ppos = mem_get_i64(cget(c, 16), ri);
+    let nrip = mem_get_i64(cget(c, 17), ri);
+    let sid = mem_get_i64(cget(c, 18), ri);
+    let mut target_rva = idata_rva + cpu_cache_off;
+    if sid >= 0 { target_rva = idata_rva + mem_get_i64(sym_iat_off, sid); }
+    buf_u32(code, ppos, target_rva - (0x1000 + nrip));
+    ri = ri + 1;
+  }
+
+  mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
+  buf_u32(pe, 0x3C, 0x80);
+  mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
+  buf_u16(pe, 0x84, 0x8664);
+  buf_u16(pe, 0x86, 4);
+  buf_u16(pe, 0x94, 240);
+  buf_u16(pe, 0x96, 0x2022);
+  let opt = 0x98;
+  buf_u16(pe, opt, 0x020B);
+  mem_set_u8(pe, opt + 2, 1);
+  buf_u32(pe, opt + 4, text_rsize);
+  buf_u32(pe, opt + 8, edata_rsize + idata_rsize + reloc_rsize);
+  buf_u32(pe, opt + 16, 0x1000);
+  buf_u32(pe, opt + 20, 0x1000);
+  buf_u64(pe, opt + 24, 0x180000000);
+  buf_u32(pe, opt + 32, 0x1000);
+  buf_u32(pe, opt + 36, 0x200);
+  buf_u16(pe, opt + 40, 6);
+  buf_u16(pe, opt + 48, 6);
+  buf_u32(pe, opt + 56, size_of_image);
+  buf_u32(pe, opt + 60, hdr_sz);
+  buf_u16(pe, opt + 68, 3);
+  buf_u16(pe, opt + 70, 0x0160);
+  buf_u64(pe, opt + 72, 0x100000);
+  buf_u64(pe, opt + 80, 0x10000);
+  buf_u64(pe, opt + 88, 0x100000);
+  buf_u64(pe, opt + 96, 0x10000);
+  buf_u32(pe, opt + 108, 16);
+  buf_u32(pe, opt + 112, edata_rva);
+  buf_u32(pe, opt + 116, edata_vsize);
+  buf_u32(pe, opt + 120, idata_rva);
+  buf_u32(pe, opt + 124, idata_vsize);
+  buf_u32(pe, opt + 152, reloc_rva);
+  buf_u32(pe, opt + 156, reloc_vsize);
+  buf_u32(pe, opt + 208, idata_rva + iat_bstart);
+  buf_u32(pe, opt + 212, iat_bsize);
+
+  let s1 = 0x188;
+  mem_set_u8(pe, s1, '.'); mem_set_u8(pe, s1 + 1, 't'); mem_set_u8(pe, s1 + 2, 'e');
+  mem_set_u8(pe, s1 + 3, 'x'); mem_set_u8(pe, s1 + 4, 't');
+  buf_u32(pe, s1 + 8, clen); buf_u32(pe, s1 + 12, 0x1000);
+  buf_u32(pe, s1 + 16, text_rsize); buf_u32(pe, s1 + 20, hdr_sz); buf_u32(pe, s1 + 36, 0x60000020);
+
+  let s2 = 0x1B0;
+  mem_set_u8(pe, s2, '.'); mem_set_u8(pe, s2 + 1, 'e'); mem_set_u8(pe, s2 + 2, 'd');
+  mem_set_u8(pe, s2 + 3, 'a'); mem_set_u8(pe, s2 + 4, 't'); mem_set_u8(pe, s2 + 5, 'a');
+  buf_u32(pe, s2 + 8, edata_vsize); buf_u32(pe, s2 + 12, edata_rva);
+  buf_u32(pe, s2 + 16, edata_rsize); buf_u32(pe, s2 + 20, hdr_sz + text_rsize); buf_u32(pe, s2 + 36, 0x40000040);
+
+  let s3 = 0x1D8;
+  mem_set_u8(pe, s3, '.'); mem_set_u8(pe, s3 + 1, 'i'); mem_set_u8(pe, s3 + 2, 'd');
+  mem_set_u8(pe, s3 + 3, 'a'); mem_set_u8(pe, s3 + 4, 't'); mem_set_u8(pe, s3 + 5, 'a');
+  buf_u32(pe, s3 + 8, idata_vsize); buf_u32(pe, s3 + 12, idata_rva);
+  buf_u32(pe, s3 + 16, idata_rsize); buf_u32(pe, s3 + 20, hdr_sz + text_rsize + edata_rsize); buf_u32(pe, s3 + 36, 0xC0000040);
+
+  let s4 = 0x200;
+  mem_set_u8(pe, s4, '.'); mem_set_u8(pe, s4 + 1, 'r'); mem_set_u8(pe, s4 + 2, 'e');
+  mem_set_u8(pe, s4 + 3, 'l'); mem_set_u8(pe, s4 + 4, 'o'); mem_set_u8(pe, s4 + 5, 'c');
+  buf_u32(pe, s4 + 8, reloc_vsize); buf_u32(pe, s4 + 12, reloc_rva);
+  buf_u32(pe, s4 + 16, reloc_rsize); buf_u32(pe, s4 + 20, hdr_sz + text_rsize + edata_rsize + idata_rsize); buf_u32(pe, s4 + 36, 0x42000040);
+
+  let mut bi = 0;
+  while bi < clen { mem_set_u8(pe, hdr_sz + bi, mem_get_u8(code, bi)); bi = bi + 1; }
+  let mut di = 0;
+  while di < edata_vsize { mem_set_u8(pe, hdr_sz + text_rsize + di, mem_get_u8(edata, di)); di = di + 1; }
+  let mut ii = 0;
+  while ii < idata_vsize { mem_set_u8(pe, hdr_sz + text_rsize + edata_rsize + ii, mem_get_u8(idata, ii)); ii = ii + 1; }
+  let roff = hdr_sz + text_rsize + edata_rsize + idata_rsize;
+  buf_u32(pe, roff, 0x1000); buf_u32(pe, roff + 4, 12); buf_u16(pe, roff + 8, 0); buf_u16(pe, roff + 10, 0);
+  mem_free(exp); mem_free(edata); mem_free(idata); mem_free(sym_iat_off); mem_free(imeta);
+  return total_dll;
+}

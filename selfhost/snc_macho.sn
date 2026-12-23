@@ -38,8 +38,8 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(out, 4, 0x0100000C);   // CPU_TYPE_ARM64
   buf_u32(out, 8, 0);            // CPU_SUBTYPE_ARM64_ALL
   buf_u32(out, 12, 2);           // MH_EXECUTE
-  buf_u32(out, 16, 7);           // ncmds: PAGEZERO, TEXT, LINKEDIT, MAIN, LOAD_DYLINKER, LOAD_DYLIB, CODE_SIGNATURE
-  buf_u32(out, 20, 72 + 152 + 72 + 24 + 32 + 56 + 16); // sizeofcmds = 424
+  buf_u32(out, 16, 9);           // ncmds: PAGEZERO, TEXT, LINKEDIT, MAIN, LOAD_DYLINKER, LOAD_DYLIB, UUID, BUILD_VERSION, CODE_SIGNATURE
+  buf_u32(out, 20, 72 + 152 + 72 + 24 + 32 + 56 + 24 + 24 + 16); // sizeofcmds = 472
   buf_u32(out, 24, 0x00200085);  // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
   buf_u32(out, 28, 0);
 
@@ -104,7 +104,30 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   b_append_cstr(out, p + 24, "/usr/lib/libSystem.B.dylib");
   p = p + 56;
 
-  // 8) LC_CODE_SIGNATURE (16B, 0x1D)
+  // 8) LC_UUID (24B, 0x1B) — 코드 SHA-256 기반 결정론적 RFC 4122 UUID (재현 빌드 100% 보장)
+  let uuid_dig = mem_alloc(32);
+  sha256_hash(code, clen, uuid_dig);
+  buf_u32(out, p, 0x1B); buf_u32(out, p + 4, 24);
+  i = 0;
+  while i < 16 {
+    let mut ub = mem_get_u8(uuid_dig, i);
+    if i == 6 { ub = bit_or(bit_and(ub, 15), 0x50); }
+    if i == 8 { ub = bit_or(bit_and(ub, 63), 0x80); }
+    mem_set_u8(out, p + 8 + i, ub);
+    i = i + 1;
+  }
+  mem_free(uuid_dig);
+  p = p + 24;
+
+  // 9) LC_BUILD_VERSION (24B, 0x32) — macOS 14.0 ARM64 Sonoma/Sequoia dyld 호환
+  buf_u32(out, p, 0x32); buf_u32(out, p + 4, 24);
+  buf_u32(out, p + 8, 1);           // PLATFORM_MACOS
+  buf_u32(out, p + 12, 0x000E0000); // minos = 14.0.0
+  buf_u32(out, p + 16, 0x000E0000); // sdk   = 14.0.0
+  buf_u32(out, p + 20, 0);          // ntools = 0
+  p = p + 24;
+
+  // 10) LC_CODE_SIGNATURE (16B, 0x1D)
   buf_u32(out, p, 0x1D); buf_u32(out, p + 4, 16);
   buf_u32(out, p + 8, linkedit_off);
   buf_u32(out, p + 12, sig_sz);

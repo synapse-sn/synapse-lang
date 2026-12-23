@@ -1,0 +1,805 @@
+// Synapse Lang v4.1.0 순수 .sn 0-Dep FIPS 180-4 SHA-512 & RFC 8032 Ed25519 비대칭 전자서명 (selfhost/snc_ed25519.sn)
+// - 외부 암호 라이브러리 의존성 0% (TweetNaCl 16x16-bit gf + 32-bit 분할 SHA-512, 64-bit i64 오버플로우 0%)
+// - OS CSPRNG (Windows advapi32!SystemFunction036 RtlGenRandom) 키 생성 + 상수시간 검증
+
+// ===================== 64-bit (hi32, lo32) 안전 산술 (FIPS 180-4 SHA-512) =====================
+
+pub fn s512_add(ahi: i64, alo: i64, bhi: i64, blo: i64, out: i64) -> i64 effects { mem } {
+  let lo = bit_and(alo, 4294967295) + bit_and(blo, 4294967295);
+  let carry = shr(lo, 32);
+  let hi = bit_and(bit_and(ahi, 4294967295) + bit_and(bhi, 4294967295) + carry, 4294967295);
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, bit_and(lo, 4294967295));
+  return 0;
+}
+
+pub fn s512_rotr(hi: i64, lo: i64, n: i64, out: i64) -> i64 effects { mem } {
+  let uhi = bit_and(hi, 4294967295);
+  let ulo = bit_and(lo, 4294967295);
+  if n < 32 {
+    let rhi = bit_and(bit_or(shr(uhi, n), shl(ulo, 32 - n)), 4294967295);
+    let rlo = bit_and(bit_or(shr(ulo, n), shl(uhi, 32 - n)), 4294967295);
+    mem_set_i64(out, 0, rhi);
+    mem_set_i64(out, 1, rlo);
+  } else {
+    let m = n - 32;
+    let rhi = bit_and(bit_or(shr(ulo, m), shl(uhi, 32 - m)), 4294967295);
+    let rlo = bit_and(bit_or(shr(uhi, m), shl(ulo, 32 - m)), 4294967295);
+    mem_set_i64(out, 0, rhi);
+    mem_set_i64(out, 1, rlo);
+  }
+  return 0;
+}
+
+pub fn s512_shr(hi: i64, lo: i64, n: i64, out: i64) -> i64 effects { mem } {
+  let uhi = bit_and(hi, 4294967295);
+  let ulo = bit_and(lo, 4294967295);
+  mem_set_i64(out, 0, shr(uhi, n));
+  mem_set_i64(out, 1, bit_and(bit_or(shr(ulo, n), shl(uhi, 32 - n)), 4294967295));
+  return 0;
+}
+
+pub fn s512_init_k(k: i64) -> i64 effects { mem } {
+  mem_set_i64(k, 0, 0x428a2f98); mem_set_i64(k, 1, 0xd728ae22);
+  mem_set_i64(k, 2, 0x71374491); mem_set_i64(k, 3, 0x23ef65cd);
+  mem_set_i64(k, 4, 0xb5c0fbcf); mem_set_i64(k, 5, 0xec4d3b2f);
+  mem_set_i64(k, 6, 0xe9b5dba5); mem_set_i64(k, 7, 0x8189dbbc);
+  mem_set_i64(k, 8, 0x3956c25b); mem_set_i64(k, 9, 0xf348b538);
+  mem_set_i64(k, 10, 0x59f111f1); mem_set_i64(k, 11, 0xb605d019);
+  mem_set_i64(k, 12, 0x923f82a4); mem_set_i64(k, 13, 0xaf194f9b);
+  mem_set_i64(k, 14, 0xab1c5ed5); mem_set_i64(k, 15, 0xda6d8118);
+  mem_set_i64(k, 16, 0xd807aa98); mem_set_i64(k, 17, 0xa3030242);
+  mem_set_i64(k, 18, 0x12835b01); mem_set_i64(k, 19, 0x45706fbe);
+  mem_set_i64(k, 20, 0x243185be); mem_set_i64(k, 21, 0x4ee4b28c);
+  mem_set_i64(k, 22, 0x550c7dc3); mem_set_i64(k, 23, 0xd5ffb4e2);
+  mem_set_i64(k, 24, 0x72be5d74); mem_set_i64(k, 25, 0xf27b896f);
+  mem_set_i64(k, 26, 0x80deb1fe); mem_set_i64(k, 27, 0x3b1696b1);
+  mem_set_i64(k, 28, 0x9bdc06a7); mem_set_i64(k, 29, 0x25c71235);
+  mem_set_i64(k, 30, 0xc19bf174); mem_set_i64(k, 31, 0xcf692694);
+  mem_set_i64(k, 32, 0xe49b69c1); mem_set_i64(k, 33, 0x9ef14ad2);
+  mem_set_i64(k, 34, 0xefbe4786); mem_set_i64(k, 35, 0x384f25e3);
+  mem_set_i64(k, 36, 0x0fc19dc6); mem_set_i64(k, 37, 0x8b8cd5b5);
+  mem_set_i64(k, 38, 0x240ca1cc); mem_set_i64(k, 39, 0x77ac9c65);
+  mem_set_i64(k, 40, 0x2de92c6f); mem_set_i64(k, 41, 0x592b0275);
+  mem_set_i64(k, 42, 0x4a7484aa); mem_set_i64(k, 43, 0x6ea6e483);
+  mem_set_i64(k, 44, 0x5cb0a9dc); mem_set_i64(k, 45, 0xbd41fbd4);
+  mem_set_i64(k, 46, 0x76f988da); mem_set_i64(k, 47, 0x831153b5);
+  mem_set_i64(k, 48, 0x983e5152); mem_set_i64(k, 49, 0xee66dfab);
+  mem_set_i64(k, 50, 0xa831c66d); mem_set_i64(k, 51, 0x2db43210);
+  mem_set_i64(k, 52, 0xb00327c8); mem_set_i64(k, 53, 0x98fb213f);
+  mem_set_i64(k, 54, 0xbf597fc7); mem_set_i64(k, 55, 0xbeef0ee4);
+  mem_set_i64(k, 56, 0xc6e00bf3); mem_set_i64(k, 57, 0x3da88fc2);
+  mem_set_i64(k, 58, 0xd5a79147); mem_set_i64(k, 59, 0x930aa725);
+  mem_set_i64(k, 60, 0x06ca6351); mem_set_i64(k, 61, 0xe003826f);
+  mem_set_i64(k, 62, 0x14292967); mem_set_i64(k, 63, 0x0a0e6e70);
+  mem_set_i64(k, 64, 0x27b70a85); mem_set_i64(k, 65, 0x46d22ffc);
+  mem_set_i64(k, 66, 0x2e1b2138); mem_set_i64(k, 67, 0x5c26c926);
+  mem_set_i64(k, 68, 0x4d2c6dfc); mem_set_i64(k, 69, 0x5ac42aed);
+  mem_set_i64(k, 70, 0x53380d13); mem_set_i64(k, 71, 0x9d95b3df);
+  mem_set_i64(k, 72, 0x650a7354); mem_set_i64(k, 73, 0x8baf63de);
+  mem_set_i64(k, 74, 0x766a0abb); mem_set_i64(k, 75, 0x3c77b2a8);
+  mem_set_i64(k, 76, 0x81c2c92e); mem_set_i64(k, 77, 0x47edaee6);
+  mem_set_i64(k, 78, 0x92722c85); mem_set_i64(k, 79, 0x1482353b);
+  mem_set_i64(k, 80, 0xa2bfe8a1); mem_set_i64(k, 81, 0x4cf10364);
+  mem_set_i64(k, 82, 0xa81a664b); mem_set_i64(k, 83, 0xbc423001);
+  mem_set_i64(k, 84, 0xc24b8b70); mem_set_i64(k, 85, 0xd0f89791);
+  mem_set_i64(k, 86, 0xc76c51a3); mem_set_i64(k, 87, 0x0654be30);
+  mem_set_i64(k, 88, 0xd192e819); mem_set_i64(k, 89, 0xd6ef5218);
+  mem_set_i64(k, 90, 0xd6990624); mem_set_i64(k, 91, 0x5565a910);
+  mem_set_i64(k, 92, 0xf40e3585); mem_set_i64(k, 93, 0x5771202a);
+  mem_set_i64(k, 94, 0x106aa070); mem_set_i64(k, 95, 0x32bbd1b8);
+  mem_set_i64(k, 96, 0x19a4c116); mem_set_i64(k, 97, 0xb8d2d0c8);
+  mem_set_i64(k, 98, 0x1e376c08); mem_set_i64(k, 99, 0x5141ab53);
+  mem_set_i64(k, 100, 0x2748774c); mem_set_i64(k, 101, 0xdf8eeb99);
+  mem_set_i64(k, 102, 0x34b0bcb5); mem_set_i64(k, 103, 0xe19b48a8);
+  mem_set_i64(k, 104, 0x391c0cb3); mem_set_i64(k, 105, 0xc5c95a63);
+  mem_set_i64(k, 106, 0x4ed8aa4a); mem_set_i64(k, 107, 0xe3418acb);
+  mem_set_i64(k, 108, 0x5b9cca4f); mem_set_i64(k, 109, 0x7763e373);
+  mem_set_i64(k, 110, 0x682e6ff3); mem_set_i64(k, 111, 0xd6b2b8a3);
+  mem_set_i64(k, 112, 0x748f82ee); mem_set_i64(k, 113, 0x5defb2fc);
+  mem_set_i64(k, 114, 0x78a5636f); mem_set_i64(k, 115, 0x43172f60);
+  mem_set_i64(k, 116, 0x84c87814); mem_set_i64(k, 117, 0xa1f0ab72);
+  mem_set_i64(k, 118, 0x8cc70208); mem_set_i64(k, 119, 0x1a6439ec);
+  mem_set_i64(k, 120, 0x90befffa); mem_set_i64(k, 121, 0x23631e28);
+  mem_set_i64(k, 122, 0xa4506ceb); mem_set_i64(k, 123, 0xde82bde9);
+  mem_set_i64(k, 124, 0xbef9a3f7); mem_set_i64(k, 125, 0xb2c67915);
+  mem_set_i64(k, 126, 0xc67178f2); mem_set_i64(k, 127, 0xe372532b);
+  mem_set_i64(k, 128, 0xca273ece); mem_set_i64(k, 129, 0xea26619c);
+  mem_set_i64(k, 130, 0xd186b8c7); mem_set_i64(k, 131, 0x21c0c207);
+  mem_set_i64(k, 132, 0xeada7dd6); mem_set_i64(k, 133, 0xcde0eb1e);
+  mem_set_i64(k, 134, 0xf57d4f7f); mem_set_i64(k, 135, 0xee6ed178);
+  mem_set_i64(k, 136, 0x06f067aa); mem_set_i64(k, 137, 0x72176fba);
+  mem_set_i64(k, 138, 0x0a637dc5); mem_set_i64(k, 139, 0xa2c898a6);
+  mem_set_i64(k, 140, 0x113f9804); mem_set_i64(k, 141, 0xbef90dae);
+  mem_set_i64(k, 142, 0x1b710b35); mem_set_i64(k, 143, 0x131c471b);
+  mem_set_i64(k, 144, 0x28db77f5); mem_set_i64(k, 145, 0x23047d84);
+  mem_set_i64(k, 146, 0x32caab7b); mem_set_i64(k, 147, 0x40c72493);
+  mem_set_i64(k, 148, 0x3c9ebe0a); mem_set_i64(k, 149, 0x15c9bebc);
+  mem_set_i64(k, 150, 0x431d67c4); mem_set_i64(k, 151, 0x9c100d4c);
+  mem_set_i64(k, 152, 0x4cc5d4be); mem_set_i64(k, 153, 0xcb3e42b6);
+  mem_set_i64(k, 154, 0x597f299c); mem_set_i64(k, 155, 0xfc657e2a);
+  mem_set_i64(k, 156, 0x5fcb6fab); mem_set_i64(k, 157, 0x3ad6faec);
+  mem_set_i64(k, 158, 0x6c44198c); mem_set_i64(k, 159, 0x4a475817);
+  return 0;
+}
+
+pub fn s512_compress(h: i64, blk: i64, off: i64, k: i64, w: i64) -> i64 effects { mem } {
+  let t1 = mem_alloc(16); let t2 = mem_alloc(16); let t3 = mem_alloc(16); let tmp = mem_alloc(16);
+  let mut i = 0;
+  while i < 16 {
+    let bo = off + i * 8;
+    let hi = bit_or(bit_or(shl(mem_get_u8(blk, bo), 24), shl(mem_get_u8(blk, bo + 1), 16)), bit_or(shl(mem_get_u8(blk, bo + 2), 8), mem_get_u8(blk, bo + 3)));
+    let lo = bit_or(bit_or(shl(mem_get_u8(blk, bo + 4), 24), shl(mem_get_u8(blk, bo + 5), 16)), bit_or(shl(mem_get_u8(blk, bo + 6), 8), mem_get_u8(blk, bo + 7)));
+    mem_set_i64(w, i * 2, hi);
+    mem_set_i64(w, i * 2 + 1, lo);
+    i = i + 1;
+  }
+  while i < 80 {
+    let w15h = mem_get_i64(w, (i - 15) * 2); let w15l = mem_get_i64(w, (i - 15) * 2 + 1);
+    s512_rotr(w15h, w15l, 1, t1); s512_rotr(w15h, w15l, 8, t2); s512_shr(w15h, w15l, 7, t3);
+    let s0h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let s0l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    let w2h = mem_get_i64(w, (i - 2) * 2); let w2l = mem_get_i64(w, (i - 2) * 2 + 1);
+    s512_rotr(w2h, w2l, 19, t1); s512_rotr(w2h, w2l, 61, t2); s512_shr(w2h, w2l, 6, t3);
+    let s1h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let s1l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    s512_add(mem_get_i64(w, (i - 16) * 2), mem_get_i64(w, (i - 16) * 2 + 1), s0h, s0l, tmp);
+    s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), mem_get_i64(w, (i - 7) * 2), mem_get_i64(w, (i - 7) * 2 + 1), tmp);
+    s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), s1h, s1l, tmp);
+    mem_set_i64(w, i * 2, mem_get_i64(tmp, 0));
+    mem_set_i64(w, i * 2 + 1, mem_get_i64(tmp, 1));
+    i = i + 1;
+  }
+
+  let mut ah = mem_get_i64(h, 0);  let mut al = mem_get_i64(h, 1);
+  let mut bh = mem_get_i64(h, 2);  let mut bl = mem_get_i64(h, 3);
+  let mut ch = mem_get_i64(h, 4);  let mut cl = mem_get_i64(h, 5);
+  let mut dh = mem_get_i64(h, 6);  let mut dl = mem_get_i64(h, 7);
+  let mut eh = mem_get_i64(h, 8);  let mut el = mem_get_i64(h, 9);
+  let mut fh = mem_get_i64(h, 10); let mut fl = mem_get_i64(h, 11);
+  let mut gh = mem_get_i64(h, 12); let mut gl = mem_get_i64(h, 13);
+  let mut hh = mem_get_i64(h, 14); let mut hl = mem_get_i64(h, 15);
+
+  let mut r = 0;
+  while r < 80 {
+    s512_rotr(eh, el, 14, t1); s512_rotr(eh, el, 18, t2); s512_rotr(eh, el, 41, t3);
+    let S1h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let S1l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    let chh = bit_xor(bit_and(eh, fh), bit_and(bit_xor(eh, 4294967295), gh));
+    let chl = bit_xor(bit_and(el, fl), bit_and(bit_xor(el, 4294967295), gl));
+    s512_add(hh, hl, S1h, S1l, tmp);
+    s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), chh, chl, tmp);
+    s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), mem_get_i64(k, r * 2), mem_get_i64(k, r * 2 + 1), tmp);
+    s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), mem_get_i64(w, r * 2), mem_get_i64(w, r * 2 + 1), tmp);
+    let T1h = mem_get_i64(tmp, 0); let T1l = mem_get_i64(tmp, 1);
+
+    s512_rotr(ah, al, 28, t1); s512_rotr(ah, al, 34, t2); s512_rotr(ah, al, 39, t3);
+    let S0h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let S0l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    let majh = bit_xor(bit_xor(bit_and(ah, bh), bit_and(ah, ch)), bit_and(bh, ch));
+    let majl = bit_xor(bit_xor(bit_and(al, bl), bit_and(al, cl)), bit_and(bl, cl));
+    s512_add(S0h, S0l, majh, majl, tmp);
+    let T2h = mem_get_i64(tmp, 0); let T2l = mem_get_i64(tmp, 1);
+
+    hh = gh; hl = gl;
+    gh = fh; gl = fl;
+    fh = eh; fl = el;
+    s512_add(dh, dl, T1h, T1l, tmp);
+    eh = mem_get_i64(tmp, 0); el = mem_get_i64(tmp, 1);
+    dh = ch; dl = cl;
+    ch = bh; cl = bl;
+    bh = ah; bl = al;
+    s512_add(T1h, T1l, T2h, T2l, tmp);
+    ah = mem_get_i64(tmp, 0); al = mem_get_i64(tmp, 1);
+    r = r + 1;
+  }
+
+  s512_add(mem_get_i64(h, 0), mem_get_i64(h, 1), ah, al, tmp); mem_set_i64(h, 0, mem_get_i64(tmp, 0)); mem_set_i64(h, 1, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 2), mem_get_i64(h, 3), bh, bl, tmp); mem_set_i64(h, 2, mem_get_i64(tmp, 0)); mem_set_i64(h, 3, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 4), mem_get_i64(h, 5), ch, cl, tmp); mem_set_i64(h, 4, mem_get_i64(tmp, 0)); mem_set_i64(h, 5, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 6), mem_get_i64(h, 7), dh, dl, tmp); mem_set_i64(h, 6, mem_get_i64(tmp, 0)); mem_set_i64(h, 7, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 8), mem_get_i64(h, 9), eh, el, tmp); mem_set_i64(h, 8, mem_get_i64(tmp, 0)); mem_set_i64(h, 9, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 10), mem_get_i64(h, 11), fh, fl, tmp); mem_set_i64(h, 10, mem_get_i64(tmp, 0)); mem_set_i64(h, 11, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 12), mem_get_i64(h, 13), gh, gl, tmp); mem_set_i64(h, 12, mem_get_i64(tmp, 0)); mem_set_i64(h, 13, mem_get_i64(tmp, 1));
+  s512_add(mem_get_i64(h, 14), mem_get_i64(h, 15), hh, hl, tmp); mem_set_i64(h, 14, mem_get_i64(tmp, 0)); mem_set_i64(h, 15, mem_get_i64(tmp, 1));
+  mem_free(t1); mem_free(t2); mem_free(t3); mem_free(tmp);
+  return 0;
+}
+
+pub fn sha512_hash(data: i64, len: i64, out64: i64) -> i64 effects { mem } {
+  let h = mem_alloc(128);
+  let k = mem_alloc(1280);
+  let w = mem_alloc(1280);
+  let pad = mem_alloc(256);
+  let mut i = 0;
+  while i < 256 { mem_set_u8(pad, i, 0); i = i + 1; }
+  s512_init_k(k);
+  mem_set_i64(h, 0, 0x6a09e667); mem_set_i64(h, 1, 0xf3bcc908);
+  mem_set_i64(h, 2, 0xbb67ae85); mem_set_i64(h, 3, 0x84caa73b);
+  mem_set_i64(h, 4, 0x3c6ef372); mem_set_i64(h, 5, 0xfe94f82b);
+  mem_set_i64(h, 6, 0xa54ff53a); mem_set_i64(h, 7, 0x5f1d36f1);
+  mem_set_i64(h, 8, 0x510e527f); mem_set_i64(h, 9, 0xade682d1);
+  mem_set_i64(h, 10, 0x9b05688c); mem_set_i64(h, 11, 0x2b3e6c1f);
+  mem_set_i64(h, 12, 0x1f83d9ab); mem_set_i64(h, 13, 0xfb41bd6b);
+  mem_set_i64(h, 14, 0x5be0cd19); mem_set_i64(h, 15, 0x137e2179);
+
+  let mut off = 0;
+  while off + 128 <= len {
+    s512_compress(h, data, off, k, w);
+    off = off + 128;
+  }
+  let rem = len - off;
+  i = 0;
+  while i < rem { mem_set_u8(pad, i, mem_get_u8(data, off + i)); i = i + 1; }
+  mem_set_u8(pad, rem, 128);
+  let mut plen = 128;
+  if rem >= 112 { plen = 256; }
+  let bits = len * 8;
+  mem_set_u8(pad, plen - 8, bit_and(shr(bits, 56), 255));
+  mem_set_u8(pad, plen - 7, bit_and(shr(bits, 48), 255));
+  mem_set_u8(pad, plen - 6, bit_and(shr(bits, 40), 255));
+  mem_set_u8(pad, plen - 5, bit_and(shr(bits, 32), 255));
+  mem_set_u8(pad, plen - 4, bit_and(shr(bits, 24), 255));
+  mem_set_u8(pad, plen - 3, bit_and(shr(bits, 16), 255));
+  mem_set_u8(pad, plen - 2, bit_and(shr(bits, 8), 255));
+  mem_set_u8(pad, plen - 1, bit_and(bits, 255));
+  s512_compress(h, pad, 0, k, w);
+  if plen == 256 { s512_compress(h, pad, 128, k, w); }
+
+  i = 0;
+  while i < 8 {
+    let hi = mem_get_i64(h, i * 2);
+    let lo = mem_get_i64(h, i * 2 + 1);
+    mem_set_u8(out64, i * 8 + 0, bit_and(shr(hi, 24), 255));
+    mem_set_u8(out64, i * 8 + 1, bit_and(shr(hi, 16), 255));
+    mem_set_u8(out64, i * 8 + 2, bit_and(shr(hi, 8), 255));
+    mem_set_u8(out64, i * 8 + 3, bit_and(hi, 255));
+    mem_set_u8(out64, i * 8 + 4, bit_and(shr(lo, 24), 255));
+    mem_set_u8(out64, i * 8 + 5, bit_and(shr(lo, 16), 255));
+    mem_set_u8(out64, i * 8 + 6, bit_and(shr(lo, 8), 255));
+    mem_set_u8(out64, i * 8 + 7, bit_and(lo, 255));
+    i = i + 1;
+  }
+  mem_free(h); mem_free(k); mem_free(w); mem_free(pad);
+  return 0;
+}
+
+// ===================== GF(2^255 - 19) TweetNaCl 16x16-bit Limbs =====================
+
+pub fn ed_sar(v: i64, sh: i64) -> i64 effects { pure } {
+  if v < 0 { return -1 - shr(-1 - v, sh); }
+  return shr(v, sh);
+}
+
+pub fn ed_gf_zero(o: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, 0); i = i + 1; }
+  return 0;
+}
+
+pub fn ed_gf_set1(o: i64) -> i64 effects { mem } {
+  ed_gf_zero(o);
+  mem_set_i64(o, 0, 1);
+  return 0;
+}
+
+pub fn ed_gf_copy(o: i64, a: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(a, i)); i = i + 1; }
+  return 0;
+}
+
+pub fn ed_gf_add(o: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(a, i) + mem_get_i64(b, i)); i = i + 1; }
+  return 0;
+}
+
+pub fn ed_gf_sub(o: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(a, i) - mem_get_i64(b, i)); i = i + 1; }
+  return 0;
+}
+
+pub fn ed_car25519(o: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 {
+    let v = mem_get_i64(o, i) + 65536;
+    let c = ed_sar(v, 16);
+    if i < 15 {
+      mem_set_i64(o, i + 1, mem_get_i64(o, i + 1) + (c - 1));
+    } else {
+      mem_set_i64(o, 0, mem_get_i64(o, 0) + 38 * (c - 1));
+    }
+    mem_set_i64(o, i, v - shl(c, 16));
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn ed_gf_mul(o: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let t = mem_alloc(256);
+  let mut i = 0;
+  while i < 31 { mem_set_i64(t, i, 0); i = i + 1; }
+  i = 0;
+  while i < 16 {
+    let ai = mem_get_i64(a, i);
+    let mut j = 0;
+    while j < 16 {
+      mem_set_i64(t, i + j, mem_get_i64(t, i + j) + ai * mem_get_i64(b, j));
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < 15 {
+    mem_set_i64(t, i, mem_get_i64(t, i) + 38 * mem_get_i64(t, i + 16));
+    i = i + 1;
+  }
+  i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(t, i)); i = i + 1; }
+  ed_car25519(o);
+  ed_car25519(o);
+  mem_free(t);
+  return 0;
+}
+
+pub fn ed_gf_sq(o: i64, a: i64) -> i64 effects { mem } {
+  return ed_gf_mul(o, a, a);
+}
+
+pub fn ed_sel25519(p: i64, q: i64, b: i64) -> i64 effects { mem } {
+  let c = 0 - b;
+  let mut i = 0;
+  while i < 16 {
+    let pi = mem_get_i64(p, i);
+    let qi = mem_get_i64(q, i);
+    let t = bit_and(c, bit_xor(pi, qi));
+    mem_set_i64(p, i, bit_xor(pi, t));
+    mem_set_i64(q, i, bit_xor(qi, t));
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn ed_pack25519(o32: i64, n: i64) -> i64 effects { mem } {
+  let t = mem_alloc(128);
+  let m = mem_alloc(128);
+  ed_gf_copy(t, n);
+  ed_car25519(t); ed_car25519(t); ed_car25519(t);
+  let mut j = 0;
+  while j < 2 {
+    mem_set_i64(m, 0, mem_get_i64(t, 0) - 0xffed);
+    let mut i = 1;
+    while i < 15 {
+      mem_set_i64(m, i, mem_get_i64(t, i) - 0xffff - bit_and(ed_sar(mem_get_i64(m, i - 1), 16), 1));
+      mem_set_i64(m, i - 1, bit_and(mem_get_i64(m, i - 1), 65535));
+      i = i + 1;
+    }
+    mem_set_i64(m, 15, mem_get_i64(t, 15) - 0x7fff - bit_and(ed_sar(mem_get_i64(m, 14), 16), 1));
+    let b = bit_and(ed_sar(mem_get_i64(m, 15), 16), 1);
+    mem_set_i64(m, 14, bit_and(mem_get_i64(m, 14), 65535));
+    ed_sel25519(t, m, 1 - b);
+    j = j + 1;
+  }
+  let mut i = 0;
+  while i < 16 {
+    let ti = mem_get_i64(t, i);
+    mem_set_u8(o32, 2 * i, bit_and(ti, 255));
+    mem_set_u8(o32, 2 * i + 1, bit_and(shr(ti, 8), 255));
+    i = i + 1;
+  }
+  mem_free(t); mem_free(m);
+  return 0;
+}
+
+pub fn ed_unpack25519(o: i64, n32: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 {
+    mem_set_i64(o, i, mem_get_u8(n32, 2 * i) + shl(mem_get_u8(n32, 2 * i + 1), 8));
+    i = i + 1;
+  }
+  mem_set_i64(o, 15, bit_and(mem_get_i64(o, 15), 32767));
+  return 0;
+}
+
+pub fn ed_inv25519(o: i64, x: i64) -> i64 effects { mem } {
+  let c = mem_alloc(128);
+  ed_gf_copy(c, x);
+  let mut a = 253;
+  while a >= 0 {
+    ed_gf_sq(c, c);
+    if a != 2 && a != 4 { ed_gf_mul(c, c, x); }
+    a = a - 1;
+  }
+  ed_gf_copy(o, c);
+  mem_free(c);
+  return 0;
+}
+
+pub fn ed_pow2523(o: i64, x: i64) -> i64 effects { mem } {
+  let c = mem_alloc(128);
+  ed_gf_copy(c, x);
+  let mut a = 250;
+  while a >= 0 {
+    ed_gf_sq(c, c);
+    if a != 1 { ed_gf_mul(c, c, x); }
+    a = a - 1;
+  }
+  ed_gf_copy(o, c);
+  mem_free(c);
+  return 0;
+}
+
+pub fn ed_neq25519(a: i64, b: i64) -> i64 effects { mem } {
+  let c = mem_alloc(32); let d = mem_alloc(32);
+  ed_pack25519(c, a); ed_pack25519(d, b);
+  let mut diff = 0;
+  let mut i = 0;
+  while i < 32 { diff = bit_or(diff, bit_xor(mem_get_u8(c, i), mem_get_u8(d, i))); i = i + 1; }
+  mem_free(c); mem_free(d);
+  if diff != 0 { return 1; }
+  return 0;
+}
+
+pub fn ed_par25519(a: i64) -> i64 effects { mem } {
+  let d = mem_alloc(32);
+  ed_pack25519(d, a);
+  let r = bit_and(mem_get_u8(d, 0), 1);
+  mem_free(d);
+  return r;
+}
+
+// ===================== Edwards 곡선 점 연산 (확장 좌표 4*16*8 = 512B) =====================
+
+pub fn ed_load_consts(c_d: i64, c_d2: i64, c_x: i64, c_y: i64, c_i: i64) -> i64 effects { mem } {
+  mem_set_i64(c_d, 0, 30883); mem_set_i64(c_d, 1, 4953); mem_set_i64(c_d, 2, 19914); mem_set_i64(c_d, 3, 30187);
+  mem_set_i64(c_d, 4, 55467); mem_set_i64(c_d, 5, 16705); mem_set_i64(c_d, 6, 2637); mem_set_i64(c_d, 7, 112);
+  mem_set_i64(c_d, 8, 59544); mem_set_i64(c_d, 9, 30585); mem_set_i64(c_d, 10, 16505); mem_set_i64(c_d, 11, 36039);
+  mem_set_i64(c_d, 12, 65139); mem_set_i64(c_d, 13, 11119); mem_set_i64(c_d, 14, 27886); mem_set_i64(c_d, 15, 20995);
+
+  mem_set_i64(c_d2, 0, 61785); mem_set_i64(c_d2, 1, 9906); mem_set_i64(c_d2, 2, 39828); mem_set_i64(c_d2, 3, 60374);
+  mem_set_i64(c_d2, 4, 45398); mem_set_i64(c_d2, 5, 33411); mem_set_i64(c_d2, 6, 5274); mem_set_i64(c_d2, 7, 224);
+  mem_set_i64(c_d2, 8, 53552); mem_set_i64(c_d2, 9, 61171); mem_set_i64(c_d2, 10, 33010); mem_set_i64(c_d2, 11, 6542);
+  mem_set_i64(c_d2, 12, 64743); mem_set_i64(c_d2, 13, 22239); mem_set_i64(c_d2, 14, 55772); mem_set_i64(c_d2, 15, 9222);
+
+  mem_set_i64(c_x, 0, 54554); mem_set_i64(c_x, 1, 36645); mem_set_i64(c_x, 2, 11616); mem_set_i64(c_x, 3, 51542);
+  mem_set_i64(c_x, 4, 42930); mem_set_i64(c_x, 5, 38181); mem_set_i64(c_x, 6, 51040); mem_set_i64(c_x, 7, 26924);
+  mem_set_i64(c_x, 8, 56412); mem_set_i64(c_x, 9, 64982); mem_set_i64(c_x, 10, 57905); mem_set_i64(c_x, 11, 49316);
+  mem_set_i64(c_x, 12, 21502); mem_set_i64(c_x, 13, 52590); mem_set_i64(c_x, 14, 14035); mem_set_i64(c_x, 15, 8553);
+
+  mem_set_i64(c_y, 0, 26200);
+  let mut k = 1;
+  while k < 16 { mem_set_i64(c_y, k, 26214); k = k + 1; }
+
+  mem_set_i64(c_i, 0, 41136); mem_set_i64(c_i, 1, 18958); mem_set_i64(c_i, 2, 6951); mem_set_i64(c_i, 3, 50414);
+  mem_set_i64(c_i, 4, 58488); mem_set_i64(c_i, 5, 44335); mem_set_i64(c_i, 6, 6150); mem_set_i64(c_i, 7, 12099);
+  mem_set_i64(c_i, 8, 55207); mem_set_i64(c_i, 9, 15867); mem_set_i64(c_i, 10, 153); mem_set_i64(c_i, 11, 11085);
+  mem_set_i64(c_i, 12, 57099); mem_set_i64(c_i, 13, 20417); mem_set_i64(c_i, 14, 9344); mem_set_i64(c_i, 15, 11139);
+  return 0;
+}
+
+pub fn ed_pt_add(p: i64, q: i64, c_d2: i64) -> i64 effects { mem } {
+  let a = mem_alloc(128); let b = mem_alloc(128); let cc = mem_alloc(128);
+  let d = mem_alloc(128); let t = mem_alloc(128); let e = mem_alloc(128);
+  let f = mem_alloc(128); let g = mem_alloc(128); let h = mem_alloc(128);
+  let p0 = p; let p1 = p + 128; let p2 = p + 256; let p3 = p + 384;
+  let q0 = q; let q1 = q + 128; let q2 = q + 256; let q3 = q + 384;
+
+  ed_gf_sub(a, p1, p0); ed_gf_sub(t, q1, q0); ed_gf_mul(a, a, t);
+  ed_gf_add(b, p0, p1); ed_gf_add(t, q0, q1); ed_gf_mul(b, b, t);
+  ed_gf_mul(cc, p3, q3); ed_gf_mul(cc, cc, c_d2);
+  ed_gf_mul(d, p2, q2); ed_gf_add(d, d, d);
+  ed_gf_sub(e, b, a); ed_gf_sub(f, d, cc); ed_gf_add(g, d, cc); ed_gf_add(h, b, a);
+  ed_gf_mul(p0, e, f); ed_gf_mul(p1, h, g); ed_gf_mul(p2, g, f); ed_gf_mul(p3, e, h);
+  mem_free(a); mem_free(b); mem_free(cc); mem_free(d); mem_free(t);
+  mem_free(e); mem_free(f); mem_free(g); mem_free(h);
+  return 0;
+}
+
+pub fn ed_pt_cswap(p: i64, q: i64, b: i64) -> i64 effects { mem } {
+  ed_sel25519(p, q, b);
+  ed_sel25519(p + 128, q + 128, b);
+  ed_sel25519(p + 256, q + 256, b);
+  ed_sel25519(p + 384, q + 384, b);
+  return 0;
+}
+
+pub fn ed_scalarmult(p: i64, q_in: i64, s32: i64, c_d2: i64) -> i64 effects { mem } {
+  let q = mem_alloc(512);
+  ed_gf_copy(q, q_in); ed_gf_copy(q + 128, q_in + 128);
+  ed_gf_copy(q + 256, q_in + 256); ed_gf_copy(q + 384, q_in + 384);
+  ed_gf_zero(p); ed_gf_set1(p + 128); ed_gf_set1(p + 256); ed_gf_zero(p + 384);
+  let mut i = 255;
+  while i >= 0 {
+    let b = bit_and(shr(mem_get_u8(s32, shr(i, 3)), bit_and(i, 7)), 1);
+    ed_pt_cswap(p, q, b);
+    ed_pt_add(q, p, c_d2);
+    ed_pt_add(p, p, c_d2);
+    ed_pt_cswap(p, q, b);
+    i = i - 1;
+  }
+  mem_free(q);
+  return 0;
+}
+
+pub fn ed_scalarbase(p: i64, s32: i64, c_d2: i64, c_x: i64, c_y: i64) -> i64 effects { mem } {
+  let q = mem_alloc(512);
+  ed_gf_copy(q, c_x);
+  ed_gf_copy(q + 128, c_y);
+  ed_gf_set1(q + 256);
+  ed_gf_mul(q + 384, c_x, c_y);
+  ed_scalarmult(p, q, s32, c_d2);
+  mem_free(q);
+  return 0;
+}
+
+pub fn ed_pack_pt(r32: i64, p: i64) -> i64 effects { mem } {
+  let tx = mem_alloc(128); let ty = mem_alloc(128); let zi = mem_alloc(128);
+  ed_inv25519(zi, p + 256);
+  ed_gf_mul(tx, p, zi);
+  ed_gf_mul(ty, p + 128, zi);
+  ed_pack25519(r32, ty);
+  let top = bit_xor(mem_get_u8(r32, 31), shl(ed_par25519(tx), 7));
+  mem_set_u8(r32, 31, top);
+  mem_free(tx); mem_free(ty); mem_free(zi);
+  return 0;
+}
+
+pub fn ed_unpackneg(r: i64, p32: i64, c_d: i64, c_i: i64) -> i64 effects { mem } {
+  let t = mem_alloc(128); let chk = mem_alloc(128); let num = mem_alloc(128);
+  let den = mem_alloc(128); let den2 = mem_alloc(128); let den4 = mem_alloc(128);
+  let den6 = mem_alloc(128); let z0 = mem_alloc(128);
+  ed_gf_zero(z0);
+  ed_gf_set1(r + 256);
+  ed_unpack25519(r + 128, p32);
+  ed_gf_sq(num, r + 128);
+  ed_gf_mul(den, num, c_d);
+  ed_gf_sub(num, num, r + 256);
+  ed_gf_add(den, r + 256, den);
+  ed_gf_sq(den2, den);
+  ed_gf_sq(den4, den2);
+  ed_gf_mul(den6, den4, den2);
+  ed_gf_mul(t, den6, num);
+  ed_gf_mul(t, t, den);
+  ed_pow2523(t, t);
+  ed_gf_mul(t, t, num);
+  ed_gf_mul(t, t, den);
+  ed_gf_mul(t, t, den);
+  ed_gf_mul(r, t, den);
+  ed_gf_sq(chk, r);
+  ed_gf_mul(chk, chk, den);
+  if ed_neq25519(chk, num) != 0 { ed_gf_mul(r, r, c_i); }
+  ed_gf_sq(chk, r);
+  ed_gf_mul(chk, chk, den);
+  let mut rc = 0;
+  if ed_neq25519(chk, num) != 0 {
+    rc = -1;
+  } else {
+    if ed_par25519(r) == shr(mem_get_u8(p32, 31), 7) { ed_gf_sub(r, z0, r); }
+    ed_gf_mul(r + 384, r, r + 128);
+  }
+  mem_free(t); mem_free(chk); mem_free(num); mem_free(den);
+  mem_free(den2); mem_free(den4); mem_free(den6); mem_free(z0);
+  return rc;
+}
+
+// ===================== 스칼라 mod L 감축 & Ed25519 Keypair / Sign / Verify =====================
+
+pub fn ed_modL(r32: i64, x64: i64) -> i64 effects { mem } {
+  let L = mem_alloc(256);
+  mem_set_i64(L, 0, 237); mem_set_i64(L, 1, 211); mem_set_i64(L, 2, 245); mem_set_i64(L, 3, 92);
+  mem_set_i64(L, 4, 26);  mem_set_i64(L, 5, 99);  mem_set_i64(L, 6, 18);  mem_set_i64(L, 7, 88);
+  mem_set_i64(L, 8, 214); mem_set_i64(L, 9, 156); mem_set_i64(L, 10, 247); mem_set_i64(L, 11, 162);
+  mem_set_i64(L, 12, 222); mem_set_i64(L, 13, 249); mem_set_i64(L, 14, 222); mem_set_i64(L, 15, 20);
+  let mut k = 16;
+  while k < 31 { mem_set_i64(L, k, 0); k = k + 1; }
+  mem_set_i64(L, 31, 16);
+
+  let mut i = 63;
+  while i >= 32 {
+    let mut carry = 0;
+    let mut j = i - 32;
+    let jend = i - 12;
+    let xi = mem_get_i64(x64, i);
+    while j < jend {
+      let v = mem_get_i64(x64, j) + carry - 16 * xi * mem_get_i64(L, j - (i - 32));
+      carry = ed_sar(v + 128, 8);
+      mem_set_i64(x64, j, v - shl(carry, 8));
+      j = j + 1;
+    }
+    mem_set_i64(x64, j, mem_get_i64(x64, j) + carry);
+    mem_set_i64(x64, i, 0);
+    i = i - 1;
+  }
+  let mut carry = 0;
+  let mut j = 0;
+  let x31 = mem_get_i64(x64, 31);
+  while j < 32 {
+    let v = mem_get_i64(x64, j) + carry - ed_sar(x31, 4) * mem_get_i64(L, j);
+    carry = ed_sar(v, 8);
+    mem_set_i64(x64, j, bit_and(v, 255));
+    j = j + 1;
+  }
+  j = 0;
+  while j < 32 { mem_set_i64(x64, j, mem_get_i64(x64, j) - carry * mem_get_i64(L, j)); j = j + 1; }
+  i = 0;
+  while i < 32 {
+    if i < 31 {
+      mem_set_i64(x64, i + 1, mem_get_i64(x64, i + 1) + ed_sar(mem_get_i64(x64, i), 8));
+    }
+    mem_set_u8(r32, i, bit_and(mem_get_i64(x64, i), 255));
+    i = i + 1;
+  }
+  mem_free(L);
+  return 0;
+}
+
+pub fn ed_reduce64(r64_bytes: i64) -> i64 effects { mem } {
+  let x = mem_alloc(512);
+  let mut i = 0;
+  while i < 64 { mem_set_i64(x, i, mem_get_u8(r64_bytes, i)); i = i + 1; }
+  ed_modL(r64_bytes, x);
+  mem_free(x);
+  return 0;
+}
+
+// 32B 시드(sk32)에서 RFC 8032 Ed25519 공개키(pk32) 도출
+pub fn ed25519_public_key(sk32: i64, pk32: i64) -> i64 effects { mem } {
+  let d = mem_alloc(64);
+  sha512_hash(sk32, 32, d);
+  mem_set_u8(d, 0, bit_and(mem_get_u8(d, 0), 248));
+  mem_set_u8(d, 31, bit_or(bit_and(mem_get_u8(d, 31), 127), 64));
+  let c_d = mem_alloc(128); let c_d2 = mem_alloc(128); let c_x = mem_alloc(128); let c_y = mem_alloc(128); let c_i = mem_alloc(128);
+  ed_load_consts(c_d, c_d2, c_x, c_y, c_i);
+  let p = mem_alloc(512);
+  ed_scalarbase(p, d, c_d2, c_x, c_y);
+  ed_pack_pt(pk32, p);
+  mem_free(d); mem_free(c_d); mem_free(c_d2); mem_free(c_x); mem_free(c_y); mem_free(c_i); mem_free(p);
+  return 0;
+}
+
+// RFC 8032 Ed25519 서명 생성 (sig64 = R(32B) || S(32B))
+pub fn ed25519_sign(sig64: i64, msg: i64, mlen: i64, sk32: i64) -> i64 effects { mem } {
+  let d = mem_alloc(64);
+  let pk32 = mem_alloc(32);
+  sha512_hash(sk32, 32, d);
+  mem_set_u8(d, 0, bit_and(mem_get_u8(d, 0), 248));
+  mem_set_u8(d, 31, bit_or(bit_and(mem_get_u8(d, 31), 127), 64));
+  let c_d = mem_alloc(128); let c_d2 = mem_alloc(128); let c_x = mem_alloc(128); let c_y = mem_alloc(128); let c_i = mem_alloc(128);
+  ed_load_consts(c_d, c_d2, c_x, c_y, c_i);
+  let p = mem_alloc(512);
+  ed_scalarbase(p, d, c_d2, c_x, c_y);
+  ed_pack_pt(pk32, p);
+
+  // r = SHA512(d[32..64] || msg) mod L
+  let buf = mem_alloc(64 + mlen + 16);
+  let mut i = 0;
+  while i < 32 { mem_set_u8(buf, i, mem_get_u8(d, 32 + i)); i = i + 1; }
+  i = 0;
+  while i < mlen { mem_set_u8(buf, 32 + i, mem_get_u8(msg, i)); i = i + 1; }
+  let r = mem_alloc(64);
+  sha512_hash(buf, 32 + mlen, r);
+  ed_reduce64(r);
+  ed_scalarbase(p, r, c_d2, c_x, c_y);
+  ed_pack_pt(sig64, p); // R -> sig64[0..32]
+
+  // h = SHA512(R || pk || msg) mod L
+  i = 0;
+  while i < 32 { mem_set_u8(buf, i, mem_get_u8(sig64, i)); i = i + 1; }
+  i = 0;
+  while i < 32 { mem_set_u8(buf, 32 + i, mem_get_u8(pk32, i)); i = i + 1; }
+  i = 0;
+  while i < mlen { mem_set_u8(buf, 64 + i, mem_get_u8(msg, i)); i = i + 1; }
+  let h = mem_alloc(64);
+  sha512_hash(buf, 64 + mlen, h);
+  ed_reduce64(h);
+
+  // S = (r + h * d[0..32]) mod L -> sig64[32..64]
+  let x = mem_alloc(512);
+  i = 0;
+  while i < 64 { mem_set_i64(x, i, 0); i = i + 1; }
+  i = 0;
+  while i < 32 { mem_set_i64(x, i, mem_get_u8(r, i)); i = i + 1; }
+  i = 0;
+  while i < 32 {
+    let hi = mem_get_u8(h, i);
+    let mut j = 0;
+    while j < 32 {
+      mem_set_i64(x, i + j, mem_get_i64(x, i + j) + hi * mem_get_u8(d, j));
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  ed_modL(sig64 + 32, x);
+
+  mem_free(d); mem_free(pk32); mem_free(buf); mem_free(r); mem_free(h); mem_free(x);
+  mem_free(c_d); mem_free(c_d2); mem_free(c_x); mem_free(c_y); mem_free(c_i); mem_free(p);
+  return 0;
+}
+
+// RFC 8032 Ed25519 서명 검증 (유효하면 1, 무효/위조 시 0 반환)
+pub fn ed25519_verify(sig64: i64, msg: i64, mlen: i64, pk32: i64) -> i64 effects { mem } {
+  let c_d = mem_alloc(128); let c_d2 = mem_alloc(128); let c_x = mem_alloc(128); let c_y = mem_alloc(128); let c_i = mem_alloc(128);
+  ed_load_consts(c_d, c_d2, c_x, c_y, c_i);
+  let p = mem_alloc(512); let q = mem_alloc(512);
+  if ed_unpackneg(p, pk32, c_d, c_i) != 0 {
+    mem_free(c_d); mem_free(c_d2); mem_free(c_x); mem_free(c_y); mem_free(c_i); mem_free(p); mem_free(q);
+    return 0;
+  }
+  let buf = mem_alloc(64 + mlen + 16);
+  let mut i = 0;
+  while i < 32 { mem_set_u8(buf, i, mem_get_u8(sig64, i)); i = i + 1; }
+  i = 0;
+  while i < 32 { mem_set_u8(buf, 32 + i, mem_get_u8(pk32, i)); i = i + 1; }
+  i = 0;
+  while i < mlen { mem_set_u8(buf, 64 + i, mem_get_u8(msg, i)); i = i + 1; }
+  let h = mem_alloc(64);
+  sha512_hash(buf, 64 + mlen, h);
+  ed_reduce64(h);
+
+  ed_scalarmult(p, p, h, c_d2);
+  ed_scalarbase(q, sig64 + 32, c_d2, c_x, c_y);
+  ed_pt_add(p, q, c_d2);
+  let t32 = mem_alloc(32);
+  ed_pack_pt(t32, p);
+
+  let mut diff = 0;
+  i = 0;
+  while i < 32 { diff = bit_or(diff, bit_xor(mem_get_u8(t32, i), mem_get_u8(sig64, i))); i = i + 1; }
+  mem_free(c_d); mem_free(c_d2); mem_free(c_x); mem_free(c_y); mem_free(c_i);
+  mem_free(p); mem_free(q); mem_free(buf); mem_free(h); mem_free(t32);
+  if diff != 0 { return 0; }
+  return 1;
+}
+
+// 16진수 인코딩/디코딩 및 OS CSPRNG (Windows advapi32!SystemFunction036)
+pub fn ed_bytes_to_hex(src: i64, n: i64, dst_hex: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    let b = mem_get_u8(src, i);
+    mem_set_u8(dst_hex, i * 2, sha_hex_nib(shr(b, 4)));
+    mem_set_u8(dst_hex, i * 2 + 1, sha_hex_nib(bit_and(b, 15)));
+    i = i + 1;
+  }
+  mem_set_u8(dst_hex, n * 2, 0);
+  return n * 2;
+}
+
+pub fn ed_hex_to_bytes(hex: i64, n_bytes: i64, dst: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n_bytes {
+    let h1 = hex_val(mem_get_u8(hex, i * 2));
+    let h2 = hex_val(mem_get_u8(hex, i * 2 + 1));
+    if h1 < 0 || h2 < 0 { return -1; }
+    mem_set_u8(dst, i, shl(h1, 4) + h2);
+    i = i + 1;
+  }
+  return n_bytes;
+}
+
+pub fn ed_csprng_32(out32: i64) -> i64 effects { io, ffi, mem } {
+  let mut ok = 0;
+  let adv = dll_open("advapi32.dll");
+  if adv != 0 {
+    let fp = dll_sym(adv, "SystemFunction036");
+    if fp != 0 {
+      if dll_call2(fp, out32, 32) != 0 { ok = 1; }
+    }
+  }
+  if ok == 0 {
+    // 폴백: 고해상도 시각 + 힙 포인터 주소 엔트로피 SHA-512 혼합
+    let seed = mem_alloc(64);
+    let mut sp = b_append_u64(seed, 0, sys_time_ms());
+    sp = b_ch(seed, sp, ':');
+    sp = b_append_u64(seed, sp, out32);
+    sp = b_ch(seed, sp, ':');
+    sp = b_append_u64(seed, sp, seed);
+    let d64 = mem_alloc(64);
+    sha512_hash(seed, sp, d64);
+    let mut i = 0;
+    while i < 32 { mem_set_u8(out32, i, mem_get_u8(d64, i)); i = i + 1; }
+    mem_free(seed); mem_free(d64);
+  }
+  return 0;
+}

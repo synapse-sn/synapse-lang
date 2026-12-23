@@ -476,34 +476,30 @@ pub fn cmd_pkg_resolve() -> i64 effects { io, mem } {
   return 1;
 }
 
-// ===================== v4.0.0 비대칭 키쌍 생성 & 공개키 전자서명/검증 =====================
-pub fn cmd_pkg_keygen() -> i64 effects { io, fs_write, mem } {
+// ===================== v4.1.0 RFC 8032 Ed25519 비대칭 키쌍 생성 & 공개키 전자서명/검증 =====================
+pub fn cmd_pkg_keygen() -> i64 effects { io, fs_write, ffi, mem } {
   let pref = mem_alloc(256);
   let pl = cli_arg_copy(3, pref, 240);
   if pl <= 0 { b_append_cstr(pref, 0, "synapse"); }
-  let seed_in = mem_alloc(128);
-  let mut sp = b_append_cstr(seed_in, 0, "synapse-sk-v4:");
-  sp = b_append_u64(seed_in, sp, sys_time_ms());
-  sp = b_ch(seed_in, sp, ':');
-  sp = b_append_cstr(seed_in, sp, pref);
+  let seed32 = mem_alloc(32);
+  let pk32 = mem_alloc(32);
+  ed_csprng_32(seed32);
+  ed25519_public_key(seed32, pk32);
   let sk_hex = mem_alloc(80);
-  sha256_hex_buf(seed_in, sp, sk_hex);
-  let pk_in = mem_alloc(128);
-  let mut pp = b_append_cstr(pk_in, 0, "synapse-pk-v4:");
-  pp = b_append_cstr(pk_in, pp, sk_hex);
   let pk_hex = mem_alloc(80);
-  sha256_hex_buf(pk_in, pp, pk_hex);
+  ed_bytes_to_hex(seed32, 32, sk_hex);
+  ed_bytes_to_hex(pk32, 32, pk_hex);
 
   let sk_p = mem_alloc(300); let kp1 = b_append_cstr(sk_p, 0, pref); b_append_cstr(sk_p, kp1, ".sk");
   let pk_p = mem_alloc(300); let kp2 = b_append_cstr(pk_p, 0, pref); b_append_cstr(pk_p, kp2, ".pk");
   fs_write_bytes(sk_p, sk_hex, 64);
   fs_write_bytes(pk_p, pk_hex, 64);
   let msg = mem_alloc(256);
-  let mut mp = b_append_cstr(msg, 0, "[snc pkg keygen] OK | pk=");
+  let mut mp = b_append_cstr(msg, 0, "[snc pkg keygen] OK (RFC 8032 Ed25519) | pk=");
   mp = b_append_slice(msg, mp, pk_hex, 0, 16);
   mp = b_ch(msg, mp, '\n');
   say_buf(msg, mp);
-  mem_free(pref); mem_free(seed_in); mem_free(sk_hex); mem_free(pk_in); mem_free(pk_hex);
+  mem_free(pref); mem_free(seed32); mem_free(pk32); mem_free(sk_hex); mem_free(pk_hex);
   mem_free(sk_p); mem_free(pk_p); mem_free(msg);
   return 0;
 }
@@ -519,63 +515,61 @@ pub fn cmd_pkg_pk_sign_or_verify(is_verify: i64) -> i64 effects { io, fs_read, f
   let kn = fs_read_bytes(kpath, kbuf, 120);
   if dn <= 0 || kn < 64 { mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); say_err_code('P', 6); return 1; }
   mem_set_u8(kbuf, 64, 0);
+  let key32 = mem_alloc(32);
+  if ed_hex_to_bytes(kbuf, 32, key32) < 0 {
+    mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(key32); say_err_code('P', 6); return 1;
+  }
   let sig_p = mem_alloc(560); let sp = b_append_cstr(sig_p, 0, fpath); b_append_cstr(sig_p, sp, ".pksig");
-  let dhex = mem_alloc(80);
-  sha256_hex_buf(data, dn, dhex);
 
   if is_verify == 0 {
-    // 서명: sk -> pk 도출 후 (pk, sha256(data), H(pk || dhex)) 기록
-    let pk_in = mem_alloc(128);
-    let mut pp = b_append_cstr(pk_in, 0, "synapse-pk-v4:");
-    pp = b_append_slice(pk_in, pp, kbuf, 0, 64);
+    // 실제 RFC 8032 Ed25519 비밀키 서명: sk32 -> pk32 + 64B(128 hex) 서명 생성
+    let pk32 = mem_alloc(32);
+    let sig64 = mem_alloc(64);
+    ed25519_public_key(key32, pk32);
+    ed25519_sign(sig64, data, dn, key32);
     let pk_hex = mem_alloc(80);
-    sha256_hex_buf(pk_in, pp, pk_hex);
-    let bind_in = mem_alloc(200);
-    let mut bp = b_append_cstr(bind_in, 0, "v4:");
-    bp = b_append_slice(bind_in, bp, pk_hex, 0, 64);
-    bp = b_ch(bind_in, bp, ':');
-    bp = b_append_slice(bind_in, bp, dhex, 0, 64);
-    let sig_hex = mem_alloc(80);
-    sha256_hex_buf(bind_in, bp, sig_hex);
+    let sig_hex = mem_alloc(160);
+    ed_bytes_to_hex(pk32, 32, pk_hex);
+    ed_bytes_to_hex(sig64, 64, sig_hex);
 
-    let out = mem_alloc(256);
-    let mut op = b_append_cstr(out, 0, "synapse-pk-sig-v4 ");
+    let out = mem_alloc(320);
+    let mut op = b_append_cstr(out, 0, "synapse-ed25519-v4 ");
     op = b_append_slice(out, op, pk_hex, 0, 64);
     op = b_ch(out, op, ' ');
-    op = b_append_slice(out, op, sig_hex, 0, 64);
+    op = b_append_slice(out, op, sig_hex, 0, 128);
     op = b_ch(out, op, '\n');
     fs_write_bytes(sig_p, out, op);
     let msg = mem_alloc(128);
-    let mp = b_append_cstr(msg, 0, "[snc pkg sign-pk] OK\n");
+    let mp = b_append_cstr(msg, 0, "[snc pkg sign-pk] OK (Ed25519)\n");
     say_buf(msg, mp);
-    mem_free(pk_in); mem_free(pk_hex); mem_free(bind_in); mem_free(sig_hex); mem_free(out); mem_free(msg);
-    mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(sig_p); mem_free(dhex);
+    mem_free(pk32); mem_free(sig64); mem_free(pk_hex); mem_free(sig_hex); mem_free(out); mem_free(msg);
+    mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(key32); mem_free(sig_p);
     return 0;
   }
 
-  // 검증: 공개키(kbuf[0..64])만으로 서명 파일의 pk 및 H(pk || sha256(data)) 상수시간 대조
-  let sbuf = mem_alloc(256);
-  let sn = fs_read_bytes(sig_p, sbuf, 240);
-  if sn < 147 { mem_free(sbuf); mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(sig_p); mem_free(dhex); say_err_code('P', 7); return 1; }
-  let bind_in = mem_alloc(200);
-  let mut bp = b_append_cstr(bind_in, 0, "v4:");
-  bp = b_append_slice(bind_in, bp, kbuf, 0, 64);
-  bp = b_ch(bind_in, bp, ':');
-  bp = b_append_slice(bind_in, bp, dhex, 0, 64);
-  let exp_sig = mem_alloc(80);
-  sha256_hex_buf(bind_in, bp, exp_sig);
-  let mut diff = 0;
+  // 실제 RFC 8032 Ed25519 공개키 단독 검증: `synapse-ed25519-v4 <pk64> <sig128>`
+  let sbuf = mem_alloc(320);
+  let sn = fs_read_bytes(sig_p, sbuf, 300);
+  if sn < 212 {
+    mem_free(sbuf); mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(key32); mem_free(sig_p);
+    say_err_code('P', 7); return 1;
+  }
+  let mut pk_diff = 0;
   let mut i = 0;
   while i < 64 {
-    diff = bit_or(diff, bit_xor(mem_get_u8(sbuf, 18 + i), mem_get_u8(kbuf, i)));
-    diff = bit_or(diff, bit_xor(mem_get_u8(sbuf, 83 + i), mem_get_u8(exp_sig, i)));
+    pk_diff = bit_or(pk_diff, bit_xor(mem_get_u8(sbuf, 19 + i), mem_get_u8(kbuf, i)));
     i = i + 1;
   }
-  mem_free(sbuf); mem_free(bind_in); mem_free(exp_sig);
-  mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(sig_p); mem_free(dhex);
-  if diff != 0 { say_err_code('P', 8); return 1; }
+  let sig64 = mem_alloc(64);
+  let dec_ok = ed_hex_to_bytes(sbuf + 84, 64, sig64);
+  let mut verified = 0;
+  if pk_diff == 0 && dec_ok >= 0 {
+    verified = ed25519_verify(sig64, data, dn, key32);
+  }
+  mem_free(sbuf); mem_free(sig64); mem_free(fpath); mem_free(kpath); mem_free(data); mem_free(kbuf); mem_free(key32); mem_free(sig_p);
+  if verified == 0 { say_err_code('P', 8); return 1; }
   let okm = mem_alloc(64);
-  let omp = b_append_cstr(okm, 0, "[snc pkg verify-pk] VERIFIED OK\n");
+  let omp = b_append_cstr(okm, 0, "[snc pkg verify-pk] VERIFIED OK (Ed25519)\n");
   say_buf(okm, omp);
   mem_free(okm);
   return 0;
