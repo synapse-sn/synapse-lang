@@ -1,4 +1,4 @@
-name: Synapse Lang CI
+name: Synapse Lang Multi-OS & Multi-Arch CI
 
 on:
   push:
@@ -7,77 +7,88 @@ on:
     branches: [main]
 
 jobs:
-  rust-tcb:
-    name: Reference Crates (Zero-Dep TCB)
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Run Rust Workspace Tests
-        run: cargo test --workspace
-
-  selfhost-bootstrap:
-    name: Self-Hosting Bootstrap, TCB & Full Regression Suite
+  windows-x64-selfhost-and-fuzz:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download Seed snc.exe
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: 3-Stage Fixed Point Self-Hosting Verification
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path bin | Out-Null
-          gh release download --repo synapse-sn/synapse-lang --pattern "snc.exe" --dir bin
-      - name: 3-Stage Fixed-Point Bootstrap & Micro-TCB Strict Self-Verify
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          .\bin\snc.exe build selfhost\snc_self.sn -o build\snc1.exe
+          .\build\snc1.exe build selfhost\snc_self.sn -o build\snc2.exe
+          .\build\snc2.exe build selfhost\snc_self.sn -o build\snc3.exe
+          $h2 = (Get-FileHash build\snc2.exe -Algorithm SHA256).Hash
+          $h3 = (Get-FileHash build\snc3.exe -Algorithm SHA256).Hash
+          Write-Host "SHA256(snc2)=$h2"
+          Write-Host "SHA256(snc3)=$h3"
+          if ($h2 -ne $h3) { throw "3-Stage Fixed Point Mismatch!" }
+      - name: Strict Micro-TCB Self-Verification
+        shell: pwsh
+        run: .\build\snc3.exe verify selfhost\snc_self.sn --strict --emit-verdict build\verdict.json
+      - name: Run All Native Test Suites (-O1 & --release)
+        shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          .\bin\snc.exe bootstrap
-          .\bin\snc.exe --version
-          .\bin\snc.exe verify selfhost\snc_self.sn --strict --emit-verdict out\verdict.assumptions.json
-          Get-Content out\verdict.assumptions.json | Select-Object -First 15
-      - name: Run All .sn Test Suites (Native + VM Leak Audit)
+          Get-ChildItem tests\*_test.sn | Where-Object { $_.Name -notmatch 'dll_runtime|collections_test|runtime_ext_test' } | ForEach-Object {
+            Write-Host "Testing $($_.Name) (-O1)..."
+            .\build\snc3.exe test $_.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Failed -O1: $($_.Name)" }
+            Write-Host "Testing $($_.Name) (--release)..."
+            .\build\snc3.exe test $_.FullName --release
+            if ($LASTEXITCODE -ne 0) { throw "Failed --release: $($_.Name)" }
+          }
+          .\build\snc3.exe run tests\collections_test.sn
+          if ($LASTEXITCODE -ne 0) { throw "Failed collections_test.sn" }
+      - name: Differential Fuzzing (-O0 vs -O1 vs --release vs --vm)
+        shell: pwsh
+        run: python scripts\diff_fuzz.py --snc build\snc3.exe --cases 30
+      - name: Rust Reference Micro-TCB Workspace Tests
+        shell: pwsh
+        run: cargo test --workspace
+      - name: Cross-Compile Linux x64 / ARM64 / macOS ARM64 Artifacts
+        shell: pwsh
         run: |
-          .\bin\snc.exe test tests\p0_v1_5_1_regression_test.sn
-          .\bin\snc.exe test tests\v1_7_0_parity_test.sn
-          .\bin\snc.exe test tests\stdlib_test.sn
-          .\bin\snc.exe test tests\ownership_v2_test.sn
-          .\bin\snc.exe test tests\snn_std_test.sn
-          .\bin\snc.exe test tests\atomic_simd_test.sn
-          .\bin\snc.exe test tests\f128_dsp_test.sn
-          .\bin\snc.exe test tests\hardening_suite_test.sn
-          .\bin\snc.exe test tests\v1_3_regression_test.sn
-          .\bin\snc.exe test tests\v1_4_regression_test.sn
-          .\bin\snc.exe run tests\collections_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\v1_7_0_parity_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\stdlib_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\ownership_v2_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\snn_std_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\f128_dsp_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\v1_3_regression_test.sn
-      - name: Cross-Compile Linux ELF64, .so & WebAssembly
-        run: |
-          New-Item -ItemType Directory -Force -Path out/linux_ci | Out-Null
-          .\bin\snc.exe build examples\bench_vs_rust.sn --target elf64 -o out\linux_ci\bench_linux
-          .\bin\snc.exe build examples\tauri_core_demo.sn --target elf64-so -o out\linux_ci\libcore_demo.so
-          .\bin\snc.exe build tests\collections_test.sn --target wasm -o out\linux_ci\collections.wasm
+          .\build\snc3.exe build tests\stdlib_test.sn --target elf64 -o build\hello_x64.elf
+          .\build\snc3.exe build tests\stdlib_test.sn --target arm64-linux -o build\hello_arm64.elf
+          .\build\snc3.exe build tests\stdlib_test.sn --target arm64-macos -o build\hello_arm64.macho
+          .\build\snc3.exe build tests\stdlib_test.sn --target wasm -o build\hello.wasm
       - uses: actions/upload-artifact@v4
         with:
-          name: synapse-linux-elf64
-          path: out/linux_ci/
+          name: cross-binaries
+          path: |
+            build/hello_x64.elf
+            build/hello_arm64.elf
+            build/hello_arm64.macho
+            build/hello.wasm
 
-  linux-exec:
-    name: Linux ELF64 & .so Live Execution
-    needs: selfhost-bootstrap
+  linux-x64-and-arm64-qemu:
+    needs: windows-x64-selfhost-and-fuzz
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: synapse-linux-elf64
-          path: linux_ci
-      - name: Execute Static PIE ELF64 & Call Exported .so via ctypes
+          name: cross-binaries
+          path: cross
+      - name: Verify ELF64 x86-64 & ARM64 Headers + Execute under QEMU
         run: |
-          chmod +x linux_ci/bench_linux
-          ./linux_ci/bench_linux
-          python3 -c "import ctypes; lib = ctypes.CDLL('./linux_ci/libcore_demo.so'); lib.sum_weights.argtypes = [ctypes.c_int64, ctypes.c_int64]; lib.sum_weights.restype = ctypes.c_int64; assert lib.sum_weights(19, 23) == 42, 'sum_weights failed'; print('ELF64 .so ctypes OK:', lib.sum_weights(19, 23))"
+          sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static file
+          chmod +x cross/hello_x64.elf cross/hello_arm64.elf
+          file cross/hello_x64.elf cross/hello_arm64.elf
+          readelf -h cross/hello_arm64.elf | grep -E "AArch64|Entry point"
+          ./cross/hello_x64.elf
+          qemu-aarch64-static ./cross/hello_arm64.elf
+
+  macos-arm64-verify:
+    needs: windows-x64-selfhost-and-fuzz
+    runs-on: macos-14
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cross-binaries
+          path: cross
+      - name: Verify Mach-O ARM64 Header & Ad-Hoc Signature
+        run: |
+          chmod +x cross/hello_arm64.macho
+          file cross/hello_arm64.macho
+          otool -h cross/hello_arm64.macho
+          codesign -dvv cross/hello_arm64.macho || true

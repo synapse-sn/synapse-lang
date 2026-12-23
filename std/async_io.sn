@@ -1,0 +1,53 @@
+// Synapse Lang v3.1.0 논블로킹 비동기 I/O & 타이머 & 채널 폴러 (std/async_io.sn)
+use std.async_rt;
+use std.sync;
+
+fn __poll_sleep_ms(f: i64) -> i64 effects { io, mem } {
+  let deadline = mem_get_i64(f, 4);
+  if sys_time_ms() >= deadline {
+    mem_set_i64(f, 1, 1);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    return 1;
+  }
+  return 0;
+}
+
+// 지정된 ms 이후 Ready가 되는 0-Dep 비동기 타이머 Future
+pub fn fut_sleep_ms(ms: i64) -> i64 effects { io, mem } {
+  let f = mem_alloc(40);
+  if f == 0 { return 0; }
+  mem_set_i64(f, 0, 0);
+  mem_set_i64(f, 1, 0);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_sleep_ms));
+  mem_set_i64(f, 4, sys_time_ms() + ms);
+  return f;
+}
+
+fn __poll_chan_recv(f: i64) -> i64 effects { mem } {
+  let ch = mem_get_i64(f, 4);
+  let out_box = mem_get_i64(f, 5);
+  if chan_try_recv(ch, out_box) != 0 {
+    mem_set_i64(f, 1, mem_get_i64(out_box, 0));
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(out_box);
+    mem_set_i64(f, 5, 0);
+    return 1;
+  }
+  return 0;
+}
+
+// std.sync Channel에서 메시지가 도착할 때까지 논블로킹 양보(Pending)하는 Future
+pub fn fut_chan_recv(ch: i64) -> i64 effects { mem } {
+  let f = mem_alloc(48);
+  if f == 0 { return 0; }
+  mem_set_i64(f, 0, 0);
+  mem_set_i64(f, 1, 0);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_chan_recv));
+  mem_set_i64(f, 4, ch);
+  mem_set_i64(f, 5, mem_alloc(8));
+  return f;
+}

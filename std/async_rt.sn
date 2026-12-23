@@ -150,3 +150,93 @@ pub fn rt_free(rt: i64) -> i64 effects { mem } {
   mem_free(rt);
   return 0;
 }
+
+// ===================== v3.1.0 동시성 조합기: fut_join2 & fut_select2 =====================
+
+fn __poll_join2(f: i64) -> i64 effects { mem, ffi } {
+  let fa = mem_get_i64(f, 4);
+  let fb = mem_get_i64(f, 5);
+  let mut da = mem_get_i64(f, 6);
+  let mut db = mem_get_i64(f, 7);
+  if da == 0 && fut_poll(fa) != 0 {
+    da = 1;
+    mem_set_i64(f, 6, 1);
+    mem_set_i64(f, 8, fut_result(fa));
+    fut_free(fa);
+    mem_set_i64(f, 4, 0);
+  }
+  if db == 0 && fut_poll(fb) != 0 {
+    db = 1;
+    mem_set_i64(f, 7, 1);
+    mem_set_i64(f, 9, fut_result(fb));
+    fut_free(fb);
+    mem_set_i64(f, 5, 0);
+  }
+  if da != 0 && db != 0 {
+    mem_set_i64(f, 1, mem_get_i64(f, 8) + mem_get_i64(f, 9));
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    return 1;
+  }
+  return 0;
+}
+
+// 두 Future를 동시 폴링하여 모두 완료되면 결과 합을 반환하는 join 조합기
+pub fn fut_join2(fa: i64, fb: i64) -> i64 effects { mem } {
+  let f = mem_alloc(80);
+  if f == 0 { return 0; }
+  mem_set_i64(f, 0, 0);
+  mem_set_i64(f, 1, 0);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_join2));
+  mem_set_i64(f, 4, fa);
+  mem_set_i64(f, 5, fb);
+  mem_set_i64(f, 6, 0);
+  mem_set_i64(f, 7, 0);
+  mem_set_i64(f, 8, 0);
+  mem_set_i64(f, 9, 0);
+  return f;
+}
+
+fn __poll_select2(f: i64) -> i64 effects { mem, ffi } {
+  let fa = mem_get_i64(f, 4);
+  let fb = mem_get_i64(f, 5);
+  if fut_poll(fa) != 0 {
+    mem_set_i64(f, 1, fut_result(fa));
+    mem_set_i64(f, 6, 0); // winner = 0 (fa)
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    fut_free(fa); fut_free(fb);
+    mem_set_i64(f, 4, 0); mem_set_i64(f, 5, 0);
+    return 1;
+  }
+  if fut_poll(fb) != 0 {
+    mem_set_i64(f, 1, fut_result(fb));
+    mem_set_i64(f, 6, 1); // winner = 1 (fb)
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    fut_free(fa); fut_free(fb);
+    mem_set_i64(f, 4, 0); mem_set_i64(f, 5, 0);
+    return 1;
+  }
+  return 0;
+}
+
+// 두 Future 중 먼저 완료되는 쪽의 결과를 즉시 반환하고 나머지 취소(해제)하는 select 조합기
+pub fn fut_select2(fa: i64, fb: i64) -> i64 effects { mem } {
+  let f = mem_alloc(56);
+  if f == 0 { return 0; }
+  mem_set_i64(f, 0, 0);
+  mem_set_i64(f, 1, 0);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_select2));
+  mem_set_i64(f, 4, fa);
+  mem_set_i64(f, 5, fb);
+  mem_set_i64(f, 6, -1);
+  return f;
+}
+
+pub fn fut_select2_winner(f: i64) -> i64 effects { mem } {
+  if f == 0 { return -1; }
+  return mem_get_i64(f, 6);
+}

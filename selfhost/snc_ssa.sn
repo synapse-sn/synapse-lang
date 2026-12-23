@@ -591,7 +591,7 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
           // 15=mem_get_i64, 16=mem_set_i64, 26=sys_time_ms, 34=mem_free,
           // 35=f64_from_i64, 36=f64_to_i64, 37=f64_sqrt, 38..43=f64_add..eq,
           // 54=f32_from_f64, 55=f32_to_f64, 75=mem_get_f32, 76=mem_set_f32, 86=f64_fma
-          let ok_b = (bid >= 1 && bid <= 16) || bid == 26 || (bid >= 34 && bid <= 43) || bid == 54 || bid == 55 || bid == 75 || bid == 76 || bid == 86;
+          let ok_b = (bid >= 1 && bid <= 16) || bid == 26 || (bid >= 34 && bid <= 43) || bid == 54 || bid == 55 || bid == 75 || bid == 76 || bid == 86 || bid == 90 || bid == 91;
           if !ok_b { return 0; }
         } else {
           // 메서드 호출(`obj.meth(...)`)은 레거시 폴백
@@ -796,7 +796,7 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
     }
   }
   // 2-인자 내장
-  if bid == 2 || bid == 3 || bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 13 || bid == 15 || (bid >= 38 && bid <= 43) || bid == 75 {
+  if bid == 2 || bid == 3 || bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 13 || bid == 15 || (bid >= 38 && bid <= 43) || bid == 75 || bid == 90 {
     let v0 = ssa_lower_expr(sc);
     expect_sym(c, ',');
     let v1 = ssa_lower_expr(sc);
@@ -811,6 +811,7 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
     if bid == 13 { require_eff(c, 64); return ssa_emit(sc, 42, 0, v0, v1, 0, 0); } // mem_get_u8
     if bid == 15 { require_eff(c, 64); return ssa_emit(sc, 40, 0, v0, v1, 0, 0); } // mem_get_i64
     if bid == 75 { require_eff(c, 64); return ssa_emit(sc, 44, 0, v0, v1, 0, 0); } // mem_get_f32
+    if bid == 90 { require_eff(c, 64); return ssa_emit(sc, 48, 1, v0, v1, 0, 0); } // mem_get_f64
     if bid == 38 { return ssa_emit(sc, 21, 1, v0, v1, 0, 0); } // f64_add
     if bid == 39 { return ssa_emit(sc, 22, 1, v0, v1, 0, 0); } // f64_sub
     if bid == 40 { return ssa_emit(sc, 23, 1, v0, v1, 0, 0); } // f64_mul
@@ -818,8 +819,8 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
     if bid == 42 { return ssa_emit(sc, 31, 0, v0, v1, 0, 0); } // f64_lt
     if bid == 43 { return ssa_emit(sc, 31, 0, v0, v1, 1, 0); } // f64_eq
   }
-  // 3-인자 내장: clamp(6), mem_set_u8(14), mem_set_i64(16), mem_set_f32(76), f64_fma(86)
-  if bid == 6 || bid == 14 || bid == 16 || bid == 76 || bid == 86 {
+  // 3-인자 내장: clamp(6), mem_set_u8(14), mem_set_i64(16), mem_set_f32(76), f64_fma(86), mem_set_f64(91)
+  if bid == 6 || bid == 14 || bid == 16 || bid == 76 || bid == 86 || bid == 91 {
     let v0 = ssa_lower_expr(sc); expect_sym(c, ',');
     let v1 = ssa_lower_expr(sc); expect_sym(c, ',');
     let v2 = ssa_lower_expr(sc); expect_sym(c, ')');
@@ -830,6 +831,7 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
     if bid == 14 { require_eff(c, 64); ssa_emit(sc, 43, 0, v0, v1, v2, 0); return ssa_emit_const_i(sc, 0); }
     if bid == 16 { require_eff(c, 64); ssa_emit(sc, 41, 0, v0, v1, v2, 0); return ssa_emit_const_i(sc, 0); }
     if bid == 76 { require_eff(c, 64); ssa_emit(sc, 45, 0, v0, v1, v2, 0); return ssa_emit_const_i(sc, 0); }
+    if bid == 91 { require_eff(c, 64); ssa_emit(sc, 49, 0, v0, v1, v2, 0); return ssa_emit_const_i(sc, 0); }
     if bid == 86 {
       let p = ssa_emit(sc, 23, 1, v0, v1, 0, 0);
       return ssa_emit(sc, 21, 1, p, v2, 0, 0);
@@ -1504,7 +1506,7 @@ pub fn ssa_verify_ir(sc: i64) -> i64 effects { mem } {
   while id < ninst {
     if bit_and(mem_get_i64(flags, id), 1) == 0 {
       let op = mem_get_i64(ops, id);
-      if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || (op >= 40 && op <= 45) {
+      if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || (op >= 40 && op <= 45) || op == 48 || op == 49 {
         let oa = mem_get_i64(a_arr, id);
         let ob = mem_get_i64(b_arr, id);
         if oa < 0 || oa >= ninst || ob < 0 || ob >= ninst { return 0; }

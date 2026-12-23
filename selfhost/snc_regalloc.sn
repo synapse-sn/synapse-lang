@@ -311,12 +311,12 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
             mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1);
             ra_extend_end(li_end, oa, p);
           }
-        } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 40 || op == 42 || op == 44 || op == 47 {
+        } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
           let oa = mem_get_i64(a_arr, id);
           let ob = mem_get_i64(b_arr, id);
           if oa >= 0 { mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1); ra_extend_end(li_end, oa, p); }
           if ob >= 0 { mem_set_i64(use_cnt, ob, mem_get_i64(use_cnt, ob) + 1); ra_extend_end(li_end, ob, p); }
-        } else if op == 32 || op == 41 || op == 43 || op == 45 {
+        } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 {
           let oa = mem_get_i64(a_arr, id);
           let ob = mem_get_i64(b_arr, id);
           let oc = mem_get_i64(cop_arr, id);
@@ -479,9 +479,9 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
                               k = k + 1;
                             }
                           } else {
-                            let has_a = uop == 5 || (uop >= 10 && uop <= 47) || uop == 61 || uop == 62;
-                            let has_b = (uop >= 10 && uop <= 24) || uop == 30 || uop == 31 || uop == 32 || uop == 34 || uop == 35 || (uop >= 40 && uop <= 45) || uop == 47;
-                            let has_c = uop == 32 || uop == 41 || uop == 43 || uop == 45;
+                            let has_a = uop == 5 || (uop >= 10 && uop <= 49) || uop == 61 || uop == 62;
+                            let has_b = (uop >= 10 && uop <= 24) || uop == 30 || uop == 31 || uop == 32 || uop == 34 || uop == 35 || (uop >= 40 && uop <= 45) || uop == 47 || uop == 48 || uop == 49;
+                            let has_c = uop == 32 || uop == 41 || uop == 43 || uop == 45 || uop == 49;
                             if has_a && mem_get_i64(a_arr, uid) == pid { conflict = 1; }
                             if has_b && mem_get_i64(b_arr, uid) == pid { conflict = 1; }
                             if has_c && mem_get_i64(cop_arr, uid) == pid { conflict = 1; }
@@ -1564,6 +1564,50 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
     let rval = ra_load_i_to(c, sc, ob, 11, ngpr);
     return ra_e_mov_mr_base(c, rbase, oim, rval);
+  }
+  // LOAD_F64(48): movsd xmm(dst), [rbase + ridx*8]
+  if op == 48 {
+    let dst_x = ra_pick_xmm(drg);
+    let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
+    if ssa_is_const_i(sc, ob) != 0 {
+      let disp = ssa_const_i_val(sc, ob) * 8;
+      if ra_fits_i32(disp) != 0 {
+        e1(c, 0xF2);
+        let rex = 0x40 + shr(dst_x, 3) * 4 + shr(rbase, 3);
+        if rex != 0x40 { e1(c, rex); }
+        e2(c, 0x0F, 0x10);
+        ra_e_base_disp(c, dst_x, rbase, disp);
+        return ra_store_f_from(c, sc, id, dst_x, ngpr);
+      }
+    }
+    let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
+    e1(c, 0xF2);
+    let rex = 0x40 + shr(dst_x, 3) * 4 + shr(ridx, 3) * 2 + shr(rbase, 3);
+    if rex != 0x40 { e1(c, rex); }
+    e2(c, 0x0F, 0x10);
+    ra_e_sib(c, dst_x, rbase, ridx, 3);
+    return ra_store_f_from(c, sc, id, dst_x, ngpr);
+  }
+  // STORE_F64(49): movsd [rbase + ridx*8], xmm(val)
+  if op == 49 {
+    let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
+    let vx = ra_load_f_to(c, sc, oc, 0, ngpr);
+    if ssa_is_const_i(sc, ob) != 0 {
+      let disp = ssa_const_i_val(sc, ob) * 8;
+      if ra_fits_i32(disp) != 0 {
+        e1(c, 0xF2);
+        let rex = 0x40 + shr(vx, 3) * 4 + shr(rbase, 3);
+        if rex != 0x40 { e1(c, rex); }
+        e2(c, 0x0F, 0x11);
+        return ra_e_base_disp(c, vx, rbase, disp);
+      }
+    }
+    let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
+    e1(c, 0xF2);
+    let rex = 0x40 + shr(vx, 3) * 4 + shr(ridx, 3) * 2 + shr(rbase, 3);
+    if rex != 0x40 { e1(c, rex); }
+    e2(c, 0x0F, 0x11);
+    return ra_e_sib(c, vx, rbase, ridx, 3);
   }
 
   // CALL(50) / CALL_RT(51)
