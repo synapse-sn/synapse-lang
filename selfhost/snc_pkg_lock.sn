@@ -611,3 +611,286 @@ pub fn cmd_pkg_pk_sign_or_verify(is_verify: i64) -> i64 effects { io, fs_read, f
   mem_free(okm);
   return 0;
 }
+
+// ===================== v4.6.0 중앙 패키지 레지스트리 클라이언트 (search / publish / install) =====================
+// 인덱스 포맷: registry/index.jsonl (각 줄 JSON: name, version, sha256, pk, sig, path, description)
+
+pub fn pkg_buf_contains_ci(hay: i64, hlen: i64, needle: i64, nlen: i64) -> i64 effects { mem } {
+  if nlen <= 0 { return 1; }
+  if nlen > hlen { return 0; }
+  let mut i = 0;
+  while i + nlen <= hlen {
+    let mut ok = 1;
+    let mut k = 0;
+    while k < nlen && ok != 0 {
+      let mut a = mem_get_u8(hay, i + k);
+      let mut b = mem_get_u8(needle, k);
+      if a >= 'A' && a <= 'Z' { a = a + 32; }
+      if b >= 'A' && b <= 'Z' { b = b + 32; }
+      if a != b { ok = 0; }
+      k = k + 1;
+    }
+    if ok != 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn cmd_pkg_search() -> i64 effects { io, fs_read, mem } {
+  let query = mem_alloc(128);
+  let ql = cli_arg_copy(3, query, 120);
+  let idx_p = mem_alloc(64);
+  b_append_cstr(idx_p, 0, "registry/index.jsonl");
+  let raw = mem_alloc(131072);
+  let rn = fs_read_bytes(idx_p, raw, 130000);
+  mem_free(idx_p);
+  if rn <= 0 {
+    let m = "[snc pkg search] registry/index.jsonl empty or not found\n";
+    say_buf(m, cstr_len(m));
+    mem_free(query); mem_free(raw);
+    return 0;
+  }
+  let k_name = mem_alloc(8); b_append_cstr(k_name, 0, "name");
+  let k_ver = mem_alloc(16); b_append_cstr(k_ver, 0, "version");
+  let k_path = mem_alloc(8); b_append_cstr(k_path, 0, "path");
+  let v_name = mem_alloc(128); let v_ver = mem_alloc(64); let v_path = mem_alloc(256);
+  let out = mem_alloc(32768);
+  let mut op = b_append_cstr(out, 0, "[snc pkg search]\n");
+  let mut hits = 0;
+  let mut i = 0;
+  while i < rn && op + 512 < 32000 {
+    let ls = i;
+    while i < rn && mem_get_u8(raw, i) != '\n' { i = i + 1; }
+    let ll = i - ls;
+    if i < rn { i = i + 1; }
+    if ll > 10 {
+      let nl = lsp_extract_str(raw + ls, ll, k_name, 4, v_name, 120);
+      let vl = lsp_extract_str(raw + ls, ll, k_ver, 7, v_ver, 60);
+      let pl = lsp_extract_str(raw + ls, ll, k_path, 4, v_path, 240);
+      if nl > 0 && vl > 0 && (ql <= 0 || pkg_buf_contains_ci(raw + ls, ll, query, ql) != 0) {
+        op = b_append_cstr(out, op, "  ");
+        op = b_append_slice(out, op, v_name, 0, nl);
+        op = b_ch(out, op, '@');
+        op = b_append_slice(out, op, v_ver, 0, vl);
+        op = b_append_cstr(out, op, " -> ");
+        op = b_append_slice(out, op, v_path, 0, pl);
+        op = b_ch(out, op, '\n');
+        hits = hits + 1;
+      }
+    }
+  }
+  op = b_append_cstr(out, op, "matches=");
+  op = b_append_u64(out, op, hits);
+  op = b_ch(out, op, '\n');
+  say_buf(out, op);
+  mem_free(query); mem_free(raw); mem_free(k_name); mem_free(k_ver); mem_free(k_path);
+  mem_free(v_name); mem_free(v_ver); mem_free(v_path); mem_free(out);
+  return 0;
+}
+
+// snc pkg publish <name> <version> <entry.sn> <sk.key>
+pub fn cmd_pkg_publish() -> i64 effects { io, fs_read, fs_write, mem } {
+  let name = mem_alloc(128); let ver = mem_alloc(64);
+  let src_p = mem_alloc(512); let sk_p = mem_alloc(512);
+  let nl = cli_arg_copy(3, name, 120);
+  let vl = cli_arg_copy(4, ver, 60);
+  let sl = cli_arg_copy(5, src_p, 500);
+  let kl = cli_arg_copy(6, sk_p, 500);
+  if nl <= 0 || vl <= 0 || sl <= 0 || kl <= 0 || is_safe_pkg_name(name, nl) == 0 || is_safe_git_ref(ver, 0, vl) == 0 {
+    mem_free(name); mem_free(ver); mem_free(src_p); mem_free(sk_p);
+    say_err_code('P', 9); return 1;
+  }
+  let data = mem_alloc(131072);
+  let dn = fs_read_bytes(src_p, data, 130000);
+  let kbuf = mem_alloc(128);
+  let kn = fs_read_bytes(sk_p, kbuf, 120);
+  if dn <= 0 || kn < 64 {
+    mem_free(name); mem_free(ver); mem_free(src_p); mem_free(sk_p); mem_free(data); mem_free(kbuf);
+    say_err_code('P', 6); return 1;
+  }
+  mem_set_u8(kbuf, 64, 0);
+  let sk32 = mem_alloc(32);
+  if ed_hex_to_bytes(kbuf, 32, sk32) < 0 {
+    mem_free(name); mem_free(ver); mem_free(src_p); mem_free(sk_p); mem_free(data); mem_free(kbuf); mem_free(sk32);
+    say_err_code('P', 6); return 1;
+  }
+
+  let sha_hex = mem_alloc(80);
+  sha256_hex_buf(data, dn, sha_hex);
+  let pk32 = mem_alloc(32);
+  let sig64 = mem_alloc(64);
+  ed25519_public_key(sk32, pk32);
+  ed25519_sign(sig64, data, dn, sk32);
+  let pk_hex = mem_alloc(80);
+  let sig_hex = mem_alloc(160);
+  ed_bytes_to_hex(pk32, 32, pk_hex);
+  ed_bytes_to_hex(sig64, 64, sig_hex);
+
+  // 디렉터리 생성: registry / registry/packages / registry/packages/<name> / registry/packages/<name>/<ver>
+  let d = mem_alloc(512);
+  b_append_cstr(d, 0, "registry"); fs_mkdir(d);
+  b_append_cstr(d, 0, "registry/packages"); fs_mkdir(d);
+  let mut dp = b_append_cstr(d, 0, "registry/packages/");
+  dp = b_append_slice(d, dp, name, 0, nl); mem_set_u8(d, dp, 0); fs_mkdir(d);
+  dp = b_ch(d, dp, '/');
+  dp = b_append_slice(d, dp, ver, 0, vl); mem_set_u8(d, dp, 0); fs_mkdir(d);
+  dp = b_ch(d, dp, '/');
+  dp = b_append_slice(d, dp, name, 0, nl);
+  dp = b_append_cstr(d, dp, ".sn");
+  mem_set_u8(d, dp, 0);
+  fs_write_bytes(d, data, dn);
+
+  // registry/index.jsonl에 서명된 메타데이터 라인 추가
+  let idx_p = mem_alloc(64); b_append_cstr(idx_p, 0, "registry/index.jsonl");
+  let ibuf = mem_alloc(131072);
+  let mut ip = fs_read_bytes(idx_p, ibuf, 128000);
+  if ip < 0 { ip = 0; }
+  if ip > 0 && mem_get_u8(ibuf, ip - 1) != '\n' { ip = b_ch(ibuf, ip, '\n'); }
+  ip = b_append_cstr(ibuf, ip, "{\"name\":\"");
+  ip = b_append_slice(ibuf, ip, name, 0, nl);
+  ip = b_append_cstr(ibuf, ip, "\",\"version\":\"");
+  ip = b_append_slice(ibuf, ip, ver, 0, vl);
+  ip = b_append_cstr(ibuf, ip, "\",\"sha256\":\"");
+  ip = b_append_slice(ibuf, ip, sha_hex, 0, 64);
+  ip = b_append_cstr(ibuf, ip, "\",\"pk\":\"");
+  ip = b_append_slice(ibuf, ip, pk_hex, 0, 64);
+  ip = b_append_cstr(ibuf, ip, "\",\"sig\":\"");
+  ip = b_append_slice(ibuf, ip, sig_hex, 0, 128);
+  ip = b_append_cstr(ibuf, ip, "\",\"path\":\"");
+  ip = b_append_slice(ibuf, ip, d, 0, dp);
+  ip = b_append_cstr(ibuf, ip, "\"}\n");
+  fs_write_bytes(idx_p, ibuf, ip);
+
+  let msg = mem_alloc(256);
+  let mut mp = b_append_cstr(msg, 0, "[snc pkg publish] OK ");
+  mp = b_append_slice(msg, mp, name, 0, nl);
+  mp = b_ch(msg, mp, '@');
+  mp = b_append_slice(msg, mp, ver, 0, vl);
+  mp = b_append_cstr(msg, mp, " | Ed25519+SHA256 signed\n");
+  say_buf(msg, mp);
+  mem_free(name); mem_free(ver); mem_free(src_p); mem_free(sk_p); mem_free(data); mem_free(kbuf);
+  mem_free(sk32); mem_free(sha_hex); mem_free(pk32); mem_free(sig64); mem_free(pk_hex); mem_free(sig_hex);
+  mem_free(d); mem_free(idx_p); mem_free(ibuf); mem_free(msg);
+  return 0;
+}
+
+// snc pkg install <name> [semver_range] -> SemVer 최고 버전 선택 + SHA-256 & Ed25519 검증 + .synapse_deps/<name>/ 설치
+pub fn cmd_pkg_install() -> i64 effects { io, fs_read, fs_write, mem } {
+  let target = mem_alloc(128); let req = mem_alloc(128);
+  let tl = cli_arg_copy(3, target, 120);
+  let rl = cli_arg_copy(4, req, 120);
+  if tl <= 0 || is_safe_pkg_name(target, tl) == 0 {
+    mem_free(target); mem_free(req); say_err_code('P', 10); return 1;
+  }
+  let idx_p = mem_alloc(64); b_append_cstr(idx_p, 0, "registry/index.jsonl");
+  let raw = mem_alloc(131072);
+  let rn = fs_read_bytes(idx_p, raw, 130000);
+  mem_free(idx_p);
+  if rn <= 0 { mem_free(target); mem_free(req); mem_free(raw); say_err_code('P', 11); return 1; }
+
+  let k_name = mem_alloc(8); b_append_cstr(k_name, 0, "name");
+  let k_ver = mem_alloc(16); b_append_cstr(k_ver, 0, "version");
+  let k_sha = mem_alloc(16); b_append_cstr(k_sha, 0, "sha256");
+  let k_pk = mem_alloc(8); b_append_cstr(k_pk, 0, "pk");
+  let k_sig = mem_alloc(8); b_append_cstr(k_sig, 0, "sig");
+  let k_path = mem_alloc(8); b_append_cstr(k_path, 0, "path");
+
+  let v_name = mem_alloc(128); let v_ver = mem_alloc(64);
+  let v_sha = mem_alloc(80); let v_pk = mem_alloc(80); let v_sig = mem_alloc(160); let v_path = mem_alloc(256);
+  let best_ver = mem_alloc(64); let best_sha = mem_alloc(80);
+  let best_pk = mem_alloc(80); let best_sig = mem_alloc(160); let best_path = mem_alloc(256);
+  let mut found = 0;
+  let mut bm1 = -1; let mut bm2 = -1; let mut bm3 = -1;
+  let m1 = mem_alloc(8); let m2 = mem_alloc(8); let m3 = mem_alloc(8);
+
+  let mut i = 0;
+  while i < rn {
+    let ls = i;
+    while i < rn && mem_get_u8(raw, i) != '\n' { i = i + 1; }
+    let ll = i - ls;
+    if i < rn { i = i + 1; }
+    if ll > 10 {
+      let nl = lsp_extract_str(raw + ls, ll, k_name, 4, v_name, 120);
+      if nl == tl {
+        let mut eq = 1;
+        let mut k = 0;
+        while k < tl { if mem_get_u8(v_name, k) != mem_get_u8(target, k) { eq = 0; } k = k + 1; }
+        if eq != 0 {
+          let vl = lsp_extract_str(raw + ls, ll, k_ver, 7, v_ver, 60);
+          if vl > 0 && (rl <= 0 || semver_satisfies(req, v_ver) != 0) {
+            semver_parse(v_ver, 0, m1, m2, m3);
+            let c1 = mem_get_i64(m1, 0); let c2 = mem_get_i64(m2, 0); let c3 = mem_get_i64(m3, 0);
+            if found == 0 || semver_cmp(c1, c2, c3, bm1, bm2, bm3) > 0 {
+              bm1 = c1; bm2 = c2; bm3 = c3; found = 1;
+              b_append_slice(best_ver, 0, v_ver, 0, vl); mem_set_u8(best_ver, vl, 0);
+              let shl = lsp_extract_str(raw + ls, ll, k_sha, 6, best_sha, 78); mem_set_u8(best_sha, shl, 0);
+              let pkl = lsp_extract_str(raw + ls, ll, k_pk, 2, best_pk, 78); mem_set_u8(best_pk, pkl, 0);
+              let sgl = lsp_extract_str(raw + ls, ll, k_sig, 3, best_sig, 158); mem_set_u8(best_sig, sgl, 0);
+              let ptl = lsp_extract_str(raw + ls, ll, k_path, 4, best_path, 250); mem_set_u8(best_path, ptl, 0);
+            }
+          }
+        }
+      }
+    }
+  }
+  mem_free(raw); mem_free(k_name); mem_free(k_ver); mem_free(k_sha); mem_free(k_pk); mem_free(k_sig); mem_free(k_path);
+  mem_free(v_name); mem_free(v_ver); mem_free(v_sha); mem_free(v_pk); mem_free(v_sig); mem_free(v_path);
+  mem_free(m1); mem_free(m2); mem_free(m3);
+
+  if found == 0 {
+    mem_free(target); mem_free(req); mem_free(best_ver); mem_free(best_sha); mem_free(best_pk); mem_free(best_sig); mem_free(best_path);
+    say_err_code('P', 12); return 1;
+  }
+
+  let data = mem_alloc(131072);
+  let dn = fs_read_bytes(best_path, data, 130000);
+  if dn <= 0 {
+    mem_free(target); mem_free(req); mem_free(best_ver); mem_free(best_sha); mem_free(best_pk); mem_free(best_sig); mem_free(best_path); mem_free(data);
+    say_err_code('P', 13); return 1;
+  }
+
+  // SHA-256 + RFC 8032 Ed25519 서명 무결성 검증 (builtin 표준 패키지 제외)
+  let mut verified = 1;
+  if cstr_len(best_sha) == 64 {
+    let calc_sha = mem_alloc(80);
+    sha256_hex_buf(data, dn, calc_sha);
+    let mut si = 0;
+    while si < 64 { if mem_get_u8(calc_sha, si) != mem_get_u8(best_sha, si) { verified = 0; } si = si + 1; }
+    mem_free(calc_sha);
+  }
+  if verified != 0 && cstr_len(best_pk) == 64 && cstr_len(best_sig) == 128 {
+    let pk32 = mem_alloc(32);
+    let sig64 = mem_alloc(64);
+    if ed_hex_to_bytes(best_pk, 32, pk32) < 0 || ed_hex_to_bytes(best_sig, 64, sig64) < 0 || ed25519_verify(sig64, data, dn, pk32) == 0 {
+      verified = 0;
+    }
+    mem_free(pk32); mem_free(sig64);
+  }
+  if verified == 0 {
+    mem_free(target); mem_free(req); mem_free(best_ver); mem_free(best_sha); mem_free(best_pk); mem_free(best_sig); mem_free(best_path); mem_free(data);
+    say_err_code('P', 8); return 1;
+  }
+
+  // .synapse_deps/<name>/<name>.sn 안전 설치
+  let dst = mem_alloc(512);
+  b_append_cstr(dst, 0, ".synapse_deps"); fs_mkdir(dst);
+  let mut dp = b_append_cstr(dst, 0, ".synapse_deps/");
+  dp = b_append_slice(dst, dp, target, 0, tl); mem_set_u8(dst, dp, 0); fs_mkdir(dst);
+  dp = b_ch(dst, dp, '/');
+  dp = b_append_slice(dst, dp, target, 0, tl);
+  dp = b_append_cstr(dst, dp, ".sn"); mem_set_u8(dst, dp, 0);
+  fs_write_bytes(dst, data, dn);
+
+  let msg = mem_alloc(256);
+  let mut mp = b_append_cstr(msg, 0, "[snc pkg install] OK ");
+  mp = b_append_slice(msg, mp, target, 0, tl);
+  mp = b_ch(msg, mp, '@');
+  mp = b_append_cstr(msg, mp, best_ver);
+  mp = b_append_cstr(msg, mp, " -> ");
+  mp = b_append_slice(msg, mp, dst, 0, dp);
+  mp = b_ch(msg, mp, '\n');
+  say_buf(msg, mp);
+  mem_free(target); mem_free(req); mem_free(best_ver); mem_free(best_sha); mem_free(best_pk); mem_free(best_sig); mem_free(best_path);
+  mem_free(data); mem_free(dst); mem_free(msg);
+  return 0;
+}

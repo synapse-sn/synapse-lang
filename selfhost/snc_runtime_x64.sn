@@ -1,0 +1,925 @@
+// Synapse Lang v4.6.0 Win64 & Linux ELF64 x86-64 런타임 헬퍼 방출기 (selfhost/snc_runtime_x64.sn)
+// snc_self.sn에서 분리된 독립 모듈
+
+// ===================== Win64 런타임 헬퍼 방출 (IAT: 0=Exit, 1=StdH, 2=Write, 3=Heap, 4=Alloc, 5=CreateA, 6=Read, 7=Close, 8=CmdLine) =====================
+
+fn e_rt_pro(c: i64) -> i64 effects { mem } {
+  e_push(c, 5);
+  e_mov_rr(c, 5, 4);
+  e_push(c, 7);
+  e_push(c, 6);
+  return e_sub_rsp(c, 128);
+}
+
+fn e_rt_epi(c: i64) -> i64 effects { mem } {
+  e_add_rsp(c, 128);
+  e_pop(c, 6);
+  e_pop(c, 7);
+  e_pop(c, 5);
+  return e1(c, 0xC3);
+}
+
+// OS 공용 순수 x86-64 문자열 헬퍼 (__sn_str_cat, __sn_str_from_i64 -> rt_alloc 사용)
+fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
+  // __sn_str_cat(a=rcx, b=rdx) -> newly allocated NUL-terminated concat
+  bind_lbl(c, cget(c, 126));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_xor_rr(c, 8, 8);
+  let sc_la = new_lbl(c); let sc_lad = new_lbl(c);
+  bind_lbl(c, sc_la);
+  e3(c, 0x42, 0x80, 0x3C); e2(c, 0x01, 0x00); // cmp byte ptr [rcx+r8], 0
+  e_jcc(c, 0x4, sc_lad);
+  e3(c, 0x49, 0xFF, 0xC0); e_jmp(c, sc_la);
+  bind_lbl(c, sc_lad);
+  e_mov_mr_rbp(c, -40, 8);
+  e_xor_rr(c, 9, 9);
+  let sc_lb = new_lbl(c); let sc_lbd = new_lbl(c);
+  bind_lbl(c, sc_lb);
+  e3(c, 0x42, 0x80, 0x3C); e2(c, 0x0A, 0x00); // cmp byte ptr [rdx+r9], 0
+  e_jcc(c, 0x4, sc_lbd);
+  e3(c, 0x49, 0xFF, 0xC1); e_jmp(c, sc_lb);
+  bind_lbl(c, sc_lbd);
+  e_mov_mr_rbp(c, -48, 9);
+  e_mov_rm_rbp(c, 1, -40);
+  e_add_rr(c, 1, 9);
+  e_add_ri32(c, 1, 1);
+  e_call(c, cget(c, 32)); // rt_alloc
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rr(c, 7, 0); // rdi = dst
+  e_mov_rm_rbp(c, 6, -24); // rsi = a
+  e_mov_rm_rbp(c, 8, -40); // r8 = len_a
+  let sc_ca = new_lbl(c); let sc_cad = new_lbl(c);
+  bind_lbl(c, sc_ca);
+  e_test_rr(c, 8, 8); e_jcc(c, 0x4, sc_cad);
+  e3(c, 0x0F, 0xB6, 0x06); e2(c, 0x88, 0x07);
+  e3(c, 0x48, 0xFF, 0xC6); e3(c, 0x48, 0xFF, 0xC7); e3(c, 0x49, 0xFF, 0xC8);
+  e_jmp(c, sc_ca);
+  bind_lbl(c, sc_cad);
+  e_mov_rm_rbp(c, 6, -32); // rsi = b
+  e_mov_rm_rbp(c, 8, -48); // r8 = len_b
+  let sc_cb = new_lbl(c); let sc_cbd = new_lbl(c);
+  bind_lbl(c, sc_cb);
+  e_test_rr(c, 8, 8); e_jcc(c, 0x4, sc_cbd);
+  e3(c, 0x0F, 0xB6, 0x06); e2(c, 0x88, 0x07);
+  e3(c, 0x48, 0xFF, 0xC6); e3(c, 0x48, 0xFF, 0xC7); e3(c, 0x49, 0xFF, 0xC8);
+  e_jmp(c, sc_cb);
+  bind_lbl(c, sc_cbd);
+  e3(c, 0xC6, 0x07, 0); // NUL
+  e_mov_rm_rbp(c, 0, -56);
+  e_rt_epi(c);
+
+  // __sn_str_from_i64(n=rcx) -> newly allocated NUL-terminated decimal string
+  bind_lbl(c, cget(c, 127));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_ri32(c, 1, 32);
+  e_call(c, cget(c, 32)); // rt_alloc(32)
+  e_mov_mr_rbp(c, -32, 0); // dst
+  e_mov_rm_rbp(c, 0, -24); // rax = n
+  e_xor_rr(c, 6, 6); // sign
+  let si_nn = new_lbl(c);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xD, si_nn);
+  e_mov_ri32(c, 6, 1); e_neg(c, 0);
+  bind_lbl(c, si_nn);
+  e_lea_rbp(c, 7, -40);
+  e3(c, 0xC6, 0x07, 0);
+  e3(c, 0x48, 0xFF, 0xCF);
+  let si_lp = new_lbl(c);
+  bind_lbl(c, si_lp);
+  e_xor_rr(c, 2, 2);
+  e_mov_ri32(c, 1, 10);
+  e3(c, 0x48, 0xF7, 0xF1);
+  e3(c, 0x80, 0xC2, 48);
+  e2(c, 0x88, 0x17);
+  e3(c, 0x48, 0xFF, 0xCF);
+  e_test_rr(c, 0, 0); e_jcc(c, 0x5, si_lp);
+  let si_nm = new_lbl(c);
+  e_test_rr(c, 6, 6); e_jcc(c, 0x4, si_nm);
+  e3(c, 0xC6, 0x07, 45);
+  e3(c, 0x48, 0xFF, 0xCF);
+  bind_lbl(c, si_nm);
+  e4(c, 0x48, 0x83, 0xC7, 1); // rdi = start of digits
+  e_mov_rr(c, 6, 7); // rsi = src
+  e_mov_rm_rbp(c, 7, -32); // rdi = dst
+  let si_cp = new_lbl(c); let si_dn = new_lbl(c);
+  bind_lbl(c, si_cp);
+  e3(c, 0x0F, 0xB6, 0x06); e2(c, 0x88, 0x07);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, si_dn);
+  e3(c, 0x48, 0xFF, 0xC6); e3(c, 0x48, 0xFF, 0xC7);
+  e_jmp(c, si_cp);
+  bind_lbl(c, si_dn);
+  e_mov_rm_rbp(c, 0, -32);
+  e_rt_epi(c);
+  return 0;
+}
+
+// Linux x86-64 커널 syscall 직결 풀 런타임 (0% libc, 정적 PIE / 동적 PIE 공용)
+fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
+  // 1) rt_alloc(size=rcx) -> SYS_mmap(0, size+16, PROT_RW, MAP_PRIV|MAP_ANON, -1, 0), [p-16]=len
+  bind_lbl(c, cget(c, 32));
+  e_rt_pro(c);
+  let la_pos = new_lbl(c);
+  e_cmp_ri(c, 1, 0); e_jcc(c, 0xF, la_pos);
+  e_mov_ri32(c, 1, 8);
+  bind_lbl(c, la_pos);
+  e_add_ri32(c, 1, 16);
+  e_mov_mr_rbp(c, -24, 1);
+  e_xor_rr(c, 7, 7);          // rdi = 0
+  e_mov_rr(c, 6, 1);          // rsi = size + 16
+  e_mov_ri32(c, 2, 3);        // rdx = PROT_READ | PROT_WRITE
+  e_mov_ri32(c, 10, 0x22);    // r10 = MAP_PRIVATE | MAP_ANONYMOUS
+  e_mov_ri32(c, 8, -1);       // r8  = -1
+  e_xor_rr(c, 9, 9);          // r9  = 0
+  e_mov_ri32(c, 0, 9);        // SYS_mmap
+  e2(c, 0x0F, 0x05);
+  let la_ok = new_lbl(c);
+  e_cmp_ri(c, 0, -4095); e_jcc(c, 0x2, la_ok); // jb (unsigned < -4095)
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+  bind_lbl(c, la_ok);
+  e_mov_rm_rbp(c, 1, -24);
+  e3(c, 0x48, 0x89, 0x08);    // mov [rax], rcx
+  e_add_ri32(c, 0, 16);       // 16B 정렬 유지
+  e_rt_epi(c);
+
+  // 2) rt_mem_free(ptr=rcx) -> SYS_munmap(ptr-16, [ptr-16])
+  bind_lbl(c, cget(c, 70));
+  e_rt_pro(c);
+  let lf_dn = new_lbl(c);
+  e_test_rr(c, 1, 1); e_jcc(c, 0x4, lf_dn);
+  e_sub_ri32(c, 1, 16);
+  e_mov_rr(c, 7, 1);          // rdi = ptr - 16
+  e3(c, 0x48, 0x8B, 0x31);    // mov rsi, [rcx]
+  e_mov_ri32(c, 0, 11);       // SYS_munmap
+  e2(c, 0x0F, 0x05);
+  bind_lbl(c, lf_dn);
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+
+  // 3) rt_swrite(buf=rcx, len=rdx) -> SYS_write(1, buf, len)
+  bind_lbl(c, cget(c, 36));
+  e_rt_pro(c);
+  e_mov_rr(c, 6, 1);          // rsi = buf
+  e_mov_ri32(c, 7, 1);        // rdi = stdout
+  e_mov_ri32(c, 0, 1);        // SYS_write
+  e2(c, 0x0F, 0x05);
+  e_rt_epi(c);
+
+  // 4) rt_sread(buf=rcx, max=rdx) -> SYS_read(0, buf, max)
+  bind_lbl(c, cget(c, 71));
+  e_rt_pro(c);
+  e_mov_rr(c, 6, 1);          // rsi = buf
+  e_xor_rr(c, 7, 7);          // rdi = stdin
+  e_xor_rr(c, 0, 0);          // SYS_read = 0
+  e2(c, 0x0F, 0x05);
+  e_rt_epi(c);
+
+  // 5) rt_read(path=rcx, buf=rdx, max=r8) -> SYS_open + loop SYS_read + SYS_close
+  bind_lbl(c, cget(c, 33));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 2);    // buf
+  e_mov_mr_rbp(c, -32, 8);    // max
+  e_mov_rr(c, 7, 1);          // rdi = path
+  e_xor_rr(c, 6, 6);          // rsi = O_RDONLY(0)
+  e_xor_rr(c, 2, 2);          // rdx = 0
+  e_mov_ri32(c, 0, 2);        // SYS_open
+  e2(c, 0x0F, 0x05);
+  let lr_fail = new_lbl(c);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xC, lr_fail);
+  e_mov_mr_rbp(c, -40, 0);    // fd
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);    // got = 0
+  let lr_lp = new_lbl(c); let lr_dn = new_lbl(c);
+  bind_lbl(c, lr_lp);
+  e_mov_rm_rbp(c, 2, -32);    // rdx = max
+  e_mov_rm_rbp(c, 1, -48);    // rcx = got
+  e_sub_rr(c, 2, 1);          // rdx = max - got
+  e_cmp_ri(c, 2, 0); e_jcc(c, 0xE, lr_dn);
+  e_mov_rm_rbp(c, 7, -40);    // rdi = fd
+  e_mov_rm_rbp(c, 6, -24);    // rsi = buf
+  e_add_rr(c, 6, 1);          // rsi = buf + got
+  e_xor_rr(c, 0, 0);          // SYS_read
+  e2(c, 0x0F, 0x05);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xE, lr_dn);
+  e_mov_rm_rbp(c, 1, -48);
+  e_add_rr(c, 1, 0);
+  e_mov_mr_rbp(c, -48, 1);
+  e_jmp(c, lr_lp);
+  bind_lbl(c, lr_dn);
+  e_mov_rm_rbp(c, 7, -40);
+  e_mov_ri32(c, 0, 3);        // SYS_close
+  e2(c, 0x0F, 0x05);
+  e_mov_rm_rbp(c, 0, -48);
+  e_rt_epi(c);
+  bind_lbl(c, lr_fail);
+  e_mov_ri32(c, 0, -1);
+  e_rt_epi(c);
+
+  // 6) rt_write(path=rcx, buf=rdx, len=r8) -> SYS_open(O_WRONLY|O_CREAT|O_TRUNC) + loop SYS_write + SYS_close
+  bind_lbl(c, cget(c, 34));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 2);    // buf
+  e_mov_mr_rbp(c, -32, 8);    // len
+  e_mov_rr(c, 7, 1);          // rdi = path
+  e_mov_ri32(c, 6, 577);      // rsi = O_WRONLY|O_CREAT|O_TRUNC (1|64|512)
+  e_mov_ri32(c, 2, 420);      // rdx = 0644
+  e_mov_ri32(c, 0, 2);        // SYS_open
+  e2(c, 0x0F, 0x05);
+  let lw_fail = new_lbl(c);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xC, lw_fail);
+  e_mov_mr_rbp(c, -40, 0);    // fd
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);    // sent = 0
+  let lw_lp = new_lbl(c); let lw_dn = new_lbl(c);
+  bind_lbl(c, lw_lp);
+  e_mov_rm_rbp(c, 2, -32);
+  e_mov_rm_rbp(c, 1, -48);
+  e_sub_rr(c, 2, 1);
+  e_cmp_ri(c, 2, 0); e_jcc(c, 0xE, lw_dn);
+  e_mov_rm_rbp(c, 7, -40);
+  e_mov_rm_rbp(c, 6, -24);
+  e_add_rr(c, 6, 1);
+  e_mov_ri32(c, 0, 1);        // SYS_write
+  e2(c, 0x0F, 0x05);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xE, lw_dn);
+  e_mov_rm_rbp(c, 1, -48);
+  e_add_rr(c, 1, 0);
+  e_mov_mr_rbp(c, -48, 1);
+  e_jmp(c, lw_lp);
+  bind_lbl(c, lw_dn);
+  e_mov_rm_rbp(c, 7, -40);
+  e_mov_ri32(c, 0, 3);        // SYS_close
+  e2(c, 0x0F, 0x05);
+  e_mov_rm_rbp(c, 0, -48);
+  e_rt_epi(c);
+  bind_lbl(c, lw_fail);
+  e_mov_ri32(c, 0, -1);
+  e_rt_epi(c);
+
+  // 7) rt_mkdir(rcx) / rt_remove(rcx) / rt_rename(rcx, rdx) / rt_time()
+  bind_lbl(c, cget(c, 43));
+  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_ri32(c, 6, 493); e_mov_ri32(c, 0, 83); e2(c, 0x0F, 0x05); e_rt_epi(c);
+  bind_lbl(c, cget(c, 44));
+  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_ri32(c, 0, 87); e2(c, 0x0F, 0x05); e_rt_epi(c);
+  bind_lbl(c, cget(c, 45));
+  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_rr(c, 6, 2); e_mov_ri32(c, 0, 82); e2(c, 0x0F, 0x05);
+  e_test_rr(c, 0, 0); e_setcc_rax(c, 0x4); e_rt_epi(c);
+  bind_lbl(c, cget(c, 47));
+  e_rt_pro(c);
+  e_mov_ri32(c, 7, 1);        // CLOCK_MONOTONIC
+  e_lea_rbp(c, 6, -32);
+  e_mov_ri32(c, 0, 228);      // SYS_clock_gettime
+  e2(c, 0x0F, 0x05);
+  e_mov_rm_rbp(c, 0, -32);    // tv_sec
+  e_imul_rri32(c, 0, 0, 1000);
+  e_mov_rr(c, 1, 0);
+  e_mov_rm_rbp(c, 0, -24);    // tv_nsec
+  e_xor_rr(c, 2, 2);
+  e_mov_ri32(c, 8, 1000000);
+  e3(c, 0x49, 0xF7, 0xF0);    // div r8
+  e_add_rr(c, 0, 1);
+  e_rt_epi(c);
+
+  // 8) rt_arg(idx=rcx, dst=rdx, max=r8) -> /proc/self/cmdline (전역 변수 0%, 순수 RX PIE 호환)
+  bind_lbl(c, cget(c, 35));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);    // idx
+  e_mov_mr_rbp(c, -32, 2);    // dst
+  e_mov_mr_rbp(c, -40, 8);    // max
+  // 스택 [rbp-64..]에 "/proc/self/cmdline\0" 구성
+  e_mov_imm(c, 0, 0x65732F636F72702F); e_mov_mr_rbp(c, -64, 0); // "/proc/se"
+  e_mov_imm(c, 0, 0x696C646D632F666C); e_mov_mr_rbp(c, -56, 0); // "lf/cmdli"
+  e_mov_imm(c, 0, 0x000000000000656E); e_mov_mr_rbp(c, -48, 0); // "ne\0"
+  e_mov_ri32(c, 1, 4096);
+  e_call(c, cget(c, 32));     // tmp = rt_alloc(4096)
+  e_mov_mr_rbp(c, -72, 0);
+  e_lea_rbp(c, 1, -64);       // path
+  e_mov_rr(c, 2, 0);          // buf = tmp
+  e_mov_ri32(c, 8, 4095);     // max
+  e_call(c, cget(c, 33));     // n = rt_read("/proc/self/cmdline", tmp, 4095)
+  let larg_fail = new_lbl(c);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xE, larg_fail);
+  e_mov_mr_rbp(c, -80, 0);    // n
+  e_mov_rm_rbp(c, 6, -72);    // rsi = tmp
+  e_xor_rr(c, 8, 8);          // r8 = cur_arg_idx = 0
+  e_xor_rr(c, 9, 9);          // r9 = byte_pos = 0
+  let larg_find = new_lbl(c); let larg_copy = new_lbl(c);
+  bind_lbl(c, larg_find);
+  e_cmp_rr(c, 9, 0); e_jcc(c, 0xD, larg_fail);
+  e_mov_rm_rbp(c, 1, -24);    // target idx
+  e_cmp_rr(c, 8, 1); e_jcc(c, 0x4, larg_copy);
+  e3(c, 0x42, 0x80, 0x3C); e2(c, 0x0E, 0x00); // cmp byte ptr [rsi+r9], 0
+  let larg_nz = new_lbl(c);
+  e_jcc(c, 0x5, larg_nz);
+  e3(c, 0x49, 0xFF, 0xC0);    // inc r8
+  bind_lbl(c, larg_nz);
+  e3(c, 0x49, 0xFF, 0xC1);    // inc r9
+  e_jmp(c, larg_find);
+  bind_lbl(c, larg_copy);
+  e_mov_rm_rbp(c, 7, -32);    // rdi = dst
+  e_mov_rm_rbp(c, 2, -40);    // rdx = max
+  e_cmp_ri(c, 2, 1); e_jcc(c, 0xC, larg_fail); // max <= 0 방어
+  e_sub_ri32(c, 2, 1);        // rdx = max - 1 (NUL 종단 1B 보장)
+  e_xor_rr(c, 1, 1);          // rcx = copied = 0
+  let larg_clp = new_lbl(c); let larg_cdn = new_lbl(c);
+  bind_lbl(c, larg_clp);
+  e_cmp_rr(c, 9, 0); e_jcc(c, 0xD, larg_cdn);
+  e_cmp_rr(c, 1, 2); e_jcc(c, 0xD, larg_cdn);
+  e4(c, 0x42, 0x0F, 0xB6, 0x04); e1(c, 0x0E); // movzx eax, byte ptr [rsi+r9]
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, larg_cdn);
+  e3(c, 0x88, 0x04, 0x0F);    // mov [rdi+rcx], al
+  e3(c, 0x48, 0xFF, 0xC1);    // inc rcx
+  e3(c, 0x49, 0xFF, 0xC1);    // inc r9
+  e_mov_rm_rbp(c, 0, -80);
+  e_jmp(c, larg_clp);
+  bind_lbl(c, larg_cdn);
+  e3(c, 0xC6, 0x04, 0x0F); e1(c, 0); // dst[copied] = 0
+  e_mov_mr_rbp(c, -80, 1);    // save copied
+  e_mov_rm_rbp(c, 1, -72);
+  e_call(c, cget(c, 70));     // rt_mem_free(tmp)
+  e_mov_rm_rbp(c, 0, -80);
+  e_rt_epi(c);
+  bind_lbl(c, larg_fail);
+  e_mov_rm_rbp(c, 1, -72);
+  e_call(c, cget(c, 70));
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+
+  // 9) rt_proc(cmd=rcx) -> Linux SYS_fork(57) + child SYS_execve("/bin/sh", ["/bin/sh","-c",cmd,0], 0) + parent SYS_wait4(61)
+  bind_lbl(c, cget(c, 46));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);    // cmd
+  e_mov_ri32(c, 0, 57);       // SYS_fork
+  e2(c, 0x0F, 0x05);
+  let lp_par = new_lbl(c);
+  let lp_err = new_lbl(c);
+  e_cmp_ri(c, 0, 0); e_jcc(c, 0xC, lp_err); // < 0: fork error
+  e_jcc(c, 0xF, lp_par);                    // > 0: parent
+  // child: "/bin/sh\0" at [rbp-40], "-c\0" at [rbp-48], argv[4] at [rbp-80]
+  e_mov_imm(c, 0, 0x0068732F6E69622F); e_mov_mr_rbp(c, -40, 0); // "/bin/sh\0"
+  e_mov_imm(c, 0, 0x000000000000632D); e_mov_mr_rbp(c, -48, 0); // "-c\0"
+  e_lea_rbp(c, 7, -40);       // rdi = "/bin/sh"
+  e_mov_mr_rbp(c, -80, 7);    // argv[0] = "/bin/sh"
+  e_lea_rbp(c, 0, -48);
+  e_mov_mr_rbp(c, -72, 0);    // argv[1] = "-c"
+  e_mov_rm_rbp(c, 0, -24);
+  e_mov_mr_rbp(c, -64, 0);    // argv[2] = cmd
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -56, 0);    // argv[3] = NULL
+  e_lea_rbp(c, 6, -80);       // rsi = argv
+  e_xor_rr(c, 2, 2);          // rdx = envp = NULL
+  e_mov_ri32(c, 0, 59);       // SYS_execve
+  e2(c, 0x0F, 0x05);
+  e_mov_ri32(c, 7, 127);
+  e_mov_ri32(c, 0, 60);       // SYS_exit(127)
+  e2(c, 0x0F, 0x05);
+  bind_lbl(c, lp_par);
+  e_mov_rr(c, 7, 0);          // rdi = pid
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -32, 0);    // status = 0
+  e_lea_rbp(c, 6, -32);       // rsi = &status
+  e_xor_rr(c, 2, 2);          // rdx = 0
+  e_xor_rr(c, 10, 10);        // r10 = NULL
+  e_mov_ri32(c, 0, 61);       // SYS_wait4
+  e2(c, 0x0F, 0x05);
+  e_mov_rm_rbp(c, 0, -32);    // rax = status
+  e_shr_ri8(c, 0, 8);
+  e_and_ri32(c, 0, 255);      // WEXITSTATUS(status)
+  e_rt_epi(c);
+  bind_lbl(c, lp_err);
+  e_mov_ri32(c, 0, -1);
+  e_rt_epi(c);
+
+  // 10) 문자열 헬퍼 (str_cat, str_from_i64) 공유 방출
+  emit_rt_str_helpers(c);
+
+  // 11) Win32 동적 DLL 헬퍼 폴백
+  bind_lbl(c, cget(c, 48)); bind_lbl(c, cget(c, 49));
+  bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51)); bind_lbl(c, cget(c, 52));
+  bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
+  e_xor_rr(c, 0, 0);
+  e1(c, 0xC3);
+  return emit_rt_cpu_features(c, 0);
+}
+
+fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
+  // Linux ELF64 모드(2=정적 PIE, 3=동적 PIE, 6=공유 라이브러리 .so): syscall 직결
+  if cget(c, 56) == 2 || cget(c, 56) == 3 || cget(c, 56) == 6 {
+    if cget(c, 56) == 6 {
+      e_xor_rr(c, 0, 0);
+      e1(c, 0xC3);
+    } else {
+      let l_main_elf = cget(c, 37);
+      e4(c, 0x48, 0x83, 0xE4, 0xF0); // and rsp, -16
+      e_call(c, l_main_elf);
+      e_mov_rr(c, 7, 0);             // mov rdi, rax
+      e_mov_ri32(c, 0, 60);          // SYS_exit
+      e2(c, 0x0F, 0x05);             // syscall
+      e2(c, 0x0F, 0x0B);             // ud2
+    }
+
+    // __sn_print_i64(val=rcx) -> Linux SYS_write(1, ptr, len)
+    bind_lbl(c, cget(c, 31));
+    e_push(c, 5); e_mov_rr(c, 5, 4); e_push(c, 7); e_push(c, 6); e_sub_rsp(c, 112);
+    e_mov_rr(c, 0, 1); // rax = rcx
+    e_xor_rr(c, 6, 6); // sign = 0
+    let ep_nn = new_lbl(c);
+    e_cmp_ri(c, 0, 0);
+    e_jcc(c, 0xD, ep_nn);
+    e_mov_ri32(c, 6, 1);
+    e_neg(c, 0);
+    bind_lbl(c, ep_nn);
+    e_lea_rbp(c, 7, -25);
+    e3(c, 0xC6, 0x07, 10);
+    e3(c, 0x48, 0xFF, 0xCF);
+    let ep_lp = new_lbl(c);
+    bind_lbl(c, ep_lp);
+    e_xor_rr(c, 2, 2);
+    e_mov_ri32(c, 1, 10);
+    e3(c, 0x48, 0xF7, 0xF1); // div rcx
+    e3(c, 0x80, 0xC2, 48);   // add dl, '0'
+    e2(c, 0x88, 0x17);       // mov [rdi], dl
+    e3(c, 0x48, 0xFF, 0xCF);
+    e_test_rr(c, 0, 0);
+    e_jcc(c, 0x5, ep_lp);
+    let ep_nm = new_lbl(c);
+    e_test_rr(c, 6, 6);
+    e_jcc(c, 0x4, ep_nm);
+    e3(c, 0xC6, 0x07, 45);
+    e3(c, 0x48, 0xFF, 0xCF);
+    bind_lbl(c, ep_nm);
+    e4(c, 0x48, 0x83, 0xC7, 1);
+    e_mov_mr_rbp(c, -72, 7);
+    e_lea_rbp(c, 0, -24);
+    e_sub_rr(c, 0, 7);
+    e_mov_mr_rbp(c, -80, 0);
+    e_mov_ri32(c, 0, 1);      // SYS_write
+    e_mov_ri32(c, 7, 1);      // stdout
+    e_mov_rm_rbp(c, 6, -72);  // buf
+    e_mov_rm_rbp(c, 2, -80);  // len
+    e2(c, 0x0F, 0x05);        // syscall
+    e_xor_rr(c, 0, 0);
+    e_add_rsp(c, 112); e_pop(c, 6); e_pop(c, 7); e_pop(c, 5); e1(c, 0xC3);
+    return emit_linux_runtime_helpers(c);
+  }
+
+  // 0) _start (EXE) 또는 DllMain (DLL: return TRUE + 전체 Win64 런타임 보장)
+  if cget(c, 56) == 1 {
+    e_mov_ri32(c, 0, 1);
+    e1(c, 0xC3);
+  } else {
+    let l_main = cget(c, 37);
+    e_sub_rsp(c, 40);
+    e_call(c, l_main);
+    e_mov_rr(c, 1, 0);
+    e_call_iat(c, 0); // ExitProcess
+    e2(c, 0x0F, 0x0B);
+  }
+
+  // 1) __sn_print_i64
+  bind_lbl(c, cget(c, 31));
+  e_push(c, 5); e_mov_rr(c, 5, 4); e_push(c, 7); e_push(c, 6); e_sub_rsp(c, 112);
+  e_mov_rr(c, 0, 1); // rax = rcx
+  e_xor_rr(c, 6, 6); // sign = 0
+  let p_nn = new_lbl(c);
+  e_cmp_ri(c, 0, 0);
+  e_jcc(c, 0xD, p_nn);
+  e_mov_ri32(c, 6, 1);
+  e_neg(c, 0);
+  bind_lbl(c, p_nn);
+  e_lea_rbp(c, 7, -25);
+  e3(c, 0xC6, 0x07, 10);
+  e3(c, 0x48, 0xFF, 0xCF);
+  let p_lp = new_lbl(c);
+  bind_lbl(c, p_lp);
+  e_xor_rr(c, 2, 2);
+  e_mov_ri32(c, 1, 10);
+  e3(c, 0x48, 0xF7, 0xF1); // div rcx
+  e3(c, 0x80, 0xC2, 48);   // add dl, '0'
+  e2(c, 0x88, 0x17);       // mov [rdi], dl
+  e3(c, 0x48, 0xFF, 0xCF);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, p_lp);
+  let p_nm = new_lbl(c);
+  e_test_rr(c, 6, 6);
+  e_jcc(c, 0x4, p_nm);
+  e3(c, 0xC6, 0x07, 45);
+  e3(c, 0x48, 0xFF, 0xCF);
+  bind_lbl(c, p_nm);
+  e4(c, 0x48, 0x83, 0xC7, 1);
+  e_mov_mr_rbp(c, -72, 7);
+  e_lea_rbp(c, 0, -24);
+  e_sub_rr(c, 0, 7);
+  e_mov_mr_rbp(c, -80, 0);
+  e_mov_ri32(c, 1, -11);
+  e_call_iat(c, 1); // GetStdHandle
+  e_mov_rr(c, 1, 0);
+  e_mov_rm_rbp(c, 2, -72);
+  e_mov_rm_rbp(c, 8, -80);
+  e_lea_rbp(c, 9, -64);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 2); // WriteFile
+  e_xor_rr(c, 0, 0);
+  e_add_rsp(c, 112); e_pop(c, 6); e_pop(c, 7); e_pop(c, 5); e1(c, 0xC3);
+
+  // 2) __sn_mem_alloc(size=rcx)
+  bind_lbl(c, cget(c, 32));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_call_iat(c, 3); // GetProcessHeap
+  e_mov_rr(c, 1, 0);
+  e_mov_ri32(c, 2, 8); // HEAP_ZERO_MEMORY
+  e_mov_rm_rbp(c, 8, -24);
+  e_call_iat(c, 4); // HeapAlloc
+  e_rt_epi(c);
+
+  // 2b) __sn_mem_free(ptr=rcx)
+  bind_lbl(c, cget(c, 70));
+  let f_dn = new_lbl(c);
+  e_test_rr(c, 1, 1);
+  e_jcc(c, 0x4, f_dn);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_call_iat(c, 3); // GetProcessHeap
+  e_mov_rr(c, 1, 0);
+  e_xor_rr(c, 2, 2);
+  e_mov_rm_rbp(c, 8, -24);
+  e_call_iat(c, 18); // HeapFree
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+  bind_lbl(c, f_dn);
+  e_xor_rr(c, 0, 0);
+  e1(c, 0xC3);
+
+  // 3) __sn_fs_read_bytes(path=rcx, out=rdx, max=r8)
+  bind_lbl(c, cget(c, 33));
+  let r_ok = new_lbl(c);
+  let r_rd = new_lbl(c);
+  let r_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 2);
+  e_mov_mr_rbp(c, -32, 8);
+  e_mov_ri64(c, 2, 0x80000000); // GENERIC_READ
+  e_mov_ri32(c, 8, 1);          // FILE_SHARE_READ
+  e_xor_rr(c, 9, 9);
+  e_mov_mr_rsp_i32(c, 32, 3);   // OPEN_EXISTING
+  e_mov_mr_rsp_i32(c, 40, 0x80);
+  e_mov_mr_rsp_i32(c, 48, 0);
+  e_call_iat(c, 5); // CreateFileA
+  e_cmp_ri(c, 0, -1);
+  e_jcc(c, 0x5, r_ok);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, r_dn);
+  bind_lbl(c, r_ok);
+  e_mov_mr_rbp(c, -40, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -48);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 6); // ReadFile
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_call_iat(c, 7); // CloseHandle
+  e_mov_rm_rbp(c, 0, -56);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, r_rd);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, r_dn);
+  bind_lbl(c, r_rd);
+  e_mov_rm_rbp(c, 0, -48);
+  bind_lbl(c, r_dn);
+  e_rt_epi(c);
+
+  // 4) __sn_fs_write_bytes(path=rcx, buf=rdx, len=r8)
+  bind_lbl(c, cget(c, 34));
+  let w_ok = new_lbl(c);
+  let w_wr = new_lbl(c);
+  let w_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 2);
+  e_mov_mr_rbp(c, -32, 8);
+  e_mov_ri64(c, 2, 0x40000000); // GENERIC_WRITE
+  e_xor_rr(c, 8, 8);
+  e_xor_rr(c, 9, 9);
+  e_mov_mr_rsp_i32(c, 32, 2);   // CREATE_ALWAYS
+  e_mov_mr_rsp_i32(c, 40, 0x80);
+  e_mov_mr_rsp_i32(c, 48, 0);
+  e_call_iat(c, 5); // CreateFileA
+  e_cmp_ri(c, 0, -1);
+  e_jcc(c, 0x5, w_ok);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, w_dn);
+  bind_lbl(c, w_ok);
+  e_mov_mr_rbp(c, -40, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -48);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 2); // WriteFile
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rm_rbp(c, 1, -40);
+  e_call_iat(c, 7); // CloseHandle
+  e_mov_rm_rbp(c, 0, -56);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, w_wr);
+  e_mov_ri32(c, 0, -1);
+  e_jmp(c, w_dn);
+  bind_lbl(c, w_wr);
+  e_mov_rm_rbp(c, 0, -48);
+  bind_lbl(c, w_dn);
+  e_rt_epi(c);
+
+  // 5) __sn_cli_arg_copy(idx=rcx, out=rdx, max=r8)
+  bind_lbl(c, cget(c, 35));
+  let a_fail = new_lbl(c);
+  let a_ws = new_lbl(c);
+  let a_wsi = new_lbl(c);
+  let a_nw = new_lbl(c);
+  let a_cp = new_lbl(c);
+  let a_sq = new_lbl(c);
+  let a_sqd = new_lbl(c);
+  let a_su = new_lbl(c);
+  let a_nx = new_lbl(c);
+  let a_cu = new_lbl(c);
+  let a_cql = new_lbl(c);
+  let a_cul = new_lbl(c);
+  let a_csq = new_lbl(c);
+  let a_csu = new_lbl(c);
+  let a_cd = new_lbl(c);
+  let a_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_mov_mr_rbp(c, -40, 8);
+  e_cmp_ri(c, 8, 1);
+  e_jcc(c, 0xE, a_fail);
+  e_call_iat(c, 8); // GetCommandLineA
+  e_mov_rr(c, 6, 0);
+  e_xor_rr(c, 8, 8);
+  bind_lbl(c, a_ws);
+  e3(c, 0x0F, 0xB6, 0x06); // movzx eax, [rsi]
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_fail);
+  e2(c, 0x3C, 32); e_jcc(c, 0x4, a_wsi);
+  e2(c, 0x3C, 9); e_jcc(c, 0x5, a_nw);
+  bind_lbl(c, a_wsi);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_ws);
+  bind_lbl(c, a_nw);
+  e_mov_rm_rbp(c, 0, -24);
+  e_cmp_rr(c, 8, 0);
+  e_jcc(c, 0x4, a_cp);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 34); e_jcc(c, 0x5, a_su);
+  e3(c, 0x48, 0xFF, 0xC6);
+  bind_lbl(c, a_sq);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_fail);
+  e2(c, 0x3C, 34); e_jcc(c, 0x4, a_sqd);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_sq);
+  bind_lbl(c, a_sqd);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_nx);
+  bind_lbl(c, a_su);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_nx);
+  e2(c, 0x3C, 32); e_jcc(c, 0x4, a_nx);
+  e2(c, 0x3C, 9); e_jcc(c, 0x4, a_nx);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_su);
+  bind_lbl(c, a_nx);
+  e3(c, 0x49, 0xFF, 0xC0); e_jmp(c, a_ws); // inc r8
+  bind_lbl(c, a_cp);
+  e_mov_rm_rbp(c, 7, -32);
+  e_mov_rm_rbp(c, 9, -40);
+  e_mov_ri32(c, 0, 1);
+  e_sub_rr(c, 9, 0);
+  e_xor_rr(c, 10, 10);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 34); e_jcc(c, 0x5, a_cu);
+  e3(c, 0x48, 0xFF, 0xC6);
+  bind_lbl(c, a_cql);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_cd);
+  e2(c, 0x3C, 34); e_jcc(c, 0x4, a_cd);
+  e_cmp_rr(c, 10, 9); e_jcc(c, 0xD, a_csq);
+  e2(c, 0x88, 0x07); e3(c, 0x48, 0xFF, 0xC7); e3(c, 0x49, 0xFF, 0xC2);
+  bind_lbl(c, a_csq);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_cql);
+  bind_lbl(c, a_cu);
+  bind_lbl(c, a_cul);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e2(c, 0x3C, 0); e_jcc(c, 0x4, a_cd);
+  e2(c, 0x3C, 32); e_jcc(c, 0x4, a_cd);
+  e2(c, 0x3C, 9); e_jcc(c, 0x4, a_cd);
+  e_cmp_rr(c, 10, 9); e_jcc(c, 0xD, a_csu);
+  e2(c, 0x88, 0x07); e3(c, 0x48, 0xFF, 0xC7); e3(c, 0x49, 0xFF, 0xC2);
+  bind_lbl(c, a_csu);
+  e3(c, 0x48, 0xFF, 0xC6); e_jmp(c, a_cul);
+  bind_lbl(c, a_cd);
+  e3(c, 0xC6, 0x07, 0);
+  e_mov_rr(c, 0, 10);
+  e_jmp(c, a_dn);
+  bind_lbl(c, a_fail);
+  e_mov_ri32(c, 0, -1);
+  bind_lbl(c, a_dn);
+  e_rt_epi(c);
+
+  // 6) __sn_sys_write_buf(buf=rcx, len=rdx)
+  bind_lbl(c, cget(c, 36));
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_mov_ri32(c, 1, -11);
+  e_call_iat(c, 1);
+  e_mov_rr(c, 1, 0);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -40);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 2);
+  e_rt_epi(c);
+
+  // 7) __sn_fs_mkdir(path=rcx) -> CreateDirectoryA(rcx, 0)
+  bind_lbl(c, cget(c, 43));
+  e_rt_pro(c);
+  e_xor_rr(c, 2, 2);
+  e_call_iat(c, 9);
+  e_rt_epi(c);
+
+  // 8) __sn_fs_remove(path=rcx) -> DeleteFileA(rcx)
+  bind_lbl(c, cget(c, 44));
+  e_rt_pro(c);
+  e_call_iat(c, 10);
+  e_rt_epi(c);
+
+  // 9) __sn_fs_rename(old=rcx, new=rdx) -> MoveFileExA(rcx, rdx, 1)
+  bind_lbl(c, cget(c, 45));
+  e_rt_pro(c);
+  e_mov_ri32(c, 8, 1);
+  e_call_iat(c, 11);
+  e_rt_epi(c);
+
+  // 10) __sn_proc_run(cmd=rcx) -> CreateProcessA + Wait + GetExitCodeProcess
+  bind_lbl(c, cget(c, 46));
+  let pr_ok = new_lbl(c);
+  let pr_dn = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_call_iat(c, 3); // GetProcessHeap
+  e_mov_rr(c, 1, 0);
+  e_mov_ri32(c, 2, 8); // HEAP_ZERO_MEMORY
+  e_mov_ri32(c, 8, 128);
+  e_call_iat(c, 4); // HeapAlloc
+  e_mov_mr_rbp(c, -32, 0); // si_ptr
+  e2(c, 0xC7, 0x00); e_u32(c, 104); // si.cb = 104
+  e_add_ri32(c, 0, 104);
+  e_mov_mr_rbp(c, -40, 0); // pi_ptr
+  e_xor_rr(c, 1, 1);
+  e_mov_rm_rbp(c, 2, -24);
+  e_xor_rr(c, 8, 8);
+  e_xor_rr(c, 9, 9);
+  e_mov_ri32(c, 0, 1);
+  e_mov_mr_rsp(c, 32, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rsp(c, 40, 0);
+  e_mov_mr_rsp(c, 48, 0);
+  e_mov_mr_rsp(c, 56, 0);
+  e_mov_rm_rbp(c, 0, -32);
+  e_mov_mr_rsp(c, 64, 0);
+  e_mov_rm_rbp(c, 0, -40);
+  e_mov_mr_rsp(c, 72, 0);
+  e_call_iat(c, 12); // CreateProcessA
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, pr_ok);
+  e_mov_ri32(c, 0, -1);
+  e_mov_mr_rbp(c, -56, 0);
+  e_jmp(c, pr_dn);
+  bind_lbl(c, pr_ok);
+  e_mov_rm_rbp(c, 0, -40);
+  e4(c, 0x48, 0x8B, 0x40, 0); // rax = pi.hProcess
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rr(c, 1, 0);
+  e_mov_ri32(c, 2, -1); // INFINITE
+  e_call_iat(c, 13); // WaitForSingleObject
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -56, 0);
+  e_mov_rm_rbp(c, 1, -48);
+  e_lea_rbp(c, 2, -56);
+  e_call_iat(c, 14); // GetExitCodeProcess
+  e_mov_rm_rbp(c, 1, -48);
+  e_call_iat(c, 7); // CloseHandle(hProcess)
+  e_mov_rm_rbp(c, 0, -40);
+  e4(c, 0x48, 0x8B, 0x40, 8); // rax = pi.hThread
+  e_mov_rr(c, 1, 0);
+  e_call_iat(c, 7); // CloseHandle(hThread)
+  bind_lbl(c, pr_dn);
+  e_mov_rm_rbp(c, 1, -32);
+  e_call(c, cget(c, 70)); // HeapFree(si_ptr) 누수 제거
+  e_mov_rm_rbp(c, 0, -56);
+  e_rt_epi(c);
+
+  // 11) __sn_sys_time_ms() -> GetTickCount64()
+  bind_lbl(c, cget(c, 47));
+  e_rt_pro(c);
+  e_call_iat(c, 15);
+  e_rt_epi(c);
+
+  // 12) __sn_dll_open(path=rcx) -> LoadLibraryA(rcx)
+  bind_lbl(c, cget(c, 48));
+  e_rt_pro(c);
+  e_call_iat(c, 16);
+  e_rt_epi(c);
+
+  // 13) __sn_dll_sym(handle=rcx, name=rdx) -> GetProcAddress(rcx, rdx)
+  bind_lbl(c, cget(c, 49));
+  e_rt_pro(c);
+  e_call_iat(c, 17);
+  e_rt_epi(c);
+
+  // 14) __sn_dll_call0(fn=rcx)
+  bind_lbl(c, cget(c, 50));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 15) __sn_dll_call1(fn=rcx, a0=rdx)
+  bind_lbl(c, cget(c, 51));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 16) __sn_dll_call2(fn=rcx, a0=rdx, a1=r8)
+  bind_lbl(c, cget(c, 52));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 17) __sn_dll_call3(fn=rcx, a0=rdx, a1=r8, a2=r9)
+  bind_lbl(c, cget(c, 53));
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_mov_rr(c, 8, 9);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 18) __sn_dll_call4(fn=rcx, a0=rdx, a1=r8, a2=r9, a3=[rsp+40])
+  bind_lbl(c, cget(c, 54));
+  e_mov_rm_rsp(c, 10, 40);
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_mov_rr(c, 8, 9);
+  e_mov_rr(c, 9, 10);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  // 19) __sn_sys_read_stdin(buf=rcx, max=rdx) -> bytes_read (0 on EOF)
+  bind_lbl(c, cget(c, 71));
+  let sr_ok = new_lbl(c);
+  e_rt_pro(c);
+  e_mov_mr_rbp(c, -24, 1);
+  e_mov_mr_rbp(c, -32, 2);
+  e_mov_ri32(c, 1, -10); // STD_INPUT_HANDLE
+  e_call_iat(c, 1);      // GetStdHandle
+  e_mov_rr(c, 1, 0);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -48, 0);
+  e_mov_rm_rbp(c, 2, -24);
+  e_mov_rm_rbp(c, 8, -32);
+  e_lea_rbp(c, 9, -48);
+  e_mov_mr_rsp_i32(c, 32, 0);
+  e_call_iat(c, 6);      // ReadFile
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, sr_ok);
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+  bind_lbl(c, sr_ok);
+  e_mov_rm_rbp(c, 0, -48);
+  e_rt_epi(c);
+
+  // 20~21) __sn_str_cat / __sn_str_from_i64 (OS 공용)
+  emit_rt_str_helpers(c);
+
+  // 22) __sn_cpu_features() -> 캐시된 CPUID+XGETBV 비트마스크 반환
+  return emit_rt_cpu_features(c, 1);
+}
+

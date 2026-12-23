@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.5.0
+﻿# ⚡ Synapse Lang (`snc`) v4.6.0
 
-> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/FMA3/NEON` + `Octagon SMT` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `LSP 3.0 WS` + `Live Breakpoint DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/FMA3/NEON` + `Octagon SMT` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `Central Registry` + `VS Code .vsix` + `LSP 3.0 WS` + `Live Breakpoint DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v4.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` is a zero-dependency, self-hosting systems programming language that combines **Zero-Lifetime Ownership v2** (`let own`, RAII Auto-Drop, Field Split-Borrow, O(1) `region` Bump Arena), first-class **Effects & Contracts (`requires`/`ensures`/`effects`)**, **SSA-O3 + Contract-Guided Optimization (CGO)**, and **cryptographic supply-chain signing (0-Dep RFC 8032 Ed25519)**.  
 A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.dll`)**, **Linux x86-64 ELF64 (static PIE & dynamic `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64 (`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128 (`.wasm`)**, and **`.snb` bytecode** for instant VM execution.
@@ -11,13 +11,16 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 
 ## 🚀 Quick Start
 
-### 1. Single Binary Download
-Download `snc.exe` (`1,840,640 B`, `--release` SSA-O3 3-Stage Fixed Point — **-22.7% smaller & 2.35× faster self-compile vs v4.2.0**) from [v4.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+### 1. Single Binary Download & VS Code Extension (`.vsix`)
+Download `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage Fixed Point) and `synapse-lang-4.6.0.vsix` from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0). Place `snc.exe` in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksum (v4.5.0 --release 3-Stage Fixed Point)
+# Verify SHA-256 checksum (v4.6.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 19A43098F2E850FBC2D151CB3ABDCE724387521E3971240FBACD8D634ADDD856
+# Expected: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
+
+# Install the zero-dependency VS Code extension (LSP 3.0 + Live DAP + Syntax + Snippets)
+code --install-extension synapse-lang-4.6.0.vsix
 ```
 
 ### 2. Initialize, Verify, Build & Run
@@ -93,7 +96,7 @@ snc build app.sn --target bytecode -o app.snb
 | `snc run <in.sn> [--vm] [--sandbox] [--leak-fail] [--json]` | Run natively or inside the generational memory-guarded bytecode VM |
 | `snc test <test.sn> [--vm] [--sandbox] [--leak-fail]` | Auto-discover and run `pub fn test_*()` suites |
 | `snc eval "<expr>" [--json] [--sandbox]` / `snc repl` / `snc vm-rpc` | Immediate expression eval, interactive REPL, and persistent NDJSON AI/MCP worker |
-| `snc pkg <list\|add\|sync\|lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | Dependency lockfiles + **0-Dep RFC 8032 Ed25519** asymmetric signing (`advapi32` / `/dev/urandom` CSPRNG) |
+| `snc pkg <search\|publish\|install\|list\|add\|sync\|lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | Central Registry client + lockfiles + **0-Dep RFC 8032 Ed25519** signing (`advapi32` / `/dev/urandom` CSPRNG) |
 | `snc lsp` | 0-Dep stdio JSON-RPC 2.0 **LSP 3.0** server (diagnostics, hover, definition, references, **real `rename`**, **type-inferred `inlayHint`**, **diagnostic-aware `codeAction`**, completion) |
 | `snc dap` | 0-Dep stdio JSON-RPC **DAP** server backed by `snc_vm` (`launch` execution, `stackTrace`, `variables`, `next`/`stepIn`, live **`evaluate`**) |
 | `snc cimport` / `rsimport` / `cppimport` / `bindgen` | Zero-overhead C / Rust (`catch_unwind`) / C++ (`try/catch`) / Tauri v2 binding generators |
@@ -102,7 +105,13 @@ snc build app.sn --target bytecode -o app.snb
 
 ---
 
-## 🔐 Key Architecture Highlights (v4.0 – v4.5)
+## 🔐 Key Architecture Highlights (v4.0 – v4.6)
+
+- **VS Code Extension (`.vsix`) & Central Package Registry (`editors/vscode-synapse/`, `registry/`)**:
+  - Zero-npm-dependency VS Code extension bundled with `bun build` and packaged into `synapse-lang-4.6.0.vsix` (`10.1 KB`), integrating `snc lsp` (stdio JSON-RPC 2.0), `snc dap` (`DebugAdapterExecutable`), TextMate grammar, snippets, and quick commands.
+  - Standalone 0-Dep Bun HTTP Registry server (`bun run registry/server.ts`, `GET /health`, `/index.jsonl`, `/api/v1/search`, `/api/v1/packages/:name`, `/packages/:name/:ver/:file`, `POST /api/v1/publish`) paired with built-in `snc pkg search|publish|install` featuring SemVer resolution and mandatory SHA-256 + RFC 8032 Ed25519 tamper rejection.
+- **Modular Compiler Architecture (`snc_self.sn` 4,703 LOC + `snc_runtime_x64.sn` + `snc_cli.sn`)**:
+  - Extracted Win64/Linux ELF64 x86-64 runtime emitters (`selfhost/snc_runtime_x64.sn`) and CLI subcommand handlers (`selfhost/snc_cli.sn`), reducing `selfhost/snc_self.sn` by **-28.4%** while maintaining 3-stage bit-identical fixed-point self-hosting (`fns=798`, `smt=0`).
 
 - **Full-Coverage SSA-O3, 8K Capacity & AVX2/FMA3/NEON (`snc_ssa`, `snc_ssa_opt`, `snc_regalloc`, `snc_autovec`, `snc_arm64`)**:
   - String literals (`OP_STR` RIP-relative LEA / ARM64 `ADR`) and `impl` method calls promoted directly to SSA-O3 + LICM; 4× expanded compiler tables (`8,192` functions/strings/IAT, `16,384`-slot `fn_htab`, multi-error diagnostic collection).

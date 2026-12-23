@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.5.0
+﻿# ⚡ Synapse Lang (`snc`) v4.6.0
 
-> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/FMA3/NEON` · `관계형 SMT` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `크로스파일 LSP 3.0` · `라이브 브레이크포인트 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/FMA3/NEON` · `관계형 SMT` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `중앙 패키지 레지스트리` · `VS Code .vsix` · `크로스파일 LSP 3.0` · `라이브 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v4.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2**(`let own`, RAII Auto-Drop, 필드 분리 차용, O(1) `region` 범프 아레나), 1급 **효과·계약(`requires`/`ensures`/`effects`)**, **SSA-O3 + 계약 기반 최적화(CGO)**, **0-Dep RFC 8032 Ed25519 전자서명**을 단일 컴파일러에 통합한 시스템 프로그래밍 언어입니다.  
 단일 `snc.exe` 바이너리로 **Windows x86-64 PE32+(`.exe`/`.dll`)**, **Linux x86-64 ELF64(정적 PIE / 동적 `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64(`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128(`.wasm`)**, **`.snb` 바이트코드**를 외부 툴체인 없이 직접 생성합니다.
@@ -11,13 +11,16 @@
 
 ## 🚀 빠른 시작
 
-### 1. 단일 바이너리 다운로드
-[v4.5.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.5.0)에서 `snc.exe` (`1,840,640 B`, `--release` SSA-O3 3-Stage 고정점 — **v4.2.0 대비 크기 -22.7% · 자가 컴파일 2.35× 가속**)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
+### 1. 단일 바이너리 다운로드 및 VS Code 확장(`.vsix`) 설치
+[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage 고정점)와 `synapse-lang-4.6.0.vsix`를 내려받아 즉시 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v4.5.0 --release 3-Stage 고정점)
+# SHA-256 무결성 검증 (v4.6.0 --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: 19A43098F2E850FBC2D151CB3ABDCE724387521E3971240FBACD8D634ADDD856
+# 기대값: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
+
+# 0-Dep VS Code 공식 확장 설치 (LSP 3.0 · 라이브 DAP · 구문 강조 · 스니펫)
+code --install-extension synapse-lang-4.6.0.vsix
 ```
 
 ### 2. 프로젝트 생성 · 엄격 검증 · 빌드 및 실행
@@ -84,11 +87,19 @@ snc build app.sn --target bytecode -o app.snb
 | `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Micro-TCB 정적 증명(SMT 관계형 계약, 소유권 v2, 효과 격리, `unsafe` 금지) |
 | `snc check <in.sn> [--strict] [--json]` | 고속 증분 타입·효과·소유권 검사 + AI Fix-It JSON 출력 |
 | `snc run` / `snc test` / `snc eval` / `snc repl` / `snc vm-rpc` | 네이티브 및 세대-태그 힙 가드 VM(`--vm --sandbox --leak-fail`) 즉시 실행 |
-| `snc pkg <lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | 결정론적 락파일 + **0-Dep RFC 8032 Ed25519** 키쌍 생성/서명/검증 (`advapi32`·`/dev/urandom`) |
+| `snc pkg <search\|publish\|install\|lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | 중앙 레지스트리 검색·게시·설치 + **0-Dep RFC 8032 Ed25519** 서명·변조 검증 (`bun run registry/server.ts` 연동) |
 | `snc lsp` | 0-Dep **LSP 3.0** 서버 (진단, 호버, 정의, **워크스페이스 크로스-파일 `references`/`rename`**, **타입 추론 `inlayHint`**, **진단 연동 `codeAction`**) |
 | `snc dap` | `snc_vm` **실시간 브레이크포인트 정지·라인 스텝(`next`/`stepIn`/`continue`)·라이브 지역변수 값 조회·`evaluate`** DAP 디버거 |
 | `snc cimport` / `rsimport` / `cppimport` / `bindgen` | C / Rust / C++ / Tauri v2 자동 바인딩 생성기 |
 | `snc evolve` / `snc snn` / `snc bootstrap` | 시계열 자가진화 원장, Q16.16 SNN v2.0 (양방향 STDP·불응기·적응임계치·1024 해시·PGO 연동), 3단계 고정점 부트스트랩 |
+
+---
+
+## 📦 중앙 패키지 레지스트리 및 에디터 확장 (v4.6.0)
+
+- **VS Code 확장 (`editors/vscode-synapse/`)**: npm 의존성 0%, `bun build` 번들링 + OPC 표준 `.vsix` 패키징(`synapse-lang-4.6.0.vsix`, `10.1 KB`). `snc lsp`·`snc dap` 자동 연결, 구문 강조, 스니펫, 빠른 검증/실행 커맨드 제공.
+- **중앙 패키지 레지스트리 (`registry/server.ts`, `registry/index.jsonl`)**: 0-Dep Bun 네이티브 HTTP 서버(`bun run registry/server.ts`)와 `snc pkg search / publish / install` 클라이언트 내장. SemVer 버전 해결 및 SHA-256 + RFC 8032 Ed25519 서명 변조 즉시 차단.
+- **컴파일러 모듈화**: `selfhost/snc_runtime_x64.sn`(925줄)·`selfhost/snc_cli.sn`(955줄) 분리로 `selfhost/snc_self.sn`을 `4,703`줄(-28.4%)로 경량화하고 3단계 고정점(`fns=798`, `smt=0`) 유지.
 
 ---
 
