@@ -1,0 +1,514 @@
+// Synapse Lang v3.0.0 순수 .sn AArch64 (ARM64) 네이티브 백엔드 + NEON SIMD + ELF64(EM_AARCH64) 빌더
+// 파일: selfhost/snc_arm64.sn
+// - 타깃: `--target arm64-linux` (Linux AArch64 정적 ELF64, e_machine=183, SVC #0 syscall 직결)
+//        `--target arm64-macos` (snc_macho.sn 연동, Apple Silicon Mach-O 64 + Ad-Hoc SHA-256 코드서명)
+// - AAPCS64 ABI: X0..X7 인자, X0 반환, X19..X28 callee-saved, X29=FP, X30=LR, SP 16B 정렬
+// - SSA IR(snc_ssa.sn + snc_ssa_opt.sn)을 직접 32-bit 고정폭 AArch64 + NEON 기계어로 방출!
+
+// ===================== AArch64 32-bit 명령어 인코더 =====================
+
+pub fn a64_emit(c: i64, w: i64) -> i64 effects { mem } {
+  return e_u32(c, w);
+}
+
+// MOVZ Xd, #imm16, LSL #(hw*16) -> 0xD2800000 | (hw<<21) | (imm16<<5) | rd
+pub fn a64_movz(c: i64, rd: i64, imm16: i64, hw: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xD2800000, bit_or(shl(bit_and(hw, 3), 21), bit_or(shl(bit_and(imm16, 65535), 5), bit_and(rd, 31)))));
+}
+
+// MOVK Xd, #imm16, LSL #(hw*16) -> 0xF2800000 | (hw<<21) | (imm16<<5) | rd
+pub fn a64_movk(c: i64, rd: i64, imm16: i64, hw: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xF2800000, bit_or(shl(bit_and(hw, 3), 21), bit_or(shl(bit_and(imm16, 65535), 5), bit_and(rd, 31)))));
+}
+
+// MOVN Xd, #imm16 -> 0x92800000
+pub fn a64_movn(c: i64, rd: i64, imm16: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x92800000, bit_or(shl(bit_and(imm16, 65535), 5), bit_and(rd, 31))));
+}
+
+// 64비트 상수 적재 (최소 명령어)
+pub fn a64_mov_imm64(c: i64, rd: i64, val: i64) -> i64 effects { mem } {
+  if val >= 0 && val <= 65535 {
+    return a64_movz(c, rd, val, 0);
+  }
+  if val < 0 && val >= -65536 {
+    return a64_movn(c, rd, bit_and(-1 - val, 65535));
+  }
+  a64_movz(c, rd, bit_and(val, 65535), 0);
+  let h1 = bit_and(shr(val, 16), 65535);
+  let h2 = bit_and(shr(val, 32), 65535);
+  let h3 = bit_and(shr(val, 48), 65535);
+  if h1 != 0 { a64_movk(c, rd, h1, 1); }
+  if h2 != 0 { a64_movk(c, rd, h2, 2); }
+  if h3 != 0 { a64_movk(c, rd, h3, 3); }
+  return 0;
+}
+
+// MOV Xd, Xm -> ORR Xd, XZR(31), Xm (0xAA0003E0 | (rm<<16) | rd)
+pub fn a64_mov_rr(c: i64, rd: i64, rm: i64) -> i64 effects { mem } {
+  if rd == rm { return 0; }
+  return a64_emit(c, bit_or(0xAA0003E0, bit_or(shl(bit_and(rm, 31), 16), bit_and(rd, 31))));
+}
+
+// ADD Xd, Xn, Xm (0x8B000000) / SUB Xd, Xn, Xm (0xCB000000)
+pub fn a64_add_rr(c: i64, rd: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x8B000000, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+pub fn a64_sub_rr(c: i64, rd: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xCB000000, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+
+// ADD/SUB imm12: ADD Xd, Xn, #imm12 (0x91000000), SUB (0xD1000000)
+pub fn a64_add_imm(c: i64, rd: i64, rn: i64, imm12: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x91000000, bit_or(shl(bit_and(imm12, 4095), 10), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+pub fn a64_sub_imm(c: i64, rd: i64, rn: i64, imm12: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xD1000000, bit_or(shl(bit_and(imm12, 4095), 10), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+
+// MUL Xd, Xn, Xm -> MADD Xd, Xn, Xm, XZR (0x9B007C00)
+pub fn a64_mul_rr(c: i64, rd: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x9B007C00, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+
+// SDIV Xd, Xn, Xm (0x9AC00C00)
+pub fn a64_sdiv_rr(c: i64, rd: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x9AC00C00, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+
+// MSUB Xd, Xn, Xm, Xa -> Xa - Xn*Xm (0x9B008000 | (rm<<16) | (ra<<10) | (rn<<5) | rd)
+pub fn a64_msub(c: i64, rd: i64, rn: i64, rm: i64, ra: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x9B008000, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(ra, 31), 10), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31))))));
+}
+
+// AND (0x8A000000), ORR (0xAA000000), EOR (0xCA000000), LSLV (0x9AC02000), LSRV (0x9AC02400)
+pub fn a64_alu_rr(c: i64, base_op: i64, rd: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(base_op, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
+}
+
+// CMP Xn, Xm -> SUBS XZR, Xn, Xm (0xEB00001F)
+pub fn a64_cmp_rr(c: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xEB00001F, bit_or(shl(bit_and(rm, 31), 16), shl(bit_and(rn, 31), 5))));
+}
+
+// CSET Xd, cond -> CSINC Xd, XZR, XZR, invert(cond) (0x9A9F07E0 | (inv_cond<<12) | rd)
+pub fn a64_cset(c: i64, rd: i64, cc: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x9A9F07E0, bit_or(shl(bit_and(bit_xor(cc, 1), 15), 12), bit_and(rd, 31))));
+}
+
+// STP X29, X30, [SP, #-16]! (0xA9BF7BFD) / LDP X29, X30, [SP], #16 (0xA8C17BFD)
+pub fn a64_pro_fp(c: i64) -> i64 effects { mem } {
+  a64_emit(c, 0xA9BF7BFD); // stp x29, x30, [sp, #-16]!
+  return a64_add_imm(c, 29, 31, 0); // mov x29, sp
+}
+pub fn a64_epi_fp(c: i64) -> i64 effects { mem } {
+  a64_add_imm(c, 31, 29, 0); // mov sp, x29
+  a64_emit(c, 0xA8C17BFD);   // ldp x29, x30, [sp], #16
+  return a64_emit(c, 0xD65F03C0); // ret
+}
+
+// LDR Xt, [Xn, #uoff8] (0xF9400000 | ((uoff/8)<<10) | (rn<<5) | rt)
+pub fn a64_ldr_uoff(c: i64, rt: i64, rn: i64, off: i64) -> i64 effects { mem } {
+  let sc = bit_and(shr(off, 3), 4095);
+  return a64_emit(c, bit_or(0xF9400000, bit_or(shl(sc, 10), bit_or(shl(bit_and(rn, 31), 5), bit_and(rt, 31)))));
+}
+// STR Xt, [Xn, #uoff8] (0xF9000000)
+pub fn a64_str_uoff(c: i64, rt: i64, rn: i64, off: i64) -> i64 effects { mem } {
+  let sc = bit_and(shr(off, 3), 4095);
+  return a64_emit(c, bit_or(0xF9000000, bit_or(shl(sc, 10), bit_or(shl(bit_and(rn, 31), 5), bit_and(rt, 31)))));
+}
+// LDR Xt, [Xn, Xm, LSL #3] (0xF8607800) / STR Xt, [Xn, Xm, LSL #3] (0xF8207800)
+pub fn a64_ldr_idx8(c: i64, rt: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xF8607800, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rt, 31)))));
+}
+pub fn a64_str_idx8(c: i64, rt: i64, rn: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xF8207800, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rt, 31)))));
+}
+
+// NEON 128-bit Vector ops: ADD Vd.2D, Vn.2D, Vm.2D (0x4EE08400), FADD Vd.4S (0x4E20D400), FMUL Vd.4S (0x6E20DC00), FMLA Vd.4S (0x4E20CC00)
+pub fn a64_neon_op(c: i64, base_op: i64, vd: i64, vn: i64, vm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(base_op, bit_or(shl(bit_and(vm, 31), 16), bit_or(shl(bit_and(vn, 31), 5), bit_and(vd, 31)))));
+}
+
+// Scalar f64: FADD Dd, Dn, Dm (0x1E602800), FSUB (0x1E603800), FMUL (0x1E600800), FDIV (0x1E601800)
+pub fn a64_f64_rr(c: i64, base_op: i64, dd: i64, dn: i64, dm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(base_op, bit_or(shl(bit_and(dm, 31), 16), bit_or(shl(bit_and(dn, 31), 5), bit_and(dd, 31)))));
+}
+
+// FMOV Dd, Xn (0x9E670000) / FMOV Xd, Dn (0x9E660000)
+pub fn a64_fmov_dx(c: i64, dd: i64, xn: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x9E670000, bit_or(shl(bit_and(xn, 31), 5), bit_and(dd, 31))));
+}
+pub fn a64_fmov_xd(c: i64, xd: i64, dn: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x9E660000, bit_or(shl(bit_and(dn, 31), 5), bit_and(xd, 31))));
+}
+
+// SVC #imm16 -> 0xD4000001 | (imm16<<5) (Linux: SVC #0, macOS: SVC #0x80)
+pub fn a64_svc(c: i64, imm16: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xD4000001, shl(bit_and(imm16, 65535), 5)));
+}
+
+// AArch64 라벨 분기 fixup 기록 (fix_next에 인코딩 종류 저장: 100=B, 101=BL, 200+cc=B.cond)
+pub fn a64_b(c: i64, lbl: i64) -> i64 effects { mem } {
+  let pos = cget(c, 9);
+  a64_emit(c, 0x14000000);
+  return add_fix(c, pos, 100, lbl);
+}
+pub fn a64_bl(c: i64, lbl: i64) -> i64 effects { mem } {
+  let pos = cget(c, 9);
+  a64_emit(c, 0x94000000);
+  return add_fix(c, pos, 101, lbl);
+}
+pub fn a64_bcc(c: i64, a64_cc: i64, lbl: i64) -> i64 effects { mem } {
+  let pos = cget(c, 9);
+  a64_emit(c, bit_or(0x54000000, bit_and(a64_cc, 15)));
+  return add_fix(c, pos, 200 + bit_and(a64_cc, 15), lbl);
+}
+
+// x86 cc -> AArch64 cond 변환 (0x4=EQ->0, 0x5=NE->1, 0xC=LT->11, 0xD=GE->10, 0xE=LE->13, 0xF=GT->12)
+pub fn a64_cc_from_x86(xcc: i64) -> i64 effects { pure } {
+  if xcc == 0x4 { return 0; }
+  if xcc == 0x5 { return 1; }
+  if xcc == 0xC { return 11; }
+  if xcc == 0xD { return 10; }
+  if xcc == 0xE { return 13; }
+  return 12;
+}
+
+// AArch64 분기 패치
+pub fn a64_patch_labels(c: i64) -> i64 effects { mem } {
+  let fcnt = cget(c, 15);
+  let fpos = cget(c, 12);
+  let fkind = cget(c, 13);
+  let flbl = cget(c, 14);
+  let loff = cget(c, 10);
+  let code = cget(c, 8);
+  let mut i = 0;
+  while i < fcnt {
+    let pos = mem_get_i64(fpos, i);
+    let kind = mem_get_i64(fkind, i);
+    let lid = mem_get_i64(flbl, i);
+    let target = mem_get_i64(loff, lid);
+    if target < 0 { return 1; }
+    let delta_ins = shr(target - pos, 2); // 4바이트 단위 워드 오프셋
+    if kind == 100 {
+      buf_u32(code, pos, bit_or(0x14000000, bit_and(delta_ins, 0x03FFFFFF)));
+    } else if kind == 101 {
+      buf_u32(code, pos, bit_or(0x94000000, bit_and(delta_ins, 0x03FFFFFF)));
+    } else if kind >= 200 && kind < 216 {
+      let cc = kind - 200;
+      buf_u32(code, pos, bit_or(0x54000000, bit_or(shl(bit_and(delta_ins, 0x7FFFF), 5), cc)));
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ===================== SSA IR -> AArch64 네이티브 코드젠 =====================
+// 슬롯 기반 안전 AArch64 lowering: 모든 SSA 값 id는 프레임 [SP + 16 + id*8] 또는 레지스터에 매핑 (X9, X10, X11 스크래치)
+
+pub fn a64_load_val(c: i64, sc: i64, v: i64, dst: i64) -> i64 effects { mem } {
+  if v < 0 { return a64_movz(c, dst, 0, 0); }
+  let op = mem_get_i64(mem_get_i64(sc, 2), v);
+  if op == 1 || op == 2 {
+    return a64_mov_imm64(c, dst, mem_get_i64(mem_get_i64(sc, 7), v));
+  }
+  let off = 16 + v * 8;
+  if off < 32760 { return a64_ldr_uoff(c, dst, 31, off); }
+  a64_mov_imm64(c, 12, off);
+  a64_add_rr(c, 12, 31, 12);
+  return a64_ldr_uoff(c, dst, 12, 0);
+}
+
+pub fn a64_store_val(c: i64, v: i64, src: i64) -> i64 effects { mem } {
+  let off = 16 + v * 8;
+  if off < 32760 { return a64_str_uoff(c, src, 31, off); }
+  a64_mov_imm64(c, 12, off);
+  a64_add_rr(c, 12, 31, 12);
+  return a64_str_uoff(c, src, 12, 0);
+}
+
+pub fn a64_emit_edge_phis(c: i64, sc: i64, from_bb: i64, to_bb: i64) -> i64 effects { mem } {
+  let heads = mem_get_i64(sc, 45);
+  let inext = mem_get_i64(sc, 47);
+  let ops = mem_get_i64(sc, 2);
+  let flags = mem_get_i64(sc, 9);
+  let phead = mem_get_i64(sc, 30);
+  let pbb = mem_get_i64(sc, 27);
+  let pval = mem_get_i64(sc, 28);
+  let pnext = mem_get_i64(sc, 29);
+  let mut id = mem_get_i64(heads, to_bb);
+  while id >= 0 {
+    if bit_and(mem_get_i64(flags, id), 1) == 0 && mem_get_i64(ops, id) == 4 {
+      let mut pc = mem_get_i64(phead, id);
+      while pc >= 0 {
+        if mem_get_i64(pbb, pc) == from_bb {
+          let pv = mem_get_i64(pval, pc);
+          a64_load_val(c, sc, pv, 9);
+          a64_store_val(c, id, 9);
+        }
+        pc = mem_get_i64(pnext, pc);
+      }
+    }
+    id = mem_get_i64(inext, id);
+  }
+  return 0;
+}
+
+pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
+  let ninst = mem_get_i64(sc, 1);
+  let fsz = bit_and(32 + ninst * 8 + 15, -16);
+  a64_pro_fp(c);
+  if fsz > 0 && fsz < 4096 { a64_sub_imm(c, 31, 31, fsz); }
+  else if fsz >= 4096 {
+    a64_mov_imm64(c, 12, fsz);
+    a64_sub_rr(c, 31, 31, 12);
+  }
+
+  let epi = new_lbl(c);
+  let nrpo = mem_get_i64(sc, 70);
+  let rpo = mem_get_i64(sc, 68);
+  let bb_lbl = mem_get_i64(sc, 17);
+  let heads = mem_get_i64(sc, 45);
+  let inext = mem_get_i64(sc, 47);
+  let ops = mem_get_i64(sc, 2);
+  let a_arr = mem_get_i64(sc, 4);
+  let b_arr = mem_get_i64(sc, 5);
+  let cop_arr = mem_get_i64(sc, 6);
+  let flags = mem_get_i64(sc, 9);
+  let cargs = mem_get_i64(sc, 31);
+
+  let mut bb = 0;
+  let nbb = mem_get_i64(sc, 10);
+  while bb < nbb { mem_set_i64(bb_lbl, bb, new_lbl(c)); bb = bb + 1; }
+
+  // 엔트리 파라미터(X0..X7)를 OP_ARG 슬롯에 저장
+  let mut id = mem_get_i64(heads, 0);
+  while id >= 0 {
+    if bit_and(mem_get_i64(flags, id), 1) == 0 && mem_get_i64(ops, id) == 3 {
+      let pi = mem_get_i64(a_arr, id);
+      if pi < 8 { a64_store_val(c, id, pi); }
+    }
+    id = mem_get_i64(inext, id);
+  }
+
+  let mut ri = 0;
+  while ri < nrpo {
+    let cbb = mem_get_i64(rpo, ri);
+    bind_lbl(c, mem_get_i64(bb_lbl, cbb));
+    id = mem_get_i64(heads, cbb);
+    while id >= 0 {
+      if bit_and(mem_get_i64(flags, id), 1) == 0 {
+        let op = mem_get_i64(ops, id);
+        let oa = mem_get_i64(a_arr, id);
+        let ob = mem_get_i64(b_arr, id);
+        let oc = mem_get_i64(cop_arr, id);
+        if op == 10 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_add_rr(c, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 11 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_sub_rr(c, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 12 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_mul_rr(c, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 13 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_sdiv_rr(c, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 14 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_sdiv_rr(c, 11, 9, 10); a64_msub(c, 9, 11, 10, 9); a64_store_val(c, id, 9); }
+        else if op == 15 { a64_load_val(c, sc, oa, 9); a64_sub_rr(c, 9, 31, 9); a64_store_val(c, id, 9); }
+        else if op == 16 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_alu_rr(c, 0x8A000000, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 17 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_alu_rr(c, 0xAA000000, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 18 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_alu_rr(c, 0xCA000000, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 19 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_alu_rr(c, 0x9AC02000, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op == 20 { a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_alu_rr(c, 0x9AC02400, 9, 9, 10); a64_store_val(c, id, 9); }
+        else if op >= 21 && op <= 24 {
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10);
+          a64_fmov_dx(c, 0, 9); a64_fmov_dx(c, 1, 10);
+          let mut fop = 0x1E602800;
+          if op == 22 { fop = 0x1E603800; } else if op == 23 { fop = 0x1E600800; } else if op == 24 { fop = 0x1E601800; }
+          a64_f64_rr(c, fop, 0, 0, 1);
+          a64_fmov_xd(c, 9, 0);
+          a64_store_val(c, id, 9);
+        } else if op == 30 {
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10);
+          a64_cmp_rr(c, 9, 10);
+          a64_cset(c, 9, a64_cc_from_x86(oc));
+          a64_store_val(c, id, 9);
+        } else if op == 40 {
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10);
+          a64_ldr_idx8(c, 9, 9, 10); a64_store_val(c, id, 9);
+        } else if op == 41 {
+          a64_load_val(c, sc, oa, 9); a64_load_val(c, sc, ob, 10); a64_load_val(c, sc, oc, 11);
+          a64_str_idx8(c, 11, 9, 10);
+        } else if op == 50 || op == 51 {
+          let mut ai = 0;
+          while ai < oc && ai < 8 {
+            a64_load_val(c, sc, mem_get_i64(cargs, ob + ai), ai);
+            ai = ai + 1;
+          }
+          let mut tlbl = oa;
+          if op == 51 { tlbl = cget(c, oa); }
+          a64_bl(c, tlbl);
+          a64_store_val(c, id, 0);
+        } else if op == 60 {
+          a64_emit_edge_phis(c, sc, cbb, oa);
+          a64_b(c, mem_get_i64(bb_lbl, oa));
+        } else if op == 61 {
+          a64_load_val(c, sc, oa, 9);
+          a64_cmp_rr(c, 9, 31);
+          a64_bcc(c, 0, mem_get_i64(bb_lbl, oc)); // B.EQ false_bb
+          a64_b(c, mem_get_i64(bb_lbl, ob));      // B true_bb
+        } else if op == 62 {
+          a64_load_val(c, sc, oa, 0);
+          a64_b(c, epi);
+        }
+      }
+      id = mem_get_i64(inext, id);
+    }
+    ri = ri + 1;
+  }
+
+  bind_lbl(c, epi);
+  return a64_epi_fp(c);
+}
+
+// ===================== AArch64 런타임(print_i64 / _start) + Linux ELF64(EM_AARCH64=183) =====================
+
+pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
+  // 0) 엔트리 트램펄린 `_start` -> BL main -> exit(X0)
+  let main_lbl = cget(c, 37);
+  a64_bl(c, main_lbl);
+  if is_macos != 0 {
+    a64_movz(c, 16, 1, 0); // macOS ARM64 SYS_exit = 1 (in X16)
+    a64_svc(c, 0x80);
+  } else {
+    a64_movz(c, 8, 93, 0); // Linux ARM64 SYS_exit = 93 (in X8)
+    a64_svc(c, 0);
+  }
+
+  // 1) __sn_print_i64(X0=val) -> ASCII 변환 후 stdout(1) write syscall
+  bind_lbl(c, cget(c, 31));
+  a64_pro_fp(c);
+  a64_sub_imm(c, 31, 31, 64);
+  // 단순 10진수 출력 (X0 -> [SP..SP+32], write(1, ptr, len))
+  let l_neg = new_lbl(c); let l_pos = new_lbl(c); let l_loop = new_lbl(c);
+  a64_mov_rr(c, 9, 0);       // X9 = val
+  a64_movz(c, 10, 0, 0);     // X10 = neg
+  a64_cmp_rr(c, 9, 31);
+  a64_bcc(c, 10, l_pos);     // B.GE l_pos
+  a64_movz(c, 10, 1, 0);
+  a64_sub_rr(c, 9, 31, 9);
+  bind_lbl(c, l_pos);
+  a64_add_imm(c, 11, 31, 48);// X11 = end ptr
+  a64_movz(c, 12, 10, 0);    // '\n'
+  a64_sub_imm(c, 11, 11, 1);
+  // STRB W12, [X11] (0x3900016C)
+  a64_emit(c, 0x3900016C);
+  a64_movz(c, 13, 10, 0);    // divisor = 10
+  bind_lbl(c, l_loop);
+  a64_sdiv_rr(c, 14, 9, 13); // q = X9 / 10
+  a64_msub(c, 15, 14, 13, 9);// r = X9 - q*10
+  a64_add_imm(c, 15, 15, 48);// '0' + r
+  a64_sub_imm(c, 11, 11, 1);
+  // STRB W15, [X11] (0x3900016F)
+  a64_emit(c, 0x3900016F);
+  a64_mov_rr(c, 9, 14);
+  a64_cmp_rr(c, 9, 31);
+  a64_bcc(c, 1, l_loop);     // B.NE l_loop
+  a64_cmp_rr(c, 10, 31);
+  a64_bcc(c, 0, l_neg);      // B.EQ skip '-'
+  a64_movz(c, 15, 45, 0);
+  a64_sub_imm(c, 11, 11, 1);
+  a64_emit(c, 0x3900016F);
+  bind_lbl(c, l_neg);
+  a64_movz(c, 0, 1, 0);      // fd = 1 (stdout)
+  a64_mov_rr(c, 1, 11);      // buf = X11
+  a64_add_imm(c, 2, 31, 48);
+  a64_sub_rr(c, 2, 2, 11);   // len = end - ptr
+  if is_macos != 0 {
+    a64_movz(c, 16, 4, 0);   // macOS SYS_write = 4
+    a64_svc(c, 0x80);
+  } else {
+    a64_movz(c, 8, 64, 0);   // Linux ARM64 SYS_write = 64
+    a64_svc(c, 0);
+  }
+  a64_movz(c, 0, 0, 0);
+  return a64_epi_fp(c);
+}
+
+// 전체 함수 AArch64 컴파일 드라이버 (SSA IR -> AArch64 기계어)
+pub fn a64_compile_all_fns(c: i64, is_macos: i64) -> i64 effects { mem } {
+  a64_emit_rt(c, is_macos);
+  cset(c, 7, 0);
+  let op_arrow = '-' * 256 + '>';
+  while cur_k(c) != 5 && cget(c, 30) == 0 {
+    if is_kw3(c, 'p', 'u', 'b') { adv(c); }
+    if is_kw2(c, 'f', 'n') {
+      adv(c);
+      let fp = cur_p(c); let fl = cur_l(c); adv(c);
+      let flbl = find_fn(c, fp, fl);
+      let fidx = find_fn_idx(c, fp, fl);
+      bind_lbl(c, flbl);
+      let p_pos = mem_alloc(128); let p_len = mem_alloc(128);
+      let p_ty = mem_alloc(128); let p_i32 = mem_alloc(128);
+      expect_sym(c, '(');
+      let mut pidx = 0;
+      if !is_sym(c, ')') {
+        let mut more = 1;
+        while more != 0 {
+          mem_set_i64(p_pos, pidx, cur_p(c)); mem_set_i64(p_len, pidx, cur_l(c)); adv(c);
+          expect_sym(c, ':');
+          mem_set_i64(p_i32, pidx, is_kw3(c, 'i', '3', '2'));
+          mem_set_i64(p_ty, pidx, parse_type_code(c));
+          pidx = pidx + 1;
+          if is_sym(c, ',') { adv(c); } else { more = 0; }
+        }
+      }
+      expect_sym(c, ')');
+      let mut rty = 0;
+      if is_sym(c, op_arrow) { adv(c); rty = parse_type_code(c); }
+      let mut eff = 1;
+      while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') { adv(c); eff = parse_effects_mask(c); }
+        else { adv(c); skip_braces(c); }
+      }
+      let bt = cget(c, 7);
+      let sc = ssa_build_fn(c, bt, p_pos, p_len, p_ty, p_i32, pidx, rty, eff, fidx);
+      mem_free(p_pos); mem_free(p_len); mem_free(p_ty); mem_free(p_i32);
+      if sc == 0 { return 7; }
+      ssa_optimize(sc);
+      a64_codegen_ssa_fn(c, sc);
+    } else {
+      adv(c);
+    }
+  }
+  return a64_patch_labels(c);
+}
+
+// Linux AArch64 정적 ELF64 실행 파일 빌더 (e_machine = 183 = EM_AARCH64)
+pub fn build_elf64_arm64_exe(c: i64) -> i64 effects { mem } {
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let out = cget(c, 41);
+  let hdr_sz = 128; // 64B Elf64_Ehdr + 56B Elf64_Phdr + 8B pad
+  let total = hdr_sz + clen;
+  let mut i = 0;
+  while i < hdr_sz { mem_set_u8(out, i, 0); i = i + 1; }
+  // ELF64 Magic + 64-bit LE + Linux/SysV
+  mem_set_u8(out, 0, 0x7F); mem_set_u8(out, 1, 'E'); mem_set_u8(out, 2, 'L'); mem_set_u8(out, 3, 'F');
+  mem_set_u8(out, 4, 2); mem_set_u8(out, 5, 1); mem_set_u8(out, 6, 1);
+  buf_u16(out, 16, 2);   // ET_EXEC
+  buf_u16(out, 18, 183); // EM_AARCH64 (0xB7)
+  buf_u32(out, 20, 1);   // EV_CURRENT
+  let base_va = 0x400000;
+  buf_u64(out, 24, base_va + hdr_sz); // e_entry
+  buf_u64(out, 32, 64);               // e_phoff
+  buf_u16(out, 52, 64);               // e_ehsize
+  buf_u16(out, 54, 56);               // e_phentsize
+  buf_u16(out, 56, 1);                // e_phnum
+  // PT_LOAD (RX)
+  buf_u32(out, 64, 1);       // PT_LOAD
+  buf_u32(out, 68, 5);       // PF_R | PF_X
+  buf_u64(out, 72, 0);       // p_offset
+  buf_u64(out, 80, base_va); // p_vaddr
+  buf_u64(out, 88, base_va); // p_paddr
+  buf_u64(out, 96, total);   // p_filesz
+  buf_u64(out, 104, total);  // p_memsz
+  buf_u64(out, 112, 0x10000);// p_align (64KB ARM64 page)
+  i = 0;
+  while i < clen { mem_set_u8(out, hdr_sz + i, mem_get_u8(code, i)); i = i + 1; }
+  return total;
+}

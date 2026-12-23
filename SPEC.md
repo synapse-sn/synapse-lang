@@ -1,7 +1,7 @@
-# Synapse Lang (`.sn` v2.0.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v3.0.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 2.0.0 (프로덕션 100% 셀프호스팅 `snc` v2.0.0 + 독립 Micro-TCB 커널 + 0-Dep Rust 레퍼런스 TCB `crates/`)  
-> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · WebAssembly 1.0 MVP · 세대-태그 안전 바이트코드 VM 트리플 백엔드, 소유권 v2 · CaMeL 보안 타입(`Tainted`/`Secret`/`Trusted`) · 능력 효과(`effects`) · 관계형 구간 계약(`requires`/`ensures`) 1급 시민화.
+> **버전**: 3.0.0 (풀 프로덕션 0-Dep 셀프호스팅 `snc` v3.0.0 — SSA `-O3` + AVX2 자동 벡터화 + LTO/PGO + 풀 제네릭/Trait 2.0 + 스택리스 Async/Await + ARM64/Mach-O/WASM-SIMD128)  
+> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` / macOS Apple Silicon Mach-O `arm64-macos` Ad-Hoc SHA-256 서명) · WebAssembly SIMD128 · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
 
@@ -9,9 +9,11 @@
 
 | 계층 | 구현 경로 | 역할 |
 |---|---|---|
-| **셀프호스팅 컴파일러 (`snc`)** | `selfhost/snc_self.sn` + 19개 모듈 | 3단계 고정점(`snc1 -> snc2 -> snc3`, `SHA256(snc2) == SHA256(snc3)`) 자가 빌드 네이티브 컴파일러 |
-| **옵티마이저 v2** | `selfhost/snc_opt.sn` | 루프 가중치 GPR(7개) + 순수 리프 함수 XMM6..XMM11(6개) 레지스터 할당, 루프 인식 인라이닝(cold ≤10 / hot ≤44 토큰), Zero-Copy 레지스터 에일리어싱, 함수별 동적 스택 프레임, 분기 없는 `cmovcc` |
-| **독립 Micro-TCB 커널** | `selfhost/snc_tcb_kernel.sn` | 0-캐시 독립 검증 + FIPS 180-4 SHA-256 `verdict.assumptions.json` (`formatVersion: 1`) 발행 |
+| **셀프호스팅 컴파일러 (`snc`)** | `selfhost/snc_self.sn` + 31개 모듈 | 3단계 고정점(`snc1 -> snc2 -> snc3`, `SHA256(snc2) == SHA256(snc3)`) 자가 빌드 네이티브 컴파일러 |
+| **SSA `-O3` & 자동 벡터화** | `snc_ssa.sn`, `snc_ssa_opt.sn`, `snc_regalloc.sn`, `snc_autovec.sn`, `snc_pgo_lto.sn` | Braun SSA IR, 비탈출 Struct SROA, GVN/LICM/If-Conversion/DCE, RPO + Loop-PHI 코얼레싱 + 루프 회전 + VEX3 `f64`, 14 GPR / 16 XMM 선형 스캔 RegAlloc, Leaf Frameless/Shrink-Wrap, AVX2 256-bit 자동 벡터화, 전체 프로그램 LTO/DFE & PGO |
+| **제네릭 · Trait 2.0 · Async · 매크로** | `snc_generics.sn`, `snc_traits.sn`, `snc_async.sn`, `snc_macro.sn` | 풀 제네릭 모노모피제이션, Trait Bounds(`E84`), 연관 타입(`Self::Item`), `dyn Trait` vtable 팻 포인터, `?`/`if let`/`while let`, 명시적 수명 `'a` & Polonius NLL v3, 스택리스 `async fn`/`.await`, `macro_rules!`, `#[derive(Clone, PartialEq, Default)]`, `unsafe` Micro-TCB 경계 감사 |
+| **크로스 타깃 백엔드 (ARM64 / Mach-O / WASM SIMD128)** | `snc_arm64.sn`, `snc_macho.sn`, `snc_wasm.sn`, `snc_dwarf_pdb.sn` | `--target arm64-linux` (ELF64 `EM_AARCH64`), `--target arm64-macos` (Mach-O 64 + Ad-Hoc SHA-256 `LC_CODE_SIGNATURE`), WASM SIMD128 (`0xFD` `f32x4.add`/`mul`), DWARF v5 바이너리 사이드카(`.dwarf`), HMAC-SHA256 락파일 서명(`snc pkg sign`/`verify-sig`) |
+| **독립 Micro-TCB 커널** | `selfhost/snc_tcb_kernel.sn` | 0-캐시 독립 검증 + FIPS 180-4 SHA-256 `verdict.assumptions.json` (`formatVersion: 1`, `unsafeBlockCount` 포함) 발행 |
 | **Opaque 듀얼해시 캐시** | `snc_tcb_kernel.sn` + `snc_self.sn` | 엔트리 `body_sha256` + 의존 모듈 공개 `interface_sha256`(함수 본문 불투명) 증분 캐시 |
 | **세대-태그 안전 VM** | `selfhost/snc_vm.sn` | UAF/Double-Free/OOB/OOM/Leak 실시간 탐지, AI 샌드박스(`--sandbox`, `--max-steps`), REPL, NDJSON `vm-rpc` |
 | **WebAssembly 백엔드** | `selfhost/snc_wasm.sn` | 동적 `memory.grow` 선형 메모리, `let own`/`region`/`defer`, `f64_fma`, 단락 평가 `&&`/`||` |

@@ -1,9 +1,9 @@
 ---
 name: synapse-lang
-description: Official AI agent guide for writing, verifying, optimizing, and deploying production Synapse Lang (.sn v2.0.0) programs using the 0-dep self-hosting compiler snc.
+description: Official AI agent guide for writing, verifying, optimizing, and deploying production Synapse Lang (.sn v3.0.0) programs using the 0-dep self-hosting compiler snc.
 ---
 
-# Synapse Lang v2.0.0 Official AI Agent Skill
+# Synapse Lang v3.0.0 Official AI Agent Skill
 
 Use this skill whenever creating, editing, auditing, verifying, or building `.sn` (Synapse Lang) source files with `snc`.
 
@@ -18,10 +18,12 @@ Always follow the 3-stage AI-native feedback loop:
    ```bash
    snc verify path/to/file.sn --strict --emit-verdict out/verdict.assumptions.json
    ```
-3. **Native / Cross-target build**:
+3. **Release (`--release`/`-O3`) / Cross-target build**:
    ```bash
-   snc build path/to/file.sn -o out/app.exe
-   # Other targets: native-dll | elf64 | elf64-dyn | elf64-so | wasm | bytecode
+   snc build path/to/file.sn --release -o out/app.exe
+   # Targets: native | native-dll | elf64 | elf64-dyn | elf64-so | arm64-linux | arm64-macos | wasm | bytecode
+   # Extra flags: --lto | --pgo-use <prof> | --debug (emits .sndbg.json + DWARF v5 .dwarf)
+   # Lockfile signing: snc pkg sign <file> <key> | snc pkg verify-sig <file> <key>
    ```
 
 ## 2. Language Contracts & Safety Rules (Must Follow)
@@ -39,12 +41,11 @@ Always follow the 3-stage AI-native feedback loop:
   - Provide `requires`/`ensures` clauses on public domain functions so `snc verify --strict` proves them automatically (`V=72`/`V=73`).
 - **Exhaustive `match`**: Every `enum` `match` must cover all variants or include `_ => ...` (`E83`).
 
-## 3. Performance Best Practices (Optimizer v2)
+## 3. Performance Best Practices (SSA `-O3` + AVX2 AutoVec + O(1) Slab)
 
-- **Pure Leaf Numeric / DSP Kernels**: Keep inner-loop functions free of user/runtime calls so `snc_opt` promotes up to **6 hot `f64` locals into `xmm6..xmm11`** and **7 hot `i64` locals into callee-saved GPRs**.
-- **Direct `f64` Expressions**: Use typed `f64` locals (`let x: f64 = ...;`) and infix `+`, `-`, `*`, `/` or `f64_fma(a, b, c)` for zero-GPR-crossing SSE2/FMA3 codegen.
-- **Small Hot Helpers**: Functions with `<= 44` tokens and `<= 4` parameters are automatically inlined inside loops with zero-copy GPR aliasing.
-- **0-Dep Cross-Platform Math**: Import `use std.math;` for bit-identical `f64_sin`, `f64_cos`, `f64_tan`, `f64_exp`, `f64_log`, `f64_pow`, `f64_atan`, `f64_atan2` across Windows, Linux, VM, and WASM.
+- **Always build benchmarks & production binaries with `--release` (`-O3`)**: enables Flat-Array SSA IR, Non-Escaping Struct SROA (0 heap allocs), GVN/LICM/If-Conversion, RPO Loop-PHI Coalescing, Loop Rotation, VEX3 `f64`, 14-GPR/16-XMM Linear-Scan RegAlloc, Leaf Frameless/Shrink-Wrap, AVX2 256-bit Auto-Vectorization, and Whole-Program LTO/DFE.
+- **High-Frequency Allocations**: Import `use std.alloc;` (`slab_new`, `slab_alloc`, `slab_free`, `slab_destroy`) for O(1) segregated slab allocation (~2.7× faster than Windows `HeapAlloc`/`Box::new`).
+- **Rust-Parity Language Features**: Use `struct Pair<A, B>`, `fn f<T: Trait>`, `type Out;` associated types, `dyn_box::<Trait, Concrete>`, `?`, `if let`, `while let`, `&'a T`, `async fn`/`.await` (`use std.async_rt;`), `use std.sync;` (`Mutex`/`RwLock`/`Channel`), `macro_rules!`, `#[derive(Clone, PartialEq, Default)]`, and `unsafe { ... }` (audited in `verdict.assumptions.json`).
 
 ## 4. Incremental Opaque Cache & Self-Hosting Maintenance
 

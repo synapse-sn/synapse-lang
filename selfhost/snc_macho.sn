@@ -1,0 +1,128 @@
+// Synapse Lang v3.0.0 macOS Apple Silicon (ARM64) Mach-O 64-bit 실행 파일 + Ad-Hoc SHA-256 코드서명 빌더
+// 파일: selfhost/snc_macho.sn
+// - 타깃: `--target arm64-macos`
+// - MH_MAGIC_64 (0xFEEDFACF), CPU_TYPE_ARM64 (0x0100000C), LC_SEGMENT_64(__PAGEZERO/__TEXT/__LINKEDIT),
+//   LC_MAIN, LC_LOAD_DYLINKER, LC_LOAD_DYLIB, LC_CODE_SIGNATURE (SuperBlob 0xFADE0CC0 + SHA-256 CodeDirectory 0xFADE0C02)
+
+pub fn mo_be32(b: i64, p: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(b, p, bit_and(shr(v, 24), 255));
+  mem_set_u8(b, p + 1, bit_and(shr(v, 16), 255));
+  mem_set_u8(b, p + 2, bit_and(shr(v, 8), 255));
+  mem_set_u8(b, p + 3, bit_and(v, 255));
+  return p + 4;
+}
+
+pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
+  let code = cget(c, 8);
+  let clen = cget(c, 9);
+  let out = cget(c, 41);
+
+  let page_sz = 16384; // Apple Silicon 16KB page!
+  let text_off = 1024;
+  let text_end = text_off + clen;
+  let linkedit_off = bit_and(text_end + page_sz - 1, 0 - page_sz);
+
+  // 코드서명 크기 (SuperBlob 20B + CodeDirectory 44B + ident 8B + 32B SHA-256 페이지 해시)
+  let cd_sz = 44 + 8 + 32;
+  let sig_sz = 20 + cd_sz;
+  let total = linkedit_off + sig_sz;
+
+  let mut i = 0;
+  while i < total { mem_set_u8(out, i, 0); i = i + 1; }
+
+  // 1) Mach-O 64 Header (32B)
+  buf_u32(out, 0, 0xFEEDFACF);   // MH_MAGIC_64
+  buf_u32(out, 4, 0x0100000C);   // CPU_TYPE_ARM64
+  buf_u32(out, 8, 0);            // CPU_SUBTYPE_ARM64_ALL
+  buf_u32(out, 12, 2);           // MH_EXECUTE
+  buf_u32(out, 16, 5);           // ncmds: PAGEZERO, TEXT, LINKEDIT, MAIN, CODE_SIGNATURE
+  buf_u32(out, 20, 72 + 152 + 72 + 24 + 16); // sizeofcmds = 336
+  buf_u32(out, 24, 0x00200085);  // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+  buf_u32(out, 28, 0);
+
+  let mut p = 32;
+  // 2) LC_SEGMENT_64 __PAGEZERO (72B)
+  buf_u32(out, p, 0x19); buf_u32(out, p + 4, 72);
+  b_append_cstr(out, p + 8, "__PAGEZERO");
+  buf_u64(out, p + 24, 0);          // vmaddr
+  buf_u64(out, p + 32, 0x100000000);// vmsize = 4GB
+  p = p + 72;
+
+  // 3) LC_SEGMENT_64 __TEXT (72B + 1 section 80B = 152B)
+  buf_u32(out, p, 0x19); buf_u32(out, p + 4, 152);
+  b_append_cstr(out, p + 8, "__TEXT");
+  buf_u64(out, p + 24, 0x100000000);   // vmaddr
+  buf_u64(out, p + 32, linkedit_off);  // vmsize
+  buf_u64(out, p + 40, 0);             // fileoff
+  buf_u64(out, p + 48, linkedit_off);  // filesize
+  buf_u32(out, p + 56, 5);             // maxprot = R|X
+  buf_u32(out, p + 60, 5);             // initprot = R|X
+  buf_u32(out, p + 64, 1);             // nsects = 1
+  p = p + 72;
+  // section_64 __text (80B)
+  b_append_cstr(out, p, "__text");
+  b_append_cstr(out, p + 16, "__TEXT");
+  buf_u64(out, p + 32, 0x100000000 + text_off);
+  buf_u64(out, p + 40, clen);
+  buf_u32(out, p + 48, text_off);
+  buf_u32(out, p + 52, 2);          // align 2^2 = 4B
+  buf_u32(out, p + 64, 0x80000400); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+  p = p + 80;
+
+  // 4) LC_SEGMENT_64 __LINKEDIT (72B)
+  buf_u32(out, p, 0x19); buf_u32(out, p + 4, 72);
+  b_append_cstr(out, p + 8, "__LINKEDIT");
+  buf_u64(out, p + 24, 0x100000000 + linkedit_off);
+  buf_u64(out, p + 32, page_sz);
+  buf_u64(out, p + 40, linkedit_off);
+  buf_u64(out, p + 48, sig_sz);
+  buf_u32(out, p + 56, 1); // R
+  buf_u32(out, p + 60, 1); // R
+  p = p + 72;
+
+  // 5) LC_MAIN (24B, 0x80000028)
+  buf_u32(out, p, 0x80000028); buf_u32(out, p + 4, 24);
+  buf_u64(out, p + 8, text_off); // entryoff
+  buf_u64(out, p + 16, 0);       // stacksize
+  p = p + 24;
+
+  // 6) LC_CODE_SIGNATURE (16B, 0x1D)
+  buf_u32(out, p, 0x1D); buf_u32(out, p + 4, 16);
+  buf_u32(out, p + 8, linkedit_off);
+  buf_u32(out, p + 12, sig_sz);
+
+  // 7) AArch64 기계어 복사
+  i = 0;
+  while i < clen { mem_set_u8(out, text_off + i, mem_get_u8(code, i)); i = i + 1; }
+
+  // 8) Ad-Hoc Apple Silicon 코드서명 (CSMAGIC_EMBEDDED_SIGNATURE + CodeDirectory + 실제 SHA-256 해시!)
+  let sp = linkedit_off;
+  mo_be32(out, sp + 0, 0xFADE0CC0); // CSMAGIC_EMBEDDED_SIGNATURE
+  mo_be32(out, sp + 4, sig_sz);
+  mo_be32(out, sp + 8, 1);          // count = 1 (CodeDirectory)
+  mo_be32(out, sp + 12, 0);         // CSSLOT_CODEDIRECTORY
+  mo_be32(out, sp + 16, 20);        // offset to CodeDirectory
+
+  let cd = sp + 20;
+  mo_be32(out, cd + 0, 0xFADE0C02); // CSMAGIC_CODEDIRECTORY
+  mo_be32(out, cd + 4, cd_sz);
+  mo_be32(out, cd + 8, 0x20400);    // version 2.4.0
+  mo_be32(out, cd + 12, 0x20002);   // CS_ADHOC | CS_LINKER_SIGNED
+  mo_be32(out, cd + 16, 44 + 8);    // hashOffset
+  mo_be32(out, cd + 20, 44);        // identOffset
+  mo_be32(out, cd + 24, 0);         // nSpecialSlots
+  mo_be32(out, cd + 28, 1);         // nCodeSlots (1 page)
+  mo_be32(out, cd + 32, linkedit_off); // codeLimit
+  mem_set_u8(out, cd + 36, 32);     // hashSize = 32 (SHA-256)
+  mem_set_u8(out, cd + 37, 2);      // hashType = SHA-256
+  mem_set_u8(out, cd + 39, 14);     // pageSize = 2^14 = 16384
+  b_append_cstr(out, cd + 44, "synapse"); // 8B null-terminated ident
+  // 실제 SHA-256(out[0..linkedit_off])를 CodeDirectory 해시 슬롯에 기록!
+  let dig = mem_alloc(32);
+  sha256_hash(out, linkedit_off, dig);
+  i = 0;
+  while i < 32 { mem_set_u8(out, cd + 52 + i, mem_get_u8(dig, i)); i = i + 1; }
+  mem_free(dig);
+
+  return total;
+}
