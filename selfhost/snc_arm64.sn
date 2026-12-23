@@ -776,7 +776,132 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
     a64_sdiv_rr(c, 10, 10, 12);
     a64_add_rr(c, 0, 9, 10);
   }
-  return a64_epi_fp(c);
+  a64_epi_fp(c);
+
+  // 5) __sn_swrite (slot 36): sys_write_buf(X0=buf, X1=len) -> write(1, buf, len)
+  bind_lbl(c, cget(c, 36));
+  a64_mov_rr(c, 2, 1);
+  a64_mov_rr(c, 1, 0);
+  a64_movz(c, 0, 1, 0);
+  if is_macos != 0 { a64_movz(c, 16, 4, 0); a64_svc(c, 0x80); }
+  else { a64_movz(c, 8, 64, 0); a64_svc(c, 0); }
+  a64_emit(c, 0xD65F03C0); // ret
+
+  // 6) __sn_sread (slot 71): sys_read_stdin(X0=buf, X1=max) -> read(0, buf, max)
+  bind_lbl(c, cget(c, 71));
+  a64_mov_rr(c, 2, 1);
+  a64_mov_rr(c, 1, 0);
+  a64_movz(c, 0, 0, 0);
+  if is_macos != 0 { a64_movz(c, 16, 3, 0); a64_svc(c, 0x80); }
+  else { a64_movz(c, 8, 63, 0); a64_svc(c, 0); }
+  a64_emit(c, 0xD65F03C0); // ret
+
+  // 7) __sn_fs_read (slot 33): fs_read_bytes(X0=path, X1=buf, X2=max) -> openat/read/close
+  bind_lbl(c, cget(c, 33));
+  a64_pro_fp(c);
+  a64_sub_imm(c, 31, 31, 32);
+  a64_str_uoff(c, 1, 31, 0);  // [SP+0] = buf
+  a64_str_uoff(c, 2, 31, 8);  // [SP+8] = max
+  if is_macos != 0 {
+    a64_movz(c, 1, 0, 0);
+    a64_movz(c, 2, 0, 0);
+    a64_movz(c, 16, 5, 0);    // macOS SYS_open = 5
+    a64_svc(c, 0x80);
+  } else {
+    a64_mov_rr(c, 1, 0);      // X1 = path
+    a64_mov_imm64(c, 0, -100);// X0 = AT_FDCWD (-100)
+    a64_movz(c, 2, 0, 0);     // O_RDONLY
+    a64_movz(c, 3, 0, 0);     // mode = 0
+    a64_movz(c, 8, 56, 0);    // Linux ARM64 SYS_openat = 56
+    a64_svc(c, 0);
+  }
+  let l_rd_fail = new_lbl(c);
+  let l_rd_done = new_lbl(c);
+  a64_cmp_rr(c, 0, 31);
+  a64_bcc(c, 11, l_rd_fail);  // B.LT fail
+  a64_str_uoff(c, 0, 31, 16); // [SP+16] = fd
+  a64_ldr_uoff(c, 1, 31, 0);  // buf
+  a64_ldr_uoff(c, 2, 31, 8);  // max
+  if is_macos != 0 { a64_movz(c, 16, 3, 0); a64_svc(c, 0x80); }
+  else { a64_movz(c, 8, 63, 0); a64_svc(c, 0); }
+  a64_str_uoff(c, 0, 31, 24); // [SP+24] = nread
+  a64_ldr_uoff(c, 0, 31, 16); // fd
+  if is_macos != 0 { a64_movz(c, 16, 6, 0); a64_svc(c, 0x80); }
+  else { a64_movz(c, 8, 57, 0); a64_svc(c, 0); }
+  a64_ldr_uoff(c, 0, 31, 24); // return nread
+  a64_b(c, l_rd_done);
+  bind_lbl(c, l_rd_fail);
+  a64_movn(c, 0, 0);          // -1
+  bind_lbl(c, l_rd_done);
+  a64_epi_fp(c);
+
+  // 8) __sn_fs_write (slot 34): fs_write_bytes(X0=path, X1=buf, X2=len) -> openat/write/close
+  bind_lbl(c, cget(c, 34));
+  a64_pro_fp(c);
+  a64_sub_imm(c, 31, 31, 32);
+  a64_str_uoff(c, 1, 31, 0);
+  a64_str_uoff(c, 2, 31, 8);
+  if is_macos != 0 {
+    a64_movz(c, 1, 0x601, 0); // O_WRONLY|O_CREAT|O_TRUNC
+    a64_movz(c, 2, 420, 0);   // 0o644
+    a64_movz(c, 16, 5, 0);
+    a64_svc(c, 0x80);
+  } else {
+    a64_mov_rr(c, 1, 0);
+    a64_mov_imm64(c, 0, -100);// AT_FDCWD
+    a64_movz(c, 2, 0x241, 0); // O_WRONLY|O_CREAT|O_TRUNC
+    a64_movz(c, 3, 420, 0);   // 0o644
+    a64_movz(c, 8, 56, 0);    // SYS_openat
+    a64_svc(c, 0);
+  }
+  let l_wr_fail = new_lbl(c);
+  let l_wr_done = new_lbl(c);
+  a64_cmp_rr(c, 0, 31);
+  a64_bcc(c, 11, l_wr_fail);
+  a64_str_uoff(c, 0, 31, 16);
+  a64_ldr_uoff(c, 1, 31, 0);
+  a64_ldr_uoff(c, 2, 31, 8);
+  if is_macos != 0 { a64_movz(c, 16, 4, 0); a64_svc(c, 0x80); }
+  else { a64_movz(c, 8, 64, 0); a64_svc(c, 0); }
+  a64_str_uoff(c, 0, 31, 24);
+  a64_ldr_uoff(c, 0, 31, 16);
+  if is_macos != 0 { a64_movz(c, 16, 6, 0); a64_svc(c, 0x80); }
+  else { a64_movz(c, 8, 57, 0); a64_svc(c, 0); }
+  a64_ldr_uoff(c, 0, 31, 24);
+  a64_b(c, l_wr_done);
+  bind_lbl(c, l_wr_fail);
+  a64_movn(c, 0, 0);
+  bind_lbl(c, l_wr_done);
+  a64_epi_fp(c);
+
+  // 9) __sn_fs_mkdir (slot 43): fs_mkdir(X0=path) -> mkdirat(-100, path, 0755)
+  bind_lbl(c, cget(c, 43));
+  if is_macos != 0 {
+    a64_movz(c, 1, 493, 0);
+    a64_movz(c, 16, 136, 0);
+    a64_svc(c, 0x80);
+  } else {
+    a64_mov_rr(c, 1, 0);
+    a64_mov_imm64(c, 0, -100);
+    a64_movz(c, 2, 493, 0);
+    a64_movz(c, 8, 34, 0);    // SYS_mkdirat = 34
+    a64_svc(c, 0);
+  }
+  a64_emit(c, 0xD65F03C0);
+
+  // 10) __sn_fs_remove (slot 44): fs_remove(X0=path) -> unlinkat(-100, path, 0)
+  bind_lbl(c, cget(c, 44));
+  if is_macos != 0 {
+    a64_movz(c, 16, 10, 0);
+    a64_svc(c, 0x80);
+  } else {
+    a64_mov_rr(c, 1, 0);
+    a64_mov_imm64(c, 0, -100);
+    a64_movz(c, 2, 0, 0);
+    a64_movz(c, 8, 35, 0);    // SYS_unlinkat = 35
+    a64_svc(c, 0);
+  }
+  return a64_emit(c, 0xD65F03C0);
 }
 
 // 전체 함수 AArch64 컴파일 드라이버 (SSA IR -> AArch64 기계어)

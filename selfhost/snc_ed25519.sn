@@ -778,8 +778,9 @@ pub fn ed_hex_to_bytes(hex: i64, n_bytes: i64, dst: i64) -> i64 effects { mem } 
   return n_bytes;
 }
 
-pub fn ed_csprng_32(out32: i64) -> i64 effects { io, ffi, mem } {
+pub fn ed_csprng_32(out32: i64) -> i64 effects { io, fs_read, ffi, mem } {
   let mut ok = 0;
+  // 1) Windows OS CSPRNG: advapi32.dll!SystemFunction036 (RtlGenRandom)
   let adv = dll_open("advapi32.dll");
   if adv != 0 {
     let fp = dll_sym(adv, "SystemFunction036");
@@ -787,8 +788,13 @@ pub fn ed_csprng_32(out32: i64) -> i64 effects { io, ffi, mem } {
       if dll_call2(fp, out32, 32) != 0 { ok = 1; }
     }
   }
+  // 2) Linux / macOS 커널 CSPRNG: /dev/urandom 32B 직접 읽기
   if ok == 0 {
-    // 폴백: 고해상도 시각 + 힙 포인터 주소 엔트로피 SHA-512 혼합
+    let rn = fs_read_bytes("/dev/urandom", out32, 32);
+    if rn == 32 { ok = 1; }
+  }
+  if ok == 0 {
+    // 3) 최후 폴백: 고해상도 시각 + 힙 포인터 주소 엔트로피 SHA-512 혼합
     let seed = mem_alloc(64);
     let mut sp = b_append_u64(seed, 0, sys_time_ms());
     sp = b_ch(seed, sp, ':');

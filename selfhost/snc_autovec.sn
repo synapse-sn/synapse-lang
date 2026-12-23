@@ -77,6 +77,33 @@ pub fn av_vp_rr_i64(c: i64, op: i64, d: i64, s1: i64, s2: i64) -> i64 effects { 
   return 0;
 }
 
+// vpsllq ymm(d), ymm(s), imm8 (d,s = 0..7): C5 [10000101 | (~d&15)<<3] 73 modrm(3,6,s) imm8
+pub fn av_vpsllq_imm(c: i64, d: i64, s: i64, imm8: i64) -> i64 effects { mem } {
+  let b2 = 128 + shl(15 - d, 3) + 5;
+  e4(c, 0xC5, b2, 0x73, modrm(3, 6, s));
+  return e1(c, bit_and(imm8, 63));
+}
+
+// vpbroadcastq ymm(d), xmm(s) (d,s = 0..7): C4 E2 7D 59 modrm(3, d, s)
+pub fn av_vpbroadcastq(c: i64, d: i64, s: i64) -> i64 effects { mem } {
+  e4(c, 0xC4, 0xE2, 0x7D, 0x59);
+  return e1(c, modrm(3, d, s));
+}
+
+// vpinsrq xmm(d), xmm(s1), r64(src), imm8 (d,s1 = 0..7)
+pub fn av_vpinsrq(c: i64, d: i64, s1: i64, src_r: i64, imm8: i64) -> i64 effects { mem } {
+  let b_inv = 1 - shr(src_r, 3);
+  e4(c, 0xC4, 192 + shl(b_inv, 5) + 3, 128 + shl(15 - s1, 3) + 1, 0x22);
+  e2(c, modrm(3, d, src_r), bit_and(imm8, 1));
+  return 0;
+}
+
+// vinserti128 ymm(d), ymm(s1), xmm(s2), 1 (d,s1,s2 = 0..7)
+pub fn av_vinserti128_hi(c: i64, d: i64, s1: i64, s2: i64) -> i64 effects { mem } {
+  e4(c, 0xC4, 0xE3, shl(15 - s1, 3) + 5, 0x38);
+  return e2(c, modrm(3, d, s2), 1);
+}
+
 // vextracti128 xmm(dst), ymm(src), 1 (C4 E3 7D 39 modrm(3, src, dst) 01)
 pub fn av_vextracti128_hi(c: i64, dst: i64, src: i64) -> i64 effects { mem } {
   e4(c, 0xC4, 0xE3, 0x7D, 0x39);
@@ -274,6 +301,7 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
   let mut load1 = -1;
   let mut alu0 = -1;
   let mut alu1 = -1;
+  let mut alu2 = -1;
   let mut store0 = -1;
   let mut other_cnt = 0;
   let mut bid = mem_get_i64(heads, body_bb);
@@ -288,9 +316,10 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
         else { other_cnt = other_cnt + 1; }
       } else if bop == 41 || bop == 49 { // STORE_I64 / STORE_F64
         if store0 < 0 { store0 = bid; } else { other_cnt = other_cnt + 1; }
-      } else if bop == 10 || bop == 11 || bop == 12 || bop == 18 || bop == 21 || bop == 22 || bop == 23 {
+      } else if bop == 10 || bop == 11 || bop == 12 || bop == 18 || bop == 19 || bop == 21 || bop == 22 || bop == 23 {
         if alu0 < 0 { alu0 = bid; }
         else if alu1 < 0 { alu1 = bid; }
+        else if alu2 < 0 { alu2 = bid; }
         else { other_cnt = other_cnt + 1; }
       } else if bop != 1 {
         other_cnt = other_cnt + 1;
@@ -299,6 +328,76 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
     bid = mem_get_i64(inext, bid);
   }
   if other_cnt != 0 { return 0; }
+
+  // ===== 패턴 7: 유도변수 순수 리덕션 (`acc = acc + (i ^ (i << k))`) — AVX2 8-Lane (4x2 언롤)! =====
+  if phi_cnt == 2 && acc_phi >= 0 && store0 < 0 && load0 < 0 && load1 < 0 && alu0 >= 0 && alu1 >= 0 && alu2 >= 0 {
+    let mut sh_id = -1;
+    let mut xr_id = -1;
+    let mut ad_id = -1;
+    let op0 = mem_get_i64(ops, alu0); let op1 = mem_get_i64(ops, alu1); let op2 = mem_get_i64(ops, alu2);
+    if op0 == 19 { sh_id = alu0; } else if op1 == 19 { sh_id = alu1; } else if op2 == 19 { sh_id = alu2; }
+    if op0 == 18 { xr_id = alu0; } else if op1 == 18 { xr_id = alu1; } else if op2 == 18 { xr_id = alu2; }
+    if op0 == 10 { ad_id = alu0; } else if op1 == 10 { ad_id = alu1; } else if op2 == 10 { ad_id = alu2; }
+    if sh_id >= 0 && xr_id >= 0 && ad_id >= 0 && mem_get_i64(a_arr, sh_id) == iv_phi && ssa_is_const_i(sc, mem_get_i64(b_arr, sh_id)) != 0 {
+      let sh_k = bit_and(ssa_const_i_val(sc, mem_get_i64(b_arr, sh_id)), 63);
+      let xr_ok = (mem_get_i64(a_arr, xr_id) == iv_phi && mem_get_i64(b_arr, xr_id) == sh_id)
+        || (mem_get_i64(b_arr, xr_id) == iv_phi && mem_get_i64(a_arr, xr_id) == sh_id);
+      let ad_ok = (mem_get_i64(a_arr, ad_id) == acc_phi && mem_get_i64(b_arr, ad_id) == xr_id)
+        || (mem_get_i64(b_arr, ad_id) == acc_phi && mem_get_i64(a_arr, ad_id) == xr_id);
+      let mut acc_next = -1;
+      pc = mem_get_i64(phead, acc_phi);
+      while pc >= 0 {
+        if mem_get_i64(pbb_arr, pc) == back_bb { acc_next = mem_get_i64(pval_arr, pc); }
+        pc = mem_get_i64(pnext, pc);
+      }
+      let r_acc = mem_get_i64(reg_of, acc_phi);
+      if xr_ok != 0 && ad_ok != 0 && acc_next == ad_id && r_acc >= 0 && r_acc < 16 && r_acc != r_iv {
+        let l_skip = new_lbl(c);
+        let l_vloop = new_lbl(c);
+        emit_check_feat_keep_rax(c, 8, l_skip); // CPUID AVX2 런타임 가드
+        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
+        e_sub_rr(c, 11, r_iv);
+        e_cmp_ri(c, 11, 8);
+        e_jcc(c, 0xC, l_skip);
+        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 8); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 8); }
+
+        // ymm2 = [iv, iv+1, iv+2, iv+3], ymm3 = [4, 4, 4, 4] (xmm0..5 caller-saved만 사용, 스택 0!)
+        e_movq_xmm_r(c, 2, r_iv);
+        av_vpbroadcastq(c, 2, 2);
+        e_xor_rr(c, 10, 10); e_movq_xmm_r(c, 0, 10);
+        e_mov_ri32(c, 10, 1); av_vpinsrq(c, 0, 0, 10, 1);
+        e_mov_ri32(c, 10, 2); e_movq_xmm_r(c, 1, 10);
+        e_mov_ri32(c, 10, 3); av_vpinsrq(c, 1, 1, 10, 1);
+        av_vinserti128_hi(c, 0, 0, 1);
+        av_vp_rr_i64(c, 0xD4, 2, 2, 0); // ymm2 = [iv, iv+1, iv+2, iv+3]
+        e_mov_ri32(c, 10, 4); e_movq_xmm_r(c, 3, 10);
+        av_vpbroadcastq(c, 3, 3);       // ymm3 = [4, 4, 4, 4]
+        av_vpxor_zero(c, 0);            // ymm0 = acc_lo
+        av_vpxor_zero(c, 1);            // ymm1 = acc_hi
+
+        ra_e_align16(c);
+        bind_lbl(c, l_vloop);
+        av_vpsllq_imm(c, 4, 2, sh_k);   // ymm4 = ymm2 << k
+        av_vp_rr_i64(c, 0xEF, 4, 4, 2); // ymm4 = ymm2 ^ (ymm2 << k)
+        av_vp_rr_i64(c, 0xD4, 0, 0, 4); // ymm0 += ymm4
+        av_vp_rr_i64(c, 0xD4, 2, 2, 3); // ymm2 += 4
+        av_vpsllq_imm(c, 5, 2, sh_k);   // ymm5 = ymm2 << k
+        av_vp_rr_i64(c, 0xEF, 5, 5, 2); // ymm5 = ymm2 ^ (ymm2 << k)
+        av_vp_rr_i64(c, 0xD4, 1, 1, 5); // ymm1 += ymm5
+        av_vp_rr_i64(c, 0xD4, 2, 2, 3); // ymm2 += 4
+        e_add_ri32(c, r_iv, 8);
+        e_cmp_rr(c, r_iv, 11);
+        e_jcc(c, 0xE, l_vloop);
+
+        av_vp_rr_i64(c, 0xD4, 0, 0, 1);
+        av_hsum_ymm0_to_r10(c);
+        e_add_rr(c, r_acc, 10);
+        bind_lbl(c, l_skip);
+        return 1;
+      }
+    }
+  }
+  if alu2 >= 0 { return 0; }
 
   // ===== 패턴 1: i64 수평 합계 리덕션 (`acc = acc + mem_get_i64(base, i)`) =====
   // AVX2 256-bit vpaddq 4-lane x 2 언롤 (8 i64 = 64B/iter!) + CPUID AVX2 런타임 가드

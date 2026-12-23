@@ -628,7 +628,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         // initialize
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"4.1.0\"}}}");
+          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"4.2.0\"}}}");
           lsp_send_frame(out, p);
         }
       } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
@@ -931,17 +931,95 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           lsp_send_frame(out, p);
         }
       } else if ml == 23 && mem_get_u8(method, 13) == 'c' && mem_get_u8(method, 17) == 'A' {
-        // LSP 3.0: textDocument/codeAction (Quick Fix 제안)
+        // LSP 3.0: textDocument/codeAction (마지막 진단 코드 기반 동적 Quick Fix 제안)
         if il > 0 {
+          let last_err = cget(c, 30);
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "[{\"title\":\"Add effects { mem } declaration\",\"kind\":\"quickfix\"},{\"title\":\"Add mut qualifier\",\"kind\":\"quickfix\"}]}");
+          if last_err == 47 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Add missing effects { io, mem } declaration\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Inspect callee effect signature\",\"kind\":\"quickfix\"}]}");
+          } else if last_err == 46 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Add mut qualifier to variable binding\",\"kind\":\"quickfix\",\"isPreferred\":true}]}");
+          } else if last_err == 41 || last_err == 40 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Import missing module with use statement\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Declare missing symbol stub\",\"kind\":\"quickfix\"}]}");
+          } else if last_err >= 70 && last_err <= 85 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Add requires guard / nonzero divisor check\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Borrow reference instead of moving ownership\",\"kind\":\"quickfix\"}]}");
+          } else {
+            p = b_append_cstr(out, p, "[{\"title\":\"Add requires contract precondition\",\"kind\":\"refactor.rewrite\"},{\"title\":\"Extract pure helper function\",\"kind\":\"refactor.extract\"}]}");
+          }
           lsp_send_frame(out, p);
         }
       } else if ml == 22 && mem_get_u8(method, 13) == 'i' && mem_get_u8(method, 18) == 'H' {
-        // LSP 3.0: textDocument/inlayHint
+        // LSP 3.0: textDocument/inlayHint (타입 생략 `let [mut] v = expr;` 추론 타입 힌트 생성!)
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "[]}");
+          p = b_ch(out, p, '[');
+          let mut hcnt = 0;
+          let mut si = 0;
+          while si + 5 < dlen && hcnt < 128 && p + 256 < 130000 {
+            let ch = mem_get_u8(doc, si);
+            if ch == '/' && si + 1 < dlen && mem_get_u8(doc, si + 1) == '/' {
+              while si < dlen && mem_get_u8(doc, si) != '\n' { si = si + 1; }
+            } else if ch == '"' {
+              si = si + 1;
+              while si < dlen && mem_get_u8(doc, si) != '"' {
+                if mem_get_u8(doc, si) == '\\' { si = si + 1; }
+                si = si + 1;
+              }
+              if si < dlen { si = si + 1; }
+            } else if ch == 'l' && mem_get_u8(doc, si + 1) == 'e' && mem_get_u8(doc, si + 2) == 't' && (mem_get_u8(doc, si + 3) == ' ' || mem_get_u8(doc, si + 3) == '\t') && (si == 0 || !is_alnum(mem_get_u8(doc, si - 1))) {
+              let mut j = si + 3;
+              while j < dlen && (mem_get_u8(doc, j) == ' ' || mem_get_u8(doc, j) == '\t') { j = j + 1; }
+              if j + 4 < dlen && mem_get_u8(doc, j) == 'm' && mem_get_u8(doc, j + 1) == 'u' && mem_get_u8(doc, j + 2) == 't' && (mem_get_u8(doc, j + 3) == ' ' || mem_get_u8(doc, j + 3) == '\t') {
+                j = j + 3;
+                while j < dlen && (mem_get_u8(doc, j) == ' ' || mem_get_u8(doc, j) == '\t') { j = j + 1; }
+              }
+              let vs = j;
+              while j < dlen && is_alnum(mem_get_u8(doc, j)) { j = j + 1; }
+              let ve = j;
+              while j < dlen && (mem_get_u8(doc, j) == ' ' || mem_get_u8(doc, j) == '\t') { j = j + 1; }
+              // 명시적 `: type`이 없고 바로 `=`이 오는 바인딩에만 추론 타입 힌트 부착!
+              if ve > vs && j < dlen && mem_get_u8(doc, j) == '=' && (j + 1 >= dlen || mem_get_u8(doc, j + 1) != '=') {
+                let mut es = j + 1;
+                while es < dlen && (mem_get_u8(doc, es) == ' ' || mem_get_u8(doc, es) == '\t') { es = es + 1; }
+                let mut ee = es;
+                while ee < dlen && mem_get_u8(doc, ee) != ';' && mem_get_u8(doc, ee) != '\n' { ee = ee + 1; }
+                let mut ty_kind = 0; // 0=i64, 1=f64, 2=str
+                if es < ee && mem_get_u8(doc, es) == '"' {
+                  ty_kind = 2;
+                } else {
+                  let mut ek = es;
+                  while ek < ee && ty_kind == 0 {
+                    let ec = mem_get_u8(doc, ek);
+                    if ec == '.' && ek > es && ek + 1 < ee && mem_get_u8(doc, ek - 1) >= '0' && mem_get_u8(doc, ek - 1) <= '9' && mem_get_u8(doc, ek + 1) >= '0' && mem_get_u8(doc, ek + 1) <= '9' {
+                      ty_kind = 1;
+                    } else if ec == 'f' && ek + 4 <= ee && mem_get_u8(doc, ek + 1) == '6' && mem_get_u8(doc, ek + 2) == '4' && mem_get_u8(doc, ek + 3) == '_' {
+                      ty_kind = 1;
+                    }
+                    ek = ek + 1;
+                  }
+                }
+                let hln = lsp_offset_to_line_col(doc, ve, col_box);
+                let hcol = mem_get_i64(col_box, 0);
+                if hcnt > 0 { p = b_ch(out, p, ','); }
+                p = b_append_cstr(out, p, "{\"position\":{\"line\":");
+                p = b_append_u64(out, p, hln);
+                p = b_append_cstr(out, p, ",\"character\":");
+                p = b_append_u64(out, p, hcol);
+                if ty_kind == 1 {
+                  p = b_append_cstr(out, p, "},\"label\":\": f64\",\"kind\":1}");
+                } else if ty_kind == 2 {
+                  p = b_append_cstr(out, p, "},\"label\":\": str\",\"kind\":1}");
+                } else {
+                  p = b_append_cstr(out, p, "},\"label\":\": i64\",\"kind\":1}");
+                }
+                hcnt = hcnt + 1;
+              }
+              si = ve;
+            } else {
+              si = si + 1;
+            }
+          }
+          p = b_append_cstr(out, p, "]}");
           lsp_send_frame(out, p);
         }
       }
