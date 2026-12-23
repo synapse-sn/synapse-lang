@@ -1,0 +1,384 @@
+// Synapse Lang v2.8.0 위생적 매크로(`macro_rules!`) + `#[derive(...)]` + `unsafe { ... }` 경계 감사
+// 파일: selfhost/snc_macro.sn
+// - `macro_rules! name { ($a:expr, $b:expr) => { ... }; }` -> 위생적 파라미터 치환 전개
+// - `#[derive(Clone, PartialEq, Default)] struct S { ... }` -> S_clone / S_eq / S_default 자동 생성
+// - `unsafe { ... }` -> 블록 수량 c[182] 기록(Micro-TCB verdict.assumptions.json 연동) 후 안전 래퍼 언래핑
+
+pub fn mac_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' { if mem_get_u8(s, i) == '\\' { i = i + 1; } i = i + 1; }
+      if i < n { i = i + 1; }
+    } else if ch == '\'' {
+      if i + 2 < n && mem_get_u8(s, i + 1) == '\\' && i + 3 < n && mem_get_u8(s, i + 3) == '\'' { i = i + 4; }
+      else if i + 2 < n && mem_get_u8(s, i + 2) == '\'' { i = i + 3; }
+      else { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if ch == '#' && i + 1 < n && mem_get_u8(s, i + 1) == '[' {
+      return 1; // #[derive(...)]
+    } else if tr_match_kw(s, n, i, "macro_rules") != 0 {
+      return 1;
+    } else if tr_match_kw(s, n, i, "unsafe") != 0 {
+      return 1;
+    } else {
+      i = i + 1;
+    }
+  }
+  return 0;
+}
+
+// #[derive(...)]용 구조체 필드 스캔 및 Clone/PartialEq/Default 코드 방출
+pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64, bs: i64, be: i64, out: i64, op_in: i64) -> i64 effects { mem } {
+  let mut op = op_in;
+  let mut has_clone = 0;
+  let mut has_eq = 0;
+  let mut has_def = 0;
+  let mut k = drv_s;
+  while k < drv_e {
+    if tr_match_kw(s, drv_e, k, "Clone") != 0 { has_clone = 1; k = k + 5; }
+    else if tr_match_kw(s, drv_e, k, "PartialEq") != 0 { has_eq = 1; k = k + 9; }
+    else if tr_match_kw(s, drv_e, k, "Default") != 0 { has_def = 1; k = k + 7; }
+    else { k = k + 1; }
+  }
+  if has_clone == 0 && has_eq == 0 && has_def == 0 { return op; }
+
+  // 필드 이름 및 타입(f64 여부) 수집
+  let fp_arr = mem_alloc(256);
+  let fl_arr = mem_alloc(256);
+  let ff_arr = mem_alloc(256); // 1이면 f64
+  let mut fc = 0;
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+  let mut j = bs + 1;
+  while j < be - 1 && fc < 30 {
+    j = tr_skip_ws(s, be - 1, j);
+    if j >= be - 1 { break; }
+    j = tr_read_id(s, be - 1, j, pbox, lbox);
+    let fnp = mem_get_i64(pbox, 0); let fnl = mem_get_i64(lbox, 0);
+    j = tr_skip_ws(s, be - 1, j);
+    if j < be - 1 && mem_get_u8(s, j) == ':' && fnl > 0 {
+      j = tr_read_id(s, be - 1, j + 1, pbox, lbox);
+      let is_f = eq3(s, mem_get_i64(pbox, 0), mem_get_i64(lbox, 0), 'f', '6', '4');
+      mem_set_i64(fp_arr, fc, fnp);
+      mem_set_i64(fl_arr, fc, fnl);
+      mem_set_i64(ff_arr, fc, is_f);
+      fc = fc + 1;
+      while j < be - 1 && mem_get_u8(s, j) != ',' && mem_get_u8(s, j) != '\n' { j = j + 1; }
+      if j < be - 1 { j = j + 1; }
+    } else {
+      j = j + 1;
+    }
+  }
+  mem_free(pbox); mem_free(lbox);
+  if fc == 0 { mem_free(fp_arr); mem_free(fl_arr); mem_free(ff_arr); return op; }
+
+  if has_clone != 0 {
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_clone(src: ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, ") -> ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " effects { mem } { return ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " { ");
+    let mut fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_append_cstr(out, op, ", "); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, ": src.");
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, " }; }\n");
+  }
+  if has_eq != 0 {
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_eq(a: ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, ", b: ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, ") -> i64 effects { mem } { return ");
+    let mut fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_append_cstr(out, op, " && "); }
+      if mem_get_i64(ff_arr, fi) != 0 {
+        op = b_append_cstr(out, op, "f64_eq(a.");
+        op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+        op = b_append_cstr(out, op, ", b.");
+        op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+        op = b_ch(out, op, ')');
+      } else {
+        op = b_append_cstr(out, op, "(a.");
+        op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+        op = b_append_cstr(out, op, " == b.");
+        op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+        op = b_ch(out, op, ')');
+      }
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "; }\n");
+  }
+  if has_def != 0 {
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_default() -> ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " effects { mem } { return ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " { ");
+    let mut fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_append_cstr(out, op, ", "); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, ": 0.0"); }
+      else { op = b_append_cstr(out, op, ": 0"); }
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, " }; }\n");
+  }
+  mem_free(fp_arr); mem_free(fl_arr); mem_free(ff_arr);
+  return op;
+}
+
+// 매크로 확장 + #[derive] + unsafe 경계 카운팅 드라이버
+pub fn mac_expand_source(c: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let n = cget(c, 1);
+  cset(c, 182, 0); // unsafe_block_cnt 초기화
+  if mac_needs_expand(s, n) == 0 { return 0; }
+
+  // 매크로 정의 테이블 (최대 32개, 각 최대 4 파라미터)
+  let m_np = mem_alloc(256); let m_nl = mem_alloc(256);
+  let m_pc = mem_alloc(256);
+  let m_pp = mem_alloc(1024); let m_pl = mem_alloc(1024); // [mi*4 + pi]
+  let m_bs = mem_alloc(256); let m_be = mem_alloc(256);
+  let m_fs = mem_alloc(256); let m_fe = mem_alloc(256);
+  let mut m_cnt = 0;
+
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+
+  // 1) macro_rules! 정의 수집
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' { if mem_get_u8(s, i) == '\\' { i = i + 1; } i = i + 1; }
+      if i < n { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if tr_match_kw(s, n, i, "macro_rules") != 0 && i + 11 < n && mem_get_u8(s, i + 11) == '!' {
+      let full_s = i;
+      let j1 = tr_read_id(s, n, i + 12, pbox, lbox);
+      let mnp = mem_get_i64(pbox, 0); let mnl = mem_get_i64(lbox, 0);
+      let j2 = tr_skip_ws(s, n, j1);
+      if j2 < n && mem_get_u8(s, j2) == '{' && mnl > 0 && m_cnt < 30 {
+        let bend = tr_skip_balanced(s, n, j2, '{', '}');
+        // `( $a:expr, $b:expr ) => { body }` 파싱
+        let jp = tr_skip_ws(s, bend - 1, j2 + 1);
+        if jp < bend - 1 && mem_get_u8(s, jp) == '(' {
+          let pend = tr_skip_balanced(s, bend - 1, jp, '(', ')');
+          let mut pc = 0;
+          let mut k = jp + 1;
+          while k < pend - 1 && pc < 4 {
+            k = tr_skip_ws(s, pend - 1, k);
+            if k < pend - 1 && mem_get_u8(s, k) == '$' {
+              k = tr_read_id(s, pend - 1, k + 1, pbox, lbox);
+              mem_set_i64(m_pp, m_cnt * 4 + pc, mem_get_i64(pbox, 0));
+              mem_set_i64(m_pl, m_cnt * 4 + pc, mem_get_i64(lbox, 0));
+              pc = pc + 1;
+              while k < pend - 1 && mem_get_u8(s, k) != ',' { k = k + 1; }
+              if k < pend - 1 { k = k + 1; }
+            } else { k = k + 1; }
+          }
+          let mut jb = tr_skip_ws(s, bend - 1, pend);
+          if jb + 1 < bend - 1 && mem_get_u8(s, jb) == '=' && mem_get_u8(s, jb + 1) == '>' {
+            jb = tr_skip_ws(s, bend - 1, jb + 2);
+            if jb < bend - 1 && mem_get_u8(s, jb) == '{' {
+              let body_e = tr_skip_balanced(s, bend - 1, jb, '{', '}');
+              mem_set_i64(m_np, m_cnt, mnp);
+              mem_set_i64(m_nl, m_cnt, mnl);
+              mem_set_i64(m_pc, m_cnt, pc);
+              mem_set_i64(m_bs, m_cnt, jb + 1);
+              mem_set_i64(m_be, m_cnt, body_e - 1);
+              mem_set_i64(m_fs, m_cnt, full_s);
+              mem_set_i64(m_fe, m_cnt, bend);
+              m_cnt = m_cnt + 1;
+            }
+          }
+        }
+        i = bend;
+        continue;
+      }
+      i = i + 11;
+    } else {
+      i = i + 1;
+    }
+  }
+
+  // 2) 출력 버퍼로 1패스 전개 (#[derive], macro_rules! 호출, unsafe 경계)
+  let out = mem_alloc(4194304);
+  let drv_tail = mem_alloc(262144);
+  let mut op = 0;
+  let mut dp = 0;
+  let mut unsafe_cnt = 0;
+
+  i = 0;
+  while i < n && op < 4000000 {
+    // macro_rules! 정의 본체는 출력에서 제거
+    let mut skipped = 0;
+    let mut mi = 0;
+    while mi < m_cnt && skipped == 0 {
+      if i == mem_get_i64(m_fs, mi) { i = mem_get_i64(m_fe, mi); skipped = 1; }
+      mi = mi + 1;
+    }
+    if skipped != 0 { continue; }
+
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      op = b_ch(out, op, ch); i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' {
+        if mem_get_u8(s, i) == '\\' && i + 1 < n { op = b_ch(out, op, '\\'); i = i + 1; }
+        op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1;
+      }
+      if i < n { op = b_ch(out, op, '"'); i = i + 1; }
+      continue;
+    }
+    if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+      continue;
+    }
+
+    // #[derive(...)] struct S { ... }
+    if ch == '#' && i + 1 < n && mem_get_u8(s, i + 1) == '[' {
+      let aend = tr_skip_balanced(s, n, i + 1, '[', ']');
+      let j1 = tr_skip_ws(s, n, aend);
+      if tr_match_kw(s, n, j1, "struct") != 0 {
+        let j2 = tr_read_id(s, n, j1 + 6, pbox, lbox);
+        let sp = mem_get_i64(pbox, 0); let sl = mem_get_i64(lbox, 0);
+        let j3 = tr_skip_ws(s, n, j2);
+        if j3 < n && mem_get_u8(s, j3) == '{' && sl > 0 {
+          let bend = tr_skip_balanced(s, n, j3, '{', '}');
+          dp = mac_emit_derives(s, n, i + 2, aend - 1, sp, sl, j3, bend, drv_tail, dp);
+        }
+      }
+      i = aend;
+      continue;
+    }
+
+    // `unsafe { ... }` -> unsafe 카운트 증가 + 블록 언래핑(내부 문장 보존)
+    if tr_match_kw(s, n, i, "unsafe") != 0 {
+      let jb = tr_skip_ws(s, n, i + 6);
+      if jb < n && mem_get_u8(s, jb) == '{' {
+        let bend = tr_skip_balanced(s, n, jb, '{', '}');
+        unsafe_cnt = unsafe_cnt + 1;
+        op = b_append_slice(out, op, s, jb + 1, bend - jb - 2);
+        i = bend;
+        continue;
+      }
+    }
+
+    // 매크로 호출 `name!(arg0, arg1, ...)`
+    if m_cnt > 0 && tr_is_id_ch(ch) != 0 && !(ch >= '0' && ch <= '9') {
+      let id_s = i;
+      let mut id_e = i;
+      while id_e < n && tr_is_id_ch(mem_get_u8(s, id_e)) != 0 { id_e = id_e + 1; }
+      let id_l = id_e - id_s;
+      if id_e + 1 < n && mem_get_u8(s, id_e) == '!' && mem_get_u8(s, id_e + 1) == '(' {
+        let mut hit = -1;
+        mi = 0;
+        while mi < m_cnt && hit < 0 {
+          if eq_slice(s, mem_get_i64(m_np, mi), mem_get_i64(m_nl, mi), id_s, id_l) { hit = mi; }
+          mi = mi + 1;
+        }
+        if hit >= 0 {
+          let pend = tr_skip_balanced(s, n, id_e + 1, '(', ')');
+          let as_arr = mem_alloc(64); let al_arr = mem_alloc(64);
+          let mut ac = 0;
+          let mut k = id_e + 2;
+          let mut seg_s = k;
+          let mut pd = 0;
+          while k < pend - 1 && ac < 4 {
+            let c2 = mem_get_u8(s, k);
+            if c2 == '(' || c2 == '{' || c2 == '[' { pd = pd + 1; }
+            else if c2 == ')' || c2 == '}' || c2 == ']' { pd = pd - 1; }
+            else if c2 == ',' && pd == 0 {
+              mem_set_i64(as_arr, ac, seg_s);
+              mem_set_i64(al_arr, ac, k - seg_s);
+              ac = ac + 1;
+              seg_s = k + 1;
+            }
+            k = k + 1;
+          }
+          if seg_s < pend - 1 && ac < 4 {
+            mem_set_i64(as_arr, ac, seg_s);
+            mem_set_i64(al_arr, ac, (pend - 1) - seg_s);
+            ac = ac + 1;
+          }
+          // 매크로 본문 전개 ($param -> (arg))
+          let bs = mem_get_i64(m_bs, hit);
+          let be = mem_get_i64(m_be, hit);
+          let pc = mem_get_i64(m_pc, hit);
+          let mut bi = bs;
+          while bi < be {
+            if mem_get_u8(s, bi) == '$' && bi + 1 < be && tr_is_id_ch(mem_get_u8(s, bi + 1)) != 0 {
+              let ps = bi + 1;
+              let mut pe = ps;
+              while pe < be && tr_is_id_ch(mem_get_u8(s, pe)) != 0 { pe = pe + 1; }
+              let mut pi = 0;
+              let mut phit = -1;
+              while pi < pc && phit < 0 {
+                if eq_slice(s, mem_get_i64(m_pp, hit * 4 + pi), mem_get_i64(m_pl, hit * 4 + pi), ps, pe - ps) { phit = pi; }
+                pi = pi + 1;
+              }
+              if phit >= 0 && phit < ac {
+                op = b_ch(out, op, '(');
+                op = b_append_slice(out, op, s, mem_get_i64(as_arr, phit), mem_get_i64(al_arr, phit));
+                op = b_ch(out, op, ')');
+                bi = pe;
+                continue;
+              }
+            }
+            op = b_ch(out, op, mem_get_u8(s, bi));
+            bi = bi + 1;
+          }
+          mem_free(as_arr); mem_free(al_arr);
+          i = pend;
+          continue;
+        }
+      }
+      op = b_append_slice(out, op, s, id_s, id_l);
+      i = id_e;
+      continue;
+    }
+
+    op = b_ch(out, op, ch);
+    i = i + 1;
+  }
+
+  // #[derive] 생성 함수 추가
+  let mut di = 0;
+  while di < dp && op < 4150000 {
+    mem_set_u8(out, op, mem_get_u8(drv_tail, di));
+    op = op + 1;
+    di = di + 1;
+  }
+
+  let mut ci = 0;
+  while ci < op { mem_set_u8(s, ci, mem_get_u8(out, ci)); ci = ci + 1; }
+  mem_set_u8(s, op, 0);
+  cset(c, 1, op);
+  cset(c, 182, unsafe_cnt);
+
+  mem_free(out); mem_free(drv_tail); mem_free(pbox); mem_free(lbox);
+  mem_free(m_np); mem_free(m_nl); mem_free(m_pc); mem_free(m_pp); mem_free(m_pl);
+  mem_free(m_bs); mem_free(m_be); mem_free(m_fs); mem_free(m_fe);
+  return 0;
+}

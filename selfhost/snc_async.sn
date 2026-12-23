@@ -1,0 +1,236 @@
+// Synapse Lang v2.8.0 스택리스 `async fn` / `.await` 상태 머신 변환기 (selfhost/snc_async.sn)
+// - `async fn foo(p0: i64, p1: i64) -> i64 effects { mem, ffi } { let x = f1(p0).await; let y = f2(p1).await; return x + y; }`
+// - 생성 결과:
+//   1) `fn __poll_foo(fut: i64) -> i64`: 상태 0..N 머신 (Pending 시 0 반환, Ready 시 결과 저장 + 1 반환)
+//   2) `fn foo(p0: i64, p1: i64) -> i64`: Future 프레임 할당 & 초기 상태(0) + fn_addr(__poll_foo) 세팅 후 반환
+// - std/async_rt.sn의 `block_on(foo(...))` 및 `rt_spawn(rt, foo(...))`과 100% 직결!
+
+pub fn async_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' { if mem_get_u8(s, i) == '\\' { i = i + 1; } i = i + 1; }
+      if i < n { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if tr_match_kw(s, n, i, "async") != 0 {
+      let j = tr_skip_ws(s, n, i + 5);
+      if tr_match_kw(s, n, j, "fn") != 0 { return 1; }
+      i = i + 5;
+    } else {
+      i = i + 1;
+    }
+  }
+  return 0;
+}
+
+// `async fn` 본문 내 `let var = expr.await;` 문장을 상태 머신 세그먼트로 분해
+pub fn async_lower_one_fn(s: i64, n: i64, fn_p: i64, fn_l: i64, par_s: i64, par_e: i64, body_s: i64, body_e: i64, out: i64, op_in: i64) -> i64 effects { mem } {
+  let mut op = op_in;
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+
+  // 파라미터 이름 수집 (최대 4개 -> 프레임 슬롯 5..8)
+  let pp_arr = mem_alloc(64); let pl_arr = mem_alloc(64);
+  let mut pcnt = 0;
+  let mut k = par_s + 1;
+  while k < par_e - 1 && pcnt < 4 {
+    k = tr_skip_ws(s, par_e - 1, k);
+    if k >= par_e - 1 { break; }
+    k = tr_read_id(s, par_e - 1, k, pbox, lbox);
+    if mem_get_i64(lbox, 0) > 0 {
+      mem_set_i64(pp_arr, pcnt, mem_get_i64(pbox, 0));
+      mem_set_i64(pl_arr, pcnt, mem_get_i64(lbox, 0));
+      pcnt = pcnt + 1;
+    }
+    while k < par_e - 1 && mem_get_u8(s, k) != ',' { k = k + 1; }
+    if k < par_e - 1 { k = k + 1; }
+  }
+
+  // 본문 문장 분리: 최대 8개의 `let v = expr.await;` + 마지막 `return expr;`
+  let aw_vp = mem_alloc(128); let aw_vl = mem_alloc(128);
+  let aw_es = mem_alloc(128); let aw_ee = mem_alloc(128);
+  let mut aw_cnt = 0;
+  let mut ret_s = -1; let mut ret_e = -1;
+
+  k = body_s + 1;
+  while k < body_e - 1 {
+    k = tr_skip_ws(s, body_e - 1, k);
+    if k >= body_e - 1 { break; }
+    // 세미콜론까지 1문장 스캔
+    let st_s = k;
+    let mut st_e = k;
+    let mut pd = 0;
+    while st_e < body_e - 1 && !(pd == 0 && mem_get_u8(s, st_e) == ';') {
+      let c2 = mem_get_u8(s, st_e);
+      if c2 == '(' || c2 == '{' { pd = pd + 1; } else if c2 == ')' || c2 == '}' { pd = pd - 1; }
+      st_e = st_e + 1;
+    }
+    if tr_match_kw(s, st_e, st_s, "let") != 0 && aw_cnt < 8 {
+      let mut j = tr_skip_ws(s, st_e, st_s + 3);
+      if tr_match_kw(s, st_e, j, "mut") != 0 { j = tr_skip_ws(s, st_e, j + 3); }
+      j = tr_read_id(s, st_e, j, pbox, lbox);
+      let vp = mem_get_i64(pbox, 0); let vl = mem_get_i64(lbox, 0);
+      j = tr_skip_ws(s, st_e, j);
+      if j < st_e && mem_get_u8(s, j) == '=' {
+        let es = tr_skip_ws(s, st_e, j + 1);
+        // 끝이 `.await`인지 확인
+        if st_e >= es + 6 && mem_get_u8(s, st_e - 6) == '.' && eq5(s, st_e - 5, 5, 'a', 'w', 'a', 'i', 't') {
+          mem_set_i64(aw_vp, aw_cnt, vp);
+          mem_set_i64(aw_vl, aw_cnt, vl);
+          mem_set_i64(aw_es, aw_cnt, es);
+          mem_set_i64(aw_ee, aw_cnt, st_e - 6);
+          aw_cnt = aw_cnt + 1;
+        }
+      }
+    } else if tr_match_kw(s, st_e, st_s, "return") != 0 {
+      ret_s = tr_skip_ws(s, st_e, st_s + 6);
+      ret_e = st_e;
+    }
+    k = st_e + 1;
+  }
+
+  // 1) 상태 머신 폴링 함수 방출: `fn __poll_<name>(__fut: i64) -> i64 effects { mem, ffi }`
+  // 프레임 슬롯: [0]=state, [1]=result, [2]=ready, [3]=poll_fn, [4]=child_fut, [5..8]=params, [9..16]=await_vars
+  op = b_append_cstr(out, op, "\nfn __poll_");
+  op = b_append_slice(out, op, s, fn_p, fn_l);
+  op = b_append_cstr(out, op, "(__fut: i64) -> i64 effects { mem, ffi } {\n");
+  // 캡처된 파라미터 및 await 결과 로컬 복원
+  let mut pi = 0;
+  while pi < pcnt {
+    op = b_append_cstr(out, op, "  let ");
+    op = b_append_slice(out, op, s, mem_get_i64(pp_arr, pi), mem_get_i64(pl_arr, pi));
+    op = b_append_cstr(out, op, " = mem_get_i64(__fut, ");
+    op = b_append_u64(out, op, 5 + pi);
+    op = b_append_cstr(out, op, ");\n");
+    pi = pi + 1;
+  }
+  let mut ai = 0;
+  while ai < aw_cnt {
+    op = b_append_cstr(out, op, "  let mut ");
+    op = b_append_slice(out, op, s, mem_get_i64(aw_vp, ai), mem_get_i64(aw_vl, ai));
+    op = b_append_cstr(out, op, " = mem_get_i64(__fut, ");
+    op = b_append_u64(out, op, 9 + ai);
+    op = b_append_cstr(out, op, ");\n");
+    ai = ai + 1;
+  }
+  // 상태 전이 루프: 각 await 지점당 2개 상태 (2*ai = child 생성, 2*ai+1 = child 폴링)
+  op = b_append_cstr(out, op, "  while 1 != 0 {\n    let __st = mem_get_i64(__fut, 0);\n");
+  ai = 0;
+  while ai < aw_cnt {
+    let st_spawn = ai * 2;
+    let st_wait = ai * 2 + 1;
+    op = b_append_cstr(out, op, "    if __st == ");
+    op = b_append_u64(out, op, st_spawn);
+    op = b_append_cstr(out, op, " {\n      let __ch = ");
+    op = b_append_slice(out, op, s, mem_get_i64(aw_es, ai), mem_get_i64(aw_ee, ai) - mem_get_i64(aw_es, ai));
+    op = b_append_cstr(out, op, ";\n      mem_set_i64(__fut, 4, __ch);\n      mem_set_i64(__fut, 0, ");
+    op = b_append_u64(out, op, st_wait);
+    op = b_append_cstr(out, op, ");\n      continue;\n    }\n");
+
+    op = b_append_cstr(out, op, "    if __st == ");
+    op = b_append_u64(out, op, st_wait);
+    op = b_append_cstr(out, op, " {\n      let __ch = mem_get_i64(__fut, 4);\n      if fut_poll(__ch) == 0 { return 0; }\n      ");
+    op = b_append_slice(out, op, s, mem_get_i64(aw_vp, ai), mem_get_i64(aw_vl, ai));
+    op = b_append_cstr(out, op, " = fut_result(__ch);\n      fut_free(__ch);\n      mem_set_i64(__fut, 4, 0);\n      mem_set_i64(__fut, ");
+    op = b_append_u64(out, op, 9 + ai);
+    op = b_append_cstr(out, op, ", ");
+    op = b_append_slice(out, op, s, mem_get_i64(aw_vp, ai), mem_get_i64(aw_vl, ai));
+    op = b_append_cstr(out, op, ");\n      mem_set_i64(__fut, 0, ");
+    op = b_append_u64(out, op, st_wait + 1);
+    op = b_append_cstr(out, op, ");\n      continue;\n    }\n");
+    ai = ai + 1;
+  }
+  // 최종 완료 상태
+  op = b_append_cstr(out, op, "    let __rv = ");
+  if ret_s >= 0 && ret_e > ret_s { op = b_append_slice(out, op, s, ret_s, ret_e - ret_s); }
+  else { op = b_ch(out, op, '0'); }
+  op = b_append_cstr(out, op, ";\n    mem_set_i64(__fut, 1, __rv);\n    mem_set_i64(__fut, 2, 1);\n    mem_set_i64(__fut, 0, -1);\n    return 1;\n  }\n  return 1;\n}\n");
+
+  // 2) Future 생성자 함수 방출: `fn <name>(params...) -> i64 effects { mem }`
+  op = b_append_cstr(out, op, "\nfn ");
+  op = b_append_slice(out, op, s, fn_p, fn_l);
+  op = b_append_slice(out, op, s, par_s, par_e - par_s);
+  op = b_append_cstr(out, op, " -> i64 effects { mem } {\n  let __f = mem_alloc(");
+  op = b_append_u64(out, op, (9 + aw_cnt) * 8);
+  op = b_append_cstr(out, op, ");\n  mem_set_i64(__f, 0, 0);\n  mem_set_i64(__f, 1, 0);\n  mem_set_i64(__f, 2, 0);\n  mem_set_i64(__f, 3, fn_addr(__poll_");
+  op = b_append_slice(out, op, s, fn_p, fn_l);
+  op = b_append_cstr(out, op, "));\n  mem_set_i64(__f, 4, 0);\n");
+  pi = 0;
+  while pi < pcnt {
+    op = b_append_cstr(out, op, "  mem_set_i64(__f, ");
+    op = b_append_u64(out, op, 5 + pi);
+    op = b_append_cstr(out, op, ", ");
+    op = b_append_slice(out, op, s, mem_get_i64(pp_arr, pi), mem_get_i64(pl_arr, pi));
+    op = b_append_cstr(out, op, ");\n");
+    pi = pi + 1;
+  }
+  op = b_append_cstr(out, op, "  return __f;\n}\n");
+
+  mem_free(pbox); mem_free(lbox); mem_free(pp_arr); mem_free(pl_arr);
+  mem_free(aw_vp); mem_free(aw_vl); mem_free(aw_es); mem_free(aw_ee);
+  return op;
+}
+
+pub fn async_expand_source(c: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let n = cget(c, 1);
+  if async_needs_expand(s, n) == 0 { return 0; }
+
+  let out = mem_alloc(4194304);
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+  let mut op = 0;
+  let mut i = 0;
+  while i < n && op < 4000000 {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      op = b_ch(out, op, ch); i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' {
+        if mem_get_u8(s, i) == '\\' && i + 1 < n { op = b_ch(out, op, '\\'); i = i + 1; }
+        op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1;
+      }
+      if i < n { op = b_ch(out, op, '"'); i = i + 1; }
+      continue;
+    }
+    if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+      continue;
+    }
+    if tr_match_kw(s, n, i, "async") != 0 {
+      let j_fn = tr_skip_ws(s, n, i + 5);
+      if tr_match_kw(s, n, j_fn, "fn") != 0 {
+        let j1 = tr_read_id(s, n, j_fn + 2, pbox, lbox);
+        let fp = mem_get_i64(pbox, 0); let fl = mem_get_i64(lbox, 0);
+        let jp = tr_skip_ws(s, n, j1);
+        if jp < n && mem_get_u8(s, jp) == '(' && fl > 0 {
+          let pend = tr_skip_balanced(s, n, jp, '(', ')');
+          let mut k = pend;
+          while k < n && mem_get_u8(s, k) != '{' {
+            if tr_match_kw(s, n, k, "effects") != 0 || tr_match_kw(s, n, k, "requires") != 0 || tr_match_kw(s, n, k, "ensures") != 0 {
+              while k < n && mem_get_u8(s, k) != '{' { k = k + 1; }
+              if k < n { k = tr_skip_balanced(s, n, k, '{', '}'); }
+            } else { k = k + 1; }
+          }
+          if k < n && mem_get_u8(s, k) == '{' {
+            let bend = tr_skip_balanced(s, n, k, '{', '}');
+            op = async_lower_one_fn(s, n, fp, fl, jp, pend, k, bend, out, op);
+            i = bend;
+            continue;
+          }
+        }
+      }
+    }
+    op = b_ch(out, op, ch);
+    i = i + 1;
+  }
+
+  let mut ci = 0;
+  while ci < op { mem_set_u8(s, ci, mem_get_u8(out, ci)); ci = ci + 1; }
+  mem_set_u8(s, op, 0);
+  cset(c, 1, op);
+  mem_free(out); mem_free(pbox); mem_free(lbox);
+  return 0;
+}

@@ -1,0 +1,152 @@
+// Synapse Lang v2.8.0 스택리스(Stackless) Async/Await 협력적 런타임 (std/async_rt.sn)
+// Future 프레임 표준 레이아웃 (최소 32B):
+//   [0] = state (0..N, -1=완료)
+//   [1] = result (i64)
+//   [2] = ready (0=Pending, 1=Ready)
+//   [3] = poll_fn_ptr (`fn(fut: i64) -> i64`, 0이면 즉시 Ready)
+//   [4..] = 캡처된 상태 머신 변수 및 자식 Future 포인터
+
+pub fn fut_ready(val: i64) -> i64 effects { mem } {
+  let f = mem_alloc(32);
+  if f == 0 { return 0; }
+  mem_set_i64(f, 0, -1);
+  mem_set_i64(f, 1, val);
+  mem_set_i64(f, 2, 1);
+  mem_set_i64(f, 3, 0);
+  return f;
+}
+
+fn __poll_yield_n(f: i64) -> i64 effects { mem } {
+  let rem = mem_get_i64(f, 0);
+  if rem <= 0 {
+    mem_set_i64(f, 2, 1);
+    return 1;
+  }
+  mem_set_i64(f, 0, rem - 1);
+  return 0; // Poll::Pending (다음 틱에 재개!)
+}
+
+// n회 Pending 양보(yield) 후 val로 완료되는 협력적 비동기 Future
+pub fn fut_yield_n(n: i64, val: i64) -> i64 effects { mem } {
+  let f = mem_alloc(32);
+  if f == 0 { return 0; }
+  mem_set_i64(f, 0, n);
+  mem_set_i64(f, 1, val);
+  let mut rdy = 0;
+  if n <= 0 { rdy = 1; }
+  mem_set_i64(f, 2, rdy);
+  mem_set_i64(f, 3, fn_addr(__poll_yield_n));
+  return f;
+}
+
+pub fn fut_poll(f: i64) -> i64 effects { mem, ffi } {
+  if f == 0 { return 1; }
+  if mem_get_i64(f, 2) != 0 { return 1; }
+  let pf = mem_get_i64(f, 3);
+  if pf == 0 {
+    mem_set_i64(f, 2, 1);
+    return 1;
+  }
+  return dll_call1(pf, f);
+}
+
+pub fn fut_result(f: i64) -> i64 effects { mem } {
+  if f == 0 { return 0; }
+  return mem_get_i64(f, 1);
+}
+
+pub fn fut_free(f: i64) -> i64 effects { mem } {
+  if f != 0 { mem_free(f); }
+  return 0;
+}
+
+// 단일 Future를 완료까지 구동 후 결과 반환 및 프레임 해제
+pub fn block_on(f: i64) -> i64 effects { mem, ffi } {
+  if f == 0 { return 0; }
+  while fut_poll(f) == 0 {
+    let yield_tick = 0;
+  }
+  let res = fut_result(f);
+  fut_free(f);
+  return res;
+}
+
+// ===================== 다중 태스크 라운드-로빈 협력적 Executor =====================
+// rt 헤더 (32B): [0]=tasks_arr, [1]=cnt, [2]=cap, [3]=total_polls
+
+pub fn rt_new(cap: i64) -> i64 effects { mem } {
+  let mut c2 = cap;
+  if c2 < 16 { c2 = 16; }
+  let rt = mem_alloc(32);
+  if rt == 0 { return 0; }
+  let arr = mem_alloc(c2 * 8);
+  if arr == 0 { mem_free(rt); return 0; }
+  mem_set_i64(rt, 0, arr);
+  mem_set_i64(rt, 1, 0);
+  mem_set_i64(rt, 2, c2);
+  mem_set_i64(rt, 3, 0);
+  return rt;
+}
+
+pub fn rt_spawn(rt: i64, fut: i64) -> i64 effects { mem } {
+  if rt == 0 || fut == 0 { return -1; }
+  let cnt = mem_get_i64(rt, 1);
+  if cnt >= mem_get_i64(rt, 2) { return -1; }
+  mem_set_i64(mem_get_i64(rt, 0), cnt, fut);
+  mem_set_i64(rt, 1, cnt + 1);
+  return cnt;
+}
+
+// 등록된 모든 Future를 인터리빙(라운드-로빈)으로 완료까지 구동 후 결과 합계 반환
+pub fn rt_run_all_sum(rt: i64) -> i64 effects { mem, ffi } {
+  if rt == 0 { return 0; }
+  let arr = mem_get_i64(rt, 0);
+  let cnt = mem_get_i64(rt, 1);
+  let mut rem = cnt;
+  let mut polls = 0;
+  while rem > 0 {
+    let mut i = 0;
+    while i < cnt {
+      let f = mem_get_i64(arr, i);
+      if f != 0 && mem_get_i64(f, 2) == 0 {
+        polls = polls + 1;
+        if fut_poll(f) != 0 { rem = rem - 1; }
+      }
+      i = i + 1;
+    }
+    // 이미 초기 ready==1이었던 태스크 재계산 방지
+    rem = 0;
+    i = 0;
+    while i < cnt {
+      let f = mem_get_i64(arr, i);
+      if f != 0 && mem_get_i64(f, 2) == 0 { rem = rem + 1; }
+      i = i + 1;
+    }
+  }
+  mem_set_i64(rt, 3, polls);
+  let mut sum = 0;
+  let mut i = 0;
+  while i < cnt {
+    let f = mem_get_i64(arr, i);
+    if f != 0 {
+      sum = sum + fut_result(f);
+      fut_free(f);
+      mem_set_i64(arr, i, 0);
+    }
+    i = i + 1;
+  }
+  mem_set_i64(rt, 1, 0);
+  return sum;
+}
+
+pub fn rt_total_polls(rt: i64) -> i64 effects { mem } {
+  if rt == 0 { return 0; }
+  return mem_get_i64(rt, 3);
+}
+
+pub fn rt_free(rt: i64) -> i64 effects { mem } {
+  if rt == 0 { return 0; }
+  mem_free(mem_get_i64(rt, 0));
+  mem_free(rt);
+  return 0;
+}

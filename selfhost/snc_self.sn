@@ -29,6 +29,9 @@ use snc_autovec;
 use snc_pgo_lto;
 use snc_traits;
 use snc_generics;
+use snc_macro;
+use snc_async;
+use snc_dwarf_pdb;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -215,6 +218,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 179, 0);                 // 179: pgo fn_hot[2048]
   mem_set_i64(c, 180, 0);                 // 180: lto_enabled
   mem_set_i64(c, 181, 0);                 // 181: pgo_profile_path
+  mem_set_i64(c, 182, 0);                 // 182: unsafe_block_cnt (Micro-TCB 감사)
   return c;
 }
 
@@ -5891,7 +5895,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(128);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v2.6.0 (self-hosting, 0-dep, Generics+Traits2+SSA-O3)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v2.8.0 (self-hosting, 0-dep, Async+Sync+Macro+DWARFv5)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -5900,7 +5904,7 @@ fn say_cli_version() -> i64 effects { io, mem } {
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v2.6.0 (self-hosting, 0-dep, Generics+Traits2+SSA-O3)\n");
+  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v2.8.0 (self-hosting, 0-dep, Async+Sync+Macro+DWARFv5)\n");
   p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
   p = b_append_cstr(b, p, "Commands:\n");
   p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
@@ -6173,6 +6177,8 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
     while i < cget(c, 1) && ch_at(s, i) != '\n' { i = i + 1; }
     i = i + 1;
   }
+  mac_expand_source(c);
+  async_expand_source(c);
   if gen_expand_source(c) != 0 { return 1; }
   return 0;
 }
@@ -6662,6 +6668,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   if has_dbg != 0 {
     write_debug_symbols_json(c, entry, out_p, bin_sz, is_dll);
+    write_dwarf_v5_sidecar(c, entry, out_p, is_dll);
   }
   let dt = sys_time_ms() - t0;
   say_ok_file(1, out_p, bin_sz, dt);

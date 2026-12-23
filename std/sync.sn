@@ -1,51 +1,180 @@
-// Synapse Lang 표준 라이브러리 — Win32 스레드·타이밍·동기화 (std/sync.sn)
-// System32 전용 로드(`GetModuleHandleA` + `LoadLibraryExA(LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800)`)
+// Synapse Lang v2.8.0 원자적 동시성 표준 라이브러리 (std/sync.sn)
+// - 0-Dep 하드웨어 atomic_cas/atomic_load/atomic_store/atomic_add/atomic_fence 기반
+// - Mutex<i64>, RwLock<i64>, Lock-Free Bounded Channel<i64>
 
-extern "C" from "kernel32.dll" {
-  fn sync_k32_get_mod(name: i64) -> i64 as "GetModuleHandleA";
-  fn sync_k32_load_ex(name: i64, hfile: i64, flags: i32) -> i64 as "LoadLibraryExA";
+// ===================== Mutex (16B: [0]=lock_state, [1]=value) =====================
+
+pub fn mutex_new(init_val: i64) -> i64 effects { mem } {
+  let m = mem_alloc(16);
+  if m == 0 { return 0; }
+  mem_set_i64(m, 0, 0);
+  mem_set_i64(m, 1, init_val);
+  return m;
 }
 
-pub fn sync_k32_open() -> i64 effects { ffi, mem } {
-  let existing = sync_k32_get_mod("kernel32.dll");
-  if existing != 0 { return existing; }
-  return sync_k32_load_ex("kernel32.dll", 0, 0x0800);
-}
-
-pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
-  if ms < 0 { return -1; }
-  let mut clamped = ms;
-  if clamped > 2147483647 { clamped = 2147483647; } // 0xFFFFFFFF(INFINITE) 랩어라운드 방지
-  let h = sync_k32_open();
-  if h == 0 { return -1; }
-  let fp = dll_sym(h, "Sleep");
-  if fp == 0 { return -2; }
-  dll_call1(fp, clamped);
+pub fn mutex_lock(m: i64) -> i64 effects { mem } {
+  if m == 0 { return -1; }
+  while atomic_cas(m, 0, 1) == 0 {
+    while atomic_load(m) != 0 {
+      let spin = 0;
+    }
+  }
+  atomic_fence();
   return 0;
 }
 
-pub fn sync_thread_id() -> i64 effects { ffi, mem } {
-  let h = sync_k32_open();
-  if h == 0 { return 0; }
-  let fp = dll_sym(h, "GetCurrentThreadId");
-  if fp == 0 { return 0; }
-  return bit_and(dll_call0(fp), 0xFFFFFFFF);
+pub fn mutex_unlock(m: i64) -> i64 effects { mem } {
+  if m == 0 { return -1; }
+  atomic_fence();
+  atomic_store(m, 0);
+  return 0;
 }
 
-pub fn sync_wait(handle: i64, timeout_ms: i64) -> i64 effects { ffi, mem } {
-  if handle == 0 { return -1; }
-  let h = sync_k32_open();
-  if h == 0 { return -1; }
-  let fp = dll_sym(h, "WaitForSingleObject");
-  if fp == 0 { return -2; }
-  return bit_and(dll_call2(fp, handle, timeout_ms), 0xFFFFFFFF);
+pub fn mutex_get(m: i64) -> i64 effects { mem } {
+  if m == 0 { return 0; }
+  return mem_get_i64(m, 1);
 }
 
-pub fn sync_close(handle: i64) -> i64 effects { ffi, mem } {
-  if handle == 0 { return 0; }
-  let h = sync_k32_open();
-  if h == 0 { return 0; }
-  let fp = dll_sym(h, "CloseHandle");
-  if fp == 0 { return 0; }
-  return dll_call1(fp, handle);
+pub fn mutex_set(m: i64, val: i64) -> i64 effects { mem } {
+  if m == 0 { return -1; }
+  mem_set_i64(m, 1, val);
+  return 0;
+}
+
+pub fn mutex_free(m: i64) -> i64 effects { mem } {
+  if m != 0 { mem_free(m); }
+  return 0;
+}
+
+// ===================== RwLock (16B: [0]=state(0=free, >0=readers, -1=writer), [1]=value) =====================
+
+pub fn rwlock_new(init_val: i64) -> i64 effects { mem } {
+  let rw = mem_alloc(16);
+  if rw == 0 { return 0; }
+  mem_set_i64(rw, 0, 0);
+  mem_set_i64(rw, 1, init_val);
+  return rw;
+}
+
+pub fn rwlock_read_lock(rw: i64) -> i64 effects { mem } {
+  if rw == 0 { return -1; }
+  while 1 != 0 {
+    let st = atomic_load(rw);
+    if st >= 0 {
+      if atomic_cas(rw, st, st + 1) != 0 {
+        atomic_fence();
+        return 0;
+      }
+    }
+  }
+  return 0;
+}
+
+pub fn rwlock_read_unlock(rw: i64) -> i64 effects { mem } {
+  if rw == 0 { return -1; }
+  atomic_fence();
+  atomic_add(rw, -1);
+  return 0;
+}
+
+pub fn rwlock_write_lock(rw: i64) -> i64 effects { mem } {
+  if rw == 0 { return -1; }
+  while atomic_cas(rw, 0, -1) == 0 {
+    while atomic_load(rw) != 0 {
+      let spin = 0;
+    }
+  }
+  atomic_fence();
+  return 0;
+}
+
+pub fn rwlock_write_unlock(rw: i64) -> i64 effects { mem } {
+  if rw == 0 { return -1; }
+  atomic_fence();
+  atomic_store(rw, 0);
+  return 0;
+}
+
+pub fn rwlock_get(rw: i64) -> i64 effects { mem } {
+  if rw == 0 { return 0; }
+  return mem_get_i64(rw, 1);
+}
+
+pub fn rwlock_set(rw: i64, val: i64) -> i64 effects { mem } {
+  if rw == 0 { return -1; }
+  mem_set_i64(rw, 1, val);
+  return 0;
+}
+
+pub fn rwlock_free(rw: i64) -> i64 effects { mem } {
+  if rw != 0 { mem_free(rw); }
+  return 0;
+}
+
+// ===================== Bounded Channel (48B 헤더 + 링버퍼) =====================
+// [0]=lock, [1]=buf, [2]=cap(2의 거듭제곱), [3]=mask, [4]=head, [5]=tail
+
+pub fn chan_new(min_cap: i64) -> i64 effects { mem } {
+  let mut cap = 16;
+  while cap < min_cap && cap < 65536 { cap = shl(cap, 1); }
+  let ch = mem_alloc(48);
+  if ch == 0 { return 0; }
+  let buf = mem_alloc(cap * 8);
+  if buf == 0 { mem_free(ch); return 0; }
+  mem_set_i64(ch, 0, 0);
+  mem_set_i64(ch, 1, buf);
+  mem_set_i64(ch, 2, cap);
+  mem_set_i64(ch, 3, cap - 1);
+  mem_set_i64(ch, 4, 0);
+  mem_set_i64(ch, 5, 0);
+  return ch;
+}
+
+pub fn chan_send(ch: i64, val: i64) -> i64 effects { mem } {
+  if ch == 0 { return -1; }
+  while atomic_cas(ch, 0, 1) == 0 { let s = 0; }
+  let head = mem_get_i64(ch, 4);
+  let tail = mem_get_i64(ch, 5);
+  let cap = mem_get_i64(ch, 2);
+  let mut rc = 0;
+  if tail - head >= cap {
+    rc = -1; // full
+  } else {
+    let idx = bit_and(tail, mem_get_i64(ch, 3));
+    mem_set_i64(mem_get_i64(ch, 1), idx, val);
+    mem_set_i64(ch, 5, tail + 1);
+    rc = 1;
+  }
+  atomic_fence();
+  atomic_store(ch, 0);
+  return rc;
+}
+
+pub fn chan_try_recv(ch: i64, out_ptr: i64) -> i64 effects { mem } {
+  if ch == 0 || out_ptr == 0 { return 0; }
+  while atomic_cas(ch, 0, 1) == 0 { let s = 0; }
+  let head = mem_get_i64(ch, 4);
+  let tail = mem_get_i64(ch, 5);
+  let mut ok = 0;
+  if head < tail {
+    let idx = bit_and(head, mem_get_i64(ch, 3));
+    mem_set_i64(out_ptr, 0, mem_get_i64(mem_get_i64(ch, 1), idx));
+    mem_set_i64(ch, 4, head + 1);
+    ok = 1;
+  }
+  atomic_fence();
+  atomic_store(ch, 0);
+  return ok;
+}
+
+pub fn chan_len(ch: i64) -> i64 effects { mem } {
+  if ch == 0 { return 0; }
+  return mem_get_i64(ch, 5) - mem_get_i64(ch, 4);
+}
+
+pub fn chan_free(ch: i64) -> i64 effects { mem } {
+  if ch == 0 { return 0; }
+  mem_free(mem_get_i64(ch, 1));
+  mem_free(ch);
+  return 0;
 }

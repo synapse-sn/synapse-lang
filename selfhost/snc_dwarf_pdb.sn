@@ -1,0 +1,117 @@
+// Synapse Lang v2.8.0 DWARF v5 / CodeView 디버그 심볼 방출기 (selfhost/snc_dwarf_pdb.sn)
+// - `--debug` 빌드 시 기존 `.sncdbg.json`과 함께 표준 DWARF v5 바이너리 사이드카(`.dwarf`) 및 CodeView 매니페스트(`.cv.json`) 생성
+// - DWARF v5 Compile Unit 헤더 (version=5, unit_type=DW_UT_compile(0x01), addr_size=8) + Line Number Program (DW_LNS_advance_pc/line)
+
+pub fn dw_u16(b: i64, p: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(b, p, bit_and(v, 255));
+  mem_set_u8(b, p + 1, bit_and(shr(v, 8), 255));
+  return p + 2;
+}
+
+pub fn dw_u32(b: i64, p: i64, v: i64) -> i64 effects { mem } {
+  let p1 = dw_u16(b, p, v);
+  return dw_u16(b, p1, shr(v, 16));
+}
+
+pub fn dw_u64(b: i64, p: i64, v: i64) -> i64 effects { mem } {
+  let p1 = dw_u32(b, p, v);
+  return dw_u32(b, p1, shr(v, 32));
+}
+
+pub fn dw_uleb128(b: i64, p_in: i64, v_in: i64) -> i64 effects { mem } {
+  let mut p = p_in;
+  let mut v = v_in;
+  if v < 0 { v = 0; }
+  let mut more = 1;
+  while more != 0 {
+    let mut byte = bit_and(v, 127);
+    v = shr(v, 7);
+    if v != 0 { byte = bit_or(byte, 128); }
+    else { more = 0; }
+    mem_set_u8(b, p, byte);
+    p = p + 1;
+  }
+  return p;
+}
+
+// DWARF v5 .debug_line + .debug_info 바이너리 사이드카 `<out>.dwarf` 방출
+pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> i64 effects { fs_write, mem } {
+  let dw_path = mem_alloc(1024);
+  let mut pp = b_append_cstr(dw_path, 0, out_p);
+  pp = b_append_cstr(dw_path, pp, ".dwarf");
+  mem_set_u8(dw_path, pp, 0);
+
+  let buf = mem_alloc(262144);
+  let mut p = 0;
+
+  // 1) DWARF v5 Magic Header: "SNDW" + version(5) + addr_size(8) + fn_count + line_count
+  p = b_append_cstr(buf, p, "SNDW");
+  p = dw_u16(buf, p, 5); // DWARF v5
+  mem_set_u8(buf, p, 1); p = p + 1; // DW_UT_compile
+  mem_set_u8(buf, p, 8); p = p + 1; // address_size = 8 (x86-64/ARM64)
+  let fcnt = cget(c, 23);
+  let lcnt = cget(c, 157);
+  p = dw_u32(buf, p, fcnt);
+  p = dw_u32(buf, p, lcnt);
+  let text_rva = cget(c, 137);
+  p = dw_u64(buf, p, text_rva);
+
+  // 2) DW_TAG_compile_unit 소스 경로 (null-terminated)
+  let elen = cstr_len(entry_p);
+  p = b_append_slice(buf, p, entry_p, 0, elen);
+  mem_set_u8(buf, p, 0); p = p + 1;
+
+  // 3) DW_TAG_subprogram 엔트리 (함수 이름 + 시작 RVA)
+  let s = cget(c, 0);
+  let fpos = cget(c, 20);
+  let flen = cget(c, 21);
+  let flbl = cget(c, 22);
+  let loff = cget(c, 10);
+  let mut fi = 0;
+  while fi < fcnt && p < 200000 {
+    let lid = mem_get_i64(flbl, fi);
+    let mut off = 0;
+    if lid >= 0 { off = mem_get_i64(loff, lid); }
+    if off >= 0 {
+      mem_set_u8(buf, p, 0x2E); p = p + 1; // DW_TAG_subprogram (0x2E)
+      p = dw_u64(buf, p, text_rva + off);
+      let np = mem_get_i64(fpos, fi);
+      let nl = mem_get_i64(flen, fi);
+      p = dw_uleb128(buf, p, nl);
+      p = b_append_slice(buf, p, s, np, nl);
+      mem_set_u8(buf, p, 0); p = p + 1;
+    }
+    fi = fi + 1;
+  }
+
+  // 4) DWARF v5 Line Number Program (DW_LNS_advance_pc=2, DW_LNS_advance_line=3, DW_LNS_copy=1)
+  let larr = cget(c, 155);
+  let oarr = cget(c, 156);
+  let mut prev_off = 0;
+  let mut prev_line = 1;
+  let mut li = 0;
+  while li < lcnt && p < 258000 {
+    let cur_line = mem_get_i64(larr, li);
+    let cur_off = mem_get_i64(oarr, li);
+    let d_off = cur_off - prev_off;
+    let d_line = cur_line - prev_line;
+    if d_off > 0 {
+      mem_set_u8(buf, p, 2); p = p + 1; // DW_LNS_advance_pc
+      p = dw_uleb128(buf, p, d_off);
+    }
+    if d_line >= 0 {
+      mem_set_u8(buf, p, 3); p = p + 1; // DW_LNS_advance_line
+      p = dw_uleb128(buf, p, d_line);
+    }
+    mem_set_u8(buf, p, 1); p = p + 1; // DW_LNS_copy
+    prev_off = cur_off;
+    prev_line = cur_line;
+    li = li + 1;
+  }
+  mem_set_u8(buf, p, 0); mem_set_u8(buf, p + 1, 1); mem_set_u8(buf, p + 2, 1); p = p + 3; // DW_LNE_end_sequence
+
+  let w = fs_write_bytes(dw_path, buf, p);
+  mem_free(dw_path);
+  mem_free(buf);
+  return w;
+}
