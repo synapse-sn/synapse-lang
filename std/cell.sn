@@ -1,0 +1,91 @@
+// Synapse Lang v3.5.0 내부 가변성(Interior Mutability): Cell & RefCell (std/cell.sn)
+// - Cell (8B): 복사 값에 대한 0-오버헤드 내부 가변 컨테이너
+// - RefCell (16B): [0]=value, [1]=borrow_state (0=free, >0=공유 대여 수, -1=배타 가변 대여 중)
+//   런타임 차용 규칙 위반 시 패닉 대신 안전 오류 코드(-1) 반환
+
+pub fn cell_new(val: i64) -> i64 effects { mem } {
+  let c = mem_alloc(8);
+  if c == 0 { return 0; }
+  mem_set_i64(c, 0, val);
+  return c;
+}
+
+pub fn cell_get(c: i64) -> i64 effects { mem } {
+  if c == 0 { return 0; }
+  return mem_get_i64(c, 0);
+}
+
+pub fn cell_set(c: i64, val: i64) -> i64 effects { mem } {
+  if c == 0 { return -1; }
+  mem_set_i64(c, 0, val);
+  return 0;
+}
+
+pub fn cell_replace(c: i64, val: i64) -> i64 effects { mem } {
+  if c == 0 { return 0; }
+  let old = mem_get_i64(c, 0);
+  mem_set_i64(c, 0, val);
+  return old;
+}
+
+pub fn cell_free(c: i64) -> i64 effects { mem } {
+  if c != 0 { mem_free(c); }
+  return 0;
+}
+
+pub fn refcell_new(val: i64) -> i64 effects { mem } {
+  let rc = mem_alloc(16);
+  if rc == 0 { return 0; }
+  mem_set_i64(rc, 0, val);
+  mem_set_i64(rc, 1, 0);
+  return rc;
+}
+
+// 공유 대여 획득: 배타 대여 중(-1)이면 -1 반환, 성공 시 현재 공유 대여 수 반환
+pub fn refcell_borrow(rc: i64) -> i64 effects { mem } {
+  if rc == 0 { return -1; }
+  let st = mem_get_i64(rc, 1);
+  if st < 0 { return -1; }
+  mem_set_i64(rc, 1, st + 1);
+  return st + 1;
+}
+
+pub fn refcell_release(rc: i64) -> i64 effects { mem } {
+  if rc == 0 { return -1; }
+  let st = mem_get_i64(rc, 1);
+  if st <= 0 { return -1; }
+  mem_set_i64(rc, 1, st - 1);
+  return 0;
+}
+
+// 배타 가변 대여 획득: 이미 대여 중(st != 0)이면 -1 반환, 성공 시 1 반환
+pub fn refcell_borrow_mut(rc: i64) -> i64 effects { mem } {
+  if rc == 0 { return -1; }
+  if mem_get_i64(rc, 1) != 0 { return -1; }
+  mem_set_i64(rc, 1, -1);
+  return 1;
+}
+
+pub fn refcell_release_mut(rc: i64) -> i64 effects { mem } {
+  if rc == 0 { return -1; }
+  if mem_get_i64(rc, 1) != -1 { return -1; }
+  mem_set_i64(rc, 1, 0);
+  return 0;
+}
+
+pub fn refcell_get(rc: i64) -> i64 effects { mem } {
+  if rc == 0 { return 0; }
+  return mem_get_i64(rc, 0);
+}
+
+// 배타 대여(-1) 상태일 때만 쓰기 허용
+pub fn refcell_set(rc: i64, val: i64) -> i64 effects { mem } {
+  if rc == 0 || mem_get_i64(rc, 1) != -1 { return -1; }
+  mem_set_i64(rc, 0, val);
+  return 0;
+}
+
+pub fn refcell_free(rc: i64) -> i64 effects { mem } {
+  if rc != 0 { mem_free(rc); }
+  return 0;
+}

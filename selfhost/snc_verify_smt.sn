@@ -646,6 +646,43 @@ pub fn smt_block_ends_return(c: i64, open_b: i64, close_b: i64) -> i64 effects {
   return 0;
 }
 
+// 루프 불변식 `invariant { cond }` 기저/귀납 조건 검증 (위반 시 ERR V=74)
+pub fn smt_check_invariant(c: i64, env: i64, inv_s: i64, inv_e: i64, strict: i64) -> i64 effects { mem } {
+  let iv = mem_alloc(72);
+  let cv_box = mem_alloc(8);
+  let mut k = inv_s;
+  while k + 2 < inv_e {
+    if tk_kind(c, k) == 2 && tk_kind(c, k + 1) == 4 {
+      let cop = smt_decode_cmp(tk_val(c, k + 1));
+      if cop != 0 {
+        let vp = tk_pos(c, k);
+        let vl = tk_len(c, k);
+        let nxt = smt_parse_const_tok(c, k + 2, inv_e, cv_box);
+        if nxt > 0 {
+          let rv = mem_get_i64(cv_box, 0);
+          let ei = smt_env_find(c, env, vp, vl);
+          if ei >= 0 {
+            smt_env_get(env, ei, iv);
+            if smt_req_violated(iv, cop, rv) != 0 {
+              mem_free(iv); mem_free(cv_box);
+              return 74;
+            }
+            if strict != 0 && smt_req_proved(iv, cop, rv) == 0 {
+              mem_free(iv); mem_free(cv_box);
+              return 74;
+            }
+          }
+          k = nxt;
+          continue;
+        }
+      }
+    }
+    k = k + 1;
+  }
+  mem_free(iv); mem_free(cv_box);
+  return 0;
+}
+
 // 블록 [start_ti, bend) 재귀 검증: let/assign/if-정밀화/while-invariant/return-ensures
 // ens_box (10 * 8): [0]=has_u,[1]=u_const,[2]=u_val,[3]=u_p,[4]=u_l,[5]=has_l,[6]=l_const,[7]=l_val,[8]=l_p,[9]=l_l
 // 루프 본문 내 대입(변이)되는 변수를 env에서 건전하게 top으로 와이드닝
@@ -770,25 +807,43 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
       k = nxt_if;
       continue;
     }
-    // 2b) while / for 루프: 조건 검사 + 본문 변이 변수 건전 와이드닝 + 본문 검증 (pre_env 복원 금지!)
+    // 2b) while / for 루프: 조건 검사 + invariant { ... } 기저/귀납 검증 + 본문 변이 와이드닝
     if tk_kind(c, k) == 2 && (eq5(s, tk_pos(c, k), tk_len(c, k), 'w', 'h', 'i', 'l', 'e') || eq3(s, tk_pos(c, k), tk_len(c, k), 'f', 'o', 'r')) {
       let is_for_lp = eq3(s, tk_pos(c, k), tk_len(c, k), 'f', 'o', 'r');
       let mut jw = k + 1;
       let mut cond_end = -1;
+      let mut inv_s = -1;
+      let mut inv_e = -1;
       while jw < bend && !(tk_kind(c, jw) == 4 && tk_val(c, jw) == '{') {
         if tk_kind(c, jw) == 2 && tk_len(c, jw) == 9 && eq4(s, tk_pos(c, jw), 4, 'i', 'n', 'v', 'a') {
           if cond_end < 0 { cond_end = jw; }
           jw = jw + 1;
-          if jw < bend && tk_kind(c, jw) == 4 && tk_val(c, jw) == '{' { jw = oc_find_rbrace(c, jw, bend) + 1; continue; }
+          if jw < bend && tk_kind(c, jw) == 4 && tk_val(c, jw) == '{' {
+            let ib_end = oc_find_rbrace(c, jw, bend);
+            inv_s = jw + 1;
+            inv_e = ib_end;
+            jw = ib_end + 1;
+            continue;
+          }
         }
         jw = jw + 1;
       }
       if cond_end < 0 { cond_end = jw; }
       if jw < bend && tk_kind(c, jw) == 4 && tk_val(c, jw) == '{' {
         let wb_end = oc_find_rbrace(c, jw, bend);
+        // 기저(Base Case): 루프 진입 전 불변식 검증
+        if inv_s >= 0 && inv_e > inv_s {
+          let irc0 = smt_check_invariant(c, env, inv_s, inv_e, strict);
+          if irc0 != 0 { mem_free(iv); return irc0; }
+        }
         let base_cnt_w = mem_get_i64(env, 0);
         // 루프 내 변이 변수를 top으로 와이드닝 (0회 이상 임의 반복에 대해 건전!)
         smt_widen_loop_muts(c, env, jw + 1, wb_end);
+        // 불변식 가정(Induction Hypothesis) 주입!
+        if inv_s >= 0 && inv_e > inv_s {
+          smt_refine_cond(c, env, inv_s, inv_e, 0);
+          mem_set_i64(ok_box, 0, mem_get_i64(ok_box, 0) + 1);
+        }
         if is_for_lp != 0 && k + 1 < cond_end && tk_kind(c, k + 1) == 2 {
           smt_iv_top(iv);
           smt_env_set(c, env, tk_pos(c, k + 1), tk_len(c, k + 1), iv);
@@ -799,10 +854,12 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
         smt_env_copy(post_env, env);
         let wrc = smt_verify_block(c, env, req_tbl, jw + 1, wb_end, ens_box, strict, ok_box);
         if wrc != 0 { mem_free(post_env); mem_free(iv); return wrc; }
-        // 루프 진입 전(와이드닝됨)과 본문 1회 종료 상태를 합류 -> 루프 내 변이(예: d = 0) 영구 보존
         let joined_w = mem_alloc(6400);
         smt_env_join(joined_w, post_env, env, base_cnt_w);
         smt_env_copy(env, joined_w);
+        if inv_s >= 0 && inv_e > inv_s {
+          smt_refine_cond(c, env, inv_s, inv_e, 0);
+        }
         mem_free(joined_w);
         mem_free(post_env);
         k = wb_end + 1;

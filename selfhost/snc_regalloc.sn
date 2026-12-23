@@ -641,9 +641,11 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
         mem_set_i64(reg_of, v, phys);
         used_callee_gpr = bit_or(used_callee_gpr, ra_gpr_callee_bit(phys));
       } else {
-        // 스필: 가장 늦게 끝나는 활성 구간과 비교
+        // 스필: 사용 빈도(use_cnt) 역가중 + 끝점 기반 스필 후보 선택 (곱셈 비교 -> IDIV 0회, 핫 루프 변수 최우선 보존!)
         let mut vic_r = -1;
-        let mut max_e = cur_e;
+        let mut best_end = cur_e;
+        let mut best_u = mem_get_i64(use_cnt, v) + 1;
+        if best_u < 1 { best_u = 1; }
         r = start_r;
         while r < 12 {
           let ow = mem_get_i64(gpr_owner, r);
@@ -652,9 +654,15 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
             if r == 2 && bit_and(cr, 4) != 0 { ok = 0; }
             if (r == 3 || r == 4) && bit_and(cr, 2) != 0 { ok = 0; }
           }
-          if ok != 0 && mem_get_i64(li_end, ow) > max_e {
-            max_e = mem_get_i64(li_end, ow);
-            vic_r = r;
+          if ok != 0 {
+            let ow_e = mem_get_i64(li_end, ow);
+            let mut ow_u = mem_get_i64(use_cnt, ow) + 1;
+            if ow_u < 1 { ow_u = 1; }
+            if ow_e * best_u > best_end * ow_u {
+              best_end = ow_e;
+              best_u = ow_u;
+              vic_r = r;
+            }
           }
           r = r + 1;
         }
@@ -1649,6 +1657,16 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     }
     let mut target_lbl = oa;
     if op != 50 { target_lbl = cget(c, oa); }
+    // Self Tail-Call Optimization (TCO): `return self_fn(a0..a3);` -> O(1) 스택 직접 JMP!
+    let tco_lbl = mem_get_i64(sc, 71);
+    if op == 50 && tco_lbl >= 0 && oa == cget(c, 66) && argc <= 4 && mem_get_i64(sc, 42) <= 4 {
+      let inext_t = mem_get_i64(sc, 47);
+      let mut nid = mem_get_i64(inext_t, id);
+      while nid >= 0 && bit_and(mem_get_i64(flags, nid), 1) != 0 { nid = mem_get_i64(inext_t, nid); }
+      if nid >= 0 && mem_get_i64(ops, nid) == 62 && mem_get_i64(a_arr, nid) == id {
+        return e_jmp(c, tco_lbl);
+      }
+    }
     e_call(c, target_lbl);
     if drg != -2 {
       return ra_store_i_from(c, sc, id, 0, ngpr);
@@ -1830,6 +1848,11 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
       k = k + 1;
     }
   }
+
+  // TCO(Self Tail-Call Optimization) 진입 라벨 바인드 (프롤로그 직후, 인자 복사 직전!)
+  let tco_entry_lbl = new_lbl(c);
+  mem_set_i64(sc, 71, tco_entry_lbl);
+  bind_lbl(c, tco_entry_lbl);
 
   // 엔트리 파라미터 바인딩 (OP_ARG들을 ABI 레지스터/스택에서 할당 위치로 병렬 복사!)
   let heads = mem_get_i64(sc, 45);

@@ -4198,6 +4198,19 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     let cond_tok = cget(c, 7);
     let mut body_tok = cond_tok;
     while tk_kind(c, body_tok) != 5 && !(tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{') {
+      if tk_kind(c, body_tok) == 2 && tk_len(c, body_tok) == 9 && eq4(cget(c, 0), tk_pos(c, body_tok), 4, 'i', 'n', 'v', 'a') {
+        body_tok = body_tok + 1;
+        if tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{' {
+          let mut bd_inv = 1;
+          body_tok = body_tok + 1;
+          while tk_kind(c, body_tok) != 5 && bd_inv > 0 {
+            if tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{' { bd_inv = bd_inv + 1; }
+            else if tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '}' { bd_inv = bd_inv - 1; }
+            body_tok = body_tok + 1;
+          }
+          continue;
+        }
+      }
       body_tok = body_tok + 1;
     }
     // 루프 불변 매직 곱셈 버저닝: while r_idx < r_bound { ... r_idx / r_d ... }
@@ -4309,6 +4322,10 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     if try_emit_fused_cond(c, cond_tok, 1, lbody) == 0 {
       cset(c, 7, cond_tok);
       parse_expr(c);
+      if cur_k(c) == 2 && cur_l(c) == 9 && eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') {
+        adv(c);
+        skip_braces(c);
+      }
       e_test_rr(c, 0, 0);
       e_jcc(c, 0x5, lbody);
     }
@@ -6587,6 +6604,8 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut is_dll = 0;
   let mut opt_lvl = 1;
   let mut use_lto = 0;
+  let mut use_pgo_gen = 0;
+  let mut use_inc = 0;
   let pgo_p = mem_alloc(1024);
   mem_set_u8(pgo_p, 0, 0);
 
@@ -6661,6 +6680,12 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       idx = idx + 1;
       cli_arg_copy(idx, pgo_p, 1020);
       idx = idx + 1;
+    } else if al == 9 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'p', 'g', 'o', '-', 'g', 'e', 'n') {
+      use_pgo_gen = 1;
+      idx = idx + 1;
+    } else if al == 13 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'i', 'n', 'c', 'r', 'e', 'm', 'e') {
+      use_inc = 1;
+      idx = idx + 1;
     } else if mem_get_u8(arg, 0) == '-' {
       idx = idx + 1;
     } else {
@@ -6682,11 +6707,57 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let c = ctx_new();
   cset(c, 170, opt_lvl);
   cset(c, 180, use_lto);
+  cset(c, 184, use_pgo_gen);
+  cset(c, 185, use_inc);
   if mem_get_u8(pgo_p, 0) != 0 { cset(c, 181, pgo_p); }
+  // --incremental Opaque 빌드 캐시 (entry SHA-256 + target + opt_lvl 일치 & 출력 파일 존재 시 즉시 HIT!)
+  let inc_key = mem_alloc(2048);
+  let mut has_inc_key = 0;
+  if use_inc != 0 {
+    let eb = mem_alloc(1048576);
+    let en = fs_read_bytes(entry, eb, 1040000);
+    if en > 0 {
+      let eh = mem_alloc(128);
+      sha256_hex_buf(eb, en, eh);
+      let mut kp = b_append_cstr(inc_key, 0, "b1:");
+      kp = b_append_cstr(inc_key, kp, eh);
+      kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, opt_lvl);
+      kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, is_dll);
+      kp = b_ch(inc_key, kp, ':'); kp = b_append_cstr(inc_key, kp, out_p);
+      mem_set_u8(inc_key, kp, 0);
+      has_inc_key = kp;
+      let cb = mem_alloc(4096);
+      let cn = fs_read_bytes(".sn_build.cache", cb, 4000);
+      let ob = mem_alloc(64);
+      let on = fs_read_bytes(out_p, ob, 16);
+      if cn == kp && on > 0 {
+        let mut eq = 1;
+        let mut ci = 0;
+        while ci < kp && eq != 0 {
+          if mem_get_u8(cb, ci) != mem_get_u8(inc_key, ci) { eq = 0; }
+          ci = ci + 1;
+        }
+        if eq != 0 {
+          mem_free(eb); mem_free(eh); mem_free(cb); mem_free(ob);
+          let dt_h = sys_time_ms() - t0;
+          say_ok_file(1, out_p, 0, dt_h);
+          return 0;
+        }
+      }
+      mem_free(eh); mem_free(cb); mem_free(ob);
+    }
+    mem_free(eb);
+  }
   let rc = compile_file_ctx(c, entry, out_p, sz_box, is_dll);
   if rc != 0 {
     say_err_ctx(c, 'B', rc);
     return rc;
+  }
+  if has_inc_key > 0 {
+    fs_write_bytes(".sn_build.cache", inc_key, has_inc_key);
+  }
+  if use_pgo_gen != 0 {
+    pgo_emit_profile(c, "snc.prof");
   }
   let bin_sz = mem_get_i64(sz_box, 0);
   if has_map != 0 {

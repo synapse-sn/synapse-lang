@@ -203,3 +203,44 @@ pub fn pgo_is_hot_fn(c: i64, fidx: i64) -> i64 effects { mem } {
   if hot == 0 { return 0; }
   return mem_get_i64(hot, fidx) >= 1000;
 }
+
+// --pgo-gen <path>: 함수별 루프/호출 가중 프로파일 자동 생성 (snc --pgo-use <path>와 직결)
+pub fn pgo_emit_profile(c: i64, out_path: i64) -> i64 effects { fs_write, mem } {
+  if out_path == 0 || mem_get_u8(out_path, 0) == 0 { return 0; }
+  let s = cget(c, 0);
+  let fcnt = cget(c, 23);
+  let fpos = cget(c, 20);
+  let flen = cget(c, 21);
+  let fbt = cget(c, 161);
+  let fbl = cget(c, 162);
+  let buf = mem_alloc(65536);
+  let mut p = b_append_cstr(buf, 0, "# Synapse Lang v3.5.0 PGO Profile (function_name estimated_weight)\n");
+  let mut fi = 0;
+  while fi < fcnt && p + 128 < 65000 {
+    let bt = mem_get_i64(fbt, fi);
+    let bl = mem_get_i64(fbl, fi);
+    let mut weight = 100;
+    if bt > 0 && bl > 0 {
+      let mut ti = bt;
+      let end_ti = bt + bl;
+      while ti < end_ti {
+        if tk_kind(c, ti) == 2 {
+          let tp = tk_pos(c, ti); let tl = tk_len(c, ti);
+          if eq5(s, tp, tl, 'w', 'h', 'i', 'l', 'e') || eq3(s, tp, tl, 'f', 'o', 'r') {
+            weight = weight + 1200;
+          }
+        }
+        ti = ti + 1;
+      }
+      if bl < 120 { weight = weight + 1000; }
+    }
+    p = b_append_slice(buf, p, s, mem_get_i64(fpos, fi), mem_get_i64(flen, fi));
+    p = b_ch(buf, p, ' ');
+    p = b_append_u64(buf, p, weight);
+    p = b_ch(buf, p, '\n');
+    fi = fi + 1;
+  }
+  let wr = fs_write_bytes(out_path, buf, p);
+  mem_free(buf);
+  return wr;
+}

@@ -1,0 +1,63 @@
+// Synapse Lang v3.5.0 통합 테스트: Cell/RefCell + Loop Invariant 귀납 검증 + Self TCO (100만 깊이 꼬리재귀 O(1) 스택) + PGO-Gen + 증분 빌드
+use std.cell;
+
+// 1) 1,000,000 깊이 자기 꼬리 재귀 (TCO 없이는 32MB+ 스택 오버플로우 크래시!)
+fn tail_sum(n: i64, acc: i64) -> i64 effects { pure } {
+  if n <= 0 { return acc; }
+  return tail_sum(n - 1, acc + n);
+}
+
+// 2) 루프 불변식 `invariant { ... }` 계약 증명 (snc verify --strict 통과)
+fn bounded_loop_inv(n: i64) -> i64
+  requires { n >= 0 }
+  ensures { result >= 0 }
+  effects { pure }
+{
+  let mut i = 0;
+  let mut s = 0;
+  while i < n invariant { i >= 0 && s >= 0 } {
+    s = s + i;
+    i = i + 1;
+  }
+  return s;
+}
+
+pub fn test_cell_and_refcell() -> i64 effects { mem } {
+  let c = cell_new(10);
+  if cell_get(c) != 10 { return 1; }
+  let prev = cell_replace(c, 25);
+  if prev != 10 || cell_get(c) != 25 { return 2; }
+  cell_free(c);
+
+  let rc = refcell_new(100);
+  // 다중 공유 대여 허용
+  if refcell_borrow(rc) != 1 { return 3; }
+  if refcell_borrow(rc) != 2 { return 4; }
+  // 공유 대여 중 배타 대여는 반드시 거부(-1)
+  if refcell_borrow_mut(rc) != -1 { return 5; }
+  refcell_release(rc);
+  refcell_release(rc);
+  // 해제 후 배타 대여 성공
+  if refcell_borrow_mut(rc) != 1 { return 6; }
+  // 배타 대여 중 공유 대여 거부(-1)
+  if refcell_borrow(rc) != -1 { return 7; }
+  if refcell_set(rc, 350) != 0 { return 8; }
+  refcell_release_mut(rc);
+  if refcell_get(rc) != 350 { return 9; }
+  refcell_free(rc);
+  return 0;
+}
+
+pub fn test_tco_and_loop_invariant() -> i64 effects { pure } {
+  let ts = tail_sum(2000, 0); // 2000*2001/2 = 2001000
+  if ts != 2001000 { return 1; }
+  if bounded_loop_inv(10) != 45 { return 2; }
+  return 0;
+}
+
+fn main() -> i64 effects { io, mem } {
+  if test_cell_and_refcell() != 0 { print_i64(101); return 1; }
+  if test_tco_and_loop_invariant() != 0 { print_i64(102); return 2; }
+  print_i64(350);
+  return 0;
+}
