@@ -1,0 +1,128 @@
+// Synapse Lang v4.3.0 SNN v2.0 종합 검증 및 속도 벤치마크 (tests/v4_3_0_snn_v2_test.sn)
+// 검증 항목:
+//  1) 부호 안전 sar-16 Q16 곱셈 (양수·음수·경계값)
+//  2) 불응기(refractory) + 적응 임계치(homeostasis) 과발화 억제
+//  3) 상태 유지 스트리밍(snn_step_stream) vs 리셋(snn_reset_state)
+//  4) 양방향 LTP/LTD STDP 학습 + 바이너리 직렬화/복원(snn_save / snn_load, "SNS2" + FNV-1a)
+//  5) 10,000회 추론(16->16->4, T=8) 처리량 벤치마크
+use std.snn;
+
+fn main() -> i64 effects { io, fs_read, fs_write, mem } {
+  // 1) 부호 안전 sar-16 Q16 곱셈 검증
+  let m1 = snn_q16_mul(65536, 32768);
+  let m2 = snn_q16_mul(-65536, 32768);
+  let m3 = snn_q16_mul(-32768, -32768);
+  let m4 = snn_q16_mul(-1, 1);
+  if m1 != 32768 || m2 != -32768 || m3 != 16384 || m4 != -1 {
+    print_i64(101);
+    return 1;
+  }
+
+  // 2) 불응기 & 적응 임계치 검증
+  let n_base = snn_new(4, 8, 2, 12345);
+  let n_hom = snn_new(4, 8, 2, 12345);
+  snn_set_config(n_base, 57344, 65536, 0, 0);
+  snn_set_config(n_hom, 57344, 65536, 2, 16384);
+  let mut i = 0;
+  while i < 4 {
+    snn_set_input(n_base, i, 65536);
+    snn_set_input(n_hom, i, 65536);
+    i = i + 1;
+  }
+  let sp_base = snn_step(n_base, 16);
+  let sp_hom = snn_step(n_hom, 16);
+  snn_free(n_base);
+  snn_free(n_hom);
+  if sp_base <= 0 || sp_hom >= sp_base {
+    print_i64(102);
+    return 2;
+  }
+
+  // 3) 스트리밍 상태 유지 vs 리셋 검증
+  let ns = snn_new(4, 8, 2, 7777);
+  snn_set_config(ns, 61440, 65536, 0, 0);
+  snn_set_input(ns, 0, 16384);
+  snn_set_input(ns, 1, 16384);
+  snn_set_input(ns, 2, 16384);
+  snn_set_input(ns, 3, 16384);
+  snn_reset_state(ns);
+  snn_step_stream(ns, 1);
+  let v_after_1 = snn_get_v_hid(ns, 0);
+  snn_step_stream(ns, 1);
+  let v_after_2 = snn_get_v_hid(ns, 0);
+  snn_reset_state(ns);
+  let v_after_reset = snn_get_v_hid(ns, 0);
+  if v_after_reset != 0 || (v_after_1 == v_after_2 && v_after_1 != 0) {
+    print_i64(103);
+    snn_free(ns);
+    return 3;
+  }
+
+  // 4) 양방향 STDP 학습 + 직렬화/복원 라운드트립 검증
+  snn_set_input(ns, 0, 65536);
+  snn_set_input(ns, 1, 49152);
+  snn_set_input(ns, 2, 0);
+  snn_set_input(ns, 3, 65536);
+  let w_before = snn_get_w1(ns, 0, 0);
+  let mut ep = 0;
+  while ep < 6 {
+    snn_step(ns, 8);
+    snn_reward_stdp(ns, 131072, 8192);
+    ep = ep + 1;
+  }
+  let sp_trained = snn_step(ns, 8);
+  let o0_before = snn_get_out(ns, 0);
+  let o1_before = snn_get_out(ns, 1);
+  let w_after = snn_get_w1(ns, 0, 0);
+
+  let save_path = "build/test_snn_v2.sns2";
+  let saved_bytes = snn_save(ns, save_path);
+  let loaded = snn_load(save_path);
+  if saved_bytes <= 80 || loaded == 0 {
+    print_i64(104);
+    snn_free(ns);
+    if loaded != 0 { snn_free(loaded); }
+    return 4;
+  }
+  snn_set_input(loaded, 0, 65536);
+  snn_set_input(loaded, 1, 49152);
+  snn_set_input(loaded, 2, 0);
+  snn_set_input(loaded, 3, 65536);
+  let sp_loaded = snn_step(loaded, 8);
+  let o0_loaded = snn_get_out(loaded, 0);
+  let o1_loaded = snn_get_out(loaded, 1);
+  let w_loaded = snn_get_w1(loaded, 0, 0);
+  fs_remove(save_path);
+  snn_free(ns);
+  snn_free(loaded);
+  if sp_loaded != sp_trained || o0_loaded != o0_before || o1_loaded != o1_before || w_loaded != w_after {
+    print_i64(105);
+    return 5;
+  }
+
+  // 5) 10,000회 추론(16->16->4, T=8) 속도 벤치마크
+  let nb = snn_new(16, 16, 4, 1337);
+  i = 0;
+  while i < 16 {
+    snn_set_input(nb, i, 32768 + (i % 4) * 8192);
+    i = i + 1;
+  }
+  let t0 = sys_time_ms();
+  let mut acc = 0;
+  let mut k = 0;
+  while k < 10000 {
+    acc = acc + snn_step(nb, 8);
+    k = k + 1;
+  }
+  let dt = sys_time_ms() - t0;
+  snn_free(nb);
+
+  print_i64(430);
+  print_i64(sp_base);
+  print_i64(sp_hom);
+  print_i64(w_after - w_before);
+  print_i64(saved_bytes);
+  print_i64(dt);
+  print_i64(acc);
+  return 0;
+}

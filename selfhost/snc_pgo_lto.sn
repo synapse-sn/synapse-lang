@@ -204,6 +204,39 @@ pub fn pgo_is_hot_fn(c: i64, fidx: i64) -> i64 effects { mem } {
   return mem_get_i64(hot, fidx) >= 1000;
 }
 
+// SNN PGO 브리지: .synapse/snn_state.bin이 존재할 때만 O1(Hot-Tier) 점수로 핫 함수 마킹 (콜드 빌드 오버헤드 0)
+pub fn pgo_apply_snn_hints(c: i64) -> i64 effects { fs_read, mem } {
+  let hdr = mem_alloc(16);
+  let p = mem_alloc(64);
+  b_append_cstr(p, 0, ".synapse/snn_state.bin");
+  let hn = fs_read_bytes(p, hdr, 8);
+  let has_state = hn >= 4 && mem_get_u8(hdr, 0) == 'S' && mem_get_u8(hdr, 1) == 'N' && mem_get_u8(hdr, 2) == 'S';
+  mem_free(p);
+  mem_free(hdr);
+  if has_state == 0 { return 0; }
+
+  if cget(c, 179) == 0 { cset(c, 179, mem_alloc(16384)); }
+  let hot = cget(c, 179);
+  let ss = ss_load();
+  let s = cget(c, 0);
+  let fcnt = cget(c, 23);
+  let fpos = cget(c, 20);
+  let flen = cget(c, 21);
+  let mut marked = 0;
+  let mut fi = 0;
+  while fi < fcnt {
+    if mem_get_i64(hot, fi) < 1000 {
+      if ss_is_hot_fn(ss, s + mem_get_i64(fpos, fi), mem_get_i64(flen, fi)) != 0 {
+        mem_set_i64(hot, fi, 1500);
+        marked = marked + 1;
+      }
+    }
+    fi = fi + 1;
+  }
+  ss_free(ss);
+  return marked;
+}
+
 // --pgo-gen <path>: 함수별 루프/호출 가중 프로파일 자동 생성 (snc --pgo-use <path>와 직결)
 pub fn pgo_emit_profile(c: i64, out_path: i64) -> i64 effects { fs_write, mem } {
   if out_path == 0 || mem_get_u8(out_path, 0) == 0 { return 0; }

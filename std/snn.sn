@@ -1,13 +1,22 @@
-// Synapse Lang 1급 결정론적 Q16.16 SNN(Spiking Neural Network) 표준 라이브러리 (std/snn.sn)
-// - 외부 의존성 0% · 부동소수점 반올림 오차 없는 순수 정수 Q16.16 LIF + Reward-Modulated STDP
-// - 고정소수점 상수: ONE=65536, LEAK=57344(0.875), THETA=65536, W_MIN=-131072, W_MAX=131072
+// Synapse Lang 1급 결정론적 Q16.16 SNN(Spiking Neural Network) 표준 라이브러리 v2.0 (std/snn.sn)
+// - 외부 의존성 0% · 부동소수점 반올림 오차 없는 순수 정수 Q16.16 LIF + 양방향 시간 STDP(LTP/LTD)
+// - v2.0 고속화 & 신경역학:
+//   1) idiv 0개: 부호 안전 산술 우시프트(sar 16) Q16 곱셈
+//   2) 행 우선 W1[h * n_in + i] + 입력 전류 I_in[h] 루프 불변 호이스팅 (ticks배 MAC 절감)
+//   3) 양방향 LTP/LTD STDP (x_pre / x_hid / x_post_h / x_post_o 감쇠 흔적)
+//   4) 불응기(refractory) + 적응 임계치(homeostasis) + 런타임 파라미터 설정(snn_set_config)
+//   5) 상태 유지 스트리밍 추론(snn_step_stream / snn_reset_state)
+//   6) 가중치 바이너리 직렬화/복원(snn_save / snn_load, 매직 "SNS2" + FNV-1a 체크섬)
 //
-// 네트워크 핸들 레이아웃 (16 * 8 = 128B):
-//  0: n_in      1: n_hid     2: n_out     3: in_buf (n_in*8)
-//  4: w1 (n_in*n_hid*8)      5: w2 (n_hid*n_out*8)
-//  6: e1 (n_in*n_hid*8)      7: e2 (n_hid*n_out*8)
-//  8: v_hid (n_hid*8)        9: v_out (n_out*8)
-// 10: s_hid (n_hid*8)       11: out_cnt (n_out*8)
+// 네트워크 핸들 레이아웃 (26 * 8 = 208B):
+//  0: n_in       1: n_hid      2: n_out       3: in_buf (n_in*8)
+//  4: w1 (n_hid*n_in*8, 행우선) 5: w2 (n_hid*n_out*8)
+//  6: e1 (n_hid*n_in*8, 행우선) 7: e2 (n_hid*n_out*8)
+//  8: v_hid      9: v_out     10: s_hid      11: out_cnt
+// 12: i_in      13: ref_h     14: ref_o      15: th_h
+// 16: th_o      17: x_pre     18: x_hid      19: x_post_h
+// 20: x_post_o  21: cfg_leak  22: cfg_theta  23: cfg_refract
+// 24: cfg_adapt_inc           25: cfg_adapt_decay
 
 pub fn snn_q16_clamp(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
   if v < lo { return lo; }
@@ -15,8 +24,42 @@ pub fn snn_q16_clamp(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
   return v;
 }
 
+// 부호 안전 산술 우시프트(sar 16): x86 idiv(20사이클) 완전 제거
 pub fn snn_q16_mul(a: i64, b: i64) -> i64 effects { pure } {
-  return (a * b) / 65536;
+  let p = a * b;
+  if p < 0 { return -1 - shr(-1 - p, 16); }
+  return shr(p, 16);
+}
+
+pub fn snn_put_i64(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  let mut x = v;
+  let mut i = 0;
+  while i < 8 {
+    mem_set_u8(buf, pos + i, bit_and(x, 255));
+    x = shr(x, 8);
+    i = i + 1;
+  }
+  return pos + 8;
+}
+
+pub fn snn_get_i64(buf: i64, pos: i64) -> i64 effects { mem } {
+  let mut r = 0;
+  let mut i = 7;
+  while i >= 0 {
+    r = bit_or(shl(r, 8), mem_get_u8(buf, pos + i));
+    i = i - 1;
+  }
+  return r;
+}
+
+pub fn snn_fnv64(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  let mut h = 2166136261;
+  let mut i = 0;
+  while i < len {
+    h = bit_xor(h, mem_get_u8(buf, start + i)) * 16777619;
+    i = i + 1;
+  }
+  return h;
 }
 
 pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { mem } {
@@ -24,7 +67,7 @@ pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { me
   let w1_n = n_in * n_hid;
   let w2_n = n_hid * n_out;
   if w1_n > 33554432 || w2_n > 33554432 { return 0; }
-  let net = mem_alloc(128);
+  let net = mem_alloc(208);
   if net == 0 { return 0; }
   let in_b = mem_alloc(n_in * 8);
   let w1 = mem_alloc(w1_n * 8);
@@ -35,19 +78,15 @@ pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { me
   let vo = mem_alloc(n_out * 8);
   let sh = mem_alloc(n_hid * 8);
   let oc = mem_alloc(n_out * 8);
-  if in_b == 0 || w1 == 0 || w2 == 0 || e1 == 0 || e2 == 0 || vh == 0 || vo == 0 || sh == 0 || oc == 0 {
-    if in_b != 0 { mem_free(in_b); }
-    if w1 != 0 { mem_free(w1); }
-    if w2 != 0 { mem_free(w2); }
-    if e1 != 0 { mem_free(e1); }
-    if e2 != 0 { mem_free(e2); }
-    if vh != 0 { mem_free(vh); }
-    if vo != 0 { mem_free(vo); }
-    if sh != 0 { mem_free(sh); }
-    if oc != 0 { mem_free(oc); }
-    mem_free(net);
-    return 0;
-  }
+  let i_in = mem_alloc(n_hid * 8);
+  let ref_h = mem_alloc(n_hid * 8);
+  let ref_o = mem_alloc(n_out * 8);
+  let th_h = mem_alloc(n_hid * 8);
+  let th_o = mem_alloc(n_out * 8);
+  let x_pre = mem_alloc(n_in * 8);
+  let x_hid = mem_alloc(n_hid * 8);
+  let x_post_h = mem_alloc(n_hid * 8);
+  let x_post_o = mem_alloc(n_out * 8);
 
   mem_set_i64(net, 0, n_in);
   mem_set_i64(net, 1, n_hid);
@@ -61,8 +100,29 @@ pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { me
   mem_set_i64(net, 9, vo);
   mem_set_i64(net, 10, sh);
   mem_set_i64(net, 11, oc);
+  mem_set_i64(net, 12, i_in);
+  mem_set_i64(net, 13, ref_h);
+  mem_set_i64(net, 14, ref_o);
+  mem_set_i64(net, 15, th_h);
+  mem_set_i64(net, 16, th_o);
+  mem_set_i64(net, 17, x_pre);
+  mem_set_i64(net, 18, x_hid);
+  mem_set_i64(net, 19, x_post_h);
+  mem_set_i64(net, 20, x_post_o);
+  mem_set_i64(net, 21, 57344); // cfg_leak = 0.875
+  mem_set_i64(net, 22, 65536); // cfg_theta = 1.0
+  mem_set_i64(net, 23, 1);     // cfg_refract = 1 tick
+  mem_set_i64(net, 24, 4096);  // cfg_adapt_inc = 0.0625
+  mem_set_i64(net, 25, 61440); // cfg_adapt_decay = 0.9375
 
-  // 결정론적 Xorshift32 초기 가중치 [-16384 .. +32768]
+  if in_b == 0 || w1 == 0 || w2 == 0 || e1 == 0 || e2 == 0 || vh == 0 || vo == 0 || sh == 0 || oc == 0
+    || i_in == 0 || ref_h == 0 || ref_o == 0 || th_h == 0 || th_o == 0
+    || x_pre == 0 || x_hid == 0 || x_post_h == 0 || x_post_o == 0 {
+    snn_free(net);
+    return 0;
+  }
+
+  // 결정론적 Xorshift32 초기 가중치 (행 우선 W1[h * n_in + i], W2[h * n_out + o])
   let mut rng = seed;
   if rng == 0 { rng = 2463534242; }
   let mut i = 0;
@@ -87,11 +147,62 @@ pub fn snn_new(n_in: i64, n_hid: i64, n_out: i64, seed: i64) -> i64 effects { me
   }
   i = 0;
   while i < n_in { mem_set_i64(in_b, i, 0); i = i + 1; }
-  i = 0;
-  while i < n_hid { mem_set_i64(vh, i, 0); mem_set_i64(sh, i, 0); i = i + 1; }
-  i = 0;
-  while i < n_out { mem_set_i64(vo, i, 0); mem_set_i64(oc, i, 0); i = i + 1; }
+  snn_reset_state(net);
   return net;
+}
+
+// 런타임 신경 파라미터 설정 (leak, theta, refract_ticks, adapt_inc)
+pub fn snn_set_config(net: i64, leak_q16: i64, theta_q16: i64, refract_ticks: i64, adapt_inc_q16: i64) -> i64 effects { mem } {
+  if net == 0 { return -1; }
+  mem_set_i64(net, 21, snn_q16_clamp(leak_q16, 4096, 65536));
+  mem_set_i64(net, 22, snn_q16_clamp(theta_q16, 4096, 524288));
+  mem_set_i64(net, 23, snn_q16_clamp(refract_ticks, 0, 32));
+  mem_set_i64(net, 24, snn_q16_clamp(adapt_inc_q16, 0, 65536));
+  return 0;
+}
+
+// 막전위·불응기·적응 임계치·시간 흔적만 초기화 (가중치 W1/W2 유지)
+pub fn snn_reset_state(net: i64) -> i64 effects { mem } {
+  if net == 0 { return -1; }
+  let n_in = mem_get_i64(net, 0);
+  let n_hid = mem_get_i64(net, 1);
+  let n_out = mem_get_i64(net, 2);
+  let vh = mem_get_i64(net, 8);
+  let vo = mem_get_i64(net, 9);
+  let sh = mem_get_i64(net, 10);
+  let oc = mem_get_i64(net, 11);
+  let i_in = mem_get_i64(net, 12);
+  let ref_h = mem_get_i64(net, 13);
+  let ref_o = mem_get_i64(net, 14);
+  let th_h = mem_get_i64(net, 15);
+  let th_o = mem_get_i64(net, 16);
+  let x_pre = mem_get_i64(net, 17);
+  let x_hid = mem_get_i64(net, 18);
+  let x_post_h = mem_get_i64(net, 19);
+  let x_post_o = mem_get_i64(net, 20);
+  let mut i = 0;
+  while i < n_in { mem_set_i64(x_pre, i, 0); i = i + 1; }
+  i = 0;
+  while i < n_hid {
+    mem_set_i64(vh, i, 0);
+    mem_set_i64(sh, i, 0);
+    mem_set_i64(i_in, i, 0);
+    mem_set_i64(ref_h, i, 0);
+    mem_set_i64(th_h, i, 0);
+    mem_set_i64(x_hid, i, 0);
+    mem_set_i64(x_post_h, i, 0);
+    i = i + 1;
+  }
+  i = 0;
+  while i < n_out {
+    mem_set_i64(vo, i, 0);
+    mem_set_i64(oc, i, 0);
+    mem_set_i64(ref_o, i, 0);
+    mem_set_i64(th_o, i, 0);
+    mem_set_i64(x_post_o, i, 0);
+    i = i + 1;
+  }
+  return 0;
 }
 
 pub fn snn_set_input(net: i64, idx: i64, q16_val: i64) -> i64 effects { mem } {
@@ -109,8 +220,36 @@ pub fn snn_get_out(net: i64, idx: i64) -> i64 effects { mem } {
   return mem_get_i64(mem_get_i64(net, 11), idx);
 }
 
-// T 틱 LIF 스파이크 시뮬레이션 + Eligibility Trace 축적
-pub fn snn_step(net: i64, ticks: i64) -> i64 effects { mem } {
+pub fn snn_get_v_hid(net: i64, h: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  if h < 0 || h >= mem_get_i64(net, 1) { return 0; }
+  return mem_get_i64(mem_get_i64(net, 8), h);
+}
+
+pub fn snn_get_th_hid(net: i64, h: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  if h < 0 || h >= mem_get_i64(net, 1) { return 0; }
+  return mem_get_i64(mem_get_i64(net, 15), h);
+}
+
+pub fn snn_get_w1(net: i64, i: i64, h: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let n_in = mem_get_i64(net, 0);
+  let n_hid = mem_get_i64(net, 1);
+  if i < 0 || i >= n_in || h < 0 || h >= n_hid { return 0; }
+  return mem_get_i64(mem_get_i64(net, 4), h * n_in + i);
+}
+
+pub fn snn_get_w2(net: i64, h: i64, o: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let n_hid = mem_get_i64(net, 1);
+  let n_out = mem_get_i64(net, 2);
+  if h < 0 || h >= n_hid || o < 0 || o >= n_out { return 0; }
+  return mem_get_i64(mem_get_i64(net, 5), h * n_out + o);
+}
+
+// 상태 유지 스트리밍 T 틱 LIF + 양방향 시간 STDP(LTP/LTD) + 불응기 + 적응 임계치
+pub fn snn_step_stream(net: i64, ticks: i64) -> i64 effects { mem } {
   if net == 0 || ticks <= 0 { return 0; }
   let n_in = mem_get_i64(net, 0);
   let n_hid = mem_get_i64(net, 1);
@@ -124,79 +263,184 @@ pub fn snn_step(net: i64, ticks: i64) -> i64 effects { mem } {
   let vo = mem_get_i64(net, 9);
   let sh = mem_get_i64(net, 10);
   let oc = mem_get_i64(net, 11);
+  let i_in = mem_get_i64(net, 12);
+  let ref_h = mem_get_i64(net, 13);
+  let ref_o = mem_get_i64(net, 14);
+  let th_h = mem_get_i64(net, 15);
+  let th_o = mem_get_i64(net, 16);
+  let x_pre = mem_get_i64(net, 17);
+  let x_hid = mem_get_i64(net, 18);
+  let x_post_h = mem_get_i64(net, 19);
+  let x_post_o = mem_get_i64(net, 20);
+  let leak = mem_get_i64(net, 21);
+  let theta = mem_get_i64(net, 22);
+  let refract = mem_get_i64(net, 23);
+  let adapt_inc = mem_get_i64(net, 24);
+  let adapt_dec = mem_get_i64(net, 25);
 
-  let mut h = 0;
-  while h < n_hid { mem_set_i64(vh, h, 0); mem_set_i64(sh, h, 0); h = h + 1; }
+  // 이번 호출 구간 스파이크 카운터만 리셋 (막전위·불응기·적응임계치·시간흔적은 보존!)
   let mut o = 0;
-  while o < n_out { mem_set_i64(vo, o, 0); mem_set_i64(oc, o, 0); o = o + 1; }
+  while o < n_out { mem_set_i64(oc, o, 0); o = o + 1; }
+
+  // 0) 루프 불변 입력 전류 I_in[h] = sum_i (in[i] * W1[h * n_in + i]) 1회 선계산 (행 우선 캐시 친화)
+  let mut h = 0;
+  while h < n_hid {
+    let row = h * n_in;
+    let mut sum_i = 0;
+    let mut i = 0;
+    while i < n_in {
+      let iv = mem_get_i64(in_b, i);
+      if iv != 0 {
+        sum_i = sum_i + snn_q16_mul(iv, mem_get_i64(w1, row + i));
+      }
+      i = i + 1;
+    }
+    mem_set_i64(i_in, h, sum_i);
+    h = h + 1;
+  }
 
   let mut total_spikes = 0;
   let mut t = 0;
   while t < ticks {
-    // 1) 은닉층 LIF
+    // A) 입력 pre-trace 감쇠 및 활성 입력 반영 + Post-before-Pre LTD (W1)
+    let mut i = 0;
+    while i < n_in {
+      let mut xp = snn_q16_mul(mem_get_i64(x_pre, i), 57344);
+      let iv = mem_get_i64(in_b, i);
+      if iv > 16384 {
+        xp = snn_q16_clamp(xp + 16384, 0, 65536);
+        // 직전 틱에 은닉 뉴런이 먼저 발화했다면(x_post_h > 0) LTD 감쇠
+        h = 0;
+        while h < n_hid {
+          let ph = mem_get_i64(x_post_h, h);
+          if ph > 0 {
+            let idx1 = h * n_in + i;
+            let ltd = snn_q16_mul(ph, 2048);
+            let ne = snn_q16_clamp(mem_get_i64(e1, idx1) - ltd, -65536, 65536);
+            mem_set_i64(e1, idx1, ne);
+          }
+          h = h + 1;
+        }
+      }
+      mem_set_i64(x_pre, i, xp);
+      i = i + 1;
+    }
+
+    // B) 은닉층 LIF + 불응기 + 적응 임계치 + Pre-before-Post LTP(W1) + Post-before-Pre LTD(W2)
     h = 0;
     while h < n_hid {
-      let mut cur = snn_q16_mul(mem_get_i64(vh, h), 57344);
-      let mut i = 0;
-      while i < n_in {
-        let iv = mem_get_i64(in_b, i);
-        if iv != 0 {
-          cur = cur + snn_q16_mul(iv, mem_get_i64(w1, i * n_hid + h));
-        }
-        i = i + 1;
-      }
-      if cur >= 65536 {
-        mem_set_i64(sh, h, 1);
-        mem_set_i64(vh, h, 0);
-        // STDP 적격 흔적 강화 (pre * post)
-        i = 0;
-        while i < n_in {
-          if mem_get_i64(in_b, i) > 16384 {
-            let idx1 = i * n_hid + h;
-            let ne = snn_q16_mul(mem_get_i64(e1, idx1), 57344) + 4096;
-            mem_set_i64(e1, idx1, snn_q16_clamp(ne, -65536, 65536));
-          }
-          i = i + 1;
-        }
-      } else {
+      let xh_dec = snn_q16_mul(mem_get_i64(x_hid, h), 57344);
+      mem_set_i64(x_hid, h, xh_dec);
+      let xph_dec = snn_q16_mul(mem_get_i64(x_post_h, h), 57344);
+      mem_set_i64(x_post_h, h, xph_dec);
+
+      let rh = mem_get_i64(ref_h, h);
+      let cur_th = mem_get_i64(th_h, h);
+      if rh > 0 {
+        mem_set_i64(ref_h, h, rh - 1);
         mem_set_i64(sh, h, 0);
-        mem_set_i64(vh, h, cur);
+        mem_set_i64(vh, h, 0);
+        mem_set_i64(th_h, h, snn_q16_mul(cur_th, adapt_dec));
+      } else {
+        let cur = snn_q16_mul(mem_get_i64(vh, h), leak) + mem_get_i64(i_in, h);
+        if cur >= theta + cur_th {
+          mem_set_i64(sh, h, 1);
+          mem_set_i64(vh, h, 0);
+          mem_set_i64(ref_h, h, refract);
+          mem_set_i64(th_h, h, snn_q16_clamp(cur_th + adapt_inc, 0, 131072));
+          mem_set_i64(x_hid, h, snn_q16_clamp(xh_dec + 32768, 0, 65536));
+          mem_set_i64(x_post_h, h, snn_q16_clamp(xph_dec + 32768, 0, 65536));
+
+          // W1 LTP: 직전 입력 흔적 x_pre > 0이면 강화
+          let row1 = h * n_in;
+          i = 0;
+          while i < n_in {
+            let xp = mem_get_i64(x_pre, i);
+            if xp > 0 {
+              let idx1 = row1 + i;
+              let ltp = snn_q16_mul(xp, 8192);
+              let ne = snn_q16_clamp(snn_q16_mul(mem_get_i64(e1, idx1), 57344) + ltp, -65536, 65536);
+              mem_set_i64(e1, idx1, ne);
+            }
+            i = i + 1;
+          }
+          // W2 LTD: 은닉이 발화했는데 출력이 직전에 먼저 발화했다면(x_post_o > 0) 감쇠
+          let row2 = h * n_out;
+          o = 0;
+          while o < n_out {
+            let po = mem_get_i64(x_post_o, o);
+            if po > 0 {
+              let idx2 = row2 + o;
+              let ltd2 = snn_q16_mul(po, 2048);
+              mem_set_i64(e2, idx2, snn_q16_clamp(mem_get_i64(e2, idx2) - ltd2, -65536, 65536));
+            }
+            o = o + 1;
+          }
+        } else {
+          mem_set_i64(sh, h, 0);
+          mem_set_i64(vh, h, cur);
+          mem_set_i64(th_h, h, snn_q16_mul(cur_th, adapt_dec));
+        }
       }
       h = h + 1;
     }
 
-    // 2) 출력층 LIF
+    // C) 출력층 LIF + 불응기 + 적응 임계치 + Pre-before-Post LTP(W2)
     o = 0;
     while o < n_out {
-      let mut cur = snn_q16_mul(mem_get_i64(vo, o), 57344);
-      h = 0;
-      while h < n_hid {
-        if mem_get_i64(sh, h) != 0 {
-          cur = cur + mem_get_i64(w2, h * n_out + o);
-        }
-        h = h + 1;
-      }
-      if cur >= 65536 {
-        mem_set_i64(oc, o, mem_get_i64(oc, o) + 1);
+      let xpo_dec = snn_q16_mul(mem_get_i64(x_post_o, o), 57344);
+      mem_set_i64(x_post_o, o, xpo_dec);
+
+      let ro = mem_get_i64(ref_o, o);
+      let cur_tho = mem_get_i64(th_o, o);
+      if ro > 0 {
+        mem_set_i64(ref_o, o, ro - 1);
         mem_set_i64(vo, o, 0);
-        total_spikes = total_spikes + 1;
+        mem_set_i64(th_o, o, snn_q16_mul(cur_tho, adapt_dec));
+      } else {
+        let mut cur = snn_q16_mul(mem_get_i64(vo, o), leak);
         h = 0;
         while h < n_hid {
           if mem_get_i64(sh, h) != 0 {
-            let idx2 = h * n_out + o;
-            let ne = snn_q16_mul(mem_get_i64(e2, idx2), 57344) + 4096;
-            mem_set_i64(e2, idx2, snn_q16_clamp(ne, -65536, 65536));
+            cur = cur + mem_get_i64(w2, h * n_out + o);
           }
           h = h + 1;
         }
-      } else {
-        mem_set_i64(vo, o, cur);
+        if cur >= theta + cur_tho {
+          mem_set_i64(oc, o, mem_get_i64(oc, o) + 1);
+          mem_set_i64(vo, o, 0);
+          mem_set_i64(ref_o, o, refract);
+          mem_set_i64(th_o, o, snn_q16_clamp(cur_tho + adapt_inc, 0, 131072));
+          mem_set_i64(x_post_o, o, snn_q16_clamp(xpo_dec + 32768, 0, 65536));
+          total_spikes = total_spikes + 1;
+          h = 0;
+          while h < n_hid {
+            let xh = mem_get_i64(x_hid, h);
+            if xh > 0 {
+              let idx2 = h * n_out + o;
+              let ltp2 = snn_q16_mul(xh, 8192);
+              let ne = snn_q16_clamp(snn_q16_mul(mem_get_i64(e2, idx2), 57344) + ltp2, -65536, 65536);
+              mem_set_i64(e2, idx2, ne);
+            }
+            h = h + 1;
+          }
+        } else {
+          mem_set_i64(vo, o, cur);
+          mem_set_i64(th_o, o, snn_q16_mul(cur_tho, adapt_dec));
+        }
       }
       o = o + 1;
     }
     t = t + 1;
   }
   return total_spikes;
+}
+
+// 단발 T 틱 시뮬레이션 (하위 호환: 호출 시 상태 초기화 후 실행)
+pub fn snn_step(net: i64, ticks: i64) -> i64 effects { mem } {
+  if net == 0 || ticks <= 0 { return 0; }
+  snn_reset_state(net);
+  return snn_step_stream(net, ticks);
 }
 
 // Reward-Modulated STDP 가중치 갱신: W = clamp(W + reward * lr * e, [-131072, +131072])
@@ -214,32 +458,123 @@ pub fn snn_reward_stdp(net: i64, reward_q16: i64, lr_q16: i64) -> i64 effects { 
   let w2_n = n_hid * n_out;
   let mut i = 0;
   while i < w1_n {
-    let dw = snn_q16_mul(eff_lr, mem_get_i64(e1, i));
-    mem_set_i64(w1, i, snn_q16_clamp(mem_get_i64(w1, i) + dw, -131072, 131072));
-    mem_set_i64(e1, i, snn_q16_mul(mem_get_i64(e1, i), 32768));
+    let ev = mem_get_i64(e1, i);
+    if ev != 0 {
+      let dw = snn_q16_mul(eff_lr, ev);
+      mem_set_i64(w1, i, snn_q16_clamp(mem_get_i64(w1, i) + dw, -131072, 131072));
+      mem_set_i64(e1, i, snn_q16_mul(ev, 32768));
+    }
     i = i + 1;
   }
   i = 0;
   while i < w2_n {
-    let dw = snn_q16_mul(eff_lr, mem_get_i64(e2, i));
-    mem_set_i64(w2, i, snn_q16_clamp(mem_get_i64(w2, i) + dw, -131072, 131072));
-    mem_set_i64(e2, i, snn_q16_mul(mem_get_i64(e2, i), 32768));
+    let ev = mem_get_i64(e2, i);
+    if ev != 0 {
+      let dw = snn_q16_mul(eff_lr, ev);
+      mem_set_i64(w2, i, snn_q16_clamp(mem_get_i64(w2, i) + dw, -131072, 131072));
+      mem_set_i64(e2, i, snn_q16_mul(ev, 32768));
+    }
     i = i + 1;
   }
   return 0;
 }
 
+// 네트워크 토폴로지 + 신경 파라미터 + 가중치(W1, W2) 바이너리 저장 ("SNS2" + FNV-1a 체크섬)
+pub fn snn_save(net: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if net == 0 || path == 0 { return -1; }
+  let n_in = mem_get_i64(net, 0);
+  let n_hid = mem_get_i64(net, 1);
+  let n_out = mem_get_i64(net, 2);
+  let w1_n = n_in * n_hid;
+  let w2_n = n_hid * n_out;
+  let total = 80 + (w1_n + w2_n) * 8;
+  let buf = mem_alloc(total);
+  if buf == 0 { return -2; }
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'S'); mem_set_u8(buf, 3, '2');
+  mem_set_u8(buf, 4, 2);   mem_set_u8(buf, 5, 0);   mem_set_u8(buf, 6, 0);   mem_set_u8(buf, 7, 0);
+  let mut p = 8;
+  p = snn_put_i64(buf, p, n_in);
+  p = snn_put_i64(buf, p, n_hid);
+  p = snn_put_i64(buf, p, n_out);
+  p = snn_put_i64(buf, p, mem_get_i64(net, 21));
+  p = snn_put_i64(buf, p, mem_get_i64(net, 22));
+  p = snn_put_i64(buf, p, mem_get_i64(net, 23));
+  p = snn_put_i64(buf, p, mem_get_i64(net, 24));
+  p = snn_put_i64(buf, p, mem_get_i64(net, 25));
+  p = snn_put_i64(buf, p, 0); // checksum placeholder at offset 72
+  let w1 = mem_get_i64(net, 4);
+  let w2 = mem_get_i64(net, 5);
+  let mut i = 0;
+  while i < w1_n { p = snn_put_i64(buf, p, mem_get_i64(w1, i)); i = i + 1; }
+  i = 0;
+  while i < w2_n { p = snn_put_i64(buf, p, mem_get_i64(w2, i)); i = i + 1; }
+  let ck = snn_fnv64(buf, 80, p - 80);
+  snn_put_i64(buf, 72, ck);
+  let wr = fs_write_bytes(path, buf, p);
+  mem_free(buf);
+  if wr != p { return -3; }
+  return p;
+}
+
+// "SNS2" 바이너리 파일에서 SNN 네트워크 복원 (체크섬 불일치 시 0 반환)
+pub fn snn_load(path: i64) -> i64 effects { fs_read, mem } {
+  if path == 0 { return 0; }
+  let hdr = mem_alloc(80);
+  if hdr == 0 { return 0; }
+  let hn = fs_read_bytes(path, hdr, 80);
+  if hn < 80 || mem_get_u8(hdr, 0) != 'S' || mem_get_u8(hdr, 1) != 'N' || mem_get_u8(hdr, 2) != 'S' || mem_get_u8(hdr, 3) != '2' {
+    mem_free(hdr);
+    return 0;
+  }
+  let n_in = snn_get_i64(hdr, 8);
+  let n_hid = snn_get_i64(hdr, 16);
+  let n_out = snn_get_i64(hdr, 24);
+  let leak = snn_get_i64(hdr, 32);
+  let theta = snn_get_i64(hdr, 40);
+  let refract = snn_get_i64(hdr, 48);
+  let adapt_inc = snn_get_i64(hdr, 56);
+  let adapt_dec = snn_get_i64(hdr, 64);
+  let saved_ck = snn_get_i64(hdr, 72);
+  mem_free(hdr);
+
+  if n_in <= 0 || n_hid <= 0 || n_out <= 0 || n_in > 16384 || n_hid > 16384 || n_out > 16384 { return 0; }
+  let w1_n = n_in * n_hid;
+  let w2_n = n_hid * n_out;
+  if w1_n > 33554432 || w2_n > 33554432 { return 0; }
+  let total = 80 + (w1_n + w2_n) * 8;
+  let buf = mem_alloc(total);
+  if buf == 0 { return 0; }
+  let n = fs_read_bytes(path, buf, total);
+  if n != total { mem_free(buf); return 0; }
+  let calc_ck = snn_fnv64(buf, 80, total - 80);
+  if calc_ck != saved_ck { mem_free(buf); return 0; }
+
+  let net = snn_new(n_in, n_hid, n_out, 1);
+  if net == 0 { mem_free(buf); return 0; }
+  mem_set_i64(net, 21, leak);
+  mem_set_i64(net, 22, theta);
+  mem_set_i64(net, 23, refract);
+  mem_set_i64(net, 24, adapt_inc);
+  mem_set_i64(net, 25, adapt_dec);
+  let w1 = mem_get_i64(net, 4);
+  let w2 = mem_get_i64(net, 5);
+  let mut p = 80;
+  let mut i = 0;
+  while i < w1_n { mem_set_i64(w1, i, snn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+  i = 0;
+  while i < w2_n { mem_set_i64(w2, i, snn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+  mem_free(buf);
+  return net;
+}
+
 pub fn snn_free(net: i64) -> i64 effects { mem } {
   if net == 0 { return 0; }
-  mem_free(mem_get_i64(net, 3));
-  mem_free(mem_get_i64(net, 4));
-  mem_free(mem_get_i64(net, 5));
-  mem_free(mem_get_i64(net, 6));
-  mem_free(mem_get_i64(net, 7));
-  mem_free(mem_get_i64(net, 8));
-  mem_free(mem_get_i64(net, 9));
-  mem_free(mem_get_i64(net, 10));
-  mem_free(mem_get_i64(net, 11));
+  let mut slot = 3;
+  while slot <= 20 {
+    let ptr = mem_get_i64(net, slot);
+    if ptr != 0 { mem_free(ptr); }
+    slot = slot + 1;
+  }
   mem_free(net);
   return 0;
 }

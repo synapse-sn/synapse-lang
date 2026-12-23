@@ -1194,17 +1194,26 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     return ra_store_i_from(c, sc, id, dst, ngpr);
   }
 
-  // SDIV(13) / SREM(14) (rax, rdx 사용 + INT64_MIN / -1 안전 가드 + v4.2.0 루프 불변 매직 곱셈 패스트패스)
+  // SDIV(13) / SREM(14) (rax, rdx 사용 + INT64_MIN / -1 안전 가드 + v4.3.0 레지스터 상주 루프 불변 매직 곱셈)
   if op == 13 || op == 14 {
     if op == 13 && id == mem_get_i64(sc, 72) {
-      let m_disp = mem_get_i64(sc, 75);
+      let r_mag = mem_get_i64(sc, 76);
       let l_mslow = new_lbl(c);
       let l_mdone = new_lbl(c);
-      e_mov_rm_rbp(c, 11, m_disp);
-      e_test_rr(c, 11, 11);
-      e_jcc(c, 0x4, l_mslow);
-      ra_mov_i_into(c, sc, oa, 0, ngpr);
-      e_mul_r(c, 11); // rdx = (iv * magic) >> 64 == iv / d (3 cycles!)
+      if r_mag >= 0 {
+        // 루프 내 메모리 접근 0회! Callee-Saved 레지스터 r_mag 직접 곱셈
+        e_test_rr(c, r_mag, r_mag);
+        e_jcc(c, 0x4, l_mslow);
+        ra_mov_i_into(c, sc, oa, 0, ngpr);
+        e_mul_r(c, r_mag); // rdx = (iv * magic) >> 64 == iv / d (3 cycles!)
+      } else {
+        let m_disp = mem_get_i64(sc, 75);
+        e_mov_rm_rbp(c, 11, m_disp);
+        e_test_rr(c, 11, 11);
+        e_jcc(c, 0x4, l_mslow);
+        ra_mov_i_into(c, sc, oa, 0, ngpr);
+        e_mul_r(c, 11);
+      }
       ra_store_i_from(c, sc, id, 2, ngpr);
       e_jmp(c, l_mdone);
       bind_lbl(c, l_mslow);
@@ -1710,15 +1719,16 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let bb_rpo = mem_get_i64(sc, 69);
     let bb_pre = mem_get_i64(sc, 50);
     if oa >= 0 && mem_get_i64(bb_pre, oa) == bb {
-      // 루프 불변 비음수 나눗셈 매직 상수 1회 사전 계산 (프리헤더, rax/rdx 보존)
+      // 루프 불변 비음수 나눗셈 매직 상수 1회 사전 계산 (프리헤더, r_mag 레지스터 직접 상주)
       let md_id = mem_get_i64(sc, 72);
       if md_id >= 0 && bb == mem_get_i64(sc, 73) {
+        let r_mag = mem_get_i64(sc, 76);
         let m_disp = mem_get_i64(sc, 75);
         let d_val = mem_get_i64(b_arr, md_id);
         let lim_v = mem_get_i64(sc, 74);
         let l_mskip = new_lbl(c);
-        e_mov_ri32(c, 10, 0);
-        e_mov_mr_rbp(c, m_disp, 10);
+        if r_mag >= 0 { e_xor_rr(c, r_mag, r_mag); }
+        else { e_mov_ri32(c, 10, 0); e_mov_mr_rbp(c, m_disp, 10); }
         ra_mov_i_into(c, sc, d_val, 11, ngpr);
         ra_mov_i_into(c, sc, lim_v, 10, ngpr);
         e_cmp_ri(c, 11, 2); e_jcc(c, 0xC, l_mskip);
@@ -1729,7 +1739,8 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
         e_xor_rr(c, 2, 2);    // rdx = 0
         e_div_r(c, 11);       // rax = u64::MAX / d
         e_add_ri32(c, 0, 1);  // rax = floor(2^64 / d) + 1
-        e_mov_mr_rbp(c, m_disp, 0);
+        if r_mag >= 0 { e_mov_rr(c, r_mag, 0); }
+        else { e_mov_mr_rbp(c, m_disp, 0); }
         e_pop(c, 2); e_pop(c, 0);
         bind_lbl(c, l_mskip);
       }
@@ -1936,9 +1947,26 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
     xi = xi + 1;
   }
 
+  mem_set_i64(sc, 76, -1);
   if has_magic_div != 0 {
-    mem_set_i64(sc, 75, ra_spill_disp(spill_cnt, ngpr));
-    spill_cnt = spill_cnt + 1;
+    // 미사용 Callee-Saved GPR 1개 우선 배정 (루프 내 L1 로드 완전 제거 + Frameless 유지!)
+    let mut r_mag = -1;
+    let mut mi = 0;
+    while mi < 7 && r_mag < 0 {
+      let cand = ra_gpr_from_idx(5 + mi);
+      if bit_and(cgpr_mask, ra_gpr_callee_bit(cand)) == 0 {
+        r_mag = cand;
+        mem_set_i64(saved_gprs, ngpr, cand);
+        ngpr = ngpr + 1;
+      }
+      mi = mi + 1;
+    }
+    if r_mag >= 0 {
+      mem_set_i64(sc, 76, r_mag);
+    } else {
+      mem_set_i64(sc, 75, ra_spill_disp(spill_cnt, ngpr));
+      spill_cnt = spill_cnt + 1;
+    }
   }
 
   // 프레임 모드 결정:

@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.2.0
+﻿# ⚡ Synapse Lang (`snc`) v4.3.0
 
-> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/NEON` + `RFC 8032 Ed25519` + `LSP 3.0` + `VM-Backed DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/NEON` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `LSP 3.0` + `VM-Backed DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v4.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.2.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v4.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.3.0) | **Language Spec**: [SPEC.md](./SPEC.md)
 
 `Synapse Lang` is a zero-dependency, self-hosting systems programming language that combines **Zero-Lifetime Ownership v2** (`let own`, RAII Auto-Drop, Field Split-Borrow, O(1) `region` Bump Arena), first-class **Effects & Contracts (`requires`/`ensures`/`effects`)**, **SSA-O3 + Contract-Guided Optimization (CGO)**, and **cryptographic supply-chain signing (0-Dep RFC 8032 Ed25519)**.  
 A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.dll`)**, **Linux x86-64 ELF64 (static PIE & dynamic `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64 (`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128 (`.wasm`)**, and **`.snb` bytecode** for instant VM execution.
@@ -12,12 +12,12 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 ## 🚀 Quick Start
 
 ### 1. Single Binary Download
-Download `snc.exe` (`2,380,800 B`) from [v4.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.2.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,089,984 B`, `--release` SSA-O3 3-Stage Fixed Point — **2.46× faster self-compile**) from [v4.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.3.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksum (v4.2.0 3-Stage Fixed Point)
+# Verify SHA-256 checksum (v4.3.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 460D72327B1FC6F584C7EFD3A153D9A8BC53D67433B9DB977A7C0EF8CED18448
+# Expected: B50790DC3C5F3D970D27F70FE8DFC5C93C8012DD8C4FFEE73DFC5B7BB418A2B4
 ```
 
 ### 2. Initialize, Verify, Build & Run
@@ -39,14 +39,15 @@ cd my_app
 
 Same-machine Windows x86-64 verification on [`examples/bench_vs_rust.sn`](./examples/bench_vs_rust.sn) (all 4 checksums bit-identical):
 
-| Workload | Synapse `v4.1.0` | **Synapse `v4.2.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | Result |
+| Workload | Synapse `v4.2.0` | **Synapse `v4.3.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | Result |
 | :--- | :---: | :---: | :---: | :---: |
-| **`bench_tight_loop(200M)`** | 62 ms | **16 ms** (AVX2 8-lane) | 32 ms | **2.00× faster** |
-| **`fib(38)`** | 94 ms | **93 ms** (Frameless TRE) | 96 ms | **1.03× faster** |
-| **`bench_cgo_loop(100M, 7)`** | 422 ms | **110 ms** (CGO + Magic Mul) | 124 ms | **1.13× faster** |
-| **`tail_sum(100M)`** | 0 ms | **0 ms** (SCEV / TCO) | 0 ms | **Tied** |
-| **Total (Best of 3 runs)** | 589.2 ms | **241.5 ms** | 268.0 ms | **1.11× faster overall** |
-| **Compile Time (`bench_vs_rust.sn`)** | 15 ms | **< 16 ms** (`5,632 B` PE32+) | ~1,000 ms | **> 60× faster** |
+| **`bench_tight_loop(200M)`** | 16 ms | **15 – 16 ms** (AVX2 8-lane) | 30.3 ms | **2.0× faster** |
+| **`fib(38)`** | 93 ms | **93 – 94 ms** (2-level leaf inline) | 92.9 – 93.3 ms | **Tied (1.00×)** |
+| **`bench_cgo_loop(100M, 7)`** | 110 ms | **94 – 109 ms** (Reg-resident Magic Mul) | 118.8 – 121.5 ms | **1.26× faster** |
+| **`tail_sum(100M)`** | 0 ms | **0 ms** (SCEV / TCO) | 0.0 ms | **Tied** |
+| **Total (Best of 3 runs)** | 241.5 ms | **203 ms** | 242.3 ms | **1.19× faster overall** |
+| **Self-Compile (`snc_self.sn`)** | 12,703 ms (`-O1`) | **5,173 ms** (`--release` + O(1) `fn_htab`) | — | **2.46× faster (-12.2% size)** |
+| **SNN v2.0 (`16→16→4, T=8`, 10k)** | — | **110 ms** (`11.0 µs`/infer, ~91k/s) | — | **0-Dep Q16.16 LIF+STDP** |
 
 ---
 
@@ -101,13 +102,14 @@ snc build app.sn --target bytecode -o app.snb
 
 ---
 
-## 🔐 Key Architecture Highlights (v4.0 – v4.2)
+## 🔐 Key Architecture Highlights (v4.0 – v4.3)
 
 - **SSA-O3 & Contract-Guided Optimization (`snc_ssa`, `snc_ssa_opt`, `snc_regalloc`, `snc_autovec`)**:
-  - Braun-et-al. Mem2Reg SSA, SCCP, GVN, LICM, If-Conversion (`cmov`), Linear-Scan Register Allocation (12 GPR + 14 XMM), VEX 3-operand `f64`, TCO, Leaf Frameless / Early-Exit Shrink-Wrap.
-  - **CGO Non-Negative Range Proof**: Automatically proves `0 <= iv < lim` in loop bodies to eliminate `abs`/`clamp` guards and lower `/ 2^k` and `% 2^k` to `shr`/`and`.
-  - **Loop-Invariant Magic Multiplication**: Hoists `floor(2^64 / d) + 1` once into the preheader to replace 20-cycle `idiv` with 3-cycle `mul` (with runtime safety guard).
-  - **AVX2 / FMA3 & AArch64 NEON Auto-Vectorization**: Automatic 256-bit `vpaddq`/`vaddpd`/`vfmadd231pd`/induction-XOR reduction with CPUID runtime fallback, plus AArch64 `X19..X28` register residency and NEON `ADD V0.2D, V0.2D, V1.2D`.
+  - Braun-et-al. Mem2Reg SSA, SCCP, GVN, LICM, If-Conversion (`cmov`), Linear-Scan Register Allocation (12 GPR + 14 XMM), VEX 3-operand `f64`, TCO, 2-level leaf inlining in associative TRE, `O(1)` FNV-1a function symbol hash table (`fn_htab`).
+  - **CGO Non-Negative Range Proof & Register-Resident Magic Multiplication**: Proves `0 <= iv < lim` to eliminate `abs`/`clamp` guards, lowers `/ 2^k` and `% 2^k` to `shr`/`and`, and keeps loop-invariant `floor(2^64 / d) + 1` in a callee-saved GPR (`0` memory loads per iteration).
+  - **AVX2 / FMA3 & AArch64 NEON (`i64` + `f64`) Auto-Vectorization**: Automatic 256-bit `vpaddq`/`vaddpd`/`vfmadd231pd`/induction-XOR reduction with CPUID runtime fallback, plus AArch64 `X19..X28` register residency and NEON `ADD V0.2D` / `FADD V0.2D` + `FADDP D0, V0.2D`.
+- **Deterministic Q16.16 SNN v2.0 (`std/snn.sn` & `selfhost/snc_snn.sn`)**:
+  - Zero-`idiv` sign-safe `sar 16` Q16 multiplication, row-major `W1`, hoisted loop-invariant input currents `I_in[h]`, 0-alloc compiler inference, true bidirectional temporal LTP/LTD STDP, refractory period + adaptive threshold homeostasis, stateful streaming (`snn_step_stream`), binary `"SNS2"` serialization (`snn_save`/`snn_load`), 1024-slot open-addressing synapse hash table, multi-epoch offline STDP replay (`snc snn train`), and live PGO hot-tier bridge (`pgo_apply_snn_hints`).
 - **0-Dep Cryptographic Supply Chain (`snc_ed25519.sn`, `snc_pkg_lock.sn`)**:
   - Pure `.sn` FIPS 180-4 SHA-512 + TweetNaCl 16×16-bit $GF(2^{255}-19)$ RFC 8032 Ed25519 verified bit-exact against official RFC 8032 Test Vectors #2 and #3.
 - **Modern Ergonomic Language Features (`snc_generics.sn`, `snc_traits.sn`, `snc_macro.sn`, `snc_async.sn`)**:
@@ -120,9 +122,9 @@ snc build app.sn --target bytecode -o app.snb
 ## 🔄 3-Stage Self-Hosting Bootstrap
 
 ```powershell
-.\bin\snc.exe build selfhost\snc_self.sn -o build\snc1.exe
-.\build\snc1.exe build selfhost\snc_self.sn -o build\snc2.exe
-.\build\snc2.exe build selfhost\snc_self.sn -o build\snc3.exe
+.\bin\snc.exe build selfhost\snc_self.sn --release -o build\snc1.exe
+.\build\snc1.exe build selfhost\snc_self.sn --release -o build\snc2.exe
+.\build\snc2.exe build selfhost\snc_self.sn --release -o build\snc3.exe
 # Verify bit-identical fixed point:
 (Get-FileHash build\snc2.exe).Hash -eq (Get-FileHash build\snc3.exe).Hash
 # Strict Micro-TCB self-audit:
