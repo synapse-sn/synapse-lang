@@ -374,7 +374,7 @@ pub fn lsp_store_put(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, uri
       idx = 0;
     }
     if mem_get_i64(uri_tbl, idx) == 0 { mem_set_i64(uri_tbl, idx, mem_alloc(1024)); }
-    if mem_get_i64(buf_tbl, idx) == 0 { mem_set_i64(buf_tbl, idx, mem_alloc(262144)); }
+    if mem_get_i64(buf_tbl, idx) == 0 { mem_set_i64(buf_tbl, idx, mem_alloc(1048576)); }
   }
   let up = mem_get_i64(uri_tbl, idx);
   let ul = cstr_len(uri);
@@ -382,7 +382,7 @@ pub fn lsp_store_put(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, uri
   mem_set_u8(up, ul, 0);
   let bp = mem_get_i64(buf_tbl, idx);
   let mut cl = tlen;
-  if cl > 260000 { cl = 260000; }
+  if cl > 1040000 { cl = 1040000; }
   let mut i = 0;
   while i < cl { mem_set_u8(bp, i, mem_get_u8(text, i)); i = i + 1; }
   mem_set_u8(bp, cl, 0);
@@ -625,7 +625,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         // initialize
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"1.4.0\"}}}");
+          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"2.0.0\"}}}");
           lsp_send_frame(out, p);
         }
       } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
@@ -679,16 +679,44 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           mem_free(req_uri);
         }
       } else if ml == 21 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 16) == 'C' {
-        // textDocument/didClose
-        lsp_extract_str(body, blen, k_uri, 3, doc_uri, 1000);
-        dlen = 0;
-        lsp_send_diagnostics_ctx(c, doc_uri, 0);
+        // textDocument/didClose: 닫힌 URI 슬롯만 정리하고 다른 열린 문서 보존
+        let cls_uri = mem_alloc(1024);
+        lsp_extract_str(body, blen, k_uri, 3, cls_uri, 1000);
+        let cidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), cls_uri);
+        if cidx >= 0 {
+          mem_set_i64(len_tbl, cidx, 0);
+          mem_set_u8(mem_get_i64(uri_tbl, cidx), 0, 0);
+        }
+        if cstr_len(cls_uri) == cstr_len(doc_uri) && eq_slice(cls_uri, 0, cstr_len(cls_uri), 0, cstr_len(doc_uri)) != 0 {
+          let mut same_u = 1;
+          let mut ui = 0;
+          let ul = cstr_len(cls_uri);
+          while ui < ul {
+            if mem_get_u8(cls_uri, ui) != mem_get_u8(doc_uri, ui) { same_u = 0; break; }
+            ui = ui + 1;
+          }
+          if same_u != 0 { dlen = 0; }
+        }
+        lsp_send_diagnostics_ctx(c, cls_uri, 0);
+        mem_free(cls_uri);
       } else if ml == 18 && mem_get_u8(method, 13) == 'h' {
-        // textDocument/hover
+        // textDocument/hover (다중 문서 URI 정확 조회)
         if il > 0 {
+          let req_uri = mem_alloc(1024);
+          let mut q_doc = doc;
+          let mut q_len = dlen;
+          if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
+            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            if sidx >= 0 {
+              q_doc = mem_get_i64(buf_tbl, sidx);
+              q_len = mem_get_i64(len_tbl, sidx);
+              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len);
+            }
+          }
           let ln = lsp_extract_int(body, blen, k_line, 4);
           let ch = lsp_extract_int(body, blen, k_char, 9);
-          let wl = lsp_word_at(doc, dlen, ln, ch, word);
+          let wl = lsp_word_at(q_doc, q_len, ln, ch, word);
+          mem_free(req_uri);
           let mut p = lsp_append_prefix(out, id_buf);
           let fi = lsp_find_fn_idx(c, word, wl);
           if wl > 0 && fi >= 0 {
@@ -714,43 +742,58 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           lsp_send_frame(out, p);
         }
       } else if ml == 23 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 14) == 'e' {
-        // textDocument/definition
+        // textDocument/definition (다중 문서 URI 정확 조회)
         if il > 0 {
+          let req_uri = mem_alloc(1024);
+          let mut q_doc = doc;
+          let mut q_len = dlen;
+          let mut q_uri = doc_uri;
+          if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
+            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            if sidx >= 0 {
+              q_doc = mem_get_i64(buf_tbl, sidx);
+              q_len = mem_get_i64(len_tbl, sidx);
+              q_uri = req_uri;
+              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len);
+            }
+          }
           let ln = lsp_extract_int(body, blen, k_line, 4);
           let ch = lsp_extract_int(body, blen, k_char, 9);
-          let wl = lsp_word_at(doc, dlen, ln, ch, word);
+          let wl = lsp_word_at(q_doc, q_len, ln, ch, word);
           let mut p = lsp_append_prefix(out, id_buf);
           let fi = lsp_find_fn_idx(c, word, wl);
           if wl > 0 && fi >= 0 {
             let def_off = mem_get_i64(cget(c, 20), fi);
             let def_ln = lsp_offset_to_line_col(cget(c, 0), def_off, col_box);
             let def_col = mem_get_i64(col_box, 0);
-            p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'i');
-            p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '"'); p = b_append_cstr_json(out, p, doc_uri);
-            p = b_ch(out, p, '"'); p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a');
-            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'g'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':');
-            p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 's'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'a');
-            p = b_ch(out, p, 'r'); p = b_ch(out, p, 't'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_ch(out, p, '{');
-            p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'e');
-            p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_ln); p = b_ch(out, p, ',');
-            p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'r');
-            p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'r');
-            p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_col); p = b_ch(out, p, '}'); p = b_ch(out, p, ',');
-            p = b_ch(out, p, '"'); p = b_ch(out, p, 'e'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'd'); p = b_ch(out, p, '"');
-            p = b_ch(out, p, ':'); p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'i');
-            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_ln);
-            p = b_ch(out, p, ','); p = b_ch(out, p, '"'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'h'); p = b_ch(out, p, 'a');
-            p = b_ch(out, p, 'r'); p = b_ch(out, p, 'a'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 't'); p = b_ch(out, p, 'e');
-            p = b_ch(out, p, 'r'); p = b_ch(out, p, '"'); p = b_ch(out, p, ':'); p = b_append_u64(out, p, def_col + wl);
-            p = b_ch(out, p, '}'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}'); p = b_ch(out, p, '}');
+            p = b_append_cstr(out, p, "{\"uri\":\"");
+            p = b_append_cstr_json(out, p, q_uri);
+            p = b_append_cstr(out, p, "\",\"range\":{\"start\":{\"line\":");
+            p = b_append_u64(out, p, def_ln);
+            p = b_append_cstr(out, p, ",\"character\":");
+            p = b_append_u64(out, p, def_col);
+            p = b_append_cstr(out, p, "},\"end\":{\"line\":");
+            p = b_append_u64(out, p, def_ln);
+            p = b_append_cstr(out, p, ",\"character\":");
+            p = b_append_u64(out, p, def_col + wl);
+            p = b_append_cstr(out, p, "}}}");
           } else {
-            p = b_ch(out, p, 'n'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '}');
+            p = b_append_cstr(out, p, "null}");
           }
+          mem_free(req_uri);
           lsp_send_frame(out, p);
         }
       } else if ml == 23 && mem_get_u8(method, 13) == 'c' {
-        // textDocument/completion
+        // textDocument/completion (다중 문서 URI 정확 조회)
         if il > 0 {
+          let req_uri = mem_alloc(1024);
+          if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
+            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            if sidx >= 0 {
+              lsp_analyze_uri_doc(c, req_uri, mem_get_i64(buf_tbl, sidx), mem_get_i64(len_tbl, sidx));
+            }
+          }
+          mem_free(req_uri);
           let mut p = lsp_append_prefix(out, id_buf);
           p = b_ch(out, p, '{'); p = b_ch(out, p, '"'); p = b_ch(out, p, 'i'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'I');
           p = b_ch(out, p, 'n'); p = b_ch(out, p, 'c'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'p');

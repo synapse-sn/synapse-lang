@@ -20,7 +20,7 @@ jobs:
         run: cargo test --workspace
 
   selfhost-bootstrap:
-    name: Self-Hosting Bootstrap & Regression Suite
+    name: Self-Hosting Bootstrap, TCB & Full Regression Suite
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,26 +30,38 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path bin | Out-Null
           gh release download --repo synapse-sn/synapse-lang --pattern "snc.exe" --dir bin
-      - name: 3-Stage Fixed-Point Bootstrap & Strict Self-Verify
+      - name: 3-Stage Fixed-Point Bootstrap & Micro-TCB Strict Self-Verify
         run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
           .\bin\snc.exe bootstrap
           .\bin\snc.exe --version
-          .\bin\snc.exe verify selfhost\snc_self.sn --strict
-      - name: Run All .sn Test Suites (VM + Leak Audit)
+          .\bin\snc.exe verify selfhost\snc_self.sn --strict --emit-verdict out\verdict.assumptions.json
+          Get-Content out\verdict.assumptions.json | Select-Object -First 15
+      - name: Run All .sn Test Suites (Native + VM Leak Audit)
         run: |
+          .\bin\snc.exe test tests\p0_v1_5_1_regression_test.sn
+          .\bin\snc.exe test tests\v1_7_0_parity_test.sn
+          .\bin\snc.exe test tests\stdlib_test.sn
+          .\bin\snc.exe test tests\ownership_v2_test.sn
+          .\bin\snc.exe test tests\snn_std_test.sn
+          .\bin\snc.exe test tests\atomic_simd_test.sn
+          .\bin\snc.exe test tests\f128_dsp_test.sn
+          .\bin\snc.exe test tests\hardening_suite_test.sn
+          .\bin\snc.exe test tests\v1_3_regression_test.sn
+          .\bin\snc.exe test tests\v1_4_regression_test.sn
+          .\bin\snc.exe run tests\collections_test.sn
+          .\bin\snc.exe test --vm --leak-fail tests\v1_7_0_parity_test.sn
           .\bin\snc.exe test --vm --leak-fail tests\stdlib_test.sn
           .\bin\snc.exe test --vm --leak-fail tests\ownership_v2_test.sn
           .\bin\snc.exe test --vm --leak-fail tests\snn_std_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\atomic_simd_test.sn
           .\bin\snc.exe test --vm --leak-fail tests\f128_dsp_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\hardening_suite_test.sn
           .\bin\snc.exe test --vm --leak-fail tests\v1_3_regression_test.sn
-          .\bin\snc.exe test --vm --leak-fail tests\v1_4_regression_test.sn
-      - name: Cross-Compile Linux ELF64 & Shared Library (.so)
+      - name: Cross-Compile Linux ELF64, .so & WebAssembly
         run: |
           New-Item -ItemType Directory -Force -Path out/linux_ci | Out-Null
           .\bin\snc.exe build examples\bench_vs_rust.sn --target elf64 -o out\linux_ci\bench_linux
           .\bin\snc.exe build examples\tauri_core_demo.sn --target elf64-so -o out\linux_ci\libcore_demo.so
+          .\bin\snc.exe build tests\collections_test.sn --target wasm -o out\linux_ci\collections.wasm
       - uses: actions/upload-artifact@v4
         with:
           name: synapse-linux-elf64

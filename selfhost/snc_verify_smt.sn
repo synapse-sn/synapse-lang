@@ -589,13 +589,15 @@ pub fn smt_refine_cond(c: i64, env: i64, cs: i64, ce: i64, negate: i64) -> i64 e
   // OR(||) 포함 시 보수적 스킵 (negate==0), AND(&&) 포함 시 부정에서 보수적 스킵 (negate==1)
   let mut has_or = 0;
   let mut has_and = 0;
+  let mut has_not = 0;
   let mut t = cs;
   while t < ce {
     if tk_kind(c, t) == 4 && tk_val(c, t) == '|' * 256 + '|' { has_or = 1; }
     if tk_kind(c, t) == 4 && tk_val(c, t) == '&' * 256 + '&' { has_and = 1; }
+    if tk_kind(c, t) == 4 && tk_val(c, t) == '!' { has_not = 1; }
     t = t + 1;
   }
-  if (negate == 0 && has_or != 0) || (negate != 0 && has_and != 0) {
+  if has_not != 0 || (negate == 0 && has_or != 0) || (negate != 0 && has_and != 0) {
     mem_free(cbox); mem_free(iv);
     return 0;
   }
@@ -623,13 +625,22 @@ pub fn smt_refine_cond(c: i64, env: i64, cs: i64, ce: i64, negate: i64) -> i64 e
   return 0;
 }
 
-// 블록 끝이 return 문으로 종료되는지 확인 (early-return 가드 판별)
+// 블록 끝이 return / break / continue 문으로 종료되는지 확인 (early-exit 가드 판별)
 pub fn smt_block_ends_return(c: i64, open_b: i64, close_b: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
   let mut k = close_b - 1;
   while k > open_b {
     if tk_kind(c, k) == 4 && tk_val(c, k) == '}' { return 0; }
-    if tk_kind(c, k) == 2 && eq6(s, tk_pos(c, k), tk_len(c, k), 'r', 'e', 't', 'u', 'r', 'n') { return 1; }
+    if tk_kind(c, k) == 2 {
+      let tp = tk_pos(c, k);
+      let tl = tk_len(c, k);
+      if eq6(s, tp, tl, 'r', 'e', 't', 'u', 'r', 'n')
+        || eq5(s, tp, tl, 'b', 'r', 'e', 'a', 'k')
+        || (tl == 8 && eq4(s, tp, 4, 'c', 'o', 'n', 't') && eq4(s, tp + 4, 4, 'i', 'n', 'u', 'e'))
+      {
+        return 1;
+      }
+    }
     k = k - 1;
   }
   return 0;

@@ -21,6 +21,7 @@ use snc_ts_evolve;
 use snc_snn;
 use snc_simd;
 use snc_opt;
+use snc_tcb_kernel;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
 
@@ -5869,7 +5870,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(128);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v1.5.0 (self-hosting, 0-dep)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v2.0.0 (self-hosting, 0-dep)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -5878,22 +5879,22 @@ fn say_cli_version() -> i64 effects { io, mem } {
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v1.5.0 (self-hosting, 0-dep)\n");
+  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v2.0.0 (self-hosting, 0-dep)\n");
   p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
   p = b_append_cstr(b, p, "Commands:\n");
-  p = b_append_cstr(b, p, "  init [dir]                       Initialize a new Synapse project\n");
-  p = b_append_cstr(b, p, "  build <in.sn> [--target T] [-o]  Build native/native-dll/elf64/elf64-dyn/elf64-so/wasm/bytecode\n");
-  p = b_append_cstr(b, p, "  run <in.sn> [--vm] [--sandbox]   Run native binary or generational-heap VM\n");
-  p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--json] Static type, effect, taint & ownership v2 check\n");
-  p = b_append_cstr(b, p, "  verify <in.sn> [--strict]        Security & relational interval contract verification\n");
-  p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] Run test_* functions with leak audit\n");
-  p = b_append_cstr(b, p, "  eval \"<expr>\" [--json]           Evaluate expression immediately in VM\n");
-  p = b_append_cstr(b, p, "  repl | vm-rpc | lsp              Interactive REPL, NDJSON RPC worker, or LSP server\n");
-  p = b_append_cstr(b, p, "  evolve | snn                     Time-series regression engine / Q16.16 SNN\n");
-  p = b_append_cstr(b, p, "  cimport | rsimport | cppimport   Auto-generate FFI bindings & safety shims\n");
-  p = b_append_cstr(b, p, "  bindgen | pkg | hash | trace     Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n");
-  p = b_append_cstr(b, p, "  bootstrap | clean                3-stage fixed-point bootstrap / clean artifacts\n");
-  p = b_append_cstr(b, p, "  -h, --help | -V, --version       Show help or compiler version\n");
+  p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
+  p = b_append_cstr(b, p, "  build <in.sn> [--target T] [-o] [--debug] Build native/dll/elf64/elf64-dyn/elf64-so/wasm/bytecode\n");
+  p = b_append_cstr(b, p, "  run <in.sn> [--vm] [--sandbox]          Run native binary or generational-heap VM\n");
+  p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--no-cache]   Opaque dual-hash check (type/effect/taint/ownership v2)\n");
+  p = b_append_cstr(b, p, "  verify <in.sn> [--strict] [--emit-verdict <p>] Micro-TCB independent verification & verdict JSON\n");
+  p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail]       Run test_* functions with leak audit\n");
+  p = b_append_cstr(b, p, "  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n");
+  p = b_append_cstr(b, p, "  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n");
+  p = b_append_cstr(b, p, "  evolve | snn                            Time-series regression engine / Q16.16 SNN\n");
+  p = b_append_cstr(b, p, "  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n");
+  p = b_append_cstr(b, p, "  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n");
+  p = b_append_cstr(b, p, "  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n");
+  p = b_append_cstr(b, p, "  -h, --help | -V, --version              Show help or compiler version\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -6419,25 +6420,28 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
     return 4;
   }
   cset(c, 1, n);
+  // 선언 단위 Opaque 듀얼해시 캐시 (v2.0.0):
+  // - 엔트리 파일 본문 SHA-256 + 의존 모듈([n..full_len]) 공개 인터페이스 SHA-256(함수 본문 불투명)
+  let entry_sha = mem_alloc(128);
+  sha256_hex_buf(cget(c, 0), n, entry_sha);
   load_uses(c, entry);
   let full_len = cget(c, 1);
-
-  let h2_box = mem_alloc(16);
-  let h1 = hash_bytes_pair(cget(c, 0), full_len, h2_box);
-  let h2 = mem_get_i64(h2_box, 0);
+  let deps_iface_sha = mem_alloc(128);
+  tcb_hash_opaque_interface(cget(c, 0), n, full_len, deps_iface_sha);
 
   let key_buf = mem_alloc(2048);
   let mut kp = 0;
-  kp = b_append_u64(key_buf, kp, h1);
+  kp = b_append_cstr(key_buf, kp, "v2:");
+  kp = b_append_slice(key_buf, kp, entry_sha, 0, 64);
   kp = b_ch(key_buf, kp, ':');
-  kp = b_append_u64(key_buf, kp, h2);
-  kp = b_ch(key_buf, kp, ':');
-  kp = b_append_u64(key_buf, kp, full_len);
+  kp = b_append_slice(key_buf, kp, deps_iface_sha, 0, 64);
   kp = b_ch(key_buf, kp, ':');
   kp = b_append_u64(key_buf, kp, strict);
   kp = b_ch(key_buf, kp, ':');
   kp = b_append_cstr(key_buf, kp, entry);
   kp = b_ch(key_buf, kp, '\n');
+  mem_free(entry_sha);
+  mem_free(deps_iface_sha);
 
   let cache_p = mem_alloc(64);
   fill_check_cache_path(cache_p);

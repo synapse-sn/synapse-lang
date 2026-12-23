@@ -1,0 +1,262 @@
+// Synapse Lang v2.0.0 순수 .sn 독립 Micro-TCB 커널 & Opaque 인터페이스 해셔 (selfhost/snc_tcb_kernel.sn)
+// - Rattle `antt-core` / `crates/sn-core` 계보의 0-캐시 독립 재검증 커널
+// - `verdict.assumptions.json` (formatVersion 1) 표준 출력 및 FIPS 180-4 SHA-256 서명
+// - 선언 단위 불투명(Opaque) 인터페이스 추출기: 함수 본문 `{ ... }` 및 주석·공백을 배제한 공개 계약/시그니처 해시
+
+pub fn tcb_is_iface_block_kw(s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  if eq6(s, p, l, 's', 't', 'r', 'u', 'c', 't') { return 1; }
+  if eq4(s, p, l, 'e', 'n', 'u', 'm') { return 1; }
+  if eq5(s, p, l, 't', 'r', 'a', 'i', 't') { return 1; }
+  if eq6(s, p, l, 'e', 'x', 't', 'e', 'r', 'n') { return 1; }
+  if eq6(s, p, l, 'p', 'o', 'l', 'i', 'c', 'y') { return 1; }
+  if eq4(s, p, l, 'w', 'i', 'r', 'e') { return 1; }
+  if eq7(s, p, l, 'e', 'f', 'f', 'e', 'c', 't', 's') { return 1; }
+  if eq7(s, p, l, 'e', 'n', 's', 'u', 'r', 'e', 's') { return 1; }
+  if l == 8 && eq4(s, p, 4, 'r', 'e', 'q', 'u') && eq4(s, p + 4, 4, 'i', 'r', 'e', 's') { return 1; }
+  return 0;
+}
+
+// 선언 단위 Opaque 인터페이스 해시 계산 (함수 본문 `{ ... }` 무시, 주석·공백 정규화 -> FIPS SHA-256)
+pub fn tcb_hash_opaque_interface(src: i64, start_off: i64, end_off: i64, out_hex: i64) -> i64 effects { mem } {
+  if start_off >= end_off {
+    return sha256_hex_buf(src, 0, out_hex);
+  }
+  let mut cap = (end_off - start_off) + 64;
+  if cap > 2097152 { cap = 2097152; }
+  let ibuf = mem_alloc(cap);
+  if ibuf == 0 { return sha256_hex_buf(src + start_off, end_off - start_off, out_hex); }
+
+  let mut p = 0;
+  let mut i = start_off;
+  let mut bdepth = 0;
+  let mut skip_depth = -1;
+  let mut keep_next_brace = 0;
+  let mut last_ws = 1;
+
+  while i < end_off && p + 4 < cap {
+    let ch = mem_get_u8(src, i);
+    // 줄 주석 스킵
+    if ch == '/' && i + 1 < end_off && mem_get_u8(src, i + 1) == '/' {
+      i = i + 2;
+      while i < end_off && mem_get_u8(src, i) != '\n' { i = i + 1; }
+      continue;
+    }
+    // 블록 주석 스킵
+    if ch == '/' && i + 1 < end_off && mem_get_u8(src, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < end_off && !(mem_get_u8(src, i) == '*' && mem_get_u8(src, i + 1) == '/') { i = i + 1; }
+      if i + 1 < end_off { i = i + 2; }
+      continue;
+    }
+    // 문자열 리터럴
+    if ch == '"' {
+      if skip_depth < 0 { mem_set_u8(ibuf, p, ch); p = p + 1; last_ws = 0; }
+      i = i + 1;
+      while i < end_off && p + 4 < cap {
+        let sc = mem_get_u8(src, i);
+        if skip_depth < 0 { mem_set_u8(ibuf, p, sc); p = p + 1; }
+        if sc == '\\' && i + 1 < end_off {
+          i = i + 1;
+          if skip_depth < 0 { mem_set_u8(ibuf, p, mem_get_u8(src, i)); p = p + 1; }
+        } else if sc == '"' {
+          i = i + 1;
+          break;
+        }
+        i = i + 1;
+      }
+      continue;
+    }
+    // 문자 리터럴
+    if ch == 39 {
+      if skip_depth < 0 { mem_set_u8(ibuf, p, ch); p = p + 1; last_ws = 0; }
+      i = i + 1;
+      while i < end_off && p + 4 < cap {
+        let cc = mem_get_u8(src, i);
+        if skip_depth < 0 { mem_set_u8(ibuf, p, cc); p = p + 1; }
+        if cc == '\\' && i + 1 < end_off {
+          i = i + 1;
+          if skip_depth < 0 { mem_set_u8(ibuf, p, mem_get_u8(src, i)); p = p + 1; }
+        } else if cc == 39 {
+          i = i + 1;
+          break;
+        }
+        i = i + 1;
+      }
+      continue;
+    }
+    // 중괄호 추적: 계약/타입 선언 블록은 보존, 일반 함수 본문 `{ ... }`은 불투명 스킵!
+    if ch == '{' {
+      if skip_depth < 0 {
+        if keep_next_brace != 0 {
+          keep_next_brace = 0;
+          mem_set_u8(ibuf, p, '{'); p = p + 1; last_ws = 0;
+        } else {
+          skip_depth = bdepth;
+          mem_set_u8(ibuf, p, '{'); p = p + 1;
+          mem_set_u8(ibuf, p, '}'); p = p + 1;
+          last_ws = 0;
+        }
+      }
+      bdepth = bdepth + 1;
+      i = i + 1;
+      continue;
+    }
+    if ch == '}' {
+      if bdepth > 0 { bdepth = bdepth - 1; }
+      if skip_depth >= 0 {
+        if bdepth == skip_depth { skip_depth = -1; }
+      } else {
+        mem_set_u8(ibuf, p, '}'); p = p + 1; last_ws = 0;
+      }
+      i = i + 1;
+      continue;
+    }
+    if skip_depth >= 0 {
+      i = i + 1;
+      continue;
+    }
+    if is_ws(ch) {
+      if last_ws == 0 {
+        mem_set_u8(ibuf, p, ' '); p = p + 1; last_ws = 1;
+      }
+      i = i + 1;
+      continue;
+    }
+    // 식별자 키워드 확인 (requires/ensures/effects/struct/enum/trait/extern/policy/wire)
+    if is_alpha(ch) {
+      let ws = i;
+      while i < end_off && is_alnum(mem_get_u8(src, i)) { i = i + 1; }
+      let wl = i - ws;
+      if bdepth == 0 && tcb_is_iface_block_kw(src, ws, wl) != 0 {
+        keep_next_brace = 1;
+      }
+      let mut k = 0;
+      while k < wl && p + 2 < cap {
+        mem_set_u8(ibuf, p, mem_get_u8(src, ws + k));
+        p = p + 1;
+        k = k + 1;
+      }
+      last_ws = 0;
+      continue;
+    }
+    mem_set_u8(ibuf, p, ch);
+    p = p + 1;
+    last_ws = 0;
+    i = i + 1;
+  }
+
+  let rc = sha256_hex_buf(ibuf, p, out_hex);
+  mem_free(ibuf);
+  return rc;
+}
+
+// Micro-TCB 독립 가정(Assumptions) 수집 + verdict.assumptions.json (formatVersion 1) 생성
+// - 외부 FFI(`extern "C"`), 동적 DLL 로드(`dll_open`/`dll_sym`) 경계를 투명하게 감사 목록으로 기록
+// - 순수/완전 증명 모듈은 assumptionCount: 0, assumptions: [] 달성
+pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok: i64, proved_cnt: i64, err_code: i64) -> i64 effects { fs_write, mem } {
+  let src = cget(c, 0);
+  let slen = cget(c, 1);
+  let mod_sha = mem_alloc(128);
+  let iface_sha = mem_alloc(128);
+  sha256_hex_buf(src, slen, mod_sha);
+  tcb_hash_opaque_interface(src, 0, slen, iface_sha);
+
+  // 토큰 독립 스캔으로 외부 신뢰 가정(FFI 경계) 집계
+  let a_kind = mem_alloc(512);  // 64 * 8 (1=ffi_extern, 2=dynamic_ffi)
+  let a_pos = mem_alloc(512);
+  let a_len = mem_alloc(512);
+  let mut acnt = 0;
+  let tcnt = cget(c, 6);
+  let mut ti = 0;
+  while ti < tcnt && acnt < 64 {
+    if tk_kind(c, ti) == 2 {
+      let tp = tk_pos(c, ti);
+      let tl = tk_len(c, ti);
+      if eq6(src, tp, tl, 'e', 'x', 't', 'e', 'r', 'n') {
+        // extern "C" [from "lib"] { ... }
+        let mut s_pos = tp;
+        let mut s_len = tl;
+        if ti + 3 < tcnt && tk_kind(c, ti + 2) == 2 && eq4(src, tk_pos(c, ti + 2), tk_len(c, ti + 2), 'f', 'r', 'o', 'm') && tk_kind(c, ti + 3) == 3 {
+          s_pos = tk_pos(c, ti + 3);
+          s_len = tk_len(c, ti + 3);
+        }
+        mem_set_i64(a_kind, acnt, 1);
+        mem_set_i64(a_pos, acnt, s_pos);
+        mem_set_i64(a_len, acnt, s_len);
+        acnt = acnt + 1;
+      } else if tl == 8 && eq4(src, tp, 4, 'd', 'l', 'l', '_') && eq4(src, tp + 4, 4, 'o', 'p', 'e', 'n') {
+        mem_set_i64(a_kind, acnt, 2);
+        mem_set_i64(a_pos, acnt, tp);
+        mem_set_i64(a_len, acnt, tl);
+        acnt = acnt + 1;
+      }
+    }
+    ti = ti + 1;
+  }
+
+  // 정규 판정 다이제스트(verdictSha256) 계산 (crates/sn-core 호환 형식)
+  let dig = mem_alloc(2048);
+  let mut dp = 0;
+  dp = b_append_cstr(dig, dp, "status=");
+  if ok != 0 { dp = b_append_cstr(dig, dp, "PASSED"); } else { dp = b_append_cstr(dig, dp, "REFUSED"); }
+  dp = b_append_cstr(dig, dp, "\nstrict=");
+  if strict != 0 { dp = b_append_cstr(dig, dp, "true"); } else { dp = b_append_cstr(dig, dp, "false"); }
+  dp = b_append_cstr(dig, dp, "\nmodule=");
+  dp = b_append_cstr(dig, dp, entry);
+  dp = b_append_cstr(dig, dp, "\nsha=");
+  dp = b_append_cstr(dig, dp, mod_sha);
+  dp = b_append_cstr(dig, dp, "\ninterfaceSha=");
+  dp = b_append_cstr(dig, dp, iface_sha);
+  dp = b_append_cstr(dig, dp, "\nproved=");
+  dp = b_append_u64(dig, dp, proved_cnt);
+  dp = b_append_cstr(dig, dp, "\nassumptions=");
+  dp = b_append_u64(dig, dp, acnt);
+  let verdict_sha = mem_alloc(128);
+  sha256_hex_buf(dig, dp, verdict_sha);
+  mem_free(dig);
+
+  // formatVersion 1 verdict.assumptions.json 직렬화
+  let j = mem_alloc(65536);
+  let mut p = 0;
+  p = b_append_cstr(j, p, "{\n  \"formatVersion\": 1,\n  \"kernel\": \"snc-tcb-kernel-v2.0.0\",\n  \"module\": \"");
+  p = b_append_cstr_json(j, p, entry);
+  p = b_append_cstr(j, p, "\",\n  \"strict\": ");
+  if strict != 0 { p = b_append_cstr(j, p, "true"); } else { p = b_append_cstr(j, p, "false"); }
+  p = b_append_cstr(j, p, ",\n  \"status\": \"");
+  if ok != 0 { p = b_append_cstr(j, p, "PASSED"); } else { p = b_append_cstr(j, p, "REFUSED"); }
+  p = b_append_cstr(j, p, "\",\n  \"errorCode\": ");
+  p = b_append_u64(j, p, err_code);
+  p = b_append_cstr(j, p, ",\n  \"provedClauses\": ");
+  p = b_append_u64(j, p, proved_cnt);
+  p = b_append_cstr(j, p, ",\n  \"moduleSha256\": \"");
+  p = b_append_cstr(j, p, mod_sha);
+  p = b_append_cstr(j, p, "\",\n  \"interfaceSha256\": \"");
+  p = b_append_cstr(j, p, iface_sha);
+  p = b_append_cstr(j, p, "\",\n  \"verdictSha256\": \"");
+  p = b_append_cstr(j, p, verdict_sha);
+  p = b_append_cstr(j, p, "\",\n  \"assumptionCount\": ");
+  p = b_append_u64(j, p, acnt);
+  p = b_append_cstr(j, p, ",\n  \"assumptions\": ");
+  if acnt == 0 {
+    p = b_append_cstr(j, p, "[]\n}\n");
+  } else {
+    p = b_append_cstr(j, p, "[\n");
+    let mut ai = 0;
+    while ai < acnt && p + 256 < 65000 {
+      if ai > 0 { p = b_append_cstr(j, p, ",\n"); }
+      let ak = mem_get_i64(a_kind, ai);
+      p = b_append_cstr(j, p, "    {\"kind\":\"");
+      if ak == 1 { p = b_append_cstr(j, p, "ffi_extern"); } else { p = b_append_cstr(j, p, "dynamic_ffi"); }
+      p = b_append_cstr(j, p, "\",\"subject\":\"");
+      p = b_append_json_esc(j, p, src, mem_get_i64(a_pos, ai), mem_get_i64(a_len, ai));
+      p = b_append_cstr(j, p, "\",\"detail\":\"external native ABI boundary\"}");
+      ai = ai + 1;
+    }
+    p = b_append_cstr(j, p, "\n  ]\n}\n");
+  }
+  let wr = fs_write_bytes(out_path, j, p);
+  mem_free(j); mem_free(mod_sha); mem_free(iface_sha); mem_free(verdict_sha);
+  mem_free(a_kind); mem_free(a_pos); mem_free(a_len);
+  if wr != p { return -1; }
+  return 0;
+}
