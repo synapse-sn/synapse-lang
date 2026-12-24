@@ -5,11 +5,13 @@
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\scripts\register_sn_icon.ps1
+  powershell -ExecutionPolicy Bypass -File .\scripts\register_sn_icon.ps1 -RebuildIconCache
   powershell -ExecutionPolicy Bypass -File .\scripts\register_sn_icon.ps1 -Uninstall
 #>
 [CmdletBinding()]
 param(
   [switch]$Uninstall,
+  [switch]$RebuildIconCache,
   [string]$IconPath = ''
 )
 
@@ -27,19 +29,33 @@ public static class SynapseShellNotify {
 }
 '@
     }
-    # SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0x0000)
     [SynapseShellNotify]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
+    & ie4uinit.exe -show 2>$null
   } catch {
     Write-Warning "탐색기 아이콘 캐시 자동 갱신 중 경고가 발생했습니다: $($_.Exception.Message)"
   }
+}
+
+function Find-DefaultEditorCommand {
+  $candidates = @(
+    (Join-Path $env:LOCALAPPDATA 'Programs\Microsoft VS Code\Code.exe'),
+    'C:\Program Files\Microsoft VS Code\Code.exe',
+    (Join-Path $env:LOCALAPPDATA 'Programs\cursor\Cursor.exe')
+  )
+  foreach ($exe in $candidates) {
+    if ($exe -and (Test-Path $exe)) {
+      return "`"$exe`" `"%1`""
+    }
+  }
+  return 'notepad.exe "%1"'
 }
 
 try {
   $repoRoot = Split-Path -Parent $PSScriptRoot
   $classesRoot = 'HKCU:\Software\Classes'
   $mappings = @(
-    @{ Ext = '.sn';  ProgId = 'SynapseLang.Source';   Desc = 'Synapse Lang Source File'; Perceived = 'text'; Mime = 'text/plain' },
-    @{ Ext = '.snb'; ProgId = 'SynapseLang.Bytecode'; Desc = 'Synapse Lang Bytecode';    Perceived = '';     Mime = 'application/octet-stream' }
+    @{ Ext = '.sn';  ProgId = 'SynapseLang.Source';   Desc = 'Synapse Lang Source File'; Perceived = 'text'; Mime = 'text/plain'; NeedsOpen = $true },
+    @{ Ext = '.snb'; ProgId = 'SynapseLang.Bytecode'; Desc = 'Synapse Lang Bytecode';    Perceived = '';     Mime = 'application/octet-stream'; NeedsOpen = $false }
   )
 
   if ($Uninstall) {
@@ -71,12 +87,20 @@ try {
     }
   }
 
-  $iconSpec = "`"$resolvedIcon`",0"
+  # .ico 파일은 따옴표 없이 경로 자체를, .exe는 경로,0 형태로 등록해야 Windows 11 탐색기 호환성이 가장 높음
+  if ($resolvedIcon.ToLower().EndsWith('.ico')) {
+    $iconSpec = "$resolvedIcon,0"
+  } else {
+    $iconSpec = "$resolvedIcon,0"
+  }
+  $openCmd = Find-DefaultEditorCommand
 
   foreach ($m in $mappings) {
     $extKey = Join-Path $classesRoot $m.Ext
+    $owpKey = Join-Path $extKey 'OpenWithProgids'
     $progKey = Join-Path $classesRoot $m.ProgId
     $iconKey = Join-Path $progKey 'DefaultIcon'
+    $cmdKey = Join-Path $progKey 'shell\open\command'
 
     New-Item -Path $extKey -Force | Out-Null
     Set-ItemProperty -Path $extKey -Name '(default)' -Value $m.ProgId
@@ -86,14 +110,21 @@ try {
     if ($m.Mime -ne '') {
       Set-ItemProperty -Path $extKey -Name 'Content Type' -Value $m.Mime
     }
+    New-Item -Path $owpKey -Force | Out-Null
+    New-ItemProperty -Path $owpKey -Name $m.ProgId -PropertyType String -Value '' -Force | Out-Null
 
     New-Item -Path $progKey -Force | Out-Null
     Set-ItemProperty -Path $progKey -Name '(default)' -Value $m.Desc
+    Set-ItemProperty -Path $progKey -Name 'FriendlyTypeName' -Value $m.Desc
 
     New-Item -Path $iconKey -Force | Out-Null
     Set-ItemProperty -Path $iconKey -Name '(default)' -Value $iconSpec
 
-    # 사용자 수동 연결(UserChoice)이 덮어쓰고 있는지 점검
+    if ($m.NeedsOpen) {
+      New-Item -Path $cmdKey -Force | Out-Null
+      Set-ItemProperty -Path $cmdKey -Name '(default)' -Value $openCmd
+    }
+
     $ucPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$($m.Ext)\UserChoice"
     if (Test-Path $ucPath) {
       $ucProg = (Get-ItemProperty -Path $ucPath -Name 'ProgId' -ErrorAction SilentlyContinue).ProgId
@@ -104,7 +135,19 @@ try {
   }
 
   Invoke-ShellAssocRefresh
-  Write-Output "[synapse-icon] 등록 완료: .sn / .snb -> $iconSpec"
+
+  if ($RebuildIconCache) {
+    Write-Output '[synapse-icon] Windows 탐색기 아이콘 캐시 DB(iconcache_*.db)를 재생성합니다...'
+    Stop-Process -Name explorer -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 800
+    $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Explorer'
+    Get-ChildItem -Path $cacheDir -Filter 'iconcache*.db' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Start-Process explorer.exe
+    Start-Sleep -Milliseconds 500
+    Invoke-ShellAssocRefresh
+  }
+
+  Write-Output "[synapse-icon] 등록 완료: .sn / .snb -> $iconSpec (열기: $openCmd)"
   exit 0
 } catch {
   Write-Error "[synapse-icon] 아이콘 등록 처리 중 오류가 발생했습니다: $($_.Exception.Message)"
