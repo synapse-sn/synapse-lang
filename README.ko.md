@@ -12,7 +12,7 @@
 ## 🚀 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 및 VS Code 확장(`.vsix`) 설치
-[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage 고정점)와 `synapse-lang-4.6.0.vsix`를 내려받아 즉시 사용할 수 있습니다.
+[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage 고정점)와 `synapse-snc-4.6.0.vsix`를 내려받아 즉시 사용할 수 있습니다.
 
 ```powershell
 # SHA-256 무결성 검증 (v4.6.0 --release 3-Stage 고정점)
@@ -20,7 +20,7 @@ Get-FileHash .\bin\snc.exe -Algorithm SHA256
 # 기대값: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
 
 # 0-Dep VS Code 공식 확장 설치 (LSP 3.0 · 라이브 DAP · 구문 강조 · 스니펫)
-code --install-extension synapse-lang-4.6.0.vsix
+code --install-extension synapse-snc-4.6.0.vsix
 ```
 
 ### 2. 프로젝트 생성 · 엄격 검증 · 빌드 및 실행
@@ -97,7 +97,7 @@ snc build app.sn --target bytecode -o app.snb
 
 ## 📦 중앙 패키지 레지스트리 및 에디터 확장 (v4.6.0)
 
-- **VS Code 확장 (`editors/vscode-synapse/`)**: npm 의존성 0%, `bun build` 번들링 + OPC 표준 `.vsix` 패키징(`synapse-lang-4.6.0.vsix`, `10.1 KB`). `snc lsp`·`snc dap` 자동 연결, 구문 강조, 스니펫, 빠른 검증/실행 커맨드 제공.
+- **VS Code 확장 (`editors/vscode-synapse/`)**: npm 의존성 0%, `bun build` 번들링 + 공식 `.vsix` 패키징(`synapse-snc-4.6.0.vsix`). `snc lsp`·`snc dap` 자동 연결, 구문 강조, 스니펫, 빠른 검증/실행 커맨드 제공.
 - **중앙 패키지 레지스트리 (`registry/server.ts`, `registry/index.jsonl`)**: 0-Dep Bun 네이티브 HTTP 서버(`bun run registry/server.ts`)와 `snc pkg search / publish / install` 클라이언트 내장. SemVer 버전 해결 및 SHA-256 + RFC 8032 Ed25519 서명 변조 즉시 차단.
 - **컴파일러 모듈화**: `selfhost/snc_runtime_x64.sn`(925줄)·`selfhost/snc_cli.sn`(955줄) 분리로 `selfhost/snc_self.sn`을 `4,703`줄(-28.4%)로 경량화하고 3단계 고정점(`fns=798`, `smt=0`) 유지.
 

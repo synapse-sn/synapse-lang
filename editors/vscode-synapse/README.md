@@ -1,4 +1,4 @@
-# Synapse Lang VS Code Extension (`synapse-lang`)
+# Synapse Lang VS Code Extension (`synapse-snc`)
 
 Synapse Lang (`.sn`) 공식 VS Code 확장입니다. 외부 npm 런타임 의존성 없이 `snc lsp` 및 `snc dap`에 직접 연결됩니다.
 
@@ -10,5 +10,5 @@ Synapse Lang (`.sn`) 공식 VS Code 확장입니다. 외부 npm 런타임 의존
 
 ## 설치
 ```powershell
-code --install-extension editors/vscode-synapse/synapse-lang-4.6.0.vsix
+code --install-extension editors/vscode-synapse/synapse-snc-4.6.0.vsix
 ```

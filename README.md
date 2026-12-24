@@ -12,7 +12,7 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 ## 🚀 Quick Start
 
 ### 1. Single Binary Download & VS Code Extension (`.vsix`)
-Download `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage Fixed Point) and `synapse-lang-4.6.0.vsix` from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0). Place `snc.exe` in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage Fixed Point) and `synapse-snc-4.6.0.vsix` from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0). Place `snc.exe` in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
 # Verify SHA-256 checksum (v4.6.0 --release 3-Stage Fixed Point)
@@ -20,7 +20,7 @@ Get-FileHash .\bin\snc.exe -Algorithm SHA256
 # Expected: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
 
 # Install the zero-dependency VS Code extension (LSP 3.0 + Live DAP + Syntax + Snippets)
-code --install-extension synapse-lang-4.6.0.vsix
+code --install-extension synapse-snc-4.6.0.vsix
 ```
 
 ### 2. Initialize, Verify, Build & Run
@@ -108,7 +108,7 @@ snc build app.sn --target bytecode -o app.snb
 ## 🔐 Key Architecture Highlights (v4.0 – v4.6)
 
 - **VS Code Extension (`.vsix`) & Central Package Registry (`editors/vscode-synapse/`, `registry/`)**:
-  - Zero-npm-dependency VS Code extension bundled with `bun build` and packaged into `synapse-lang-4.6.0.vsix` (`10.1 KB`), integrating `snc lsp` (stdio JSON-RPC 2.0), `snc dap` (`DebugAdapterExecutable`), TextMate grammar, snippets, and quick commands.
+  - Zero-npm-dependency VS Code extension bundled with `bun build` and packaged into `synapse-snc-4.6.0.vsix`, integrating `snc lsp` (stdio JSON-RPC 2.0), `snc dap` (`DebugAdapterExecutable`), TextMate grammar, snippets, and quick commands.
   - Standalone 0-Dep Bun HTTP Registry server (`bun run registry/server.ts`, `GET /health`, `/index.jsonl`, `/api/v1/search`, `/api/v1/packages/:name`, `/packages/:name/:ver/:file`, `POST /api/v1/publish`) paired with built-in `snc pkg search|publish|install` featuring SemVer resolution and mandatory SHA-256 + RFC 8032 Ed25519 tamper rejection.
 - **Modular Compiler Architecture (`snc_self.sn` 4,703 LOC + `snc_runtime_x64.sn` + `snc_cli.sn`)**:
   - Extracted Win64/Linux ELF64 x86-64 runtime emitters (`selfhost/snc_runtime_x64.sn`) and CLI subcommand handlers (`selfhost/snc_cli.sn`), reducing `selfhost/snc_self.sn` by **-28.4%** while maintaining 3-stage bit-identical fixed-point self-hosting (`fns=798`, `smt=0`).
