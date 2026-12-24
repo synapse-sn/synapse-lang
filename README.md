@@ -1,8 +1,11 @@
 ﻿# ⚡ Synapse Lang (`snc`) v4.6.0
 
-> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/FMA3/NEON` + `Octagon SMT` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `Central Registry` + `VS Code .vsix` + `LSP 3.0 WS` + `Live Breakpoint DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/FMA3/NEON` + `Octagon SMT` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `Central Registry` + `VS Code / Open VSX` + `LSP 3.0 WS` + `Live Breakpoint DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **Language Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+
+> [!NOTE]
+> **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
 
 `Synapse Lang` is a zero-dependency, self-hosting systems programming language that combines **Zero-Lifetime Ownership v2** (`let own`, RAII Auto-Drop, Field Split-Borrow, O(1) `region` Bump Arena), first-class **Effects & Contracts (`requires`/`ensures`/`effects`)**, **SSA-O3 + Contract-Guided Optimization (CGO)**, and **cryptographic supply-chain signing (0-Dep RFC 8032 Ed25519)**.  
 A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.dll`)**, **Linux x86-64 ELF64 (static PIE & dynamic `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64 (`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128 (`.wasm`)**, and **`.snb` bytecode** for instant VM execution.
@@ -11,15 +14,19 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 
 ## 🚀 Quick Start
 
-### 1. Single Binary Download & VS Code Extension (`.vsix`)
-Download `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage Fixed Point) and `synapse-snc-4.6.0.vsix` from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0). Place `snc.exe` in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+### 1. Single Binary Download & Official Editor Extensions
+Download `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage Fixed Point) from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
 # Verify SHA-256 checksum (v4.6.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
 # Expected: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
 
-# Install the zero-dependency VS Code extension (LSP 3.0 + Live DAP + Syntax + Snippets)
+# Install from Visual Studio Code Marketplace (official)
+code --install-extension synapse-sn.synapse-snc
+
+# Or install from Open VSX Registry (VSCodium / Cursor / Windsurf): synapse-sn.synapse-lang
+# Or offline from GitHub Release .vsix:
 code --install-extension synapse-snc-4.6.0.vsix
 ```
 

@@ -1,8 +1,11 @@
 ﻿# ⚡ Synapse Lang (`snc`) v4.6.0
 
-> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/FMA3/NEON` · `관계형 SMT` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `중앙 패키지 레지스트리` · `VS Code .vsix` · `크로스파일 LSP 3.0` · `라이브 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/FMA3/NEON` · `관계형 SMT` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `중앙 패키지 레지스트리` · `VS Code / Open VSX` · `크로스파일 LSP 3.0` · `라이브 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+
+> [!NOTE]
+> **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
 
 `Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2**(`let own`, RAII Auto-Drop, 필드 분리 차용, O(1) `region` 범프 아레나), 1급 **효과·계약(`requires`/`ensures`/`effects`)**, **SSA-O3 + 계약 기반 최적화(CGO)**, **0-Dep RFC 8032 Ed25519 전자서명**을 단일 컴파일러에 통합한 시스템 프로그래밍 언어입니다.  
 단일 `snc.exe` 바이너리로 **Windows x86-64 PE32+(`.exe`/`.dll`)**, **Linux x86-64 ELF64(정적 PIE / 동적 `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64(`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128(`.wasm`)**, **`.snb` 바이트코드**를 외부 툴체인 없이 직접 생성합니다.
@@ -11,15 +14,19 @@
 
 ## 🚀 빠른 시작
 
-### 1. 단일 바이너리 다운로드 및 VS Code 확장(`.vsix`) 설치
-[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage 고정점)와 `synapse-snc-4.6.0.vsix`를 내려받아 즉시 사용할 수 있습니다.
+### 1. 단일 바이너리 다운로드 및 공식 에디터 확장 설치
+[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
 
 ```powershell
 # SHA-256 무결성 검증 (v4.6.0 --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
 # 기대값: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
 
-# 0-Dep VS Code 공식 확장 설치 (LSP 3.0 · 라이브 DAP · 구문 강조 · 스니펫)
+# VS Code 공식 마켓플레이스에서 설치
+code --install-extension synapse-sn.synapse-snc
+
+# Open VSX (Cursor / Windsurf / VSCodium): synapse-sn.synapse-lang
+# 또는 오프라인 .vsix 수동 설치:
 code --install-extension synapse-snc-4.6.0.vsix
 ```
 
