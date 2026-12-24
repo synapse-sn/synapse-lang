@@ -4,10 +4,23 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'VSIX 패키징 검증만 수행하고 Open VSX 업로드는 건너뛰기'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   publish-openvsx:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -15,24 +28,20 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Bundle extension & package VSIX
+      - name: Bundle extension (0-Dep Bun)
         working-directory: editors/vscode-synapse
         run: |
           bun build src/extension.ts --outfile dist/extension.js --target node --format cjs --external vscode
-          python3 scripts/build_vsix.py
+          bun -e "const fs = require('fs'); const s = fs.statSync('dist/extension.js').size; if (s < 100) process.exit(1); process.stdout.write('BUNDLE_OK bytes=' + s + '\n');"
 
-      - name: Publish to Open VSX Registry
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+      - name: Package official VSIX with vsce
+        working-directory: editors/vscode-synapse
         run: |
-          if [ -z "$OVSX_PAT" ]; then
-            echo "OVSX_PAT secret is not configured. Skipping publish (running dry-run verification)."
-            bun run editors/vscode-synapse/scripts/publish_openvsx.ts --dry-run
-          else
-            bun run editors/vscode-synapse/scripts/publish_openvsx.ts
-          fi
+          bunx @vscode/vsce package --no-dependencies --out synapse-snc-openvsx.vsix
+          ls -lh synapse-snc-openvsx.vsix
+
+      - name: Publish to Open VSX Registry (OIDC Trusted Publishing)
+        if: ${{ inputs.dry_run != true }}
+        working-directory: editors/vscode-synapse
+        run: |
+          bunx ovsx publish --trusted-publishing --skip-duplicate --packagePath synapse-snc-openvsx.vsix
