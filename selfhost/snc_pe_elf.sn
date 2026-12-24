@@ -256,6 +256,101 @@ pub fn build_pe64_idata(c: i64, idata: i64, idata_rva: i64, sym_iat_off: i64, ou
   return cur;
 }
 
+fn rsrc_rd_u16(b: i64, off: i64) -> i64 effects { mem } {
+  return mem_get_u8(b, off) + mem_get_u8(b, off + 1) * 256;
+}
+
+fn rsrc_rd_u32(b: i64, off: i64) -> i64 effects { mem } {
+  return rsrc_rd_u16(b, off) + rsrc_rd_u16(b, off + 2) * 65536;
+}
+
+// Windows .ico 바이트 버퍼를 PE32+ .rsrc 섹션(RT_ICON=3, RT_GROUP_ICON=14)으로 직렬화
+pub fn build_pe64_rsrc_ico(ico: i64, ilen: i64, rsrc: i64, rsrc_rva: i64) -> i64 effects { mem } {
+  if ilen < 22 { return 0; }
+  if rsrc_rd_u16(ico, 2) != 1 { return 0; }
+  let cnt = rsrc_rd_u16(ico, 4);
+  if cnt <= 0 || cnt > 16 { return 0; }
+  if 6 + cnt * 16 > ilen { return 0; }
+
+  let l2_icon = 32;
+  let l2_grp = l2_icon + 16 + cnt * 8;
+  let l3_icon_base = l2_grp + 24;
+  let l3_grp = l3_icon_base + cnt * 24;
+  let de_icon_base = l3_grp + 24;
+  let de_grp = de_icon_base + cnt * 16;
+
+  // Level 1: Root Directory (RT_ICON=3, RT_GROUP_ICON=14 오름차순)
+  buf_u16(rsrc, 14, 2);
+  buf_u32(rsrc, 16, 3);
+  buf_u32(rsrc, 20, 0x80000000 + l2_icon);
+  buf_u32(rsrc, 24, 14);
+  buf_u32(rsrc, 28, 0x80000000 + l2_grp);
+
+  // Level 2a: RT_ICON IDs (1..cnt) + Level 3a: Language 0x0409
+  buf_u16(rsrc, l2_icon + 14, cnt);
+  let mut k = 0;
+  while k < cnt {
+    let l3k = l3_icon_base + k * 24;
+    buf_u32(rsrc, l2_icon + 16 + k * 8, k + 1);
+    buf_u32(rsrc, l2_icon + 20 + k * 8, 0x80000000 + l3k);
+    buf_u16(rsrc, l3k + 14, 1);
+    buf_u32(rsrc, l3k + 16, 0x0409);
+    buf_u32(rsrc, l3k + 20, de_icon_base + k * 16);
+    k = k + 1;
+  }
+
+  // Level 2b: RT_GROUP_ICON ID=1 + Level 3b: Language 0x0409
+  buf_u16(rsrc, l2_grp + 14, 1);
+  buf_u32(rsrc, l2_grp + 16, 1);
+  buf_u32(rsrc, l2_grp + 20, 0x80000000 + l3_grp);
+  buf_u16(rsrc, l3_grp + 14, 1);
+  buf_u32(rsrc, l3_grp + 16, 0x0409);
+  buf_u32(rsrc, l3_grp + 20, de_grp);
+
+  // GRPICONDIR 페이로드 (6 + cnt * 14 바이트)
+  let mut cur = de_grp + 16;
+  let grp_off = cur;
+  let grp_sz = 6 + cnt * 14;
+  buf_u16(rsrc, cur, 0);
+  buf_u16(rsrc, cur + 2, 1);
+  buf_u16(rsrc, cur + 4, cnt);
+  k = 0;
+  while k < cnt {
+    let es = 6 + k * 16;
+    let ed = cur + 6 + k * 14;
+    let mut j = 0;
+    while j < 12 {
+      mem_set_u8(rsrc, ed + j, mem_get_u8(ico, es + j));
+      j = j + 1;
+    }
+    buf_u16(rsrc, ed + 12, k + 1);
+    k = k + 1;
+  }
+  buf_u32(rsrc, de_grp, rsrc_rva + grp_off);
+  buf_u32(rsrc, de_grp + 4, grp_sz);
+  cur = align_up(cur + grp_sz, 4);
+
+  // 각 RT_ICON 원본 이미지(DIB/PNG) 페이로드 복사
+  k = 0;
+  while k < cnt {
+    let es = 6 + k * 16;
+    let bsz = rsrc_rd_u32(ico, es + 8);
+    let boff = rsrc_rd_u32(ico, es + 12);
+    if bsz <= 0 || boff + bsz > ilen || cur + bsz > 520000 { return 0; }
+    let mut bi = 0;
+    while bi < bsz {
+      mem_set_u8(rsrc, cur + bi, mem_get_u8(ico, boff + bi));
+      bi = bi + 1;
+    }
+    let dek = de_icon_base + k * 16;
+    buf_u32(rsrc, dek, rsrc_rva + cur);
+    buf_u32(rsrc, dek + 4, bsz);
+    cur = align_up(cur + bsz, 4);
+    k = k + 1;
+  }
+  return cur;
+}
+
 pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   let code = cget(c, 8);
   let clen = cget(c, 9);
@@ -266,6 +361,7 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   let idata = mem_alloc(65536);
   let sym_iat_off = mem_alloc(8192);
   let imeta = mem_alloc(32);
+  let rsrc = mem_alloc(524288);
   let idata_vsize = build_pe64_idata(c, idata, idata_rva, sym_iat_off, imeta);
   let iat_block_start = mem_get_i64(imeta, 1);
   let iat_block_size = mem_get_i64(imeta, 2);
@@ -275,12 +371,28 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   let reloc_rva = idata_rva + align_up(idata_vsize, 0x1000);
   let reloc_vsize = 12;
   let reloc_rsize = 0x200;
-  let total_exe = 0x200 + text_rsize + idata_rsize + reloc_rsize;
+  let rsrc_rva = reloc_rva + align_up(reloc_vsize, 0x1000);
+  let mut rsrc_vsize = 0;
+  let mut rsrc_rsize = 0;
+  let ico_buf = cget(c, 190);
+  let ico_len = cget(c, 191);
+  if ico_buf != 0 && ico_len > 22 {
+    rsrc_vsize = build_pe64_rsrc_ico(ico_buf, ico_len, rsrc, rsrc_rva);
+    if rsrc_vsize > 0 { rsrc_rsize = align_up(rsrc_vsize, 0x200); }
+  }
+  let mut num_sec = 3;
+  let mut hdr_size = 0x200;
+  let mut size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
+  if rsrc_vsize > 0 {
+    num_sec = 4;
+    hdr_size = 0x400;
+    size_of_image = align_up(rsrc_rva + rsrc_vsize, 0x1000);
+  }
+  let total_exe = hdr_size + text_rsize + idata_rsize + reloc_rsize + rsrc_rsize;
   if total_exe > 6291456 {
-    mem_free(idata); mem_free(sym_iat_off); mem_free(imeta);
+    mem_free(idata); mem_free(sym_iat_off); mem_free(imeta); mem_free(rsrc);
     return -1;
   }
-  let size_of_image = align_up(reloc_rva + reloc_vsize, 0x1000);
 
   // IAT + CPUID 캐시 슬롯 재배치 패치 (sid == -1 -> cpu_feat_cache)
   let ni = cget(c, 19);
@@ -299,16 +411,16 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   mem_set_u8(pe, 0, 'M'); mem_set_u8(pe, 1, 'Z');
   buf_u32(pe, 0x3C, 0x80);
   mem_set_u8(pe, 0x80, 'P'); mem_set_u8(pe, 0x81, 'E');
-  buf_u16(pe, 0x84, 0x8664); // AMD64
-  buf_u16(pe, 0x86, 3);      // NumberOfSections (.text + .idata + .reloc)
-  buf_u16(pe, 0x94, 240);    // SizeOfOptionalHeader
-  buf_u16(pe, 0x96, 0x0022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+  buf_u16(pe, 0x84, 0x8664);   // AMD64
+  buf_u16(pe, 0x86, num_sec);  // NumberOfSections (3 또는 .rsrc 포함 4)
+  buf_u16(pe, 0x94, 240);      // SizeOfOptionalHeader
+  buf_u16(pe, 0x96, 0x0022);   // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
   let opt = 0x98;
   buf_u16(pe, opt, 0x020B);        // PE32+
   mem_set_u8(pe, opt + 2, 1);
   buf_u32(pe, opt + 4, text_rsize);
-  buf_u32(pe, opt + 8, idata_rsize + reloc_rsize);
+  buf_u32(pe, opt + 8, idata_rsize + reloc_rsize + rsrc_rsize);
   buf_u32(pe, opt + 16, 0x1000);   // AddressOfEntryPoint
   buf_u32(pe, opt + 20, 0x1000);   // BaseOfCode
   buf_u64(pe, opt + 24, 0x140000000); // ImageBase
@@ -317,7 +429,7 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u16(pe, opt + 40, 6);
   buf_u16(pe, opt + 48, 6);
   buf_u32(pe, opt + 56, size_of_image);
-  buf_u32(pe, opt + 60, 0x200);    // SizeOfHeaders
+  buf_u32(pe, opt + 60, hdr_size); // SizeOfHeaders (0x200 또는 0x400)
   buf_u16(pe, opt + 68, 3);        // CUI
   buf_u16(pe, opt + 70, 0x0160);   // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT
   buf_u64(pe, opt + 72, 0x400000); // StackReserve (4MB)
@@ -327,6 +439,10 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(pe, opt + 108, 16);      // NumberOfRvaAndSizes
   buf_u32(pe, opt + 120, idata_rva);   // DataDirectory[1] Import
   buf_u32(pe, opt + 124, idata_vsize);
+  if rsrc_vsize > 0 {
+    buf_u32(pe, opt + 128, rsrc_rva);  // DataDirectory[2] Resource (.rsrc)
+    buf_u32(pe, opt + 132, rsrc_vsize);
+  }
   buf_u32(pe, opt + 152, reloc_rva);   // DataDirectory[5] BaseReloc
   buf_u32(pe, opt + 156, reloc_vsize);
   buf_u32(pe, opt + 208, idata_rva + iat_block_start); // DataDirectory[12] IAT
@@ -339,7 +455,7 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(pe, s1 + 8, clen);
   buf_u32(pe, s1 + 12, 0x1000);
   buf_u32(pe, s1 + 16, text_rsize);
-  buf_u32(pe, s1 + 20, 0x200);
+  buf_u32(pe, s1 + 20, hdr_size);
   buf_u32(pe, s1 + 36, 0x60000020);
 
   // .idata 섹션 헤더
@@ -349,7 +465,7 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(pe, s2 + 8, idata_vsize);
   buf_u32(pe, s2 + 12, idata_rva);
   buf_u32(pe, s2 + 16, idata_rsize);
-  buf_u32(pe, s2 + 20, 0x200 + text_rsize);
+  buf_u32(pe, s2 + 20, hdr_size + text_rsize);
   buf_u32(pe, s2 + 36, 0xC0000040);
 
   // .reloc 섹션 헤더 (ASLR)
@@ -359,27 +475,48 @@ pub fn build_pe64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(pe, s3 + 8, reloc_vsize);
   buf_u32(pe, s3 + 12, reloc_rva);
   buf_u32(pe, s3 + 16, reloc_rsize);
-  buf_u32(pe, s3 + 20, 0x200 + text_rsize + idata_rsize);
+  buf_u32(pe, s3 + 20, hdr_size + text_rsize + idata_rsize);
   buf_u32(pe, s3 + 36, 0x42000040);
+
+  // .rsrc 섹션 헤더 (아이콘 임베드 시)
+  if rsrc_vsize > 0 {
+    let s4 = 0x200;
+    mem_set_u8(pe, s4, '.'); mem_set_u8(pe, s4 + 1, 'r'); mem_set_u8(pe, s4 + 2, 's');
+    mem_set_u8(pe, s4 + 3, 'r'); mem_set_u8(pe, s4 + 4, 'c');
+    buf_u32(pe, s4 + 8, rsrc_vsize);
+    buf_u32(pe, s4 + 12, rsrc_rva);
+    buf_u32(pe, s4 + 16, rsrc_rsize);
+    buf_u32(pe, s4 + 20, hdr_size + text_rsize + idata_rsize + reloc_rsize);
+    buf_u32(pe, s4 + 36, 0x40000040);
+  }
 
   // 섹션 본문 복사
   let mut bi = 0;
   while bi < clen {
-    mem_set_u8(pe, 0x200 + bi, mem_get_u8(code, bi));
+    mem_set_u8(pe, hdr_size + bi, mem_get_u8(code, bi));
     bi = bi + 1;
   }
   let mut ii = 0;
   while ii < idata_vsize {
-    mem_set_u8(pe, 0x200 + text_rsize + ii, mem_get_u8(idata, ii));
+    mem_set_u8(pe, hdr_size + text_rsize + ii, mem_get_u8(idata, ii));
     ii = ii + 1;
   }
-  let roff = 0x200 + text_rsize + idata_rsize;
+  let roff = hdr_size + text_rsize + idata_rsize;
   buf_u32(pe, roff, 0x1000);
   buf_u32(pe, roff + 4, 12);
   buf_u16(pe, roff + 8, 0);
   buf_u16(pe, roff + 10, 0);
 
-  mem_free(idata); mem_free(sym_iat_off); mem_free(imeta);
+  if rsrc_vsize > 0 {
+    let rsoff = roff + reloc_rsize;
+    let mut rsi = 0;
+    while rsi < rsrc_vsize {
+      mem_set_u8(pe, rsoff + rsi, mem_get_u8(rsrc, rsi));
+      rsi = rsi + 1;
+    }
+  }
+
+  mem_free(idata); mem_free(sym_iat_off); mem_free(imeta); mem_free(rsrc);
   return total_exe;
 }
 

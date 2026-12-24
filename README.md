@@ -15,12 +15,12 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 ## 🚀 Quick Start
 
 ### 1. Single Binary Download & Official Editor Extensions
-Download `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage Fixed Point) from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,894,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage Fixed Point) from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksum (v4.6.0 --release 3-Stage Fixed Point)
+# Verify SHA-256 checksum (v4.6.0 --release --icon 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
+# Expected: 64F3AC09F7B4E31CBAD8BEC65008932301FB3402EE6DFEF559C66F21D5820B2D
 
 # Install from Visual Studio Code Marketplace (official)
 code --install-extension synapse-sn.synapse-snc
@@ -97,7 +97,7 @@ snc build app.sn --target bytecode -o app.snb
 | Command | Description |
 | :--- | :--- |
 | `snc init [dir]` | Scaffold `synapse.toml` and starter `src/main.sn` |
-| `snc build <in.sn> [--release] [--incremental] [--lto] [--target <t>] [--debug] [-o <out>]` | Build native PE32+/ELF64/ARM64/Mach-O/WASM/bytecode with dual-hash `b2:` Opaque incremental cache |
+| `snc build <in.sn> [--release] [--incremental] [--lto] [--icon <f.ico>] [--target <t>] [--debug] [-o <out>]` | Build native PE32+ (with `.rsrc` icon embedding)/ELF64/ARM64/Mach-O/WASM/bytecode with dual-hash `b2:` Opaque incremental cache |
 | `snc check <in.sn> [--strict] [--json] [--no-cache]` | Fast incremental type, effect & Ownership v2 checker with AI Fix-It JSON |
 | `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Strict Micro-TCB audit (0-unsafe enforcement, SMT relational contracts, effect isolation) |
 | `snc run <in.sn> [--vm] [--sandbox] [--leak-fail] [--json]` | Run natively or inside the generational memory-guarded bytecode VM |

@@ -15,12 +15,12 @@
 ## 🚀 빠른 시작
 
 ### 1. 단일 바이너리 다운로드 및 공식 에디터 확장 설치
-[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,858,048 B`, `--release` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
+[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,894,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v4.6.0 --release 3-Stage 고정점)
+# SHA-256 무결성 검증 (v4.6.0 --release --icon 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: 54E0350F01AD7483FCB6A9D4054AC23C597F79CE07C141B6D4054230A9D6EFE9
+# 기대값: 64F3AC09F7B4E31CBAD8BEC65008932301FB3402EE6DFEF559C66F21D5820B2D
 
 # VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc
@@ -90,7 +90,7 @@ snc build app.sn --target bytecode -o app.snb
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `snc build <in.sn> [--release] [--incremental] [--lto] [--target <t>] [-o <out>]` | 듀얼해시 `b2:` Opaque 증분 캐시 및 8종 타깃 네이티브/WASM/바이트코드 빌드 |
+| `snc build <in.sn> [--release] [--incremental] [--lto] [--icon <f.ico>] [--target <t>] [-o <out>]` | 듀얼해시 `b2:` Opaque 증분 캐시, PE32+ `.rsrc` 아이콘 임베드 및 8종 타깃 네이티브/WASM/바이트코드 빌드 |
 | `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Micro-TCB 정적 증명(SMT 관계형 계약, 소유권 v2, 효과 격리, `unsafe` 금지) |
 | `snc check <in.sn> [--strict] [--json]` | 고속 증분 타입·효과·소유권 검사 + AI Fix-It JSON 출력 |
 | `snc run` / `snc test` / `snc eval` / `snc repl` / `snc vm-rpc` | 네이티브 및 세대-태그 힙 가드 VM(`--vm --sandbox --leak-fail`) 즉시 실행 |
