@@ -18,6 +18,7 @@ INCLUDE_FILES = [
     "snippets/synapse.json",
     "README.md",
     "LICENSE.txt",
+    "icon.png",
 ]
 
 CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
@@ -26,6 +27,7 @@ CONTENT_TYPES = """<?xml version="1.0" encoding="utf-8"?>
   <Default Extension=".js" ContentType="application/javascript"/>
   <Default Extension=".md" ContentType="text/markdown"/>
   <Default Extension=".txt" ContentType="text/plain"/>
+  <Default Extension=".png" ContentType="image/png"/>
   <Default Extension=".vsixmanifest" ContentType="text/xml"/>
 </Types>
 """
@@ -39,6 +41,7 @@ MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
     <Tags>{",".join(PKG.get("keywords", []))}</Tags>
     <Categories>{",".join(PKG.get("categories", []))}</Categories>
     <License>extension/LICENSE.txt</License>
+    <Icon>extension/icon.png</Icon>
   </Metadata>
   <Installation>
     <InstallationTarget Id="Microsoft.VisualStudio.Code"/>
@@ -48,6 +51,7 @@ MANIFEST = f"""<?xml version="1.0" encoding="utf-8"?>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true"/>
     <Asset Type="Microsoft.VisualStudio.Services.Content.License" Path="extension/LICENSE.txt" Addressable="true"/>
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/icon.png" Addressable="true"/>
   </Assets>
 </PackageManifest>
 """
