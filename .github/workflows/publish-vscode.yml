@@ -1,0 +1,57 @@
+name: Publish VS Code Extension to VS Code Marketplace
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '패키징 검증만 수행하고 마켓플레이스 업로드는 건너뛰기'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  publish-vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Bundle extension (0-Dep Bun)
+        working-directory: editors/vscode-synapse
+        run: |
+          bun build src/extension.ts --outfile dist/extension.js --target node --format cjs --external vscode
+          bun -e "const fs = require('fs'); const s = fs.statSync('dist/extension.js').size; if (s < 100) process.exit(1); process.stdout.write('BUNDLE_OK bytes=' + s + '\n');"
+
+      - name: Package official VSIX with vsce
+        working-directory: editors/vscode-synapse
+        run: |
+          bunx @vscode/vsce package --no-dependencies --out synapse-lang-marketplace.vsix
+          ls -lh synapse-lang-marketplace.vsix
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: synapse-lang-vscode-vsix
+          path: editors/vscode-synapse/synapse-lang-marketplace.vsix
+          retention-days: 14
+
+      - name: Publish to Visual Studio Code Marketplace
+        working-directory: editors/vscode-synapse
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry-run enabled. Skipping Visual Studio Marketplace publish."
+            exit 0
+          fi
+          if [ -z "$VSCE_PAT" ]; then
+            echo "VSCE_PAT secret is not configured. Skipping publish (VSIX packaging verified)."
+            exit 0
+          fi
+          bunx @vscode/vsce publish --packagePath synapse-lang-marketplace.vsix -p "$VSCE_PAT"
