@@ -18,16 +18,16 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 
 **Option A — Windows One-Line Installer (Recommended: downloads `snc.exe`, adds `PATH`, and registers `.sn`/`.snb` Explorer icons — no admin required):**
 ```powershell
-irm https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/scripts/install.ps1 | iex
+irm https://synapse.minseok.online/install.ps1 | iex
 ```
 
 **Option B — Package Managers (Scoop / WinGet):**
 ```powershell
-# Scoop (this repository is a native Scoop bucket — auto-registers PATH & .sn/.snb icons)
+# Scoop 1-line install (auto-registers PATH & .sn/.snb icons)
+scoop install https://synapse.minseok.online/scoop.json
+# Or add the official Scoop bucket:
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
-# Or direct 1-line Scoop install:
-scoop install https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/bucket/synapse.json
 
 # WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/4.6.0)
 winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\4.6.0

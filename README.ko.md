@@ -18,16 +18,16 @@
 
 **방법 A — Windows 1줄 공식 설치 (권장: `snc.exe` 다운로드 + `PATH` 등록 + `.sn`/`.snb` 탐색기 아이콘 자동 연결, 관리자 권한 불필요):**
 ```powershell
-irm https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/scripts/install.ps1 | iex
+irm https://synapse.minseok.online/install.ps1 | iex
 ```
 
 **방법 B — 패키지 매니저 (Scoop / WinGet):**
 ```powershell
-# Scoop (이 저장소 자체가 공식 Scoop 버킷 — PATH 및 .sn/.snb 아이콘 자동 등록)
+# Scoop 1줄 설치 (PATH 및 .sn/.snb 아이콘 자동 등록)
+scoop install https://synapse.minseok.online/scoop.json
+# 또는 공식 Scoop 버킷 추가 후 설치:
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
-# 또는 1줄 직접 설치:
-scoop install https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/bucket/synapse.json
 
 # WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/4.6.0)
 winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\4.6.0
