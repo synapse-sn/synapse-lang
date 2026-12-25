@@ -15,33 +15,34 @@ fn fill_str_self_sn(b: i64) -> i64 effects { mem } {
 }
 
 fn fill_bin_name(b: i64, which: i64) -> i64 effects { mem } {
-  // 0=snc.exe, 1=snc_stage1.exe, 2=snc_stage2.exe, 3=snc_stage3.exe, 4=snc_prev.exe
+  // 0=snc[.exe], 1=snc_stage1[.exe], 2=snc_stage2[.exe], 3=snc_stage3[.exe], 4=snc_prev[.exe]
+  let is_lin = host_default_target() == 2;
   let mut p = 0;
-  p = b_ch(b, p, 'b'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '\\');
+  p = b_ch(b, p, 'b'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n');
+  if is_lin { p = b_ch(b, p, '/'); } else { p = b_ch(b, p, '\\'); }
   p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
   if which == 1 {
-    p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'a');
-    p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '1');
+    p = b_append_cstr(b, p, "_stage1");
   } else if which == 2 {
-    p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'a');
-    p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '2');
+    p = b_append_cstr(b, p, "_stage2");
   } else if which == 3 {
-    p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'a');
-    p = b_ch(b, p, 'g'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '3');
+    p = b_append_cstr(b, p, "_stage3");
   } else if which == 4 {
-    p = b_ch(b, p, '_'); p = b_ch(b, p, 'p'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'v');
+    p = b_append_cstr(b, p, "_prev");
   }
-  p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+  if !is_lin {
+    p = b_append_cstr(b, p, ".exe");
+  }
   mem_set_u8(b, p, 0);
   return p;
 }
 
 // v5.1 호스트 기본 타깃 판별 (Windows=0 PE32+, Linux=2 ELF64 정적 PIE)
 #[cfg(target_os = "linux")]
-fn host_default_target() -> i64 effects { pure } { return 2; }
+pub fn host_default_target() -> i64 effects { pure } { return 2; }
 
 #[cfg(not(target_os = "linux"))]
-fn host_default_target() -> i64 effects { pure } { return 0; }
+pub fn host_default_target() -> i64 effects { pure } { return 0; }
 
 fn fill_tmp_name(b: i64, which: i64, ts: i64) -> i64 effects { mem } {
   // 0=[./]_snc_run_<ts>[.exe], 1=[./]_snc_test_<ts>[.exe], 2=_snc_test_src_<ts>.sn
@@ -491,29 +492,35 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       cset(c, 191, ilen);
     }
   }
-  // --incremental 듀얼해시 Opaque 빌드 캐시 (entry SHA-256 + 의존 모듈 Opaque 인터페이스 SHA-256 + target + opt_lvl!)
+  // --incremental v5.2 전량 콘텐츠 해시 빌드 캐시 (b4: 전체 병합·#[cfg] 전개 소스 SHA-256 + 모든 빌드 플래그 + 아이콘 내용 SHA-256)
+  // 주의: 의존 모듈 함수 본문 수정 시에도 반드시 재빌드해야 하므로 Opaque 해시가 아닌 전체 바이트 SHA-256을 사용!
   let inc_key = mem_alloc(2048);
   let mut has_inc_key = 0;
   if use_inc != 0 {
-    cset(c, 56, is_dll); // v5.1: load_uses 안의 #[cfg]가 정확한 타깃으로 평가되도록 선행 세팅!
+    cset(c, 56, is_dll);
     let en = fs_read_bytes(entry, cget(c, 0), 8380000);
     if en > 0 {
       cset(c, 1, en);
-      let eh = mem_alloc(128);
-      sha256_hex_buf(cget(c, 0), en, eh);
       load_uses(c, entry);
       let full_len = cget(c, 1);
-      let dh = mem_alloc(128);
-      tcb_hash_opaque_interface(cget(c, 0), en, full_len, dh);
+      let full_h = mem_alloc(128);
+      sha256_hex_buf(cget(c, 0), full_len, full_h);
       cset(c, 1, 0);
-      let mut kp = b_append_cstr(inc_key, 0, "b3:");
-      kp = b_append_slice(inc_key, kp, eh, 0, 64);
-      kp = b_ch(inc_key, kp, ':');
-      kp = b_append_slice(inc_key, kp, dh, 0, 64);
+      let mut kp = b_append_cstr(inc_key, 0, "b4:");
+      kp = b_append_slice(inc_key, kp, full_h, 0, 64);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, opt_lvl);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, is_dll);
+      kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, use_lto);
+      kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, use_pgo_gen);
+      kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, hard_fuel);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_cstr(inc_key, kp, out_p);
-      if mem_get_u8(icon_p, 0) != 0 { kp = b_ch(inc_key, kp, ':'); kp = b_append_cstr(inc_key, kp, icon_p); }
+      if cget(c, 190) != 0 && cget(c, 191) > 0 {
+        let ih = mem_alloc(128);
+        sha256_hex_buf(cget(c, 190), cget(c, 191), ih);
+        kp = b_ch(inc_key, kp, ':');
+        kp = b_append_slice(inc_key, kp, ih, 0, 64);
+        mem_free(ih);
+      }
       mem_set_u8(inc_key, kp, 0);
       has_inc_key = kp;
       let cb = mem_alloc(4096);
@@ -528,14 +535,14 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
           ci = ci + 1;
         }
         if eq != 0 {
-          mem_free(eh); mem_free(dh); mem_free(cb); mem_free(ob); mem_free(inc_key); mem_free(sz_box);
+          mem_free(full_h); mem_free(cb); mem_free(ob); mem_free(inc_key); mem_free(sz_box);
           ctx_free(c);
           let dt_h = sys_time_ms() - t0;
           say_ok_file(1, out_p, 0, dt_h);
           return 0;
         }
       }
-      mem_free(eh); mem_free(dh); mem_free(cb); mem_free(ob);
+      mem_free(full_h); mem_free(cb); mem_free(ob);
     }
   }
   let rc = compile_file_ctx(c, entry, out_p, sz_box, is_dll);
@@ -666,11 +673,7 @@ fn write_init_manifest(dir: i64, base: i64) -> i64 effects { fs_write, mem } {
   p = b_ch(b, p, 'o'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, ' '); p = b_ch(b, p, '=');
   p = b_ch(b, p, ' '); p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '\n');
   p = b_ch(b, p, '\n');
-  p = b_ch(b, p, '['); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'p'); p = b_ch(b, p, 'e');
-  p = b_ch(b, p, 'n'); p = b_ch(b, p, 'd'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
-  p = b_ch(b, p, 'i'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, ']'); p = b_ch(b, p, '\n');
-  p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, 'd'); p = b_ch(b, p, ' '); p = b_ch(b, p, '=');
-  p = b_ch(b, p, ' '); p = b_ch(b, p, 't'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'e'); p = b_ch(b, p, '\n');
+  p = b_append_cstr(b, p, "[dependencies]\n# std is built-in\n");
   return fs_write_bytes(path, b, p);
 }
 
@@ -765,6 +768,9 @@ fn cmd_init() -> i64 effects { io, fs_write, mem } {
   }
   let base = mem_alloc(256);
   path_basename(dir, base);
+  if mem_get_u8(base, 0) == 0 || (mem_get_u8(base, 0) == '.' && mem_get_u8(base, 1) == 0) {
+    cstr_copy(base, "synapse_app");
+  }
 
   let sub = mem_alloc(1024);
   fs_mkdir(dir);
@@ -838,15 +844,18 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     return 4;
   }
 
-  // 토크나이저 기반 `fn test_<name>()` 스캔(주석/문자열 위조 주입 차단) + 버퍼 상한 검사
+  // 토크나이저 기반 `fn test_<name>()` 스캔 (#[cfg] 선행 평가 + 주석/문자열 위조 주입 차단)
   let tc = ctx_new();
+  cset(tc, 56, host_default_target());
   let tsrc = cget(tc, 0);
   let mut ci_cp = 0;
   while ci_cp < n {
     mem_set_u8(tsrc, ci_cp, mem_get_u8(src, ci_cp));
     ci_cp = ci_cp + 1;
   }
+  mem_set_u8(tsrc, n, 0);
   cset(tc, 1, n);
+  cfg_expand_source(tc);
   if tokenize(tc) != 0 {
     say_err_code('T', 5);
     return 5;
@@ -898,10 +907,25 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     return 2;
   }
 
-  let tmp_src = mem_alloc(64);
+  let tmp_src = mem_alloc(1024);
+  let tmp_name = mem_alloc(64);
   let tmp_exe = mem_alloc(64);
-  fill_tmp_name(tmp_src, 2, t0);
+  fill_tmp_name(tmp_name, 2, t0);
   fill_tmp_name(tmp_exe, 1, t0);
+  // 테스트 파일과 같은 디렉토리에 임시 소스를 생성하여 상대 `use` 경로 100% 보존!
+  let mut tdir_len = 0;
+  let mut tpi = 0;
+  while mem_get_u8(tpath, tpi) != 0 {
+    let tch = mem_get_u8(tpath, tpi);
+    if tch == '/' || tch == '\\' { tdir_len = tpi + 1; }
+    tpi = tpi + 1;
+  }
+  let mut tsp = 0;
+  if tdir_len > 0 && tdir_len < 900 {
+    tsp = b_append_slice(tmp_src, 0, tpath, 0, tdir_len);
+  }
+  tsp = b_append_cstr(tmp_src, tsp, tmp_name);
+  mem_set_u8(tmp_src, tsp, 0);
   fs_write_bytes(tmp_src, src, wlen);
   let t_ctx = ctx_new();
   cset(t_ctx, 170, opt_lvl);
@@ -952,9 +976,12 @@ fn cmd_bootstrap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   fill_bin_name(b_st3, 3);
   fill_bin_name(b_prv, 4);
 
-  // Stage 0 -> Stage 1 (현재 순수 .sn snc.exe가 selfhost/snc_self.sn 컴파일)
+  // Stage 0 -> Stage 1 (현재 순수 .sn snc가 호스트 네이티브 타깃으로 selfhost/snc_self.sn --release 컴파일)
+  let host_tgt = host_default_target();
   let sz1 = mem_alloc(16);
-  let rc1 = compile_file(self_sn, b_st1, sz1, 0);
+  let c1 = ctx_new();
+  cset(c1, 170, 3);
+  let rc1 = compile_file_ctx(c1, self_sn, b_st1, sz1, host_tgt);
   if rc1 != 0 {
     say_err_code('1', rc1);
     return 1;
@@ -963,8 +990,9 @@ fn cmd_bootstrap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   // Stage 1 -> Stage 2
   let cmd = mem_alloc(512);
   let mut cp = 0;
-  cp = b_append_cstr(cmd, cp, b_st1); cp = b_ch(cmd, cp, ' ');
-  cp = b_append_cstr(cmd, cp, self_sn); cp = b_ch(cmd, cp, ' ');
+  if host_tgt == 2 { cp = b_append_cstr(cmd, cp, "./"); }
+  cp = b_append_cstr(cmd, cp, b_st1); cp = b_append_cstr(cmd, cp, " build ");
+  cp = b_append_cstr(cmd, cp, self_sn); cp = b_append_cstr(cmd, cp, " --release -o ");
   cp = b_append_cstr(cmd, cp, b_st2); mem_set_u8(cmd, cp, 0);
   let rc2 = proc_run(cmd);
   if rc2 != 0 {
@@ -974,8 +1002,9 @@ fn cmd_bootstrap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
 
   // Stage 2 -> Stage 3
   cp = 0;
-  cp = b_append_cstr(cmd, cp, b_st2); cp = b_ch(cmd, cp, ' ');
-  cp = b_append_cstr(cmd, cp, self_sn); cp = b_ch(cmd, cp, ' ');
+  if host_tgt == 2 { cp = b_append_cstr(cmd, cp, "./"); }
+  cp = b_append_cstr(cmd, cp, b_st2); cp = b_append_cstr(cmd, cp, " build ");
+  cp = b_append_cstr(cmd, cp, self_sn); cp = b_append_cstr(cmd, cp, " --release -o ");
   cp = b_append_cstr(cmd, cp, b_st3); mem_set_u8(cmd, cp, 0);
   let rc3 = proc_run(cmd);
   if rc3 != 0 {
@@ -983,11 +1012,11 @@ fn cmd_bootstrap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     return 3;
   }
 
-  // 바이트 단위 고정점 비교 (Stage 2 == Stage 3)
-  let buf2 = mem_alloc(4194304);
-  let buf3 = mem_alloc(4194304);
-  let n2 = fs_read_bytes(b_st2, buf2, 4190000);
-  let n3 = fs_read_bytes(b_st3, buf3, 4190000);
+  // 바이트 단위 고정점 비교 (Stage 2 == Stage 3, 8MB 안전 버퍼)
+  let buf2 = mem_alloc(8388608);
+  let buf3 = mem_alloc(8388608);
+  let n2 = fs_read_bytes(b_st2, buf2, 8380000);
+  let n3 = fs_read_bytes(b_st3, buf3, 8380000);
   if n2 <= 0 || n2 != n3 {
     say_err_code('F', 1);
     return 4;

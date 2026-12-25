@@ -93,12 +93,12 @@ pub fn ssa_get_ctx(c: i64) -> i64 effects { mem } {
   mem_set_i64(sc, 15, mem_alloc(4096));   // bb_depth[512]
   mem_set_i64(sc, 16, mem_alloc(4096));   // bb_sealed[512]
   mem_set_i64(sc, 17, mem_alloc(4096));   // bb_lbl[512]
-  mem_set_i64(sc, 20, mem_alloc(2048));   // var_pos[256]
-  mem_set_i64(sc, 21, mem_alloc(2048));   // var_len[256]
-  mem_set_i64(sc, 22, mem_alloc(2048));   // var_ty[256]
-  mem_set_i64(sc, 23, mem_alloc(2048));   // var_sroa_base[256]
-  mem_set_i64(sc, 24, mem_alloc(2048));   // var_sroa_cnt[256]
-  mem_set_i64(sc, 25, mem_alloc(1048576));// def_tbl[512*256]
+  mem_set_i64(sc, 20, mem_alloc(8192));   // var_pos[1024]
+  mem_set_i64(sc, 21, mem_alloc(8192));   // var_len[1024]
+  mem_set_i64(sc, 22, mem_alloc(8192));   // var_ty[1024]
+  mem_set_i64(sc, 23, mem_alloc(8192));   // var_sroa_base[1024]
+  mem_set_i64(sc, 24, mem_alloc(8192));   // var_sroa_cnt[1024]
+  mem_set_i64(sc, 25, mem_alloc(4194304));// def_tbl[512*1024]
   mem_set_i64(sc, 27, mem_alloc(65536));  // phi_bb[8192]
   mem_set_i64(sc, 28, mem_alloc(65536));  // phi_val[8192]
   mem_set_i64(sc, 29, mem_alloc(65536));  // phi_next[8192]
@@ -109,7 +109,7 @@ pub fn ssa_get_ctx(c: i64) -> i64 effects { mem } {
   mem_set_i64(sc, 35, mem_alloc(4096));   // incomp_inst[512]
   mem_set_i64(sc, 37, mem_alloc(256));    // loop_brk_bb[32]
   mem_set_i64(sc, 38, mem_alloc(256));    // loop_cnt_bb[32]
-  mem_set_i64(sc, 44, mem_alloc(2048));   // sroa_st_arr[256]
+  mem_set_i64(sc, 44, mem_alloc(8192));   // sroa_st_arr[1024]
   mem_set_i64(sc, 45, mem_alloc(4096));   // bb_head[512]
   mem_set_i64(sc, 46, mem_alloc(4096));   // bb_tail[512]
   mem_set_i64(sc, 47, mem_alloc(32768));  // inst_next[4096]
@@ -125,7 +125,7 @@ pub fn ssa_get_ctx(c: i64) -> i64 effects { mem } {
   mem_set_i64(sc, 57, mem_alloc(32768));  // inst_pos[4096]
   mem_set_i64(sc, 58, mem_alloc(128));    // cgo_pflags[16]
   mem_set_i64(sc, 61, mem_alloc(4096));   // bb_term[512]
-  mem_set_i64(sc, 67, mem_alloc(2048));   // var_heap_sid[256]
+  mem_set_i64(sc, 67, mem_alloc(8192));   // var_heap_sid[1024]
   mem_set_i64(sc, 68, mem_alloc(4096));   // rpo_order[512]
   mem_set_i64(sc, 69, mem_alloc(4096));   // bb_rpo[512]
   mem_set_i64(sc, 70, 0);                 // n_rpo
@@ -185,11 +185,11 @@ pub fn ssa_new_bb(sc: i64, depth: i64, loop_hdr: i64) -> i64 effects { mem } {
   mem_set_i64(mem_get_i64(sc, 50), id, -1);
   mem_set_i64(mem_get_i64(sc, 51), id, -1);
   mem_set_i64(mem_get_i64(sc, 61), id, -1);
-  // def_tbl[id * 256 + 0..255] = -1
+  // def_tbl[id * 1024 + 0..1023] = -1
   let dt = mem_get_i64(sc, 25);
-  let base = shl(id, 8);
+  let base = shl(id, 10);
   let mut v = 0;
-  while v < 256 {
+  while v < 1024 {
     mem_set_i64(dt, base + v, -1);
     v = v + 1;
   }
@@ -361,8 +361,8 @@ pub fn ssa_add_phi_arg(sc: i64, phi_id: i64, pred_bb: i64, val: i64) -> i64 effe
 }
 
 pub fn ssa_write_var(sc: i64, bb: i64, var: i64, val: i64) -> i64 effects { mem } {
-  if bb < 0 || var < 0 || var >= 256 { return 0; }
-  mem_set_i64(mem_get_i64(sc, 25), shl(bb, 8) + var, val);
+  if bb < 0 || var < 0 || var >= 1024 { return 0; }
+  mem_set_i64(mem_get_i64(sc, 25), shl(bb, 10) + var, val);
   return 0;
 }
 
@@ -438,8 +438,8 @@ pub fn ssa_read_var_rec(sc: i64, bb: i64, var: i64) -> i64 effects { mem } {
 }
 
 pub fn ssa_read_var(sc: i64, bb: i64, var: i64) -> i64 effects { mem } {
-  if bb < 0 || var < 0 || var >= 256 { return -1; }
-  let v = mem_get_i64(mem_get_i64(sc, 25), shl(bb, 8) + var);
+  if bb < 0 || var < 0 || var >= 1024 { return -1; }
+  let v = mem_get_i64(mem_get_i64(sc, 25), shl(bb, 10) + var);
   if v >= 0 { return v; }
   return ssa_read_var_rec(sc, bb, var);
 }
@@ -479,7 +479,7 @@ pub fn ssa_seal_bb(sc: i64, bb: i64) -> i64 effects { mem } {
 
 pub fn ssa_add_var(sc: i64, p: i64, l: i64, ty: i64) -> i64 effects { mem } {
   let id = mem_get_i64(sc, 19);
-  if id >= 250 { return ssa_fail(sc, 106); }
+  if id >= 1020 { return ssa_fail(sc, 106); }
   mem_set_i64(sc, 19, id + 1);
   mem_set_i64(mem_get_i64(sc, 20), id, p);
   mem_set_i64(mem_get_i64(sc, 21), id, l);
@@ -1473,6 +1473,17 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
         }
       }
     }
+    // let own이 커스텀 Drop 구현 struct(타입 표기 또는 리터럴)를 소유하면 레거시 RAII로 폴백하여 사용자 drop() 호출 보장
+    let mut own_sid = -1;
+    if is_own != 0 {
+      if ann_ty >= 100 && ann_ty < 200 { own_sid = ann_ty - 100; }
+      else if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+        own_sid = find_struct_idx(c, cur_p(c), cur_l(c));
+      }
+      if own_sid >= 0 && find_struct_drop_lbl(c, own_sid) >= 0 {
+        return ssa_fail(sc, 129);
+      }
+    }
     let rhs = ssa_lower_expr(sc);
     expect_sym(c, ';');
     let mut vty = ssa_val_ty(sc, rhs);
@@ -1482,8 +1493,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     ssa_write_var(sc, mem_get_i64(sc, 18), vid, rhs);
     if is_own != 0 {
       let cur_b = mem_get_i64(sc, 18);
-      if mem_get_i64(mem_get_i64(sc, 15), cur_b) > 0 || mem_get_i64(sc, 63) >= 0 {
-        return ssa_fail(sc, 129); // 루프 내부 또는 인라인 컨텍스트의 let own은 안전 폴백
+      if cur_b != 0 || mem_get_i64(mem_get_i64(sc, 15), cur_b) > 0 || mem_get_i64(sc, 63) >= 0 {
+        return ssa_fail(sc, 129); // 진입 블록 외(if/루프) 또는 인라인 컨텍스트의 let own은 레거시 RAII 안전 폴백
       }
       let ocnt = mem_get_i64(sc, 79);
       if ocnt >= 32 { return ssa_fail(sc, 129); }
@@ -1796,6 +1807,14 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
       adv(c); adv(c);
       let vid = ssa_find_var(sc, np, nl);
       if vid < 0 { return ssa_fail(sc, 123); }
+      // own 바인딩 재대입 시 이전 힙 소유권 누수 방지를 위해 레거시 RAII 경로로 폴백
+      let ocnt_a = mem_get_i64(sc, 79);
+      let ovars_a = mem_get_i64(sc, 78);
+      let mut oi_a = 0;
+      while oi_a < ocnt_a {
+        if mem_get_i64(ovars_a, oi_a) == vid { return ssa_fail(sc, 129); }
+        oi_a = oi_a + 1;
+      }
       let vty = mem_get_i64(mem_get_i64(sc, 22), vid);
       if vty >= 100 && vty < 200 {
         // SROA 전체 struct 재대입

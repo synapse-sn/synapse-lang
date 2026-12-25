@@ -179,7 +179,13 @@ pub fn chan_free(ch: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// ===================== 크로스플랫폼 Thread ID & Sleep (v5.1 #[cfg] 단일화) =====================
+// ===================== 크로스플랫폼 Thread ID & Sleep (v5.2 #[cfg] 단일화 + Linux libc usleep/pthread_self) =====================
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn sync_lc_usleep(usec: i64) -> i32 as "usleep";
+  fn sync_lc_pthread_self() -> i64 as "pthread_self";
+}
+
 #[cfg(target_os = "windows")]
 pub fn sync_thread_id() -> i64 effects { ffi, mem } {
   let k32 = dll_open("kernel32.dll");
@@ -189,7 +195,12 @@ pub fn sync_thread_id() -> i64 effects { ffi, mem } {
   return dll_call0(fp);
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn sync_thread_id() -> i64 effects { ffi, mem } {
+  return sync_lc_pthread_self();
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_thread_id() -> i64 effects { ffi, mem } {
   return 1;
 }
@@ -204,7 +215,14 @@ pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
+  if ms <= 0 { return 0; }
+  sync_lc_usleep(ms * 1000);
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
   if ms <= 0 { return 0; }
   let mut i = 0;

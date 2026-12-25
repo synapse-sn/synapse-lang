@@ -1,9 +1,15 @@
-// Synapse Lang v4.5.0 논블로킹 비동기 I/O · OS 소켓 폴러(WSAPoll) · 타임아웃 조합기 · 채널 폴러 (std/async_io.sn)
+// Synapse Lang v5.2 크로스플랫폼 논블로킹 비동기 I/O · 소켓 폴러(WSAPoll / POSIX poll) · 타임아웃 · 채널 폴러 (std/async_io.sn)
 use std.async_rt;
 use std.sync;
 
+#[cfg(target_os = "windows")]
 extern "C" from "ws2_32.dll" {
   pub fn __sn_wsapoll(fds: i64, nfds: i32, timeout_ms: i32) -> i32 as "WSAPoll";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  pub fn __sn_posix_poll(fds: i64, nfds: i64, timeout_ms: i32) -> i32 as "poll";
 }
 
 fn __poll_sleep_ms(f: i64) -> i64 effects { io, mem } {
@@ -17,7 +23,7 @@ fn __poll_sleep_ms(f: i64) -> i64 effects { io, mem } {
   return 0;
 }
 
-// 지정된 ms 이후 Ready가 되는 0-Dep 비동기 타이머 Future
+// 지정된 ms 이후 Ready가 되는 0-Dep 크로스플랫폼 비동기 타이머 Future
 pub fn fut_sleep_ms(ms: i64) -> i64 effects { io, mem } {
   let f = mem_alloc(40);
   if f == 0 { return 0; }
@@ -46,17 +52,23 @@ fn __poll_chan_recv(f: i64) -> i64 effects { mem } {
 // std.sync Channel에서 메시지가 도착할 때까지 논블로킹 양보(Pending)하는 Future
 pub fn fut_chan_recv(ch: i64) -> i64 effects { mem } {
   let f = mem_alloc(48);
-  if f == 0 { return 0; }
+  let out_box = mem_alloc(8);
+  if f == 0 || out_box == 0 {
+    if f != 0 { mem_free(f); }
+    if out_box != 0 { mem_free(out_box); }
+    return 0;
+  }
   mem_set_i64(f, 0, 536870912); // bit 29: 취소 시 [5](out_box) 자동 mem_free
   mem_set_i64(f, 1, 0);
   mem_set_i64(f, 2, 0);
   mem_set_i64(f, 3, fn_addr(__poll_chan_recv));
   mem_set_i64(f, 4, ch);
-  mem_set_i64(f, 5, mem_alloc(8));
+  mem_set_i64(f, 5, out_box);
   return f;
 }
 
-// WSAPOLLFD (16B): [0..7]=SOCKET fd, [8..9]=events (POLLRDNORM=0x0100), [10..11]=revents
+// Windows: WSAPOLLFD (16B): [0..7]=SOCKET fd, [8..9]=events (POLLRDNORM=0x0100), [10..11]=revents
+#[cfg(target_os = "windows")]
 fn __poll_sock_ready(f: i64) -> i64 effects { ffi, mem } {
   let pfd = mem_get_i64(f, 4);
   mem_set_u8(pfd, 10, 0); mem_set_u8(pfd, 11, 0);
@@ -81,7 +93,33 @@ fn __poll_sock_ready(f: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-// OS WSAPoll 기반 논블로킹 소켓 읽기 가능(POLLRDNORM=0x0100) 대기 Future
+// Linux GNU: struct pollfd (8B): [0..3]=int fd, [4..5]=short events (POLLIN=1), [6..7]=short revents
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn __poll_sock_ready(f: i64) -> i64 effects { ffi, mem } {
+  let pfd = mem_get_i64(f, 4);
+  mem_set_u8(pfd, 6, 0); mem_set_u8(pfd, 7, 0);
+  let rc = __sn_posix_poll(pfd, 1, 0);
+  if rc > 0 {
+    let rev = mem_get_u8(pfd, 6) + shl(mem_get_u8(pfd, 7), 8);
+    mem_set_i64(f, 1, rev);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  if rc < 0 {
+    mem_set_i64(f, 1, -1);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  return 0;
+}
+
+#[cfg(target_os = "windows")]
 pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   let f = mem_alloc(40);
   let pfd = mem_alloc(16);
@@ -100,7 +138,35 @@ pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   return f;
 }
 
-// 타임아웃 조합기: inner가 ms 내 완료되면 inner 결과, 초과 시 -1 반환
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
+  let f = mem_alloc(40);
+  let pfd = mem_alloc(16);
+  if f == 0 || pfd == 0 {
+    if f != 0 { mem_free(f); }
+    if pfd != 0 { mem_free(pfd); }
+    return 0;
+  }
+  mem_set_u8(pfd, 0, bit_and(sock_fd, 255));
+  mem_set_u8(pfd, 1, bit_and(shr(sock_fd, 8), 255));
+  mem_set_u8(pfd, 2, bit_and(shr(sock_fd, 16), 255));
+  mem_set_u8(pfd, 3, bit_and(shr(sock_fd, 24), 255));
+  mem_set_u8(pfd, 4, 1); mem_set_u8(pfd, 5, 0); // POLLIN=0x0001
+  mem_set_u8(pfd, 6, 0); mem_set_u8(pfd, 7, 0);
+  mem_set_i64(f, 0, 268435456); // bit 28: 취소 시 [4](pfd) 자동 mem_free
+  mem_set_i64(f, 1, 0);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_sock_ready));
+  mem_set_i64(f, 4, pfd);
+  return f;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
+  return fut_ready(-1);
+}
+
+// 타임아웃 조합기: inner가 ms 내 완료되면 inner 결과, 초과 시 1(타이머) 반환
 pub fn fut_timeout(inner_fut: i64, ms: i64) -> i64 effects { io, mem } {
   return fut_select2(inner_fut, fut_sleep_ms(ms));
 }

@@ -236,7 +236,7 @@ pub fn lsp_analyze_buf(c: i64, doc: i64, dlen: i64) -> i64 effects { io, mem } {
   cset(c, 1, i);
   cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0); cset(c, 11, 0);
   cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0); cset(c, 30, 0);
-  cset(c, 37, -1); cset(c, 56, 0); cset(c, 97, 0); cset(c, 101, 0);
+  cset(c, 37, -1); cset(c, 56, host_default_target()); cset(c, 97, 0); cset(c, 101, 0);
   cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0); cset(c, 125, 0);
   cset(c, 129, 0); cset(c, 142, 0); cset(c, 147, 0); cset(c, 150, 0); cset(c, 157, 0);
   if tokenize(c) != 0 { return 5; }
@@ -454,13 +454,13 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
       fp = fp + 1; ps = ps + 1;
     }
     mem_set_u8(fpath, fp, 0);
-    cset(c, 56, 0);
+    cset(c, 56, host_default_target());
     load_uses(c, fpath);
     mem_free(fpath);
   }
   cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0); cset(c, 11, 0);
   cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0); cset(c, 30, 0);
-  cset(c, 37, -1); cset(c, 56, 0); cset(c, 75, 0); cset(c, 78, 0);
+  cset(c, 37, -1); cset(c, 56, host_default_target()); cset(c, 75, 0); cset(c, 78, 0);
   cset(c, 86, 0); cset(c, 97, 0); cset(c, 101, 0);
   cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0); cset(c, 120, 0); cset(c, 125, 0);
   cset(c, 129, 0); cset(c, 142, 0); cset(c, 147, 0); cset(c, 150, 0); cset(c, 157, 0);
@@ -800,10 +800,37 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let fi = lsp_find_fn_idx(c, word, wl);
           if wl > 0 && fi >= 0 {
             let def_off = mem_get_i64(cget(c, 20), fi);
-            let def_ln = lsp_offset_to_line_col(cget(c, 0), def_off, col_box);
-            let def_col = mem_get_i64(col_box, 0);
+            let def_file = mem_alloc(512);
+            let def_ln_b = mem_alloc(8);
+            let def_col_b = mem_alloc(8);
+            let def_ls_b = mem_alloc(8);
+            let def_imp_b = mem_alloc(8);
+            mem_set_u8(def_file, 0, 0);
+            mem_set_i64(def_ln_b, 0, 1);
+            mem_set_i64(def_col_b, 0, 1);
+            mem_set_i64(def_imp_b, 0, 0);
+            resolve_source_span(c, def_off, def_file, def_ln_b, def_col_b, def_ls_b, def_imp_b);
+            let mut def_ln = mem_get_i64(def_ln_b, 0) - 1;
+            let mut def_col = mem_get_i64(def_col_b, 0) - 1;
+            if def_ln < 0 { def_ln = 0; }
+            if def_col < 0 { def_col = 0; }
+            let target_uri = mem_alloc(1024);
+            if mem_get_i64(def_imp_b, 0) != 0 && mem_get_u8(def_file, 0) != 0 && mem_get_u8(def_file, 0) != '<' {
+              let mut up = b_append_cstr(target_uri, 0, "file:///");
+              let mut fi2 = 0;
+              if mem_get_u8(def_file, 0) == '/' { fi2 = 1; }
+              while mem_get_u8(def_file, fi2) != 0 && up < 1000 {
+                let fch = mem_get_u8(def_file, fi2);
+                if fch == '\\' { up = b_ch(target_uri, up, '/'); }
+                else { up = b_ch(target_uri, up, fch); }
+                fi2 = fi2 + 1;
+              }
+              mem_set_u8(target_uri, up, 0);
+            } else {
+              cstr_copy(target_uri, q_uri);
+            }
             p = b_append_cstr(out, p, "{\"uri\":\"");
-            p = b_append_cstr_json(out, p, q_uri);
+            p = b_append_cstr_json(out, p, target_uri);
             p = b_append_cstr(out, p, "\",\"range\":{\"start\":{\"line\":");
             p = b_append_u64(out, p, def_ln);
             p = b_append_cstr(out, p, ",\"character\":");
@@ -813,6 +840,8 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
             p = b_append_cstr(out, p, ",\"character\":");
             p = b_append_u64(out, p, def_col + wl);
             p = b_append_cstr(out, p, "}}}");
+            mem_free(def_file); mem_free(def_ln_b); mem_free(def_col_b);
+            mem_free(def_ls_b); mem_free(def_imp_b); mem_free(target_uri);
           } else {
             p = b_append_cstr(out, p, "null}");
           }

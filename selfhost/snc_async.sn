@@ -1,8 +1,8 @@
-// Synapse Lang v5.1 스택리스 `async fn` / `.await` 상태 머신 변환기 (selfhost/snc_async.sn)
-// - `pub async fn` 가시성 보존, 로컬 최대 32슬롯, 스텝 최대 32개
-// - 중첩 `while` / `if` 블록 + 다중 `.await` + 전/후 동기 문장 + 조기 `return` 완전 지원
-// - 안전성 가드(E87): `.await` 정지 지점을 가로지르는 로컬 스택 참조(`&x` / `&mut x`) 컴파일 타임 차단!
-// - std/async_rt.sn의 `block_on` / `rt_spawn` / 재귀 취소 `fut_free`와 100% 직결!
+// Synapse Lang v5.2 스택리스 `async fn` / `.await` 상태 머신 변환기 (selfhost/snc_async.sn)
+// - `pub async fn` 가시성 및 원본 `effects { ... }` 보존, 로컬 최대 128슬롯, 스텝 최대 128개 (초과 시 명시적 에러)
+// - 중첩 `while` (`break`/`continue` 포함) / `if` / `else if` / `else` + 다중 `.await` + 전/후 동기 문장 + 조기 `return` 완전 지원
+// - 안전성 가드(E87): `.await` 정지 지점을 가로지르는 로컬 스택 참조(`&x` / `&mut x` / `borrow` / `borrow_mut`) 컴파일 타임 차단!
+// - 원본 함수와 동일한 줄 수(newline count)를 유지하여 같은 파일 뒤쪽 코드의 SourceMap 줄 번호 100% 보존!
 
 pub fn async_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
   let mut i = 0;
@@ -12,8 +12,16 @@ pub fn async_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
       i = i + 1;
       while i < n && mem_get_u8(s, i) != '"' { if mem_get_u8(s, i) == '\\' { i = i + 1; } i = i + 1; }
       if i < n { i = i + 1; }
+    } else if ch == '\'' && i + 3 < n && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' {
+      i = i + 4;
+    } else if ch == '\'' && i + 2 < n && mem_get_u8(s, i + 1) != '\\' && mem_get_u8(s, i + 1) != '\n' && mem_get_u8(s, i + 2) == '\'' {
+      i = i + 3;
     } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
       while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < n && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { i = i + 1; }
+      if i + 1 < n { i = i + 2; } else { i = n; }
     } else if tr_match_kw(s, n, i, "async") != 0 {
       let j = tr_skip_ws(s, n, i + 5);
       if tr_match_kw(s, n, j, "fn") != 0 { return 1; }
@@ -25,11 +33,11 @@ pub fn async_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// v5.1 안전 가드(E87): `let [mut] r = &...;` 참조 변수가 `.await` 너머에서 재사용되면 차단 (스택 UAF 방지)
+// v5.2 안전 가드(E87): `let [mut] r = &... | borrow(...) | borrow_mut(...);` 참조 변수가 `.await` 너머에서 재사용되면 차단
 pub fn async_check_borrow_across_await(c: i64, s: i64, body_s: i64, body_e: i64) -> i64 effects { mem } {
-  let rp = mem_alloc(128);
-  let rl = mem_alloc(128);
-  let r_aw = mem_alloc(128); // 0=아직 await 안지남, 1=선언 후 .await 통과함
+  let rp = mem_alloc(512);
+  let rl = mem_alloc(512);
+  let r_aw = mem_alloc(512); // 0=아직 await 안지남, 1=선언 후 .await 통과함
   let pbox = mem_alloc(16);
   let lbox = mem_alloc(16);
   let mut rcnt = 0;
@@ -46,20 +54,32 @@ pub fn async_check_borrow_across_await(c: i64, s: i64, body_s: i64, body_e: i64)
       if i < body_e - 1 { i = i + 1; }
       continue;
     }
+    if ch == '\'' && i + 3 < body_e - 1 && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' {
+      i = i + 4; continue;
+    }
+    if ch == '\'' && i + 2 < body_e - 1 && mem_get_u8(s, i + 1) != '\\' && mem_get_u8(s, i + 1) != '\n' && mem_get_u8(s, i + 2) == '\'' {
+      i = i + 3; continue;
+    }
     if ch == '/' && i + 1 < body_e - 1 && mem_get_u8(s, i + 1) == '/' {
       while i < body_e - 1 && mem_get_u8(s, i) != '\n' { i = i + 1; }
       continue;
     }
+    if ch == '/' && i + 1 < body_e - 1 && mem_get_u8(s, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < body_e - 1 && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { i = i + 1; }
+      if i + 1 < body_e - 1 { i = i + 2; } else { i = body_e - 1; }
+      continue;
+    }
     // `.await` 감지 -> 현재 활성 참조 변수 모두 awaiting 상태로 마킹
     if ch == '.' && i + 6 <= body_e - 1 && eq5(s, i + 1, 5, 'a', 'w', 'a', 'i', 't')
-      && (i + 6 >= body_e - 1 || !is_alnum(mem_get_u8(s, i + 6)))
+      && (i + 6 >= body_e - 1 || tr_is_id_ch(mem_get_u8(s, i + 6)) == 0)
     {
       let mut ri = 0;
       while ri < rcnt { mem_set_i64(r_aw, ri, 1); ri = ri + 1; }
       i = i + 6;
       continue;
     }
-    // `let [mut] r = &...;` 참조 바인딩 감지
+    // `let [mut] r = &... | borrow(...) | borrow_mut(...);` 참조 바인딩 감지
     if tr_match_kw(s, body_e - 1, i, "let") != 0 {
       let mut j = tr_skip_ws(s, body_e - 1, i + 3);
       if tr_match_kw(s, body_e - 1, j, "mut") != 0 { j = tr_skip_ws(s, body_e - 1, j + 3); }
@@ -69,7 +89,9 @@ pub fn async_check_borrow_across_await(c: i64, s: i64, body_s: i64, body_e: i64)
       while k < body_e - 1 && mem_get_u8(s, k) != '=' && mem_get_u8(s, k) != ';' { k = k + 1; }
       if k < body_e - 1 && mem_get_u8(s, k) == '=' {
         let rhs = tr_skip_ws(s, body_e - 1, k + 1);
-        if rhs < body_e - 1 && mem_get_u8(s, rhs) == '&' && (rhs + 1 >= body_e - 1 || mem_get_u8(s, rhs + 1) != '&') && vl > 0 && rcnt < 16 {
+        let is_amp = rhs < body_e - 1 && mem_get_u8(s, rhs) == '&' && (rhs + 1 >= body_e - 1 || mem_get_u8(s, rhs + 1) != '&');
+        let is_brw = tr_match_kw(s, body_e - 1, rhs, "borrow") != 0 || tr_match_kw(s, body_e - 1, rhs, "borrow_mut") != 0;
+        if (is_amp || is_brw) && vl > 0 && rcnt < 64 {
           mem_set_i64(rp, rcnt, vp);
           mem_set_i64(rl, rcnt, vl);
           mem_set_i64(r_aw, rcnt, 0);
@@ -81,17 +103,20 @@ pub fn async_check_borrow_across_await(c: i64, s: i64, body_s: i64, body_e: i64)
       i = i + 3;
       continue;
     }
-    // 식별자 스캔: `.await` 통과한 참조 변수 재사용 감지 -> E87!
-    if is_alnum(ch) && !(ch >= '0' && ch <= '9') {
+    // 식별자 스캔 (밑줄 포함 tr_is_id_ch 사용, `.field` 멤버 접근은 제외): `.await` 통과한 참조 변수 재사용 감지 -> E87!
+    if tr_is_id_ch(ch) != 0 && !(ch >= '0' && ch <= '9') {
       let id_s = i;
       let id_e = tr_read_id(s, body_e - 1, i, pbox, lbox);
       let id_l = id_e - id_s;
-      let mut ri = 0;
-      while ri < rcnt && viol_pos < 0 {
-        if mem_get_i64(r_aw, ri) != 0 && eq_slice(s, mem_get_i64(rp, ri), mem_get_i64(rl, ri), id_s, id_l) {
-          viol_pos = id_s;
+      let is_field = id_s > body_s + 1 && mem_get_u8(s, id_s - 1) == '.';
+      if !is_field {
+        let mut ri = 0;
+        while ri < rcnt && viol_pos < 0 {
+          if mem_get_i64(r_aw, ri) != 0 && eq_slice(s, mem_get_i64(rp, ri), mem_get_i64(rl, ri), id_s, id_l) {
+            viol_pos = id_s;
+          }
+          ri = ri + 1;
         }
-        ri = ri + 1;
       }
       i = id_e;
       continue;
@@ -107,24 +132,61 @@ pub fn async_check_borrow_across_await(c: i64, s: i64, body_s: i64, body_e: i64)
   return 0;
 }
 
-// 프레임 로컬 변수 테이블 헬퍼 (최대 32개 -> 프레임 슬롯 13..44)
-pub fn async_find_or_add_var(s: i64, vp_arr: i64, vl_arr: i64, vcnt_box: i64, vp: i64, vl: i64) -> i64 effects { mem } {
-  let cnt = mem_get_i64(vcnt_box, 0);
+// 프레임 로컬 변수 테이블 헬퍼 (최대 128개 -> 프레임 슬롯 13..140, 초과 시 ovf 기록)
+pub fn async_find_or_add_var(s: i64, lv_p: i64, lv_l: i64, lvc_box: i64, ovf_box: i64, vp: i64, vl: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(lvc_box, 0);
   let mut i = 0;
   while i < cnt {
-    if eq_slice(s, mem_get_i64(vp_arr, i), mem_get_i64(vl_arr, i), vp, vl) { return i; }
+    if eq_slice(s, mem_get_i64(lv_p, i), mem_get_i64(lv_l, i), vp, vl) { return i; }
     i = i + 1;
   }
-  if cnt >= 32 { return 31; }
-  mem_set_i64(vp_arr, cnt, vp);
-  mem_set_i64(vl_arr, cnt, vl);
-  mem_set_i64(vcnt_box, 0, cnt + 1);
+  if cnt >= 128 {
+    mem_set_i64(ovf_box, 0, 1);
+    return 127;
+  }
+  mem_set_i64(lv_p, cnt, vp);
+  mem_set_i64(lv_l, cnt, vl);
+  mem_set_i64(lvc_box, 0, cnt + 1);
   return cnt;
 }
 
-// 재귀적 문장 -> 5-프리미티브 상태 머신 스텝 파서 (ac 컨텍스트 11슬롯):
+// 문자열/문자 리터럴/주석을 안전하게 건너뛰며 특정 구분자(`{` 또는 `;`) 위치 탐색
+pub fn async_scan_to_delim(s: i64, be: i64, start: i64, stop_ch: i64) -> i64 effects { mem } {
+  let mut i = start;
+  let mut pd = 0;
+  while i < be {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      i = i + 1;
+      while i < be && mem_get_u8(s, i) != '"' {
+        if mem_get_u8(s, i) == '\\' { i = i + 1; }
+        i = i + 1;
+      }
+      if i < be { i = i + 1; }
+    } else if ch == '\'' && i + 3 < be && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' {
+      i = i + 4;
+    } else if ch == '\'' && i + 2 < be && mem_get_u8(s, i + 1) != '\\' && mem_get_u8(s, i + 1) != '\n' && mem_get_u8(s, i + 2) == '\'' {
+      i = i + 3;
+    } else if ch == '/' && i + 1 < be && mem_get_u8(s, i + 1) == '/' {
+      while i < be && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if ch == '/' && i + 1 < be && mem_get_u8(s, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < be && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { i = i + 1; }
+      if i + 1 < be { i = i + 2; } else { i = be; }
+    } else {
+      if pd == 0 && ch == stop_ch { return i; }
+      if ch == '(' || ch == '{' || ch == '[' { pd = pd + 1; }
+      else if ch == ')' || ch == '}' || ch == ']' { if pd > 0 { pd = pd - 1; } }
+      i = i + 1;
+    }
+  }
+  return be;
+}
+
+// 재귀적 문장 -> 5-프리미티브 상태 머신 스텝 파서 (ac 컨텍스트 16슬롯):
 // ac[0]=s, [1]=lv_p, [2]=lv_l, [3]=lvc_box, [4]=st_kind, [5]=st_vslot,
-// [6]=st_es, [7]=st_ee, [8]=st_tgt (BRANCH/JMP 대상 스텝), [9]=scnt_box, [10]=pbox/lbox(32B)
+// [6]=st_es, [7]=st_ee, [8]=st_tgt, [9]=scnt_box, [10]=pbox/lbox(32B),
+// [11]=loop_hdr_step(-1 if none), [12]=brk_steps[64], [13]=brk_cnt_box, [14]=ovf_box
 // st_kind: 0=AWAIT, 2=SYNC, 4=BRANCH_FALSE_TO, 5=JUMP_TO, 7=RETURN
 pub fn async_parse_stmts(ac: i64, bs: i64, be: i64) -> i64 effects { mem } {
   let s = mem_get_i64(ac, 0);
@@ -134,27 +196,23 @@ pub fn async_parse_stmts(ac: i64, bs: i64, be: i64) -> i64 effects { mem } {
   let st_es = mem_get_i64(ac, 6); let st_ee = mem_get_i64(ac, 7);
   let st_tgt = mem_get_i64(ac, 8); let scnt_box = mem_get_i64(ac, 9);
   let pbox = mem_get_i64(ac, 10); let lbox = pbox + 16;
+  let brk_steps = mem_get_i64(ac, 12);
+  let brk_cnt_box = mem_get_i64(ac, 13);
+  let ovf_box = mem_get_i64(ac, 14);
 
   let mut k = bs;
   while k < be {
     k = tr_skip_ws(s, be, k);
     if k >= be { break; }
-    if mem_get_u8(s, k) == '/' && k + 1 < be && mem_get_u8(s, k + 1) == '/' {
-      while k < be && mem_get_u8(s, k) != '\n' { k = k + 1; }
-      continue;
-    }
     let scnt = mem_get_i64(scnt_box, 0);
-    if scnt >= 31 { break; }
+    if scnt >= 126 {
+      mem_set_i64(ovf_box, 0, 1);
+      break;
+    }
 
-    // 1) while cond { ... } (다중 .await + 중첩 if/while + 전후 동기 문장 완전 지원)
+    // 1) while cond { ... } (다중 .await + 중첩 if/while + break/continue 완전 지원)
     if tr_match_kw(s, be, k, "while") != 0 {
-      let mut ce = k + 5;
-      let mut pd0 = 0;
-      while ce < be && !(pd0 == 0 && mem_get_u8(s, ce) == '{') {
-        let c2 = mem_get_u8(s, ce);
-        if c2 == '(' { pd0 = pd0 + 1; } else if c2 == ')' { pd0 = pd0 - 1; }
-        ce = ce + 1;
-      }
+      let ce = async_scan_to_delim(s, be, k + 5, '{');
       if ce < be && mem_get_u8(s, ce) == '{' {
         let wb_e = tr_skip_balanced(s, be, ce, '{', '}');
         let hdr_idx = mem_get_i64(scnt_box, 0);
@@ -163,74 +221,119 @@ pub fn async_parse_stmts(ac: i64, bs: i64, be: i64) -> i64 effects { mem } {
         mem_set_i64(st_es, hdr_idx, tr_skip_ws(s, ce, k + 5));
         mem_set_i64(st_ee, hdr_idx, ce);
         mem_set_i64(scnt_box, 0, hdr_idx + 1);
+
+        let saved_hdr = mem_get_i64(ac, 11);
+        let brk_base = mem_get_i64(brk_cnt_box, 0);
+        mem_set_i64(ac, 11, hdr_idx);
         async_parse_stmts(ac, ce + 1, wb_e - 1);
+        mem_set_i64(ac, 11, saved_hdr);
+
         let jmp_idx = mem_get_i64(scnt_box, 0);
-        if jmp_idx < 32 {
+        if jmp_idx < 128 {
           mem_set_i64(st_kind, jmp_idx, 5);
           mem_set_i64(st_vslot, jmp_idx, -1);
           mem_set_i64(st_es, jmp_idx, 0); mem_set_i64(st_ee, jmp_idx, 0);
           mem_set_i64(st_tgt, jmp_idx, hdr_idx);
           mem_set_i64(scnt_box, 0, jmp_idx + 1);
+        } else {
+          mem_set_i64(ovf_box, 0, 1);
         }
-        mem_set_i64(st_tgt, hdr_idx, mem_get_i64(scnt_box, 0));
+        let exit_step = mem_get_i64(scnt_box, 0);
+        mem_set_i64(st_tgt, hdr_idx, exit_step);
+        let cur_bc = mem_get_i64(brk_cnt_box, 0);
+        let mut bi = brk_base;
+        while bi < cur_bc {
+          mem_set_i64(st_tgt, mem_get_i64(brk_steps, bi), exit_step);
+          bi = bi + 1;
+        }
+        mem_set_i64(brk_cnt_box, 0, brk_base);
         k = wb_e;
         continue;
       }
     }
 
-    // 2) if cond { ... } [else { ... }]
+    // 2) if cond { ... } [else if cond { ... }]* [else { ... }]
     if tr_match_kw(s, be, k, "if") != 0 {
-      let mut ce = k + 2;
-      let mut pd0 = 0;
-      while ce < be && !(pd0 == 0 && mem_get_u8(s, ce) == '{') {
-        let c2 = mem_get_u8(s, ce);
-        if c2 == '(' { pd0 = pd0 + 1; } else if c2 == ')' { pd0 = pd0 - 1; }
-        ce = ce + 1;
-      }
-      if ce < be && mem_get_u8(s, ce) == '{' {
+      let skip_arr = mem_alloc(256);
+      let mut skip_cnt = 0;
+      let mut cur_if = k;
+      let mut done_chain = 0;
+      let mut end_k = k;
+      while done_chain == 0 && cur_if < be {
+        let ce = async_scan_to_delim(s, be, cur_if + 2, '{');
+        if ce >= be || mem_get_u8(s, ce) != '{' { break; }
         let ib_e = tr_skip_balanced(s, be, ce, '{', '}');
         let br_idx = mem_get_i64(scnt_box, 0);
+        if br_idx >= 126 { mem_set_i64(ovf_box, 0, 1); end_k = ib_e; break; }
         mem_set_i64(st_kind, br_idx, 4);
         mem_set_i64(st_vslot, br_idx, -1);
-        mem_set_i64(st_es, br_idx, tr_skip_ws(s, ce, k + 2));
+        mem_set_i64(st_es, br_idx, tr_skip_ws(s, ce, cur_if + 2));
         mem_set_i64(st_ee, br_idx, ce);
         mem_set_i64(scnt_box, 0, br_idx + 1);
         async_parse_stmts(ac, ce + 1, ib_e - 1);
+        end_k = ib_e;
+
         let after_if = tr_skip_ws(s, be, ib_e);
         if tr_match_kw(s, be, after_if, "else") != 0 {
           let eb_s = tr_skip_ws(s, be, after_if + 4);
-          if eb_s < be && mem_get_u8(s, eb_s) == '{' {
-            let eb_e = tr_skip_balanced(s, be, eb_s, '{', '}');
-            let skip_else = mem_get_i64(scnt_box, 0);
-            if skip_else < 32 {
-              mem_set_i64(st_kind, skip_else, 5);
-              mem_set_i64(st_vslot, skip_else, -1);
-              mem_set_i64(scnt_box, 0, skip_else + 1);
-            }
-            mem_set_i64(st_tgt, br_idx, mem_get_i64(scnt_box, 0));
-            async_parse_stmts(ac, eb_s + 1, eb_e - 1);
-            if skip_else < 32 { mem_set_i64(st_tgt, skip_else, mem_get_i64(scnt_box, 0)); }
-            k = eb_e;
-            continue;
+          let skip_step = mem_get_i64(scnt_box, 0);
+          if skip_step < 127 && skip_cnt < 32 {
+            mem_set_i64(st_kind, skip_step, 5);
+            mem_set_i64(st_vslot, skip_step, -1);
+            mem_set_i64(scnt_box, 0, skip_step + 1);
+            mem_set_i64(skip_arr, skip_cnt, skip_step);
+            skip_cnt = skip_cnt + 1;
+          } else {
+            mem_set_i64(ovf_box, 0, 1);
           }
+          mem_set_i64(st_tgt, br_idx, mem_get_i64(scnt_box, 0));
+          if tr_match_kw(s, be, eb_s, "if") != 0 {
+            cur_if = eb_s;
+          } else if eb_s < be && mem_get_u8(s, eb_s) == '{' {
+            let eb_e = tr_skip_balanced(s, be, eb_s, '{', '}');
+            async_parse_stmts(ac, eb_s + 1, eb_e - 1);
+            end_k = eb_e;
+            done_chain = 1;
+          } else {
+            done_chain = 1;
+          }
+        } else {
+          mem_set_i64(st_tgt, br_idx, mem_get_i64(scnt_box, 0));
+          done_chain = 1;
         }
-        mem_set_i64(st_tgt, br_idx, mem_get_i64(scnt_box, 0));
-        k = ib_e;
-        continue;
       }
+      let join_step = mem_get_i64(scnt_box, 0);
+      let mut si2 = 0;
+      while si2 < skip_cnt {
+        mem_set_i64(st_tgt, mem_get_i64(skip_arr, si2), join_step);
+        si2 = si2 + 1;
+      }
+      mem_free(skip_arr);
+      if end_k > k { k = end_k; continue; }
     }
 
-    // 3) 세미콜론까지 1문장 스캔
+    // 3) 세미콜론까지 1문장 스캔 (문자열/문자/주석 안전)
     let st_s = k;
-    let mut st_e = k;
-    let mut pd = 0;
-    while st_e < be && !(pd == 0 && mem_get_u8(s, st_e) == ';') {
-      let c2 = mem_get_u8(s, st_e);
-      if c2 == '(' || c2 == '{' { pd = pd + 1; } else if c2 == ')' || c2 == '}' { pd = pd - 1; }
-      st_e = st_e + 1;
-    }
+    let st_e = async_scan_to_delim(s, be, k, ';');
     let idx = mem_get_i64(scnt_box, 0);
-    if tr_match_kw(s, st_e, st_s, "let") != 0 {
+    if tr_match_kw(s, st_e, st_s, "break") != 0 && mem_get_i64(ac, 11) >= 0 {
+      mem_set_i64(st_kind, idx, 5);
+      mem_set_i64(st_vslot, idx, -1);
+      mem_set_i64(st_tgt, idx, 0);
+      mem_set_i64(scnt_box, 0, idx + 1);
+      let bc = mem_get_i64(brk_cnt_box, 0);
+      if bc < 64 {
+        mem_set_i64(brk_steps, bc, idx);
+        mem_set_i64(brk_cnt_box, 0, bc + 1);
+      } else {
+        mem_set_i64(ovf_box, 0, 1);
+      }
+    } else if tr_match_kw(s, st_e, st_s, "continue") != 0 && mem_get_i64(ac, 11) >= 0 {
+      mem_set_i64(st_kind, idx, 5);
+      mem_set_i64(st_vslot, idx, -1);
+      mem_set_i64(st_tgt, idx, mem_get_i64(ac, 11));
+      mem_set_i64(scnt_box, 0, idx + 1);
+    } else if tr_match_kw(s, st_e, st_s, "let") != 0 {
       let mut j = tr_skip_ws(s, st_e, st_s + 3);
       if tr_match_kw(s, st_e, j, "mut") != 0 { j = tr_skip_ws(s, st_e, j + 3); }
       j = tr_read_id(s, st_e, j, pbox, lbox);
@@ -241,7 +344,7 @@ pub fn async_parse_stmts(ac: i64, bs: i64, be: i64) -> i64 effects { mem } {
         let es = tr_skip_ws(s, st_e, j + 1);
         let mut ee = st_e;
         while ee > es && is_ws(mem_get_u8(s, ee - 1)) { ee = ee - 1; }
-        let vslot = async_find_or_add_var(s, lv_p, lv_l, lvc_box, vp, vl);
+        let vslot = async_find_or_add_var(s, lv_p, lv_l, lvc_box, ovf_box, vp, vl);
         if ee >= es + 6 && mem_get_u8(s, ee - 6) == '.' && eq5(s, ee - 5, 5, 'a', 'w', 'a', 'i', 't') {
           mem_set_i64(st_kind, idx, 0);
           mem_set_i64(st_vslot, idx, vslot);
@@ -278,7 +381,7 @@ pub fn async_parse_stmts(ac: i64, bs: i64, be: i64) -> i64 effects { mem } {
   return 0;
 }
 
-pub fn async_lower_one_fn(s: i64, n: i64, fn_p: i64, fn_l: i64, par_s: i64, par_e: i64, body_s: i64, body_e: i64, out: i64, op_in: i64, is_pub: i64) -> i64 effects { mem } {
+pub fn async_lower_one_fn(c: i64, s: i64, n: i64, fn_start: i64, fn_p: i64, fn_l: i64, par_s: i64, par_e: i64, eff_mask: i64, body_s: i64, body_e: i64, out: i64, op_in: i64, is_pub: i64) -> i64 effects { mem } {
   let mut op = op_in;
   let pl_pair = mem_alloc(32);
   let pbox = pl_pair; let lbox = pl_pair + 16;
@@ -300,47 +403,75 @@ pub fn async_lower_one_fn(s: i64, n: i64, fn_p: i64, fn_l: i64, par_s: i64, par_
     if k < par_e - 1 { k = k + 1; }
   }
 
-  let lv_p = mem_alloc(512); let lv_l = mem_alloc(512);
+  let lv_p = mem_alloc(1024); let lv_l = mem_alloc(1024);
   let lvc_box = mem_alloc(8); mem_set_i64(lvc_box, 0, 0);
-  let st_kind = mem_alloc(512); let st_vslot = mem_alloc(512);
-  let st_es = mem_alloc(512); let st_ee = mem_alloc(512);
-  let st_tgt = mem_alloc(512);
+  let st_kind = mem_alloc(1024); let st_vslot = mem_alloc(1024);
+  let st_es = mem_alloc(1024); let st_ee = mem_alloc(1024);
+  let st_tgt = mem_alloc(1024);
   let scnt_box = mem_alloc(8); mem_set_i64(scnt_box, 0, 0);
+  let brk_steps = mem_alloc(512);
+  let brk_cnt_box = mem_alloc(8); mem_set_i64(brk_cnt_box, 0, 0);
+  let ovf_box = mem_alloc(8); mem_set_i64(ovf_box, 0, 0);
 
-  let ac = mem_alloc(96);
+  let ac = mem_alloc(128);
   mem_set_i64(ac, 0, s); mem_set_i64(ac, 1, lv_p); mem_set_i64(ac, 2, lv_l);
   mem_set_i64(ac, 3, lvc_box); mem_set_i64(ac, 4, st_kind); mem_set_i64(ac, 5, st_vslot);
   mem_set_i64(ac, 6, st_es); mem_set_i64(ac, 7, st_ee); mem_set_i64(ac, 8, st_tgt);
   mem_set_i64(ac, 9, scnt_box); mem_set_i64(ac, 10, pl_pair);
+  mem_set_i64(ac, 11, -1); mem_set_i64(ac, 12, brk_steps);
+  mem_set_i64(ac, 13, brk_cnt_box); mem_set_i64(ac, 14, ovf_box);
   async_parse_stmts(ac, body_s + 1, body_e - 1);
   mem_free(ac);
+
+  if mem_get_i64(ovf_box, 0) != 0 {
+    cset(c, 30, 87);
+    cset(c, 129, fn_start);
+    mem_free(pl_pair); mem_free(pp_arr); mem_free(pl_arr);
+    mem_free(lv_p); mem_free(lv_l); mem_free(lvc_box);
+    mem_free(st_kind); mem_free(st_vslot); mem_free(st_es); mem_free(st_ee);
+    mem_free(st_tgt); mem_free(scnt_box); mem_free(brk_steps); mem_free(brk_cnt_box); mem_free(ovf_box);
+    return -1;
+  }
 
   let lvc = mem_get_i64(lvc_box, 0);
   let scnt = mem_get_i64(scnt_box, 0);
 
-  // 1) 상태 머신 폴링 함수 방출: `fn __poll_<name>(__fut: i64) -> i64 effects { mem, ffi }`
-  op = b_append_cstr(out, op, "\nfn __poll_");
+  // 원본 개행 수 측정 (SourceMap 줄 번호 100% 보존용!)
+  let mut orig_nl = 0;
+  let mut ni = fn_start;
+  while ni < body_e {
+    if mem_get_u8(s, ni) == '\n' { orig_nl = orig_nl + 1; }
+    ni = ni + 1;
+  }
+
+  // 1) 상태 머신 폴링 함수 방출 (단일 줄 압축 + 원본 effects 보존)
+  op = b_append_cstr(out, op, "fn __poll_");
   op = b_append_slice(out, op, s, fn_p, fn_l);
-  op = b_append_cstr(out, op, "(__fut: i64) -> i64 effects { mem, ffi } {\n");
+  op = b_append_cstr(out, op, "(__fut: i64) -> i64 effects { mem, ffi");
+  if bit_and(eff_mask, 2) != 0 { op = b_append_cstr(out, op, ", io"); }
+  if bit_and(eff_mask, 4) != 0 { op = b_append_cstr(out, op, ", fs_read"); }
+  if bit_and(eff_mask, 8) != 0 { op = b_append_cstr(out, op, ", fs_write"); }
+  if bit_and(eff_mask, 16) != 0 { op = b_append_cstr(out, op, ", shell"); }
+  op = b_append_cstr(out, op, " } { ");
   let mut pi = 0;
   while pi < pcnt {
-    op = b_append_cstr(out, op, "  let ");
+    op = b_append_cstr(out, op, "let ");
     op = b_append_slice(out, op, s, mem_get_i64(pp_arr, pi), mem_get_i64(pl_arr, pi));
     op = b_append_cstr(out, op, " = mem_get_i64(__fut, ");
     op = b_append_u64(out, op, 5 + pi);
-    op = b_append_cstr(out, op, ");\n");
+    op = b_append_cstr(out, op, "); ");
     pi = pi + 1;
   }
   let mut vi = 0;
   while vi < lvc {
-    op = b_append_cstr(out, op, "  let mut ");
+    op = b_append_cstr(out, op, "let mut ");
     op = b_append_slice(out, op, s, mem_get_i64(lv_p, vi), mem_get_i64(lv_l, vi));
     op = b_append_cstr(out, op, " = mem_get_i64(__fut, ");
     op = b_append_u64(out, op, 13 + vi);
-    op = b_append_cstr(out, op, ");\n");
+    op = b_append_cstr(out, op, "); ");
     vi = vi + 1;
   }
-  op = b_append_cstr(out, op, "  while 1 != 0 {\n    let __st = mem_get_i64(__fut, 0);\n");
+  op = b_append_cstr(out, op, "while 1 != 0 { let __st = mem_get_i64(__fut, 0); ");
   let mut si = 0;
   while si < scnt {
     let sk = mem_get_i64(st_kind, si);
@@ -350,115 +481,127 @@ pub fn async_lower_one_fn(s: i64, n: i64, fn_p: i64, fn_l: i64, par_s: i64, par_
     let st_next = st_b + 1;
 
     if sk == 0 {
-      op = b_append_cstr(out, op, "    if __st == ");
+      op = b_append_cstr(out, op, "if __st == ");
       op = b_append_u64(out, op, st_a);
-      op = b_append_cstr(out, op, " {\n      let __ch = ");
+      op = b_append_cstr(out, op, " { let __ch = ");
       op = b_append_slice(out, op, s, mem_get_i64(st_es, si), mem_get_i64(st_ee, si) - mem_get_i64(st_es, si));
-      op = b_append_cstr(out, op, ";\n      mem_set_i64(__fut, 4, __ch);\n      mem_set_i64(__fut, 0, ");
+      op = b_append_cstr(out, op, "; mem_set_i64(__fut, 4, __ch); mem_set_i64(__fut, 0, ");
       op = b_append_u64(out, op, 1073741824 + st_b);
-      op = b_append_cstr(out, op, ");\n      continue;\n    }\n");
+      op = b_append_cstr(out, op, "); continue; } ");
 
-      op = b_append_cstr(out, op, "    if __st == ");
+      op = b_append_cstr(out, op, "if __st == ");
       op = b_append_u64(out, op, 1073741824 + st_b);
-      op = b_append_cstr(out, op, " {\n      let __ch = mem_get_i64(__fut, 4);\n      if fut_poll(__ch) == 0 { return 0; }\n      ");
+      op = b_append_cstr(out, op, " { let __ch = mem_get_i64(__fut, 4); if fut_poll(__ch) == 0 { return 0; } ");
       op = b_append_slice(out, op, s, mem_get_i64(lv_p, vs), mem_get_i64(lv_l, vs));
-      op = b_append_cstr(out, op, " = fut_result(__ch);\n      fut_free(__ch);\n      mem_set_i64(__fut, 4, 0);\n      mem_set_i64(__fut, ");
+      op = b_append_cstr(out, op, " = fut_result(__ch); fut_free(__ch); mem_set_i64(__fut, 4, 0); mem_set_i64(__fut, ");
       op = b_append_u64(out, op, 13 + vs);
       op = b_append_cstr(out, op, ", ");
       op = b_append_slice(out, op, s, mem_get_i64(lv_p, vs), mem_get_i64(lv_l, vs));
-      op = b_append_cstr(out, op, ");\n      mem_set_i64(__fut, 0, ");
+      op = b_append_cstr(out, op, "); mem_set_i64(__fut, 0, ");
       op = b_append_u64(out, op, st_next);
-      op = b_append_cstr(out, op, ");\n      continue;\n    }\n");
+      op = b_append_cstr(out, op, "); continue; } ");
     } else if sk == 2 {
-      op = b_append_cstr(out, op, "    if __st == ");
+      op = b_append_cstr(out, op, "if __st == ");
       op = b_append_u64(out, op, st_a);
-      op = b_append_cstr(out, op, " {\n      ");
+      op = b_append_cstr(out, op, " { ");
       if vs >= 0 {
         op = b_append_slice(out, op, s, mem_get_i64(lv_p, vs), mem_get_i64(lv_l, vs));
         op = b_append_cstr(out, op, " = ");
         op = b_append_slice(out, op, s, mem_get_i64(st_es, si), mem_get_i64(st_ee, si) - mem_get_i64(st_es, si));
-        op = b_append_cstr(out, op, ";\n      mem_set_i64(__fut, ");
+        op = b_append_cstr(out, op, "; mem_set_i64(__fut, ");
         op = b_append_u64(out, op, 13 + vs);
         op = b_append_cstr(out, op, ", ");
         op = b_append_slice(out, op, s, mem_get_i64(lv_p, vs), mem_get_i64(lv_l, vs));
-        op = b_append_cstr(out, op, ");\n");
+        op = b_append_cstr(out, op, "); ");
       } else {
         op = b_append_slice(out, op, s, mem_get_i64(st_es, si), mem_get_i64(st_ee, si) - mem_get_i64(st_es, si));
-        op = b_append_cstr(out, op, ";\n");
+        op = b_append_cstr(out, op, "; ");
         let mut fi = 0;
         while fi < lvc {
-          op = b_append_cstr(out, op, "      mem_set_i64(__fut, ");
+          op = b_append_cstr(out, op, "mem_set_i64(__fut, ");
           op = b_append_u64(out, op, 13 + fi);
           op = b_append_cstr(out, op, ", ");
           op = b_append_slice(out, op, s, mem_get_i64(lv_p, fi), mem_get_i64(lv_l, fi));
-          op = b_append_cstr(out, op, ");\n");
+          op = b_append_cstr(out, op, "); ");
           fi = fi + 1;
         }
       }
-      op = b_append_cstr(out, op, "      mem_set_i64(__fut, 0, ");
+      op = b_append_cstr(out, op, "mem_set_i64(__fut, 0, ");
       op = b_append_u64(out, op, st_next);
-      op = b_append_cstr(out, op, ");\n      continue;\n    }\n");
+      op = b_append_cstr(out, op, "); continue; } ");
     } else if sk == 4 {
-      op = b_append_cstr(out, op, "    if __st == ");
+      op = b_append_cstr(out, op, "if __st == ");
       op = b_append_u64(out, op, st_a);
-      op = b_append_cstr(out, op, " {\n      if !(");
+      op = b_append_cstr(out, op, " { if !(");
       op = b_append_slice(out, op, s, mem_get_i64(st_es, si), mem_get_i64(st_ee, si) - mem_get_i64(st_es, si));
       op = b_append_cstr(out, op, ") { mem_set_i64(__fut, 0, ");
       op = b_append_u64(out, op, mem_get_i64(st_tgt, si) * 2);
-      op = b_append_cstr(out, op, "); continue; }\n      mem_set_i64(__fut, 0, ");
+      op = b_append_cstr(out, op, "); continue; } mem_set_i64(__fut, 0, ");
       op = b_append_u64(out, op, st_next);
-      op = b_append_cstr(out, op, ");\n      continue;\n    }\n");
+      op = b_append_cstr(out, op, "); continue; } ");
     } else if sk == 5 {
-      op = b_append_cstr(out, op, "    if __st == ");
+      op = b_append_cstr(out, op, "if __st == ");
       op = b_append_u64(out, op, st_a);
       op = b_append_cstr(out, op, " { mem_set_i64(__fut, 0, ");
       op = b_append_u64(out, op, mem_get_i64(st_tgt, si) * 2);
-      op = b_append_cstr(out, op, "); continue; }\n");
+      op = b_append_cstr(out, op, "); continue; } ");
     } else if sk == 7 {
-      op = b_append_cstr(out, op, "    if __st == ");
+      op = b_append_cstr(out, op, "if __st == ");
       op = b_append_u64(out, op, st_a);
-      op = b_append_cstr(out, op, " {\n      let __rv = ");
+      op = b_append_cstr(out, op, " { let __rv = ");
       if mem_get_i64(st_ee, si) > mem_get_i64(st_es, si) {
         op = b_append_slice(out, op, s, mem_get_i64(st_es, si), mem_get_i64(st_ee, si) - mem_get_i64(st_es, si));
       } else { op = b_ch(out, op, '0'); }
-      op = b_append_cstr(out, op, ";\n      mem_set_i64(__fut, 1, __rv);\n      mem_set_i64(__fut, 2, 1);\n      mem_set_i64(__fut, 0, -1);\n      return 1;\n    }\n");
+      op = b_append_cstr(out, op, "; mem_set_i64(__fut, 1, __rv); mem_set_i64(__fut, 2, 1); mem_set_i64(__fut, 0, -1); return 1; } ");
     }
     si = si + 1;
   }
-  op = b_append_cstr(out, op, "    mem_set_i64(__fut, 1, 0);\n    mem_set_i64(__fut, 2, 1);\n    mem_set_i64(__fut, 0, -1);\n    return 1;\n  }\n  return 1;\n}\n");
+  op = b_append_cstr(out, op, "mem_set_i64(__fut, 1, 0); mem_set_i64(__fut, 2, 1); mem_set_i64(__fut, 0, -1); return 1; } return 1; } ");
 
   // 2) Future 생성자 함수 방출: `[pub ]fn <name>(params...) -> i64 effects { mem }`
-  if is_pub != 0 { op = b_append_cstr(out, op, "\npub fn "); }
-  else { op = b_append_cstr(out, op, "\nfn "); }
+  if is_pub != 0 { op = b_append_cstr(out, op, "pub fn "); }
+  else { op = b_append_cstr(out, op, "fn "); }
   op = b_append_slice(out, op, s, fn_p, fn_l);
   op = b_append_slice(out, op, s, par_s, par_e - par_s);
-  op = b_append_cstr(out, op, " -> i64 effects { mem } {\n  let __f = mem_alloc(");
+  op = b_append_cstr(out, op, " -> i64 effects { mem } { let __f = mem_alloc(");
   op = b_append_u64(out, op, (13 + lvc) * 8);
-  op = b_append_cstr(out, op, ");\n  mem_set_i64(__f, 0, 0);\n  mem_set_i64(__f, 1, 0);\n  mem_set_i64(__f, 2, 0);\n  mem_set_i64(__f, 3, fn_addr(__poll_");
+  op = b_append_cstr(out, op, "); mem_set_i64(__f, 0, 0); mem_set_i64(__f, 1, 0); mem_set_i64(__f, 2, 0); mem_set_i64(__f, 3, fn_addr(__poll_");
   op = b_append_slice(out, op, s, fn_p, fn_l);
-  op = b_append_cstr(out, op, "));\n  mem_set_i64(__f, 4, 0);\n");
+  op = b_append_cstr(out, op, ")); mem_set_i64(__f, 4, 0); ");
   let mut zi = 0;
   while zi < lvc {
-    op = b_append_cstr(out, op, "  mem_set_i64(__f, ");
+    op = b_append_cstr(out, op, "mem_set_i64(__f, ");
     op = b_append_u64(out, op, 13 + zi);
-    op = b_append_cstr(out, op, ", 0);\n");
+    op = b_append_cstr(out, op, ", 0); ");
     zi = zi + 1;
   }
   pi = 0;
   while pi < pcnt {
-    op = b_append_cstr(out, op, "  mem_set_i64(__f, ");
+    op = b_append_cstr(out, op, "mem_set_i64(__f, ");
     op = b_append_u64(out, op, 5 + pi);
     op = b_append_cstr(out, op, ", ");
     op = b_append_slice(out, op, s, mem_get_i64(pp_arr, pi), mem_get_i64(pl_arr, pi));
-    op = b_append_cstr(out, op, ");\n");
+    op = b_append_cstr(out, op, "); ");
     pi = pi + 1;
   }
-  op = b_append_cstr(out, op, "  return __f;\n}\n");
+  op = b_append_cstr(out, op, "return __f; }");
+
+  // 방출된 개행 수를 원본 개행 수와 동일하게 패딩하여 파일 내 후속 줄 번호 100% 보존!
+  let mut emit_nl = 0;
+  let mut oi = op_in;
+  while oi < op {
+    if mem_get_u8(out, oi) == '\n' { emit_nl = emit_nl + 1; }
+    oi = oi + 1;
+  }
+  while emit_nl < orig_nl {
+    op = b_ch(out, op, '\n');
+    emit_nl = emit_nl + 1;
+  }
 
   mem_free(pl_pair); mem_free(pp_arr); mem_free(pl_arr);
   mem_free(lv_p); mem_free(lv_l); mem_free(lvc_box);
   mem_free(st_kind); mem_free(st_vslot); mem_free(st_es); mem_free(st_ee);
-  mem_free(st_tgt); mem_free(scnt_box);
+  mem_free(st_tgt); mem_free(scnt_box); mem_free(brk_steps); mem_free(brk_cnt_box); mem_free(ovf_box);
   return op;
 }
 
@@ -483,8 +626,22 @@ pub fn async_expand_source(c: i64) -> i64 effects { mem } {
       if i < n { op = b_ch(out, op, '"'); i = i + 1; }
       continue;
     }
+    if ch == '\'' && i + 3 < n && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' {
+      op = b_append_slice(out, op, s, i, 4); i = i + 4; continue;
+    }
+    if ch == '\'' && i + 2 < n && mem_get_u8(s, i + 1) != '\\' && mem_get_u8(s, i + 1) != '\n' && mem_get_u8(s, i + 2) == '\'' {
+      op = b_append_slice(out, op, s, i, 3); i = i + 3; continue;
+    }
     if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
       while i < n && mem_get_u8(s, i) != '\n' { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+      continue;
+    }
+    if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '*' {
+      op = b_ch(out, op, '/'); op = b_ch(out, op, '*'); i = i + 2;
+      while i + 1 < n && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') {
+        op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1;
+      }
+      if i + 1 < n { op = b_ch(out, op, '*'); op = b_ch(out, op, '/'); i = i + 2; }
       continue;
     }
     let mut is_pub = 0;
@@ -504,9 +661,24 @@ pub fn async_expand_source(c: i64) -> i64 effects { mem } {
         let jp = tr_skip_ws(s, n, j1);
         if jp < n && mem_get_u8(s, jp) == '(' && fl > 0 {
           let pend = tr_skip_balanced(s, n, jp, '(', ')');
+          let mut eff_mask = 0;
           let mut k = pend;
           while k < n && mem_get_u8(s, k) != '{' {
-            if tr_match_kw(s, n, k, "effects") != 0 || tr_match_kw(s, n, k, "requires") != 0 || tr_match_kw(s, n, k, "ensures") != 0 {
+            if tr_match_kw(s, n, k, "effects") != 0 {
+              while k < n && mem_get_u8(s, k) != '{' { k = k + 1; }
+              if k < n {
+                let eb = tr_skip_balanced(s, n, k, '{', '}');
+                let mut ek = k + 1;
+                while ek < eb - 1 {
+                  if tr_match_kw(s, eb - 1, ek, "io") != 0 { eff_mask = bit_or(eff_mask, 2); ek = ek + 2; }
+                  else if tr_match_kw(s, eb - 1, ek, "fs_read") != 0 { eff_mask = bit_or(eff_mask, 4); ek = ek + 7; }
+                  else if tr_match_kw(s, eb - 1, ek, "fs_write") != 0 { eff_mask = bit_or(eff_mask, 8); ek = ek + 8; }
+                  else if tr_match_kw(s, eb - 1, ek, "shell") != 0 { eff_mask = bit_or(eff_mask, 16); ek = ek + 5; }
+                  else { ek = ek + 1; }
+                }
+                k = eb;
+              }
+            } else if tr_match_kw(s, n, k, "requires") != 0 || tr_match_kw(s, n, k, "ensures") != 0 {
               while k < n && mem_get_u8(s, k) != '{' { k = k + 1; }
               if k < n { k = tr_skip_balanced(s, n, k, '{', '}'); }
             } else { k = k + 1; }
@@ -517,7 +689,12 @@ pub fn async_expand_source(c: i64) -> i64 effects { mem } {
               mem_free(out); mem_free(pbox); mem_free(lbox);
               return 1;
             }
-            op = async_lower_one_fn(s, n, fp, fl, jp, pend, k, bend, out, op, is_pub);
+            let nop = async_lower_one_fn(c, s, n, i, fp, fl, jp, pend, eff_mask, k, bend, out, op, is_pub);
+            if nop < 0 {
+              mem_free(out); mem_free(pbox); mem_free(lbox);
+              return 1;
+            }
+            op = nop;
             i = bend;
             continue;
           }

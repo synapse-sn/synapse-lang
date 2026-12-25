@@ -1,0 +1,101 @@
+// Synapse Lang v5.2.0 종합 검증 스위트 (Windows + Linux x86-64 크로스플랫폼)
+// 검증 항목:
+// 1) std.async_rt + std.async_io + std.sync + std.thread + std.json 동시 임포트(충돌 0, 비-Windows ws2_32 에러 0)
+// 2) async fn v2: else if 체인 + while break/continue + 원본 effects 보존 + 문자 리터럴('"'/'}') + 블록 주석
+// 3) std/json.sn i64::MIN (-9223372036854775808) 및 제어문자(\u0007) 이스케이프
+// 4) SSA let own 커스텀 Drop 구조체 안전 폴백 (사용자 drop 호출 확인)
+use std.async_rt;
+use std.async_io;
+use std.sync;
+use std.thread;
+use std.json;
+
+struct DropProbe {
+  flag_ptr: i64,
+}
+
+impl DropProbe {
+  pub fn drop(self: DropProbe) -> i64 effects { mem } {
+    let fp = self.flag_ptr;
+    if fp != 0 { mem_set_i64(fp, 0, 777); }
+    return 0;
+  }
+}
+
+fn check_custom_drop_own(flag_ptr: i64) -> i64 effects { mem } {
+  let own dp: DropProbe = DropProbe { flag_ptr: flag_ptr };
+  return 1;
+}
+
+/* 블록 주석 내부의 async fn / #[cfg] / '}' 테스트 */
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub async fn async_v2_flow(limit: i64) -> i64 effects { io, mem, ffi } {
+  let mut i = 0;
+  let mut acc = 0;
+  let q_ch = '"';
+  let b_ch = '}';
+  while i < limit {
+    i = i + 1;
+    if i == 2 {
+      continue;
+    } else if i == 5 {
+      break;
+    } else {
+      let v = fut_yield_n(1, i * 10).await;
+      acc = acc + v;
+    }
+  }
+  if q_ch == '"' && b_ch == '}' {
+    acc = acc + 1;
+  }
+  // i=1(+10), i=2(skip), i=3(+30), i=4(+40), i=5(break) -> 80 + 1 = 81
+  return acc;
+}
+
+fn test_json_i64_min() -> i64 effects { mem } {
+  let buf = mem_alloc(128);
+  let p = json_b_i64(buf, 0, 128, -9223372036854775807 - 1);
+  // "-9223372036854775808" (20 bytes, ends with '8')
+  let ok_min = p == 20 && mem_get_u8(buf, 0) == '-' && mem_get_u8(buf, 1) == '9' && mem_get_u8(buf, 19) == '8';
+  let raw = mem_alloc(8);
+  mem_set_u8(raw, 0, 7);
+  mem_set_u8(raw, 1, 0);
+  let p2 = json_b_str(buf, 0, 128, raw);
+  // "\"\\u0007\"" (8 bytes: " \ u 0 0 0 7 ")
+  let ok_ctl = p2 == 8 && mem_get_u8(buf, 1) == '\\' && mem_get_u8(buf, 2) == 'u' && mem_get_u8(buf, 6) == '7';
+  mem_free(raw);
+  mem_free(buf);
+  if ok_min && ok_ctl { return 1; }
+  return 0;
+}
+
+pub fn main() -> i32 effects { io, mem, ffi } {
+  // 1) async fn v2 (else if + break + continue + char literals + effects)
+  let r_async = block_on(async_v2_flow(10));
+  let mut t1 = 0;
+  if r_async == 81 { t1 = 1; }
+
+  // 2) cross-platform std.async_io fut_timeout + std.sync mutex + std.thread os_mutex (no collision)
+  let r_to = block_on(fut_timeout(fut_ready(42), 50));
+  let m = mutex_new(10);
+  mutex_lock(m);
+  mutex_set(m, 99);
+  let mv = mutex_get(m);
+  mutex_unlock(m);
+  mutex_free(m);
+  let mut t2 = 0;
+  if r_to == 42 && mv == 99 { t2 = 1; }
+
+  // 3) json i64::MIN + control char escape + custom Drop let own
+  let flag = mem_alloc(8);
+  mem_set_i64(flag, 0, 0);
+  check_custom_drop_own(flag);
+  let dropped = mem_get_i64(flag, 0);
+  mem_free(flag);
+  let mut t3 = 0;
+  if test_json_i64_min() == 1 && dropped == 777 { t3 = 1; }
+
+  print_i64(t1 * 100 + t2 * 10 + t3);
+  if t1 != 1 || t2 != 1 || t3 != 1 { return 1; }
+  return 0;
+}

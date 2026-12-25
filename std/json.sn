@@ -289,20 +289,31 @@ pub fn json_b_raw(out: i64, pos: i64, cap: i64, cstr: i64) -> i64 effects { mem 
 pub fn json_b_str(out: i64, pos: i64, cap: i64, cstr: i64) -> i64 effects { mem } {
   let mut p = json_b_ch(out, pos, cap, '"');
   let mut i = 0;
-  while mem_get_u8(cstr, i) != 0 && p + 3 < cap {
+  while mem_get_u8(cstr, i) != 0 && p + 6 < cap {
     let ch = mem_get_u8(cstr, i);
     if ch == '"' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, '"'); }
     else if ch == '\\' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, '\\'); }
     else if ch == '\n' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 'n'); }
     else if ch == '\r' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 'r'); }
     else if ch == '\t' { p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 't'); }
-    else { p = json_b_ch(out, p, cap, ch); }
+    else if ch < 32 {
+      p = json_b_ch(out, p, cap, '\\'); p = json_b_ch(out, p, cap, 'u');
+      p = json_b_ch(out, p, cap, '0'); p = json_b_ch(out, p, cap, '0');
+      let hi = shr(ch, 4);
+      let lo = bit_and(ch, 15);
+      if hi < 10 { p = json_b_ch(out, p, cap, '0' + hi); } else { p = json_b_ch(out, p, cap, 'a' + hi - 10); }
+      if lo < 10 { p = json_b_ch(out, p, cap, '0' + lo); } else { p = json_b_ch(out, p, cap, 'a' + lo - 10); }
+    } else { p = json_b_ch(out, p, cap, ch); }
     i = i + 1;
   }
   return json_b_ch(out, p, cap, '"');
 }
 
 pub fn json_b_i64(out: i64, pos: i64, cap: i64, val: i64) -> i64 effects { mem } {
+  // i64::MIN (-9223372036854775808)은 부호 반전 오버플로우 방지를 위해 직접 직렬화
+  if val == -9223372036854775807 - 1 {
+    return json_b_raw(out, pos, cap, "-9223372036854775808");
+  }
   let mut p = pos;
   let mut v = val;
   if v < 0 { p = json_b_ch(out, p, cap, '-'); v = 0 - v; }

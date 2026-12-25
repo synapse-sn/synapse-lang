@@ -1,6 +1,6 @@
-# Synapse Lang (`.sn` v5.1.1) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v5.2.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 5.1.1 (풀 프로덕션 0-Dep 크로스-OS 셀프호스팅 `snc` v5.1.1 — Multi-File SourceMap & 8MB 안전 버퍼 + `#[cfg(all/any/target_env)]` + 크로스플랫폼 통합 `std/` + Linux x86-64 네이티브 셀프호스팅 고정점 + SSA-O3/ARM64 `enum`/`match`/`let own` + ARM64 `OP_SELECT`·크리티컬 엣지 PHI·IEEE-754 NaN 안전 `FCMP` + 일반화 중첩 `async fn` & `E87` 차용 가드 + 1024 로컬 슬롯 & Windows 4KB `__chkstk` 스택 프로브 + VM `.snb` v4 `CMP_JZ` 슈퍼인스트럭션 + 3-Hop 고정점 SMT)
+> **버전**: 5.2.0 (풀 프로덕션 0-Dep 크로스-OS 셀프호스팅 `snc` v5.2.0 — ARM64 확장 레지스터 `SP` & 풀 SSA OpCode(`SXTW`/`f32`/`mem_*_f32`) + SSA 1024 로컬 & `let own` 커스텀 `Drop` 건전성 + 전처리기 문자 리터럴/블록 주석 완전 대응 + `async fn` v2(`else if`/`break`/`continue`/128 스텝·로컬/`effects` 보존/줄 번호 유지) + `b4:` 전량 콘텐츠 증분 캐시 + 크로스플랫폼 `std/async_io`·`sync`·`thread` + 멀티파일 LSP `Go to Definition` + Linux `snc bootstrap`)
 > **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` / macOS Apple Silicon 7-Cmd Mach-O `arm64-macos`) · WebAssembly SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
@@ -102,7 +102,7 @@ v2:<entry_body_sha256>:<deps_opaque_interface_sha256>:<strict>:<entry_path>
 
 ---
 
-## 8. CLI 레퍼런스 (`snc v5.1.1`)
+## 8. CLI 레퍼런스 (`snc v5.2.0`)
 
 ```bash
 snc build <in.sn> [--release|-O3|-O1|-O0] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--trace <file.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]

@@ -107,7 +107,13 @@ pub fn fut_free(f: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// 유휴 폴링 백오프: Windows는 OS 양보(SwitchToThread/Sleep), 비-Windows는 크로스플랫폼 안전 폴백
+// 유휴 폴링 백오프: Windows(SwitchToThread/Sleep), Linux GNU(sched_yield/usleep), static·WASM 안전 폴백
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn rt_lc_sched_yield() -> i32 as "sched_yield";
+  fn rt_lc_usleep(usec: i64) -> i32 as "usleep";
+}
+
 #[cfg(target_os = "windows")]
 fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   if idle_ticks < 64 { return 0; }
@@ -124,7 +130,15 @@ fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
+  if idle_ticks < 64 { return 0; }
+  if idle_ticks < 256 { rt_lc_sched_yield(); }
+  else { rt_lc_usleep(1000); }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   if idle_ticks < 64 { return 0; }
   let mut spin = 0;

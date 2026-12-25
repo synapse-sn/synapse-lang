@@ -58,6 +58,16 @@ pub fn a64_sub_rr(c: i64, rd: i64, rn: i64, rm: i64) -> i64 effects { mem } {
   return a64_emit(c, bit_or(0xCB000000, bit_or(shl(bit_and(rm, 31), 16), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
 }
 
+// ADD/SUB (extended register, UXTX #0): Rn=31/Rd=31이 XZR이 아닌 실제 SP로 디코딩됨!
+// ADD Xd, SP, Xm, UXTX #0 -> 0x8B2063E0 | (rm<<16) | rd
+pub fn a64_add_sp_rx(c: i64, rd: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0x8B2063E0, bit_or(shl(bit_and(rm, 31), 16), bit_and(rd, 31))));
+}
+// SUB SP, SP, Xm, UXTX #0 -> 0xCB2063FF | (rm<<16)
+pub fn a64_sub_sp_rx(c: i64, rm: i64) -> i64 effects { mem } {
+  return a64_emit(c, bit_or(0xCB2063FF, shl(bit_and(rm, 31), 16)));
+}
+
 // ADD/SUB imm12: ADD Xd, Xn, #imm12 (0x91000000), SUB (0xD1000000)
 pub fn a64_add_imm(c: i64, rd: i64, rn: i64, imm12: i64) -> i64 effects { mem } {
   return a64_emit(c, bit_or(0x91000000, bit_or(shl(bit_and(imm12, 4095), 10), bit_or(shl(bit_and(rn, 31), 5), bit_and(rd, 31)))));
@@ -222,7 +232,7 @@ pub fn a64_load_slot(c: i64, slot_id: i64, dst: i64) -> i64 effects { mem } {
   let off = 112 + slot_id * 8;
   if off < 32760 { return a64_ldr_uoff(c, dst, 31, off); }
   a64_mov_imm64(c, 12, off);
-  a64_add_rr(c, 12, 31, 12);
+  a64_add_sp_rx(c, 12, 12);
   return a64_ldr_uoff(c, dst, 12, 0);
 }
 
@@ -230,7 +240,7 @@ pub fn a64_store_slot(c: i64, slot_id: i64, src: i64) -> i64 effects { mem } {
   let off = 112 + slot_id * 8;
   if off < 32760 { return a64_str_uoff(c, src, 31, off); }
   a64_mov_imm64(c, 12, off);
-  a64_add_rr(c, 12, 31, 12);
+  a64_add_sp_rx(c, 12, 12);
   return a64_str_uoff(c, src, 12, 0);
 }
 
@@ -549,7 +559,7 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
     while id >= 0 && next_reg <= 28 {
       if bit_and(mem_get_i64(flags, id), 1) == 0 && mem_get_i64(reg_of, id) < 0 {
         let op = mem_get_i64(ops, id);
-        if op == 3 || op == 6 || (op >= 10 && op <= 35) || op == 40 || op == 42 || op == 46 || op == 48 || op == 50 || op == 51 {
+        if op == 3 || op == 6 || (op >= 10 && op <= 38) || op == 40 || op == 42 || op == 44 || op == 46 || op == 48 || op == 50 || op == 51 {
           mem_set_i64(reg_of, id, next_reg);
           next_reg = next_reg + 1;
         }
@@ -565,7 +575,7 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
   if fsz > 0 && fsz < 4096 { a64_sub_imm(c, 31, 31, fsz); }
   else if fsz >= 4096 {
     a64_mov_imm64(c, 12, fsz);
-    a64_sub_rr(c, 31, 31, 12);
+    a64_sub_sp_rx(c, 12);
   }
   // 사용된 Callee-saved X19..X(18+n_saved) 보존
   let mut sr = 0;
@@ -658,6 +668,25 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           a64_load_val(c, sc, reg_of, oa, 9); a64_cmp_rr(c, 9, 31);
           a64_emit(c, 0xDA89A529); // CSNEG X9, X9, X9, GE (abs)
           a64_store_val(c, reg_of, id, 9);
+        } else if op == 36 {
+          // SEXT_I32: SXTW Xdr, Wra (0x93407C00 | (ra<<5) | dr)
+          let ra = a64_val_reg(c, sc, reg_of, oa, 9);
+          a64_emit(c, bit_or(0x93407C00, bit_or(shl(bit_and(ra, 31), 5), bit_and(dr, 31))));
+          if dr == 9 { a64_store_slot(c, id, 9); }
+        } else if op == 37 {
+          // F32_TO_F64: FMOV S0, Wra; FCVT D0, S0; FMOV Xdr, D0
+          let ra = a64_val_reg(c, sc, reg_of, oa, 9);
+          a64_emit(c, bit_or(0x1E270000, shl(bit_and(ra, 31), 5)));
+          a64_emit(c, 0x1E22C000);
+          a64_fmov_xd(c, dr, 0);
+          if dr == 9 { a64_store_slot(c, id, 9); }
+        } else if op == 38 {
+          // F64_TO_F32: FMOV D0, Xra; FCVT S0, D0; FMOV Wdr, S0
+          let ra = a64_val_reg(c, sc, reg_of, oa, 9);
+          a64_fmov_dx(c, 0, ra);
+          a64_emit(c, 0x1E624000);
+          a64_emit(c, bit_or(0x1E260000, bit_and(dr, 31)));
+          if dr == 9 { a64_store_slot(c, id, 9); }
         } else if op == 40 || op == 48 {
           let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10);
           a64_ldr_idx8(c, dr, ra, rb); if dr == 9 { a64_store_slot(c, id, 9); }
@@ -670,6 +699,15 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
         } else if op == 43 {
           a64_load_val(c, sc, reg_of, oa, 9); a64_load_val(c, sc, reg_of, ob, 10); a64_load_val(c, sc, reg_of, oc, 11);
           a64_emit(c, 0x382A692B);
+        } else if op == 44 {
+          // LOAD_F32 (32-bit zero-extending): LDR Wdr, [Xra, Xrb, LSL #2] (0xB8607800)
+          let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10);
+          a64_emit(c, bit_or(0xB8607800, bit_or(shl(bit_and(rb, 31), 16), bit_or(shl(bit_and(ra, 31), 5), bit_and(dr, 31)))));
+          if dr == 9 { a64_store_slot(c, id, 9); }
+        } else if op == 45 {
+          // STORE_F32: STR Wrc, [Xra, Xrb, LSL #2] (0xB8207800)
+          let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10); let rc = a64_val_reg(c, sc, reg_of, oc, 11);
+          a64_emit(c, bit_or(0xB8207800, bit_or(shl(bit_and(rb, 31), 16), bit_or(shl(bit_and(ra, 31), 5), bit_and(rc, 31)))));
         } else if op == 46 {
           let ra = a64_val_reg(c, sc, reg_of, oa, 9);
           a64_ldr_uoff(c, dr, ra, mem_get_i64(imm_arr, id));
