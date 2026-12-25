@@ -263,6 +263,30 @@ pub fn a64_store_val(c: i64, reg_of: i64, v: i64, src: i64) -> i64 effects { mem
   return a64_store_slot(c, v, src);
 }
 
+// 크리티컬 엣지(from_bb -> to_bb)에 살아있는 PHI 입력이 있는지 검사
+pub fn a64_has_edge_phis(sc: i64, from_bb: i64, to_bb: i64) -> i64 effects { mem } {
+  if to_bb < 0 { return 0; }
+  let heads = mem_get_i64(sc, 45);
+  let inext = mem_get_i64(sc, 47);
+  let ops = mem_get_i64(sc, 2);
+  let flags = mem_get_i64(sc, 9);
+  let phead = mem_get_i64(sc, 30);
+  let pbb = mem_get_i64(sc, 27);
+  let pnext = mem_get_i64(sc, 29);
+  let mut id = mem_get_i64(heads, to_bb);
+  while id >= 0 {
+    if bit_and(mem_get_i64(flags, id), 1) == 0 && mem_get_i64(ops, id) == 4 {
+      let mut pc = mem_get_i64(phead, id);
+      while pc >= 0 {
+        if mem_get_i64(pbb, pc) == from_bb { return 1; }
+        pc = mem_get_i64(pnext, pc);
+      }
+    }
+    id = mem_get_i64(inext, id);
+  }
+  return 0;
+}
+
 // 2-Phase Parallel Copy PHI 해소 (순환 스왑 a, b = b, a 안전 보장!)
 pub fn a64_emit_edge_phis(c: i64, sc: i64, reg_of: i64, from_bb: i64, to_bb: i64) -> i64 effects { mem } {
   let ninst = mem_get_i64(sc, 1);
@@ -579,7 +603,7 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
         let mut dr = mem_get_i64(reg_of, id);
         if dr < 19 || dr > 28 { dr = 9; }
         if op == 5 { a64_load_val(c, sc, reg_of, oa, dr); if dr == 9 { a64_store_slot(c, id, 9); } }
-        if op == 6 { a64_adr(c, dr, mem_get_i64(mem_get_i64(sc, 7), id)); if dr == 9 { a64_store_slot(c, id, 9); } }
+        else if op == 6 { a64_adr(c, dr, mem_get_i64(mem_get_i64(sc, 7), id)); if dr == 9 { a64_store_slot(c, id, 9); } }
         else if op == 10 { let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10); a64_add_rr(c, dr, ra, rb); if dr == 9 { a64_store_slot(c, id, 9); } }
         else if op == 11 { let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10); a64_sub_rr(c, dr, ra, rb); if dr == 9 { a64_store_slot(c, id, 9); } }
         else if op == 12 { let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10); a64_mul_rr(c, dr, ra, rb); if dr == 9 { a64_store_slot(c, id, 9); } }
@@ -626,9 +650,9 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
         } else if op == 31 {
           let ra = a64_val_reg(c, sc, reg_of, oa, 9); let rb = a64_val_reg(c, sc, reg_of, ob, 10);
           a64_fmov_dx(c, 0, ra); a64_fmov_dx(c, 1, rb);
-          a64_emit(c, 0x1E612000); // FCMP D0, D1
-          let mut fcc = 11; // LT
-          if oc == 1 { fcc = 0; } else if oc == 2 { fcc = 13; } else if oc == 3 { fcc = 12; } else if oc == 4 { fcc = 10; } else if oc == 5 { fcc = 1; }
+          a64_emit(c, 0x1E612000); // FCMP D0, D1 (IEEE-754 NaN 안전 조건 코드: MI/EQ/LS/GT/GE/NE)
+          let mut fcc = 4; // MI (<, NaN 시 False)
+          if oc == 1 { fcc = 0; } else if oc == 2 { fcc = 9; } else if oc == 3 { fcc = 12; } else if oc == 4 { fcc = 10; } else if oc == 5 { fcc = 1; }
           a64_cset(c, dr, fcc); if dr == 9 { a64_store_slot(c, id, 9); }
         } else if op == 33 {
           a64_load_val(c, sc, reg_of, oa, 9); a64_cmp_rr(c, 9, 31);
@@ -655,9 +679,10 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           let rb = a64_val_reg(c, sc, reg_of, ob, 10);
           a64_str_uoff(c, rb, ra, mem_get_i64(imm_arr, id));
         } else if op == 32 {
+          // OP_SELECT(a=tv, b=fv, cop=cond): cond != 0 ? tv : fv -> CMP X11, XZR; CSEL X9, X9, X10, NE
           a64_load_val(c, sc, reg_of, oa, 9); a64_load_val(c, sc, reg_of, ob, 10); a64_load_val(c, sc, reg_of, oc, 11);
-          a64_cmp_rr(c, 9, 31);
-          a64_emit(c, 0x9A8B1149); a64_store_val(c, reg_of, id, 9);
+          a64_cmp_rr(c, 11, 31);
+          a64_emit(c, 0x9A8A1129); a64_store_val(c, reg_of, id, 9);
         } else if op == 34 || op == 35 {
           a64_load_val(c, sc, reg_of, oa, 9); a64_load_val(c, sc, reg_of, ob, 10);
           a64_cmp_rr(c, 9, 10);
@@ -680,10 +705,20 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           }
           a64_b(c, mem_get_i64(bb_lbl, oa));
         } else if op == 61 {
+          let t_has_phi = a64_has_edge_phis(sc, cbb, ob);
+          let f_has_phi = a64_has_edge_phis(sc, cbb, oc);
+          let mut f_lbl = mem_get_i64(bb_lbl, oc);
+          if f_has_phi != 0 { f_lbl = new_lbl(c); }
           let ra = a64_val_reg(c, sc, reg_of, oa, 9);
           a64_cmp_rr(c, ra, 31);
-          a64_bcc(c, 0, mem_get_i64(bb_lbl, oc)); // B.EQ false_bb
-          a64_b(c, mem_get_i64(bb_lbl, ob));      // B true_bb
+          a64_bcc(c, 0, f_lbl); // B.EQ false_path
+          if t_has_phi != 0 { a64_emit_edge_phis(c, sc, reg_of, cbb, ob); }
+          a64_b(c, mem_get_i64(bb_lbl, ob)); // B true_bb
+          if f_has_phi != 0 {
+            bind_lbl(c, f_lbl);
+            a64_emit_edge_phis(c, sc, reg_of, cbb, oc);
+            a64_b(c, mem_get_i64(bb_lbl, oc));
+          }
         } else if op == 62 {
           a64_load_val(c, sc, reg_of, oa, 0);
           a64_b(c, epi);

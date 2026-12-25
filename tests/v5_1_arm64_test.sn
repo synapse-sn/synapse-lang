@@ -37,6 +37,40 @@ fn fib(n: i64) -> i64 effects { pure } {
   return fib(n - 1) + fib(n - 2);
 }
 
+// v5.1.1: ARM64 OP_SELECT(32) + 크리티컬 엣지 PHI(61) + IEEE-754 FCMP(31) NaN 안전 검증
+fn select_f64_nested(x: i64) -> f64 effects { pure } {
+  let score: f64 = if x > 10 {
+    let base = f64_from_i64(x);
+    base * 1.5
+  } else if x > 0 {
+    let base = f64_from_i64(x);
+    base + 0.25
+  } else {
+    -2.5
+  };
+  return score;
+}
+
+fn crit_edge_phi(flag: i64, x: i64) -> i64 effects { pure } {
+  let mut acc = x;
+  if flag != 0 {
+    acc = acc + 100;
+  }
+  return acc;
+}
+
+fn nan_fcmp_check() -> i64 effects { pure } {
+  let nan = f64_sqrt(-1.0);
+  let mut ok = 1;
+  if nan < 1.0 { ok = 0; }
+  if nan <= 1.0 { ok = 0; }
+  if nan > 1.0 { ok = 0; }
+  if nan >= 1.0 { ok = 0; }
+  if nan == nan { ok = 0; }
+  if !(nan != nan) { ok = 0; }
+  return ok;
+}
+
 pub fn main() -> i32 effects { io, mem } {
   let a0 = shape_area(Shape::Empty);
   let a1 = shape_area(Shape::Square(7));
@@ -44,11 +78,20 @@ pub fn main() -> i32 effects { io, mem } {
   let s_own = sum_owned_buf(10); // 2+4+...+20 = 110
   let f15 = fib(15);             // 610
   let fp = f64_to_i64((f64_from_i64(12) * 2.5 + 1.0) * 10.0); // 310
+  let sf1 = f64_to_i64(select_f64_nested(20) * 100.0); // 3000
+  let sf2 = f64_to_i64(select_f64_nested(4) * 100.0);  // 425
+  let sf3 = f64_to_i64(select_f64_nested(-3) * 100.0); // -250
+  let ce0 = crit_edge_phi(0, 17);  // 17
+  let ce1 = crit_edge_phi(1, 17);  // 117
+  let nan_ok = nan_fcmp_check();   // 1
 
-  let total = a0 + a1 + a2 + s_own + f15 + fp; // 0 + 49 + 45 + 110 + 610 + 310 = 1124
+  let total = a0 + a1 + a2 + s_own + f15 + fp; // 1124
   print_i64(total);
   if a0 != 0 || a1 != 49 || a2 != 45 || s_own != 110 || f15 != 610 || fp != 310 {
     return 1;
+  }
+  if sf1 != 3000 || sf2 != 425 || sf3 != -250 || ce0 != 17 || ce1 != 117 || nan_ok != 1 {
+    return 2;
   }
   return 0;
 }

@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.1.0
+﻿# ⚡ Synapse Lang (`snc`) v5.1.1
 
-> **100% Pure `.sn` Cross-OS Self-Hosting Optimizing Compiler (`Multi-File SourceMap` + `#[cfg(all/any/target_env)]` + `Linux x86-64 Native Self-Hosting` + `SSA-O3/ARM64 Enum & Own` + `Generalized Nested Async & E87 Borrow Guard` + `1024 Locals + 4KB Stack Probe` + `VM v4 CMP_JZ SuperInst` + `3-Hop SMT Closure`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Cross-OS Self-Hosting Optimizing Compiler (`Multi-File SourceMap` + `#[cfg(all/any/target_env)]` + `Linux x86-64 Native Self-Hosting` + `SSA-O3/ARM64 Enum & Own` + `ARM64 OP_SELECT/CritEdgePHI/NaN-Safe FCMP` + `Generalized Nested Async & E87 Borrow Guard` + `1024 Locals + 4KB Stack Probe` + `VM v4 CMP_JZ SuperInst` + `3-Hop SMT Closure`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v5.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v5.1.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.1) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -34,21 +34,21 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.1.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.1.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.1.1)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.1.1
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`1,986,048 B`, Windows `--release --icon assets\synapse.ico` 3-Stage Fixed Point) or `snc-linux-x86_64` (`1,952,292 B`, Cross-OS Self-Hosting Fixed Point) from [v5.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,987,072 B`, Windows `--release --icon assets\synapse.ico` 3-Stage Fixed Point) or `snc-linux-x86_64` (`1,953,594 B`, Cross-OS Self-Hosting Fixed Point) from [v5.1.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.1). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify Windows SHA-256 checksum (v5.1.0 --release --icon 3-Stage Fixed Point)
+# Verify Windows SHA-256 checksum (v5.1.1 --release --icon 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 703043303E0D2C12AEAA61AEC37847BB0424656D9CFFD634DC1AC68437BA5AE0
+# Expected: E566B4B25B53F848F5826B7E316D0762DAA51173099784B5CC6FDE0E9C492DEB
 # Linux snc-linux-x86_64 SHA-256 (Cross-OS Fixed Point):
-# Expected: 1DA37F62214A547825039306AFEB0AE8115EBF85E9B334498045BCBD1BACBCA6
+# Expected: 06F65481355188DFC31126BEB28169734C33B950D2D36D8EACBAAFF973A07C03
 
-# Install from Visual Studio Code Marketplace (official, v5.1.0)
+# Install from Visual Studio Code Marketplace (official, v5.1.1)
 code --install-extension synapse-sn.synapse-snc
 
 # Or install from Open VSX Registry (VSCodium / Cursor / Windsurf): synapse-sn.synapse-lang
@@ -70,7 +70,10 @@ cd my_app
 ..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
 ```
 
-### ✨ What's New in `v5.1.0`
+### ✨ What's New in `v5.1.1`
+- **ARM64 Backend Soundness Patch (`selfhost/snc_arm64.sn`)**: Fixed `OP_SELECT(32)` operand/encoding inversion (`CMP X11(cond), XZR; CSEL X9, X9(tv), X10(fv), NE` = `0x9A8A1129`, fixing nested `f64` `else if` expressions on ARM64), added critical-edge PHI trampolines (`a64_has_edge_phis` / `a64_emit_edge_phis`) to `BR(61)`, and switched `FCMP(31)` `<`/`<=` to IEEE-754 NaN-safe condition codes (`MI(4)` / `LS(9)`). Verified live under `qemu-aarch64` in CI on both `v5_1_arm64_test.sn` and `v4_1_0_hardening_ed25519_test.sn`.
+
+### ✨ Highlights from `v5.1.0`
 - **P0 Multi-File SourceMap, `#[cfg]` Complex Predicates & Unified `std/`**: Inline `// @sn_file` SourceMap resolving exact `file:line:col` across imported modules + LSP safe range mapping + 8MB preprocessor buffers; `#[cfg(all/any/not/target_env)]` + `b3:` target-aware incremental cache; unified cross-platform `std/sync`, `std/env`, `std/thread`, `std/net`, `std/async_rt` (cancellation-safe recursive `fut_free` with state-bit ownership flags); Linux x86-64 `rt_alloc` REX fix, native `dll_call0..4` indirect calls, and automatic `0755` ELF permissions.
 - **P1 SSA-O3/ARM64 `enum`/`match`/`let own`, Generalized `async fn` & Linux Self-Hosting**: Native SSA-O3 lowering for `enum`/`match` (`E83` exhaustiveness) and top-level `let own` auto-drop + ARM64 `LOAD_OFF`/`STORE_OFF`; arbitrary nested `while`/`if`/`else` + multi-`.await` + early `return` + `pub async fn` state machine + static `E87` (`SN-ASYNC-001`) borrow-across-`.await` guard; **Linux x86-64 native `snc-linux-x86_64` self-hosting bit-identical to Windows cross-build (`CROSS_OS_FIXED_POINT=True`)**.
 - **P2 1024 Locals + Windows 4KB Stack Probe, VM v4 `CMP_JZ` & 3-Hop SMT**: Compiler & VM local capacity expanded `256 → 1024` with Windows x64 4KB `__chkstk`-style stack probing for `>= 4KB` frames (0 overhead below 4KB); `.snb` v4 fused same-line `BLT_LOC_LOC_JZ`/`BLE_LOC_LOC_JZ` superinstructions; 3-hop Bellman-Ford Sparse Difference-Graph SMT closure with overflow & negative-cycle guard.

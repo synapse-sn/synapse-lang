@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.1.0
+﻿# ⚡ Synapse Lang (`snc`) v5.1.1
 
-> **100% 순수 `.sn` 크로스-OS 셀프호스팅 최적화 컴파일러 (`멀티파일 SourceMap` · `#[cfg(all/any/target_env)]` · `Linux x86-64 네이티브 셀프호스팅 고정점` · `SSA-O3/ARM64 enum/match/own` · `일반화 중첩 async & E87 차용 가드` · `1024 로컬 + 4KB 스택 프로브` · `VM v4 CMP_JZ 슈퍼인스트럭션` · `3-Hop SMT`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 크로스-OS 셀프호스팅 최적화 컴파일러 (`멀티파일 SourceMap` · `#[cfg(all/any/target_env)]` · `Linux x86-64 네이티브 셀프호스팅 고정점` · `SSA-O3/ARM64 enum/match/own` · `ARM64 OP_SELECT/크리티컬 PHI/NaN 안전 FCMP` · `일반화 중첩 async & E87 차용 가드` · `1024 로컬 + 4KB 스택 프로브` · `VM v4 CMP_JZ 슈퍼인스트럭션` · `3-Hop SMT`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v5.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v5.1.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.1) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -34,21 +34,21 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.1.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.1.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.1.1)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.1.1
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v5.1.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0)에서 Windows `snc.exe` (`1,986,048 B`, `--release --icon assets\synapse.ico` 3-Stage 고정점) 또는 Linux `snc-linux-x86_64` (`1,952,292 B`, 크로스-OS 자가 컴파일 고정점)를 내려받아 즉시 사용할 수 있습니다.
+[v5.1.1 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.1)에서 Windows `snc.exe` (`1,987,072 B`, `--release --icon assets\synapse.ico` 3-Stage 고정점) 또는 Linux `snc-linux-x86_64` (`1,953,594 B`, 크로스-OS 자가 컴파일 고정점)를 내려받아 즉시 사용할 수 있습니다.
 
 ```powershell
-# Windows SHA-256 무결성 검증 (v5.1.0 --release --icon 3-Stage 고정점)
+# Windows SHA-256 무결성 검증 (v5.1.1 --release --icon 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: 703043303E0D2C12AEAA61AEC37847BB0424656D9CFFD634DC1AC68437BA5AE0
+# 기대값: E566B4B25B53F848F5826B7E316D0762DAA51173099784B5CC6FDE0E9C492DEB
 # Linux snc-linux-x86_64 SHA-256 (크로스-OS 자가 컴파일 고정점):
-# 기대값: 1DA37F62214A547825039306AFEB0AE8115EBF85E9B334498045BCBD1BACBCA6
+# 기대값: 06F65481355188DFC31126BEB28169734C33B950D2D36D8EACBAAFF973A07C03
 
-# VS Code 공식 마켓플레이스에서 설치 (v5.1.0)
+# VS Code 공식 마켓플레이스에서 설치 (v5.1.1)
 code --install-extension synapse-sn.synapse-snc
 
 # Open VSX (Cursor / Windsurf / VSCodium): synapse-sn.synapse-lang
@@ -69,6 +69,9 @@ cd my_app
 # 옵트인 --hardened 빌드 (비신뢰 코드 무한루프 결정론적 연료 트랩 주입; 기본 빌드 오버헤드 0)
 ..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
 ```
+
+### ✨ `v5.1.1` 주요 패치 사항
+- **ARM64 백엔드 건전성 수정 (`selfhost/snc_arm64.sn`)**: `OP_SELECT(32)` 피연산자·인코딩 역전 수정(`CMP X11(cond), XZR; CSEL X9, X9(tv), X10(fv), NE` = `0x9A8A1129`, ARM64 `f64` 중첩 `else if` 버그 해결), `BR(61)` 크리티컬 엣지 PHI 트램펄린(`a64_has_edge_phis`/`a64_emit_edge_phis`) 추가, `FCMP(31)` `<`/`<=` IEEE-754 NaN 안전 조건 코드(`MI(4)`/`LS(9)`) 적용. CI `qemu-aarch64`에서 `v5_1_arm64_test.sn` 및 `v4_1_0_hardening_ed25519_test.sn` 실기 실행 검증.
 
 ### ✨ `v5.1.0` 주요 개편 사항
 - **P0 멀티파일 SourceMap · `#[cfg]` 복합 조건 · 크로스플랫폼 통합 `std/`**: 임포트 모듈 오류의 정확한 `file:line:col` + 캐럿 진단(LSP 안전 매핑 포함) 및 8MB 전처리 버퍼; `#[cfg(all/any/not/target_env)]` 및 `b3:` 타깃 인식 증분 캐시; `std/sync`·`env`·`thread`·`net`·`async_rt`(상태 비트 규약 기반 취소 안전 재귀 `fut_free`) 크로스플랫폼 통합; Linux x86-64 `rt_alloc` REX 수정, `dll_call0..4` 간접 호출 및 ELF `0755` 자동 권한 부여.
