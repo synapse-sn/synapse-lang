@@ -14,7 +14,26 @@
 
 ## 🚀 빠른 시작
 
-### 1. 단일 바이너리 다운로드 및 공식 에디터 확장 설치
+### 1. 1줄 자동 설치 · 패키지 매니저 · 공식 에디터 확장
+
+**방법 A — Windows 1줄 공식 설치 (권장: `snc.exe` 다운로드 + `PATH` 등록 + `.sn`/`.snb` 탐색기 아이콘 자동 연결, 관리자 권한 불필요):**
+```powershell
+irm https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/scripts/install.ps1 | iex
+```
+
+**방법 B — 패키지 매니저 (Scoop / WinGet):**
+```powershell
+# Scoop (이 저장소 자체가 공식 Scoop 버킷 — PATH 및 .sn/.snb 아이콘 자동 등록)
+scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
+scoop install synapse
+# 또는 1줄 직접 설치:
+scoop install https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/bucket/synapse.json
+
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/4.6.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\4.6.0
+```
+
+**방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
 [v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,894,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
 
 ```powershell
