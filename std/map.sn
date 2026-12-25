@@ -1,68 +1,67 @@
-// Synapse Lang 표준 라이브러리 — 오픈 어드레싱 해시맵 Map<i64, i64> (std/map.sn)
-// 헤더 레이아웃: [0]=states(0=empty,1=used,2=tombstone), [1]=keys, [2]=vals, [3]=cap, [4]=len, [5]=filled (48B)
+// Synapse Lang 표준 라이브러리 — 64-bit SplitMix64 인터리브드 오픈 어드레싱 해시맵 Map<i64, i64> (std/map.sn)
+// 헤더 레이아웃 (32B): [0]=entries(cap * 24B: [i*3+0]=state(0=empty,1=used,2=tombstone), [i*3+1]=key, [i*3+2]=val), [1]=cap, [2]=len, [3]=filled
+// - 64비트 전 비트 SplitMix64 믹싱으로 상위 비트 포인터/해시 충돌 해소
+// - 단일 인터리브드 엔트리 버퍼로 할당 4회 -> 2회, 조회 시 L1/L2 캐시 미스 1회로 축소
 
 pub fn map_slot(k: i64, cap: i64) -> i64
   requires { cap > 0 }
   effects { pure }
 {
-  let mut x = bit_xor(k, shr(k, 16));
-  x = x * 73244475;
-  x = bit_xor(x, shr(x, 16));
-  x = bit_and(x, 2147483647);
-  return x % cap;
+  // SplitMix64 혼합 (전 64비트 엔트로피 보존, 비음수 63비트 마스크 후 cap 모듈로)
+  let mut z = k + -7046029254386353131;
+  z = bit_xor(z, shr(z, 30)) * -4658895280553007687;
+  z = bit_xor(z, shr(z, 27)) * -7723592293110705685;
+  z = bit_xor(z, shr(z, 31));
+  z = bit_and(z, 9223372036854775807);
+  return z % cap;
 }
 
 pub fn map_new(init_cap: i64) -> i64 effects { mem } {
   let mut c = init_cap;
   if c < 8 { c = 8; }
   if c > 16777216 { return 0; }
-  let m = mem_alloc(48);
+  let m = mem_alloc(32);
   if m == 0 { return 0; }
-  let st = mem_alloc(c * 8);
-  let ks = mem_alloc(c * 8);
-  let vs = mem_alloc(c * 8);
-  if st == 0 || ks == 0 || vs == 0 {
-    if st != 0 { mem_free(st); }
-    if ks != 0 { mem_free(ks); }
-    if vs != 0 { mem_free(vs); }
+  let ent = mem_alloc(c * 24);
+  if ent == 0 {
     mem_free(m);
     return 0;
   }
-  mem_set_i64(m, 0, st);
-  mem_set_i64(m, 1, ks);
-  mem_set_i64(m, 2, vs);
-  mem_set_i64(m, 3, c);
-  mem_set_i64(m, 4, 0);
-  mem_set_i64(m, 5, 0);
+  mem_set_i64(m, 0, ent);
+  mem_set_i64(m, 1, c);
+  mem_set_i64(m, 2, 0);
+  mem_set_i64(m, 3, 0);
   return m;
 }
 
 pub fn map_len(m: i64) -> i64 effects { mem } {
   if m == 0 { return 0; }
-  return mem_get_i64(m, 4);
+  return mem_get_i64(m, 2);
 }
 
-pub fn map_insert_raw(states: i64, keys: i64, vals: i64, cap: i64, k: i64, v: i64) -> i64
+pub fn map_insert_raw(ent: i64, cap: i64, k: i64, v: i64) -> i64
   requires { cap > 0 }
   effects { mem }
 {
-  if states == 0 || keys == 0 || vals == 0 || cap <= 0 { return -1; }
+  if ent == 0 || cap <= 0 { return -1; }
   let mut idx = map_slot(k, cap);
   let mut first_tomb = -1;
   let mut step: i64 = 0;
   while step < cap {
-    let st = mem_get_i64(states, idx);
+    let base = idx * 3;
+    let st = mem_get_i64(ent, base);
     if st == 0 {
       let mut dst = idx;
       if first_tomb >= 0 { dst = first_tomb; }
-      mem_set_i64(states, dst, 1);
-      mem_set_i64(keys, dst, k);
-      mem_set_i64(vals, dst, v);
+      let db = dst * 3;
+      mem_set_i64(ent, db, 1);
+      mem_set_i64(ent, db + 1, k);
+      mem_set_i64(ent, db + 2, v);
       if first_tomb >= 0 { return 1; }
       return 2;
     }
-    if st == 1 && mem_get_i64(keys, idx) == k {
-      mem_set_i64(vals, idx, v);
+    if st == 1 && mem_get_i64(ent, base + 1) == k {
+      mem_set_i64(ent, base + 2, v);
       return 0;
     }
     if st == 2 && first_tomb < 0 {
@@ -80,48 +79,35 @@ pub fn map_rehash(m: i64, ncap: i64) -> i64
   effects { mem }
 {
   if m == 0 || ncap <= 0 || ncap > 16777216 { return -1; }
-  let ost = mem_get_i64(m, 0);
-  let ok = mem_get_i64(m, 1);
-  let ov = mem_get_i64(m, 2);
-  let ocap = mem_get_i64(m, 3);
-  let nst = mem_alloc(ncap * 8);
-  let nk = mem_alloc(ncap * 8);
-  let nv = mem_alloc(ncap * 8);
-  if nst == 0 || nk == 0 || nv == 0 {
-    if nst != 0 { mem_free(nst); }
-    if nk != 0 { mem_free(nk); }
-    if nv != 0 { mem_free(nv); }
-    return -1;
-  }
+  let oent = mem_get_i64(m, 0);
+  let ocap = mem_get_i64(m, 1);
+  let nent = mem_alloc(ncap * 24);
+  if nent == 0 { return -1; }
   let mut i: i64 = 0;
   let mut nlen: i64 = 0;
   while i < ocap {
-    if mem_get_i64(ost, i) == 1 {
-      map_insert_raw(nst, nk, nv, ncap, mem_get_i64(ok, i), mem_get_i64(ov, i));
+    let ob = i * 3;
+    if mem_get_i64(oent, ob) == 1 {
+      map_insert_raw(nent, ncap, mem_get_i64(oent, ob + 1), mem_get_i64(oent, ob + 2));
       nlen = nlen + 1;
     }
     i = i + 1;
   }
-  mem_free(ost);
-  mem_free(ok);
-  mem_free(ov);
-  mem_set_i64(m, 0, nst);
-  mem_set_i64(m, 1, nk);
-  mem_set_i64(m, 2, nv);
-  mem_set_i64(m, 3, ncap);
-  mem_set_i64(m, 4, nlen);
-  mem_set_i64(m, 5, nlen);
+  mem_free(oent);
+  mem_set_i64(m, 0, nent);
+  mem_set_i64(m, 1, ncap);
+  mem_set_i64(m, 2, nlen);
+  mem_set_i64(m, 3, nlen);
   return 0;
 }
 
 pub fn map_put(m: i64, k: i64, v: i64) -> i64 effects { mem } {
   if m == 0 { return -1; }
-  let cap = mem_get_i64(m, 3);
-  let len = mem_get_i64(m, 4);
-  let filled = mem_get_i64(m, 5);
+  let cap = mem_get_i64(m, 1);
+  let len = mem_get_i64(m, 2);
+  let filled = mem_get_i64(m, 3);
   if cap <= 0 { return -1; }
   if filled * 10 >= cap * 7 {
-    // 툼스톤이 지배적(실제 len < cap*50%)이면 용량 2배 확장 대신 동일 cap 재해싱으로 툼스톤 청소 (무한 확장 DoS 차단)
     let mut ncap = cap;
     if len * 10 >= cap * 5 {
       if cap > 8388608 { return -1; }
@@ -129,30 +115,30 @@ pub fn map_put(m: i64, k: i64, v: i64) -> i64 effects { mem } {
     }
     if map_rehash(m, ncap) != 0 { return -1; }
   }
-  let cur_cap = mem_get_i64(m, 3);
+  let cur_cap = mem_get_i64(m, 1);
   if cur_cap <= 0 { return -1; }
-  let res = map_insert_raw(mem_get_i64(m, 0), mem_get_i64(m, 1), mem_get_i64(m, 2), cur_cap, k, v);
+  let res = map_insert_raw(mem_get_i64(m, 0), cur_cap, k, v);
   if res == 1 {
-    mem_set_i64(m, 4, mem_get_i64(m, 4) + 1);
+    mem_set_i64(m, 2, mem_get_i64(m, 2) + 1);
   } else if res == 2 {
-    mem_set_i64(m, 4, mem_get_i64(m, 4) + 1);
-    mem_set_i64(m, 5, mem_get_i64(m, 5) + 1);
+    mem_set_i64(m, 2, mem_get_i64(m, 2) + 1);
+    mem_set_i64(m, 3, mem_get_i64(m, 3) + 1);
   }
   return 0;
 }
 
 pub fn map_find_idx(m: i64, k: i64) -> i64 effects { mem } {
   if m == 0 { return -1; }
-  let states = mem_get_i64(m, 0);
-  let keys = mem_get_i64(m, 1);
-  let cap = mem_get_i64(m, 3);
-  if states == 0 || keys == 0 || cap <= 0 { return -1; }
+  let ent = mem_get_i64(m, 0);
+  let cap = mem_get_i64(m, 1);
+  if ent == 0 || cap <= 0 { return -1; }
   let mut idx = map_slot(k, cap);
   let mut step: i64 = 0;
   while step < cap {
-    let st = mem_get_i64(states, idx);
+    let base = idx * 3;
+    let st = mem_get_i64(ent, base);
     if st == 0 { return -1; }
-    if st == 1 && mem_get_i64(keys, idx) == k { return idx; }
+    if st == 1 && mem_get_i64(ent, base + 1) == k { return idx; }
     idx = idx + 1;
     if idx >= cap { idx = 0; }
     step = step + 1;
@@ -168,22 +154,28 @@ pub fn map_has(m: i64, k: i64) -> i64 effects { mem } {
 pub fn map_get(m: i64, k: i64, def: i64) -> i64 effects { mem } {
   let idx = map_find_idx(m, k);
   if idx < 0 { return def; }
-  return mem_get_i64(mem_get_i64(m, 2), idx);
+  return mem_get_i64(mem_get_i64(m, 0), idx * 3 + 2);
+}
+
+// 모호성 없는 조회: 존재하면 out_val[0]에 기록 후 1 반환, 미존재 시 0 반환
+pub fn map_try_get(m: i64, k: i64, out_val: i64) -> i64 effects { mem } {
+  let idx = map_find_idx(m, k);
+  if idx < 0 { return 0; }
+  if out_val != 0 { mem_set_i64(out_val, 0, mem_get_i64(mem_get_i64(m, 0), idx * 3 + 2)); }
+  return 1;
 }
 
 pub fn map_del(m: i64, k: i64) -> i64 effects { mem } {
   let idx = map_find_idx(m, k);
   if idx < 0 { return 0; }
-  mem_set_i64(mem_get_i64(m, 0), idx, 2);
-  mem_set_i64(m, 4, mem_get_i64(m, 4) - 1);
+  mem_set_i64(mem_get_i64(m, 0), idx * 3, 2);
+  mem_set_i64(m, 2, mem_get_i64(m, 2) - 1);
   return 1;
 }
 
 pub fn map_free(m: i64) -> i64 effects { mem } {
   if m == 0 { return 0; }
   mem_free(mem_get_i64(m, 0));
-  mem_free(mem_get_i64(m, 1));
-  mem_free(mem_get_i64(m, 2));
   mem_free(m);
   return 0;
 }

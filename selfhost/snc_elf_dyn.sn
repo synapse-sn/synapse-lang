@@ -60,7 +60,8 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
   let got_off = align_up(dyn_off + dyn_sz, 8);
   let mut got_sz = ext_fcnt * 8;
   if got_sz <= 0 { got_sz = 8; }
-  let total = got_off + got_sz;
+  let slab_meta_off = align_up(got_off + got_sz, 16);
+  let total = slab_meta_off + 128;
   if total > 6291456 { return -1; }
   cset(c, 137, text_off);
 
@@ -163,17 +164,21 @@ pub fn build_elf64_dyn_exe(c: i64) -> i64 effects { mem } {
     ri = ri + 1;
   }
 
-  // 10) IAT/GOT 호출 패치 (sid = 19 + eidx -> got_off + eidx*8)
+  // 10) IAT/GOT 호출 및 슬랩 메타데이터(sid == -2) 패치
   let ni = cget(c, 19);
   let mut pi = 0;
   while pi < ni {
     let ppos = mem_get_i64(cget(c, 16), pi);
     let nrip = mem_get_i64(cget(c, 17), pi);
     let sid = mem_get_i64(cget(c, 18), pi);
-    let eidx = sid - 19;
-    if eidx < 0 || eidx >= ext_fcnt { return -1; }
-    let target_va = got_off + eidx * 8;
-    buf_u32(code, ppos, target_va - (text_off + nrip));
+    if sid == -2 {
+      buf_u32(code, ppos, slab_meta_off - (text_off + nrip));
+    } else {
+      let eidx = sid - 19;
+      if eidx < 0 || eidx >= ext_fcnt { return -1; }
+      let target_va = got_off + eidx * 8;
+      buf_u32(code, ppos, target_va - (text_off + nrip));
+    }
     pi = pi + 1;
   }
 
@@ -317,9 +322,20 @@ pub fn build_elf64_so(c: i64) -> i64 effects { mem } {
   let rw_off = align_up(rx_end, 0x1000);
   let dyn_off = rw_off;
   let dyn_sz = 8 * 16; // HASH, STRTAB, SYMTAB, STRSZ, SYMENT, FLAGS(0), SONAME(opt)/NULL
-  let total = dyn_off + dyn_sz;
+  let slab_meta_off = align_up(dyn_off + dyn_sz, 16);
+  let total = slab_meta_off + 128;
   if total > 6291456 { return -1; }
   cset(c, 137, text_off);
+
+  // 슬랩 메타데이터(sid == -2) 패치
+  let ni_so = cget(c, 19);
+  let mut pi_so = 0;
+  while pi_so < ni_so {
+    if mem_get_i64(cget(c, 18), pi_so) == -2 {
+      buf_u32(code, mem_get_i64(cget(c, 16), pi_so), slab_meta_off - (text_off + mem_get_i64(cget(c, 17), pi_so)));
+    }
+    pi_so = pi_so + 1;
+  }
 
   let mut zi = 0;
   while zi < total { mem_set_u8(elf, zi, 0); zi = zi + 1; }

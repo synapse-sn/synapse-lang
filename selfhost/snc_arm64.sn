@@ -757,37 +757,95 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
   a64_movz(c, 0, 0, 0);
   a64_epi_fp(c);
 
-  // 2) __sn_alloc(X0=size): Linux ARM64는 64KB 슬랩 고속 범프 풀(<=2KB, syscall 0회!) + 대형 mmap
+  // 2) __sn_alloc(X0=size): Linux ARM64 7-Size-Class(32..2048B) 프리리스트 + 64KB 슬랩 + LDAXR/STXR 스핀락 (0-누수·스레드 안전)
   bind_lbl(c, cget(c, 32));
   a64_pro_fp(c);
   a64_sub_imm(c, 31, 31, 32);
   let l_alloc_fail = new_lbl(c);
   let l_alloc_done = new_lbl(c);
   if is_macos == 0 {
-    // aligned = (size + 31) & ~15
-    a64_add_imm(c, 9, 0, 31);
-    a64_mov_imm64(c, 10, -16);
-    a64_alu_rr(c, 0x8A000000, 9, 9, 10); // X9 = aligned (헤더 16B 포함)
-    a64_movz(c, 10, 2048, 0);
-    a64_cmp_rr(c, 9, 10);
     let l_big_mmap = new_lbl(c);
+    let l_cls_loop = new_lbl(c);
+    let l_cls_done = new_lbl(c);
+    let l_spin_a = new_lbl(c);
+    let l_slab_carve = new_lbl(c);
     let l_new_slab = new_lbl(c);
-    a64_bcc(c, 12, l_big_mmap);          // B.GT big_mmap (> 2048B)
-    a64_movz(c, 11, 0x80, 1);            // X11 = 0x800000 (.bss 풀 메타데이터)
-    a64_ldr_uoff(c, 12, 11, 0);          // X12 = slab_cur
-    a64_ldr_uoff(c, 13, 11, 8);          // X13 = slab_end
-    a64_cmp_rr(c, 12, 31);
-    a64_bcc(c, 0, l_new_slab);           // B.EQ new_slab (초기 상태)
-    a64_add_rr(c, 14, 12, 9);            // X14 = slab_cur + aligned
-    a64_cmp_rr(c, 14, 13);
-    a64_bcc(c, 12, l_new_slab);          // B.GT new_slab (슬랩 부족)
-    a64_str_uoff(c, 14, 11, 0);          // slab_cur = X14
-    a64_movz(c, 15, 0, 0);
-    a64_str_uoff(c, 15, 12, 0);          // [base+0] = 0 (슬랩 마커)
-    a64_add_imm(c, 0, 12, 16);           // return base + 16
+    let l_zero_loop = new_lbl(c);
+    let l_zero_done = new_lbl(c);
+    let l_slab_fail = new_lbl(c);
+
+    // if size > 2048 -> l_big_mmap
+    a64_movz(c, 10, 2048, 0);
+    a64_cmp_rr(c, 0, 10);
+    a64_bcc(c, 12, l_big_mmap);          // B.GT big_mmap
+
+    // size class 계산: X9=cls(0..6), X10=slot(32,64,128,256,512,1024,2048)
+    a64_movz(c, 9, 0, 0);
+    a64_movz(c, 10, 32, 0);
+    bind_lbl(c, l_cls_loop);
+    a64_cmp_rr(c, 10, 0);
+    a64_bcc(c, 10, l_cls_done);          // B.GE cls_done
+    a64_add_rr(c, 10, 10, 10);           // slot <<= 1
+    a64_add_imm(c, 9, 9, 1);             // cls += 1
+    a64_b(c, l_cls_loop);
+    bind_lbl(c, l_cls_done);
+
+    // X11 = 0x800000 (.bss 풀 메타), X12 = &spinlock (0x800010), 스핀락 획득
+    a64_movz(c, 11, 0x80, 1);
+    a64_add_imm(c, 12, 11, 16);
+    a64_movz(c, 13, 1, 0);
+    bind_lbl(c, l_spin_a);
+    a64_emit(c, 0x885FFD8E);             // LDAXR W14, [X12]
+    a64_cmp_rr(c, 14, 31);
+    a64_bcc(c, 1, l_spin_a);             // B.NE spin
+    a64_emit(c, 0x880F7D8D);             // STXR W15, W13, [X12]
+    a64_cmp_rr(c, 15, 31);
+    a64_bcc(c, 1, l_spin_a);             // B.NE spin
+
+    // X13 = &free_head[cls] = 0x800018 + cls*8
+    a64_add_imm(c, 13, 11, 24);
+    a64_ldr_idx8(c, 14, 13, 9);          // X14 = head = free_head[cls]
+    a64_cmp_rr(c, 14, 31);
+    a64_bcc(c, 0, l_slab_carve);         // B.EQ empty -> carve slab
+
+    // 프리리스트 히트! head 팝 + 스핀락 해제 + payload 0 초기화
+    a64_ldr_uoff(c, 15, 14, 8);          // X15 = next_free
+    a64_str_idx8(c, 15, 13, 9);          // free_head[cls] = next_free
+    a64_emit(c, 0x889FFD9F);             // STLR WZR, [X12] (release spinlock)
+    a64_add_imm(c, 0, 14, 16);           // X0 = payload ptr (head + 16)
+    a64_mov_rr(c, 14, 0);                // cursor = payload
+    a64_add_rr(c, 15, 0, 10);            // end = payload + slot
+    bind_lbl(c, l_zero_loop);
+    a64_cmp_rr(c, 14, 15);
+    a64_bcc(c, 10, l_zero_done);         // B.GE done
+    a64_str_uoff(c, 31, 14, 0);          // [cursor] = 0
+    a64_add_imm(c, 14, 14, 8);
+    a64_b(c, l_zero_loop);
+    bind_lbl(c, l_zero_done);
     a64_b(c, l_alloc_done);
+
+    // 슬랩에서 total = slot + 16 바이트 절단
+    bind_lbl(c, l_slab_carve);
+    a64_add_imm(c, 15, 10, 16);          // X15 = total (16B 정렬)
+    a64_ldr_uoff(c, 13, 11, 0);          // X13 = slab_cur
+    a64_ldr_uoff(c, 14, 11, 8);          // X14 = slab_end
+    a64_cmp_rr(c, 13, 31);
+    a64_bcc(c, 0, l_new_slab);           // B.EQ 초기 슬랩 할당
+    a64_add_rr(c, 0, 13, 15);            // X0 = slab_cur + total
+    a64_cmp_rr(c, 0, 14);
+    a64_bcc(c, 12, l_new_slab);          // B.GT 슬랩 부족
+    a64_str_uoff(c, 0, 11, 0);           // slab_cur = X0
+    // [base+0] = -(cls + 1)
+    a64_add_imm(c, 14, 9, 1);
+    a64_sub_rr(c, 14, 31, 14);           // -(cls + 1)
+    a64_str_uoff(c, 14, 13, 0);
+    a64_emit(c, 0x889FFD9F);             // STLR WZR, [X12] (release spinlock)
+    a64_add_imm(c, 0, 13, 16);           // return base + 16
+    a64_b(c, l_alloc_done);
+
     bind_lbl(c, l_new_slab);
-    a64_str_uoff(c, 9, 31, 8);           // [SP+8] = aligned
+    a64_str_uoff(c, 9, 31, 0);           // [SP+0] = cls
+    a64_str_uoff(c, 15, 31, 8);          // [SP+8] = total
     a64_movz(c, 0, 0, 0);
     a64_movz(c, 1, 1, 1);                // X1 = 65536 (64KB 슬랩)
     a64_movz(c, 2, 3, 0);                // PROT_READ | PROT_WRITE
@@ -797,18 +855,29 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
     a64_movz(c, 8, 222, 0);              // Linux ARM64 SYS_mmap = 222
     a64_svc(c, 0);
     a64_cmp_rr(c, 0, 31);
-    a64_bcc(c, 13, l_alloc_fail);
-    a64_ldr_uoff(c, 9, 31, 8);           // aligned
+    a64_bcc(c, 13, l_slab_fail);
+    a64_ldr_uoff(c, 9, 31, 0);           // cls
+    a64_ldr_uoff(c, 15, 31, 8);          // total
     a64_movz(c, 11, 0x80, 1);            // 0x800000
-    a64_add_rr(c, 14, 0, 9);             // base + aligned
+    a64_add_imm(c, 12, 11, 16);          // &spinlock
+    a64_add_rr(c, 14, 0, 15);            // base + total
     a64_movz(c, 13, 1, 1);               // 65536
     a64_add_rr(c, 13, 0, 13);            // base + 65536
     a64_str_uoff(c, 14, 11, 0);          // slab_cur
     a64_str_uoff(c, 13, 11, 8);          // slab_end
-    a64_movz(c, 15, 0, 0);
-    a64_str_uoff(c, 15, 0, 0);           // [base+0] = 0 (슬랩 마커)
+    a64_add_imm(c, 14, 9, 1);
+    a64_sub_rr(c, 14, 31, 14);           // -(cls + 1)
+    a64_str_uoff(c, 14, 0, 0);           // [base+0] = -(cls + 1)
+    a64_emit(c, 0x889FFD9F);             // STLR WZR, [X12] (release spinlock)
     a64_add_imm(c, 0, 0, 16);
     a64_b(c, l_alloc_done);
+
+    bind_lbl(c, l_slab_fail);
+    a64_movz(c, 11, 0x80, 1);
+    a64_add_imm(c, 12, 11, 16);
+    a64_emit(c, 0x889FFD9F);             // STLR WZR, [X12] (release on OOM)
+    a64_b(c, l_alloc_fail);
+
     bind_lbl(c, l_big_mmap);
   }
   a64_add_imm(c, 9, 0, 16);          // X9 = size + 16 (헤더 포함)
@@ -842,16 +911,46 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
   bind_lbl(c, l_alloc_done);
   a64_epi_fp(c);
 
-  // 3) __sn_free(X0=ptr) -> NULL/슬랩 마커(0) 안전 검사 + 대형 할당은 즉시 munmap
+  // 3) __sn_free(X0=ptr) -> tag<0이면 Size-Class 프리리스트 O(1) 회수, tag>0이면 즉시 munmap
   bind_lbl(c, cget(c, 70));
   a64_pro_fp(c);
   let l_free_done = new_lbl(c);
   a64_cmp_rr(c, 0, 31);
   a64_bcc(c, 0, l_free_done);        // B.EQ NULL no-op
   a64_sub_imm(c, 0, 0, 16);          // base = ptr - 16
-  a64_ldr_uoff(c, 1, 0, 0);          // X1 = exact mmap_len (0이면 64KB 슬랩 소속)
+  a64_ldr_uoff(c, 1, 0, 0);          // X1 = tag (<0: -(cls+1), >0: mmap_len)
   a64_cmp_rr(c, 1, 31);
-  a64_bcc(c, 13, l_free_done);       // B.LE skip munmap
+  if is_macos == 0 {
+    let l_free_mmap = new_lbl(c);
+    let l_spin_f = new_lbl(c);
+    a64_bcc(c, 12, l_free_mmap);     // B.GT mmap_len
+    a64_bcc(c, 0, l_free_done);      // B.EQ 0 -> no-op
+    // cls = (-tag) - 1 (0..6 범위 검사)
+    a64_sub_rr(c, 9, 31, 1);         // -tag
+    a64_sub_imm(c, 9, 9, 1);         // cls
+    a64_movz(c, 10, 7, 0);
+    a64_cmp_rr(c, 9, 10);
+    a64_bcc(c, 10, l_free_done);     // B.GE invalid -> skip
+    a64_movz(c, 11, 0x80, 1);        // 0x800000
+    a64_add_imm(c, 12, 11, 16);      // &spinlock
+    a64_movz(c, 13, 1, 0);
+    bind_lbl(c, l_spin_f);
+    a64_emit(c, 0x885FFD8E);         // LDAXR W14, [X12]
+    a64_cmp_rr(c, 14, 31);
+    a64_bcc(c, 1, l_spin_f);
+    a64_emit(c, 0x880F7D8D);         // STXR W15, W13, [X12]
+    a64_cmp_rr(c, 15, 31);
+    a64_bcc(c, 1, l_spin_f);
+    a64_add_imm(c, 13, 11, 24);      // &free_head[0]
+    a64_ldr_idx8(c, 14, 13, 9);      // old_head
+    a64_str_uoff(c, 14, 0, 8);       // [base+8] = old_head
+    a64_str_idx8(c, 0, 13, 9);       // free_head[cls] = base
+    a64_emit(c, 0x889FFD9F);         // STLR WZR, [X12]
+    a64_b(c, l_free_done);
+    bind_lbl(c, l_free_mmap);
+  } else {
+    a64_bcc(c, 13, l_free_done);     // B.LE skip munmap
+  }
   if is_macos != 0 {
     a64_movz(c, 16, 73, 0);          // macOS SYS_munmap = 73
     a64_svc(c, 0x80);

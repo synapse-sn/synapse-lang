@@ -275,6 +275,48 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   return 0;
 }
 
+// v5.0 0-Dep Chrome Trace Event JSON (ui.perfetto.dev / chrome://tracing 호환)
+fn trace_append_event(b: i64, p0: i64, name: i64, ts_us: i64, dur_us: i64, comma: i64) -> i64 effects { mem } {
+  let mut p = p0;
+  if comma != 0 { p = b_ch(b, p, ','); }
+  p = b_append_cstr(b, p, "{\"name\":\"");
+  p = b_append_cstr(b, p, name);
+  p = b_append_cstr(b, p, "\",\"cat\":\"snc\",\"ph\":\"X\",\"ts\":");
+  p = b_append_u64(b, p, ts_us);
+  p = b_append_cstr(b, p, ",\"dur\":");
+  p = b_append_u64(b, p, dur_us);
+  p = b_append_cstr(b, p, ",\"pid\":1,\"tid\":1}");
+  return p;
+}
+
+fn write_trace_json(c: i64, trace_p: i64) -> i64 effects { fs_write, mem } {
+  let b = mem_alloc(8192);
+  let t0 = cget(c, 192);
+  let t1 = cget(c, 193);
+  let t2 = cget(c, 194);
+  let t3 = cget(c, 195);
+  let t4 = cget(c, 196);
+  let t5 = cget(c, 197);
+  let t6 = cget(c, 198);
+  let mut d0 = t1 - t0; if d0 < 0 { d0 = 0; }
+  let mut d1 = t2 - t1; if d1 < 0 { d1 = 0; }
+  let mut d2 = t3 - t2; if d2 < 0 { d2 = 0; }
+  let mut d3 = t4 - t3; if d3 < 0 { d3 = 0; }
+  let mut d4 = t5 - t4; if d4 < 0 { d4 = 0; }
+  let mut d5 = t6 - t5; if d5 < 0 { d5 = 0; }
+  let mut p = b_append_cstr(b, 0, "{\"traceEvents\":[");
+  p = trace_append_event(b, p, "read_uses", 0, d0 * 1000, 0);
+  p = trace_append_event(b, p, "tokenize", (t1 - t0) * 1000, d1 * 1000, 1);
+  p = trace_append_event(b, p, "own_check", (t2 - t0) * 1000, d2 * 1000, 1);
+  p = trace_append_event(b, p, "scan_lto", (t3 - t0) * 1000, d3 * 1000, 1);
+  p = trace_append_event(b, p, "codegen", (t4 - t0) * 1000, d4 * 1000, 1);
+  p = trace_append_event(b, p, "emit_bin", (t5 - t0) * 1000, d5 * 1000, 1);
+  p = b_append_cstr(b, p, "]}\n");
+  fs_write_bytes(trace_p, b, p);
+  mem_free(b);
+  return 0;
+}
+
 fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let t0 = sys_time_ms();
   let pkg = mem_alloc(256);
@@ -292,10 +334,13 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut use_pgo_gen = 0;
   let mut use_inc = 0;
   let mut use_wit = 0;
+  let mut hard_fuel = 0;
   let pgo_p = mem_alloc(1024);
   mem_set_u8(pgo_p, 0, 0);
   let icon_p = mem_alloc(1024);
   mem_set_u8(icon_p, 0, 0);
+  let trace_p = mem_alloc(1024);
+  mem_set_u8(trace_p, 0, 0);
 
   // 기본 out_dir = "out", pkg = "app"
   b_ch(out_dir, 0, 'o'); b_ch(out_dir, 1, 'u'); b_ch(out_dir, 2, 't'); mem_set_u8(out_dir, 3, 0);
@@ -381,6 +426,26 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       idx = idx + 1;
       cli_arg_copy(idx, icon_p, 1020);
       idx = idx + 1;
+    } else if al == 7 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq5(arg, 2, 5, 't', 'r', 'a', 'c', 'e') {
+      idx = idx + 1;
+      cli_arg_copy(idx, trace_p, 1020);
+      idx = idx + 1;
+    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'h', 'a', 'r', 'd') && eq4(arg, 6, 4, 'e', 'n', 'e', 'd') {
+      if hard_fuel == 0 { hard_fuel = 10000000; }
+      idx = idx + 1;
+    } else if al == 6 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'f', 'u', 'e', 'l') {
+      idx = idx + 1;
+      let fbuf = mem_alloc(64);
+      let fl = cli_arg_copy(idx, fbuf, 60);
+      let mut fv = 0;
+      let mut fi = 0;
+      while fi < fl && mem_get_u8(fbuf, fi) >= '0' && mem_get_u8(fbuf, fi) <= '9' {
+        fv = fv * 10 + (mem_get_u8(fbuf, fi) - '0');
+        fi = fi + 1;
+      }
+      mem_free(fbuf);
+      if fv > 0 { hard_fuel = fv; }
+      idx = idx + 1;
     } else if mem_get_u8(arg, 0) == '-' {
       idx = idx + 1;
     } else {
@@ -404,6 +469,8 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   cset(c, 180, use_lto);
   cset(c, 184, use_pgo_gen);
   cset(c, 185, use_inc);
+  cset(c, 200, hard_fuel);
+  if mem_get_u8(trace_p, 0) != 0 { cset(c, 199, 1); }
   if mem_get_u8(pgo_p, 0) != 0 { cset(c, 181, pgo_p); }
   if mem_get_u8(icon_p, 0) != 0 {
     let ibuf = mem_alloc(262144);
@@ -476,6 +543,9 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let bin_sz = mem_get_i64(sz_box, 0);
   if has_map != 0 {
     write_emit_map_json(c, entry, out_p, map_p, bin_sz, is_dll);
+  }
+  if mem_get_u8(trace_p, 0) != 0 {
+    write_trace_json(c, trace_p);
   }
   if has_dbg != 0 {
     write_debug_symbols_json(c, entry, out_p, bin_sz, is_dll);

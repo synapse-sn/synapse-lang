@@ -30,6 +30,7 @@ use snc_pgo_lto;
 use snc_traits;
 use snc_generics;
 use snc_macro;
+use snc_cfg;
 use snc_async;
 use snc_dwarf_pdb;
 use snc_arm64;
@@ -240,6 +241,9 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 189, mem_alloc(512));    // 189: err_pos_arr[64]
   mem_set_i64(c, 190, 0);                 // 190: icon_buf (PE32+ .rsrc ICO 버퍼)
   mem_set_i64(c, 191, 0);                 // 191: icon_len (ICO 바이트 길이)
+  mem_set_i64(c, 192, 0);                 // 192..198: --trace 단계별 타임스탬프 (t0..t6)
+  mem_set_i64(c, 199, 0);                 // 199: trace_enabled
+  mem_set_i64(c, 200, 0);                 // 200: hardened_mode (P3)
   return c;
 }
 
@@ -279,6 +283,31 @@ pub fn ctx_free(c: i64) -> i64 effects { mem } {
   if mem_get_i64(c, 188) != 0 { mem_free(mem_get_i64(c, 188)); }
   if mem_get_i64(c, 189) != 0 { mem_free(mem_get_i64(c, 189)); }
   mem_free(c);
+  return 0;
+}
+
+// O(1) 컴파일러 컨텍스트 재사용 초기화 (LSP/DAP/REPL/vm-rpc 장기 상주 시 35MB/요청 누수 제거)
+pub fn ctx_reset(c: i64) -> i64 effects { mem } {
+  if c == 0 { return 0; }
+  cset(c, 1, 0); cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0);
+  cset(c, 11, 0); cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0);
+  cset(c, 27, 0); cset(c, 28, 0); cset(c, 29, 0); cset(c, 30, 0);
+  cset(c, 37, -1); cset(c, 56, 0); cset(c, 59, 1);
+  cset(c, 62, -1); cset(c, 63, -1); cset(c, 66, -1); cset(c, 67, -1);
+  cset(c, 68, 0); cset(c, 69, 0); cset(c, 75, 0); cset(c, 78, 0);
+  cset(c, 86, 0); cset(c, 89, 0); cset(c, 92, 0); cset(c, 97, 0);
+  cset(c, 101, 0); cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0);
+  cset(c, 120, 0); cset(c, 125, 0); cset(c, 129, 0); cset(c, 134, 0);
+  cset(c, 135, 0); cset(c, 136, 0); cset(c, 137, 0x1000);
+  cset(c, 142, 0); cset(c, 147, 0); cset(c, 150, 0); cset(c, 157, 0);
+  cset(c, 164, 0); cset(c, 168, 0); cset(c, 169, 0); cset(c, 171, 0);
+  cset(c, 172, 0); cset(c, 173, 264); cset(c, 174, 3264);
+  cset(c, 175, 0); cset(c, 176, 0); cset(c, 182, 0); cset(c, 187, 0);
+  let fht = cget(c, 186);
+  if fht != 0 {
+    let mut hi = 0;
+    while hi < 16384 { mem_set_i64(fht, hi, -1); hi = hi + 1; }
+  }
   return 0;
 }
 
@@ -3114,7 +3143,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       body_tok = body_tok + 1;
     }
     // 루프 불변 매직 곱셈 버저닝: while r_idx < r_bound { ... r_idx / r_d ... }
-    if cget(c, 62) < 0
+    if cget(c, 200) == 0 && cget(c, 62) < 0
       && tk_kind(c, cond_tok) == 2
       && tk_kind(c, cond_tok + 1) == 4
       && (tk_val(c, cond_tok + 1) == '<' || tk_val(c, cond_tok + 1) == ('<' * 256 + '='))
@@ -3188,7 +3217,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     }
 
     // 일반 4× 언롤링 루프: while r_idx < r_bound { ... idx = idx + 1; }
-    if cget(c, 69) == 0
+    if cget(c, 200) == 0 && cget(c, 69) == 0
       && tk_kind(c, cond_tok) == 2
       && tk_kind(c, cond_tok + 1) == 4 && tk_val(c, cond_tok + 1) == '<'
       && tk_kind(c, cond_tok + 2) == 2
@@ -3213,9 +3242,25 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     mem_set_i64(cget(c, 87), ld_w, lexit_w);
     mem_set_i64(cget(c, 88), ld_w, lcond);
     cset(c, 89, ld_w + 1);
+    let hard_fuel = cget(c, 200);
+    let mut fuel_d = 0;
+    if hard_fuel > 0 {
+      e_mov_imm(c, 0, hard_fuel);
+      fuel_d = push_tmp(c, 0);
+    }
     e_jmp(c, lcond);
     cset(c, 7, body_tok);
     bind_lbl(c, lbody);
+    if hard_fuel > 0 {
+      let lfuel_ok = new_lbl(c);
+      e_mov_rm_rbp(c, 0, fuel_d);
+      e_add_ri32(c, 0, -1);
+      e_mov_mr_rbp(c, fuel_d, 0);
+      e_test_rr(c, 0, 0);
+      e_jcc(c, 0xF, lfuel_ok); // jg lfuel_ok (fuel > 0)
+      e2(c, 0x0F, 0x0B);       // ud2: --hardened 루프 연료 소진 트랩!
+      bind_lbl(c, lfuel_ok);
+    }
     parse_block(c);
     let after_tok = cget(c, 7);
     bind_lbl(c, lcond);
@@ -3230,6 +3275,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       e_jcc(c, 0x5, lbody);
     }
     bind_lbl(c, lexit_w);
+    if hard_fuel > 0 { cset(c, 28, cget(c, 28) - 1); }
     cset(c, 89, ld_w);
     cset(c, 7, after_tok);
     return 0;
@@ -3866,7 +3912,7 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
       } else if eff_mask == 1 && pidx == 1 && try_emit_assoc_tre(c, bt, fp, fl, flbl, mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0), mem_get_i64(p_i32_arr, 0)) != 0 {
         // 2) 순수 1인자 결합 법칙 이진 재귀 TRE (Frameless)
         skip_braces(c);
-      } else if cget(c, 170) >= 3 && ssa_try_compile_fn(c, bt, p_pos_arr, p_len_arr, p_ty_arr, p_i32_arr, p_sec_arr, pidx, cget(c, 135), cget(c, 136), eff_mask, cur_fi) != 0 {
+      } else if cget(c, 200) == 0 && cget(c, 170) >= 3 && ssa_try_compile_fn(c, bt, p_pos_arr, p_len_arr, p_ty_arr, p_i32_arr, p_sec_arr, pidx, cget(c, 135), cget(c, 136), eff_mask, cur_fi) != 0 {
         // 2.5) Phase 5 SSA IR + GVN/LICM/SROA + 전역 선형 스캔 RegAlloc + Leaf Frameless/Shrink-Wrap (-O3 / --release)
         let ssa_ok = 1;
       } else {
@@ -4189,7 +4235,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
   while lend < slen && ch_at(s, lend) != '\n' && ch_at(s, lend) != '\r' && lend - lstart < 160 {
     lend = lend + 1;
   }
-  let b = mem_alloc(512);
+  let b = mem_alloc(1024);
   let mut p = 0;
   p = b_append_cstr(b, p, "[snc] error[E");
   p = b_append_u64(b, p, ec);
@@ -4201,17 +4247,35 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
   p = b_append_cstr(b, p, err_code_desc(ec));
   p = b_append_cstr(b, p, " (");
   p = b_ch(b, p, tag); p = b_ch(b, p, '='); p = b_append_u64(b, p, stage_rc);
-  p = b_append_cstr(b, p, ")\n  | ");
+  p = b_append_cstr(b, p, ")\n");
+  // v5.0 Rustc 스타일 거터 라인 번호 + 캐럿(`^^^`) 스팬 하이라이트
+  p = b_append_cstr(b, p, "   --> line ");
+  p = b_append_u64(b, p, line); p = b_ch(b, p, ':'); p = b_append_u64(b, p, col);
+  p = b_append_cstr(b, p, "\n    |\n");
+  p = b_append_u64(b, p, line);
+  p = b_append_cstr(b, p, " | ");
   p = b_append_slice(b, p, s, lstart, lend - lstart);
-  p = b_ch(b, p, '\n');
+  p = b_append_cstr(b, p, "\n    | ");
+  let mut pad = 1;
+  while pad < col && pad < 140 {
+    if lstart + pad - 1 < lend && ch_at(s, lstart + pad - 1) == '\t' { p = b_ch(b, p, '\t'); }
+    else { p = b_ch(b, p, ' '); }
+    pad = pad + 1;
+  }
+  let mut tlen = 0;
+  while pos + tlen < lend && tlen < 32 && is_alnum(ch_at(s, pos + tlen)) { tlen = tlen + 1; }
+  if tlen <= 0 { tlen = 1; }
+  let mut ci = 0;
+  while ci < tlen { p = b_ch(b, p, '^'); ci = ci + 1; }
+  p = b_append_cstr(b, p, " here\n");
   let rc = say_buf(b, p);
   mem_free(b);
   return rc;
 }
 
 fn say_cli_version() -> i64 effects { io, mem } {
-  let b = mem_alloc(128);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v4.6.0 (self-hosting, 0-dep, O3-SSA-Full+8KCap+OctagonSMT+AVX2-AXPY+ARM64-NEON-FMLA+LiveDAP+LSP3-WS+Registry+VSIX+SNNv2)\n");
+  let b = mem_alloc(256);
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v5.0.0 (self-hosting, 0-dep, Slab+FreeList+DiffGraphSMT+VMSuperInst+PerfettoTrace+Cfg+LoopAsync+SSAArrays+CachePaddedRing+Hardened)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4220,11 +4284,11 @@ fn say_cli_version() -> i64 effects { io, mem } {
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v4.6.0 (self-hosting, 0-dep, O3-SSA-Full+8KCap+OctagonSMT+AVX2-AXPY+ARM64-NEON-FMLA+LiveDAP+LSP3-WS+Registry+VSIX+SNNv2)\n");
+  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v5.0.0 (self-hosting, 0-dep, Slab+FreeList+DiffGraphSMT+VMSuperInst+PerfettoTrace+Cfg+LoopAsync+SSAArrays+CachePaddedRing+Hardened)\n");
   p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
   p = b_append_cstr(b, p, "Commands:\n");
   p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
-  p = b_append_cstr(b, p, "  build <in.sn> [--release|-O3] [--lto] [--pgo-use <f>] [--icon <f.ico>] [--target T] [-o] [--debug]\n");
+  p = b_append_cstr(b, p, "  build <in.sn> [--release|-O3] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n");
   p = b_append_cstr(b, p, "        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n");
   p = b_append_cstr(b, p, "  run <in.sn> [--release|-O3] [--vm]      Run native binary or generational-heap VM\n");
   p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--no-cache]   Opaque dual-hash check (type/effect/taint/ownership v2)\n");
@@ -4494,6 +4558,7 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
     while i < cget(c, 1) && ch_at(s, i) != '\n' { i = i + 1; }
     i = i + 1;
   }
+  cfg_expand_source(c);
   mac_expand_source(c);
   async_expand_source(c);
   if gen_expand_source(c) != 0 { return 1; }
@@ -4531,32 +4596,42 @@ fn init_rt_labels(c: i64) -> i64 effects { mem } {
 
 fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i64) -> i64 effects { io, fs_read, fs_write, mem } {
   cset(c, 56, is_dll);
+  let tr_on = cget(c, 199);
+  if tr_on != 0 { cset(c, 192, sys_time_ms()); }
   let n = fs_read_bytes(in_p, cget(c, 0), 4190000);
   if n <= 0 { return 4; }
   cset(c, 1, n);
   load_uses(c, in_p);
   if cget(c, 30) != 0 { return 7; }
+  if tr_on != 0 { cset(c, 193, sys_time_ms()); }
 
   if tokenize(c) != 0 { return 5; }
+  if tr_on != 0 { cset(c, 194, sys_time_ms()); }
   if own_check_tokens(c, 0, 0) != 0 { return 7; }
   init_rt_labels(c);
+  if tr_on != 0 { cset(c, 195, sys_time_ms()); }
 
   scan_functions(c);
   lto_run_dfe(c, is_dll);
   if cget(c, 181) != 0 { pgo_load_profile(c, cget(c, 181)); }
   if cget(c, 170) >= 3 { pgo_apply_snn_hints(c); }
+  if tr_on != 0 { cset(c, 196, sys_time_ms()); }
   if is_dll == 4 {
     let wtotal = build_wasm_module(c);
+    if tr_on != 0 { cset(c, 197, sys_time_ms()); }
     if wtotal < 0 { return 6; }
     let wwritten = fs_write_bytes(out_p, cget(c, 41), wtotal);
+    if tr_on != 0 { cset(c, 198, sys_time_ms()); }
     if wwritten != wtotal { return 9; }
     if out_size_ptr != 0 { mem_set_i64(out_size_ptr, 0, wtotal); }
     return 0;
   }
   if is_dll == 5 {
     let vp = vp_compile_ctx(c);
+    if tr_on != 0 { cset(c, 197, sys_time_ms()); }
     if mem_get_i64(vp, 17) != 0 { return 7; }
     let bsz = vp_save_snb(vp, out_p);
+    if tr_on != 0 { cset(c, 198, sys_time_ms()); }
     if bsz <= 0 { return 9; }
     if out_size_ptr != 0 { mem_set_i64(out_size_ptr, 0, bsz); }
     return 0;
@@ -4567,11 +4642,13 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
     let mut mac_flag = 0;
     if is_dll == 8 { mac_flag = 1; }
     if a64_compile_all_fns(c, mac_flag) != 0 { return 7; }
+    if tr_on != 0 { cset(c, 197, sys_time_ms()); }
     let mut a_tot = 0;
     if is_dll == 8 { a_tot = build_macho_arm64_exe(c); }
     else { a_tot = build_elf64_arm64_exe(c); }
     if a_tot <= 0 { return 6; }
     let a_wr = fs_write_bytes(out_p, cget(c, 41), a_tot);
+    if tr_on != 0 { cset(c, 198, sys_time_ms()); }
     if a_wr != a_tot { return 9; }
     if out_size_ptr != 0 { mem_set_i64(out_size_ptr, 0, a_tot); }
     return 0;
@@ -4581,6 +4658,7 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
   emit_runtime_helpers(c);
   if compile_all_functions(c) != 0 { return 7; }
   if patch_labels(c) != 0 { return 8; }
+  if tr_on != 0 { cset(c, 197, sys_time_ms()); }
 
   let mut total = 0;
   if is_dll == 1 {
@@ -4598,6 +4676,7 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
   }
   if total < 0 { return 6; }
   let written = fs_write_bytes(out_p, cget(c, 41), total);
+  if tr_on != 0 { cset(c, 198, sys_time_ms()); }
   if written != total { return 9; }
   if out_size_ptr != 0 {
     mem_set_i64(out_size_ptr, 0, total);

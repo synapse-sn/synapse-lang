@@ -1,0 +1,136 @@
+// Synapse Lang 표준 라이브러리 — 64-bit 세대 핸들(GenHandle) & No-OOM 고정 SlotPool (std/handle.sn)
+// VROOOM 아키텍처 이식:
+//   64-bit GenHandle 비트 레이아웃: [63..40] gen(24b, 1..16777215) | [39..32] kind(8b, 1..255) | [31..0] slot(32b)
+//   - handle == 0 은 항상 NULL(무효)
+//   - SlotPool은 생성 시 1회만 사전 할당(런타임 추가 할당 0회 -> No-OOM 보장)
+//   - O(1) alloc / get / free + UAF · ABA · 이종 타입 핸들 혼용 100% 런타임 차단
+
+pub fn gen_handle_pack(gen: i64, kind: i64, slot: i64) -> i64 effects { pure } {
+  let g = bit_and(gen, 16777215);
+  let k = bit_and(kind, 255);
+  let s = bit_and(slot, 4294967295);
+  return bit_or(bit_or(shl(g, 40), shl(k, 32)), s);
+}
+
+pub fn gen_handle_gen(h: i64) -> i64 effects { pure } {
+  return bit_and(shr(h, 40), 16777215);
+}
+
+pub fn gen_handle_kind(h: i64) -> i64 effects { pure } {
+  return bit_and(shr(h, 32), 255);
+}
+
+pub fn gen_handle_slot(h: i64) -> i64 effects { pure } {
+  return bit_and(h, 4294967295);
+}
+
+// SlotPool 헤더 (56B):
+//   [0]=cap, [1]=kind(1..255), [2]=live_cnt, [3]=free_top,
+//   [4]=gens(cap*8), [5]=vals(cap*8), [6]=free_stack(cap*8)
+pub fn slot_pool_new(cap: i64, kind: i64) -> i64 effects { mem } {
+  if cap <= 0 || cap > 4194304 || kind <= 0 || kind > 255 { return 0; }
+  let p = mem_alloc(56);
+  if p == 0 { return 0; }
+  let gens = mem_alloc(cap * 8);
+  let vals = mem_alloc(cap * 8);
+  let fstk = mem_alloc(cap * 8);
+  if gens == 0 || vals == 0 || fstk == 0 {
+    if gens != 0 { mem_free(gens); }
+    if vals != 0 { mem_free(vals); }
+    if fstk != 0 { mem_free(fstk); }
+    mem_free(p);
+    return 0;
+  }
+  let mut i = 0;
+  while i < cap {
+    mem_set_i64(gens, i, 1);
+    mem_set_i64(fstk, i, cap - 1 - i);
+    i = i + 1;
+  }
+  mem_set_i64(p, 0, cap);
+  mem_set_i64(p, 1, kind);
+  mem_set_i64(p, 2, 0);
+  mem_set_i64(p, 3, cap);
+  mem_set_i64(p, 4, gens);
+  mem_set_i64(p, 5, vals);
+  mem_set_i64(p, 6, fstk);
+  return p;
+}
+
+pub fn slot_pool_len(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  return mem_get_i64(p, 2);
+}
+
+pub fn slot_pool_cap(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  return mem_get_i64(p, 0);
+}
+
+// O(1) 핸들 할당 (풀 포화 시 크래시 없이 0 반환 -> No-OOM)
+pub fn slot_pool_alloc(p: i64, val: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let ftop = mem_get_i64(p, 3);
+  if ftop <= 0 { return 0; }
+  let ntop = ftop - 1;
+  let slot = mem_get_i64(mem_get_i64(p, 6), ntop);
+  mem_set_i64(p, 3, ntop);
+  mem_set_i64(p, 2, mem_get_i64(p, 2) + 1);
+  mem_set_i64(mem_get_i64(p, 5), slot, val);
+  let gen = mem_get_i64(mem_get_i64(p, 4), slot);
+  return gen_handle_pack(gen, mem_get_i64(p, 1), slot);
+}
+
+// O(1) 유효성 검증 + 값 조회 (유효하면 out_val[0] 기록 후 1, UAF/ABA/오종 핸들이면 0 반환)
+pub fn slot_pool_get(p: i64, h: i64, out_val: i64) -> i64 effects { mem } {
+  if p == 0 || h == 0 { return 0; }
+  if gen_handle_kind(h) != mem_get_i64(p, 1) { return 0; }
+  let slot = gen_handle_slot(h);
+  if slot < 0 || slot >= mem_get_i64(p, 0) { return 0; }
+  let cur_gen = mem_get_i64(mem_get_i64(p, 4), slot);
+  if cur_gen != gen_handle_gen(h) { return 0; }
+  if out_val != 0 { mem_set_i64(out_val, 0, mem_get_i64(mem_get_i64(p, 5), slot)); }
+  return 1;
+}
+
+pub fn slot_pool_set(p: i64, h: i64, val: i64) -> i64 effects { mem } {
+  if p == 0 || h == 0 { return 0; }
+  if gen_handle_kind(h) != mem_get_i64(p, 1) { return 0; }
+  let slot = gen_handle_slot(h);
+  if slot < 0 || slot >= mem_get_i64(p, 0) { return 0; }
+  if mem_get_i64(mem_get_i64(p, 4), slot) != gen_handle_gen(h) { return 0; }
+  mem_set_i64(mem_get_i64(p, 5), slot, val);
+  return 1;
+}
+
+// O(1) 해제 + 세대 증가 (이중 해제 및 해제 후 재사용 UAF 100% 차단)
+pub fn slot_pool_free(p: i64, h: i64) -> i64 effects { mem } {
+  if p == 0 || h == 0 { return 0; }
+  if gen_handle_kind(h) != mem_get_i64(p, 1) { return 0; }
+  let slot = gen_handle_slot(h);
+  let cap = mem_get_i64(p, 0);
+  if slot < 0 || slot >= cap { return 0; }
+  let gens = mem_get_i64(p, 4);
+  let cur_gen = mem_get_i64(gens, slot);
+  if cur_gen != gen_handle_gen(h) { return 0; }
+  let mut ngen = cur_gen + 1;
+  if ngen > 16777215 { ngen = 1; }
+  mem_set_i64(gens, slot, ngen);
+  mem_set_i64(mem_get_i64(p, 5), slot, 0);
+  let ftop = mem_get_i64(p, 3);
+  if ftop < cap {
+    mem_set_i64(mem_get_i64(p, 6), ftop, slot);
+    mem_set_i64(p, 3, ftop + 1);
+  }
+  mem_set_i64(p, 2, mem_get_i64(p, 2) - 1);
+  return 1;
+}
+
+pub fn slot_pool_destroy(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  mem_free(mem_get_i64(p, 4));
+  mem_free(mem_get_i64(p, 5));
+  mem_free(mem_get_i64(p, 6));
+  mem_free(p);
+  return 0;
+}

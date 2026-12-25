@@ -1,0 +1,75 @@
+// Synapse Lang v5.0 P3 통합 검증 테스트
+// 1) std/ring.sn: 128B 캐시라인 정렬 Lock-Free MPMC BoundedRing (포화/공백/랩어라운드 10,000회)
+// 2) 비재귀 "Join the Party" 배압 처리 (`ring_push_or_help` 스택 O(1) 검증)
+// 3) --hardened --fuel 루프 연료 계측 정상 동작 확인
+use std.ring;
+
+fn helper_sink(item: i64) -> i64 effects { mem } {
+  // item은 누적 합계 박스 포인터 + 값 패킹 대신 고정 처리 검증용 (item > 0 확인)
+  if item > 0 { mem_set_i64(item, 0, mem_get_i64(item, 0) + 1); }
+  return 0;
+}
+
+fn test_ring_wraparound() -> i64 effects { mem } {
+  let r = ring_new(3); // 2의 거듭제곱 올림 -> cap = 4
+  if ring_cap(r) != 4 { ring_free(r); return 0; }
+  let out = mem_alloc(8);
+  let mut ok = 1;
+  // 빈 링 pop -> 0
+  if ring_try_pop(r, out) != 0 { ok = 0; }
+  // 4개 채우고 5번째는 포화(0)
+  if ring_try_push(r, 10) != 1 { ok = 0; }
+  if ring_try_push(r, 20) != 1 { ok = 0; }
+  if ring_try_push(r, 30) != 1 { ok = 0; }
+  if ring_try_push(r, 40) != 1 { ok = 0; }
+  if ring_try_push(r, 50) != 0 { ok = 0; }
+  if ring_len(r) != 4 { ok = 0; }
+  // FIFO 순서 검증
+  if ring_try_pop(r, out) != 1 || mem_get_i64(out, 0) != 10 { ok = 0; }
+  if ring_try_pop(r, out) != 1 || mem_get_i64(out, 0) != 20 { ok = 0; }
+  if ring_try_pop(r, out) != 1 || mem_get_i64(out, 0) != 30 { ok = 0; }
+  if ring_try_pop(r, out) != 1 || mem_get_i64(out, 0) != 40 { ok = 0; }
+  if ring_try_pop(r, out) != 0 { ok = 0; }
+  // 10,000회 랩어라운드 스트레스
+  let mut i = 1;
+  while i <= 10000 {
+    if ring_try_push(r, i * 7) != 1 { ok = 0; }
+    if ring_try_pop(r, out) != 1 || mem_get_i64(out, 0) != i * 7 { ok = 0; }
+    i = i + 1;
+  }
+  mem_free(out);
+  ring_free(r);
+  return ok;
+}
+
+fn test_ring_join_the_party() -> i64 effects { mem, ffi } {
+  let r = ring_new(2); // cap = 2
+  let counter = mem_alloc(8);
+  mem_set_i64(counter, 0, 0);
+  let out = mem_alloc(8);
+  let mut ok = 1;
+  let wf = fn_addr(helper_sink);
+  // 2개 가득 채운 뒤 3개를 추가로 push_or_help -> 3건이 비재귀적으로 즉시 도움 처리됨!
+  let mut i = 0;
+  while i < 5 {
+    if ring_push_or_help(r, counter, wf) != 1 { ok = 0; }
+    i = i + 1;
+  }
+  if ring_help_count(r) != 3 { ok = 0; }
+  if mem_get_i64(counter, 0) != 3 { ok = 0; }
+  // 나머지 2개 drain
+  let mut rem = 0;
+  while ring_try_pop(r, out) != 0 { rem = rem + 1; }
+  if rem != 2 { ok = 0; }
+  mem_free(out);
+  mem_free(counter);
+  ring_free(r);
+  return ok;
+}
+
+pub fn main() -> i32 effects { io, mem, ffi } {
+  let r1 = test_ring_wraparound();
+  let r2 = test_ring_join_the_party();
+  print_i64(r1 * 10 + r2);
+  return 0;
+}

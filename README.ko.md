@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.6.0
+﻿# ⚡ Synapse Lang (`snc`) v5.0.0
 
-> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`SSA-O3` · `CGO` · `AVX2/FMA3/NEON` · `관계형 SMT` · `Q16.16 SNN v2.0` · `RFC 8032 Ed25519` · `중앙 패키지 레지스트리` · `VS Code / Open VSX` · `크로스파일 LSP 3.0` · `라이브 DAP`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`7-Class Slab+FreeList` · `SSA-O3 배열` · `Sparse Diff-Graph SMT` · `VM 슈퍼인스트럭션` · `--trace` Perfetto JSON · `#[cfg]` · `루프 .await` · `No-OOM GenHandle` · `128B CachePadded MPMC Ring` · `--hardened` 연료 트랩) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v5.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -29,17 +29,17 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/4.6.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\4.6.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.0.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.0.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v4.6.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0)에서 `snc.exe` (`1,894,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
+[v5.0.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0)에서 `snc.exe` (`1,958,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v4.6.0 --release --icon 3-Stage 고정점)
+# SHA-256 무결성 검증 (v5.0.0 --release --icon 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: 64F3AC09F7B4E31CBAD8BEC65008932301FB3402EE6DFEF559C66F21D5820B2D
+# 기대값: 13B239F73E0E6BBE5935DF45078C4F7AE823CC7AE4C7669473081791DBBC1033
 
 # VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc
@@ -57,10 +57,19 @@ cd my_app
 # 엄격 Micro-TCB 검증 (unsafe 0건, SMT 계약 + 소유권 v2 + 효과 격리)
 ..\bin\snc.exe verify src\main.sn --strict --forbid-unsafe
 
-# 바이트코드 VM 즉시 실행 또는 네이티브 릴리즈 증분 빌드
+# 바이트코드 VM 즉시 실행 (슈퍼인스트럭션 융합) 또는 Perfetto 트레이스 포함 네이티브 릴리즈 빌드
 ..\bin\snc.exe run src\main.sn --vm --sandbox --leak-fail
-..\bin\snc.exe build src\main.sn --release --incremental -o out\my_app.exe
+..\bin\snc.exe build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
+
+# 옵트인 --hardened 빌드 (비신뢰 코드 무한루프 결정론적 연료 트랩 주입; 기본 빌드 오버헤드 0)
+..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
 ```
+
+### ✨ `v5.0.0` 주요 개편 사항
+- **P0 메모리·표준 라이브러리 개편**: Linux x86-64 / ARM64 7-사이즈 클래스 O(1) Slab+FreeList 할당기(원자적 스핀락 + 재사용 0-초기화), WASM 전체 Free-List 순회(64KB 단일 페이지 30,000회 할당/해제), REPL/RPC `ctx_reset(c)` 무누수 재사용, 64비트 SplitMix64 인터리브드 `std/map.sn` + `try_get`/`try_pop` + 벌크 `std/str.sn` + 유휴 백오프 `std/async_rt.sn`.
+- **P1 SMT·VM·프로파일러**: Sparse Difference-Graph SMT(`x - y <= c`, 1-hop 추이적 엄격 부등호 `ensures { result < n }` 증명), 점프 안전 VM 슈퍼인스트럭션(`ADD_LOC_IMM`/`ADD_LOC_LOC`) + Sentinel `HALT`, 0-Dep `--trace <file.json>` Perfetto 호환 프로파일러, `std/handle.sn`(64비트 `GenHandle` & No-OOM `SlotPool`), IEEE 754-2008 정밀 `f64_min/max_precise`.
+- **P2 언어·SSA 코어**: `#[cfg(target_os/target_arch/not(...))]` 조건부 컴파일, `while cond { let v = expr.await; ... }` 루프 `.await` 상태 머신, SSA-O3 배열 리터럴/인덱싱(`arr[i]`) 네이티브 지원 및 AVX2 자동 벡터화 `hdr_bb` 불변성 버그 수정.
+- **P3 멀티코어·하드닝·진단**: `std/ring.sn`(128B `CachePadded` Vyukov Lock-Free MPMC `BoundedRing` + 비재귀 배압 `ring_push_or_help`), 옵트인 `--hardened`/`--fuel <N>` 루프 연료 트랩(`ud2`), Rustc 스타일 거터 라인 번호 & `^^^` 캐럿 스팬 진단.
 
 ---
 

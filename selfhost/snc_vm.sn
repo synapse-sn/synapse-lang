@@ -1257,7 +1257,88 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
     mem_set_i64(mem_get_i64(vp, 7), fi, mem_get_i64(vp, 22));
     fi = fi + 1;
   }
+  vp_fuse_superinstructions(vp);
+  // Sentinel HALT (op=44) 배치: bcnt 경계 안전 종료 보장
+  let fin_bcnt = mem_get_i64(vp, 2);
+  if fin_bcnt >= 0 && fin_bcnt < 65535 {
+    mem_set_i64(mem_get_i64(vp, 0), fin_bcnt, 44);
+    mem_set_i64(mem_get_i64(vp, 1), fin_bcnt, 0);
+  }
   return vp;
+}
+
+// v5.0 점프 타겟 안전 피프홀 슈퍼인스트럭션 융합 패스 (점프 오프셋 불변, 라인 경계 보존)
+// op=48 ADD_LOC_IMM: LOAD_LOC x; PUSH_I64 k; ADD; STORE_LOC x -> locs[bp+x] += k; pc += 3
+// op=49 ADD_LOC_LOC: LOAD_LOC x; LOAD_LOC y; ADD -> push(locs[bp+x] + locs[bp+y]); pc += 2
+pub fn vp_fuse_superinstructions(vp: i64) -> i64 effects { mem } {
+  let bc_meta = mem_get_i64(vp, 0);
+  let bc_imm = mem_get_i64(vp, 1);
+  let bcnt = mem_get_i64(vp, 2);
+  let fn_entry = mem_get_i64(vp, 5);
+  let fcnt = mem_get_i64(vp, 11);
+  if bcnt < 3 { return 0; }
+  let is_tgt = mem_alloc(bcnt + 16);
+  let mut f = 0;
+  while f < fcnt {
+    let ent = mem_get_i64(fn_entry, f);
+    if ent >= 0 && ent < bcnt { mem_set_u8(is_tgt, ent, 1); }
+    f = f + 1;
+  }
+  let mut i = 0;
+  while i < bcnt {
+    let op = bit_and(mem_get_i64(bc_meta, i), 255);
+    if op == 37 || op == 38 || op == 39 {
+      let dst = mem_get_i64(bc_imm, i);
+      if dst >= 0 && dst < bcnt { mem_set_u8(is_tgt, dst, 1); }
+    }
+    i = i + 1;
+  }
+  let mut fused = 0;
+  i = 0;
+  while i < bcnt {
+    let m0 = mem_get_i64(bc_meta, i);
+    let op0 = bit_and(m0, 255);
+    let ln0 = shr(m0, 24);
+    if op0 == 5 {
+      let x = mem_get_i64(bc_imm, i);
+      if x >= 0 && x < 4096 {
+        if i + 3 < bcnt && mem_get_u8(is_tgt, i + 1) == 0 && mem_get_u8(is_tgt, i + 2) == 0 && mem_get_u8(is_tgt, i + 3) == 0 {
+          let m1 = mem_get_i64(bc_meta, i + 1);
+          let m2 = mem_get_i64(bc_meta, i + 2);
+          let m3 = mem_get_i64(bc_meta, i + 3);
+          if bit_and(m1, 255) == 1 && bit_and(m2, 255) == 10 && bit_and(m3, 255) == 6 && mem_get_i64(bc_imm, i + 3) == x
+            && shr(m1, 24) == ln0 && shr(m2, 24) == ln0 && shr(m3, 24) == ln0
+          {
+            let k = mem_get_i64(bc_imm, i + 1);
+            mem_set_i64(bc_meta, i, bit_or(48, bit_or(shl(x, 8), shl(ln0, 24))));
+            mem_set_i64(bc_imm, i, k);
+            fused = fused + 1;
+            i = i + 4;
+            continue;
+          }
+        }
+        if i + 2 < bcnt && mem_get_u8(is_tgt, i + 1) == 0 && mem_get_u8(is_tgt, i + 2) == 0 {
+          let m1 = mem_get_i64(bc_meta, i + 1);
+          let m2 = mem_get_i64(bc_meta, i + 2);
+          if bit_and(m1, 255) == 5 && bit_and(m2, 255) == 10
+            && shr(m1, 24) == ln0 && shr(m2, 24) == ln0
+          {
+            let y = mem_get_i64(bc_imm, i + 1);
+            if y >= 0 && y < 4096 {
+              mem_set_i64(bc_meta, i, bit_or(49, bit_or(shl(x, 8), shl(ln0, 24))));
+              mem_set_i64(bc_imm, i, y);
+              fused = fused + 1;
+              i = i + 3;
+              continue;
+            }
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  mem_free(is_tgt);
+  return fused;
 }
 
 // ===================== .snb 바이너리 캐시 직렬화 / 역직렬화 =====================
@@ -1392,9 +1473,15 @@ pub fn vp_load_snb(path: i64, expect_h1: i64, expect_h2: i64) -> i64 effects { f
     if (bop == 37 || bop == 38 || bop == 39) && (bi < 0 || bi > bcnt) { bad_snb = 1; }
     if bop == 40 && (bi < 0 || bi >= fcnt) { bad_snb = 1; }
     if (bop == 5 || bop == 6 || bop == 47) && (bi < 0 || bi >= 4096) { bad_snb = 1; }
+    if bop == 48 && (bit_and(shr(bm, 8), 65535) >= 4096) { bad_snb = 1; }
+    if bop == 49 && (bit_and(shr(bm, 8), 65535) >= 4096 || bi < 0 || bi >= 4096) { bad_snb = 1; }
     mem_set_i64(mem_get_i64(vp, 0), i, bm);
     mem_set_i64(mem_get_i64(vp, 1), i, bi);
     i = i + 1;
+  }
+  if bcnt >= 0 && bcnt < 65535 {
+    mem_set_i64(mem_get_i64(vp, 0), bcnt, 44);
+    mem_set_i64(mem_get_i64(vp, 1), bcnt, 0);
   }
   if bad_snb != 0 {
     mem_free(buf);
@@ -2170,6 +2257,18 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
       let li = bp + imm;
       if sp >= 8180 || li < 0 || li >= 32768 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
       mem_set_i64(st, sp, locs + li * 8); sp = sp + 1;
+    } else if op == 48 { // ADD_LOC_IMM (v5.0 슈퍼인스트럭션)
+      let li = bp + aux;
+      if li < 0 || li >= 32768 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
+      mem_set_i64(locs, li, mem_get_i64(locs, li) + imm);
+      pc = pc + 3;
+    } else if op == 49 { // ADD_LOC_LOC (v5.0 슈퍼인스트럭션)
+      let li1 = bp + aux;
+      let li2 = bp + imm;
+      if sp >= 8180 || li1 < 0 || li1 >= 32768 || li2 < 0 || li2 >= 32768 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
+      mem_set_i64(st, sp, mem_get_i64(locs, li1) + mem_get_i64(locs, li2));
+      sp = sp + 1;
+      pc = pc + 2;
     } else if op >= 10 && op <= 35 {
       if (op == 15 && sp < 1) || (op != 15 && sp < 2) { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
       if op == 10 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) + mem_get_i64(st, sp)); }
@@ -2802,6 +2901,7 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   mem_set_i64(rb, 0, mem_alloc(65536));
   mem_set_i64(rb, 1, 0);
   mem_set_i64(rb, 2, 0);
+  let repl_c = ctx_new();
 
   while 1 != 0 {
     let prompt = "sn> ";
@@ -2829,7 +2929,8 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     if ll >= 4 && eq3(line_buf, 0, 3, 'l', 'e', 't') && ch_at(line_buf, 3) == ' ' { is_decl = 1; }
     if ll >= 3 && eq2(line_buf, 0, 2, 'f', 'n') && ch_at(line_buf, 2) == ' ' { is_fn_decl = 1; }
     if ll >= 7 && eq3(line_buf, 0, 3, 'p', 'u', 'b') && ch_at(line_buf, 3) == ' ' && eq2(line_buf, 4, 2, 'f', 'n') && ch_at(line_buf, 6) == ' ' { is_fn_decl = 1; }
-    let c = ctx_new();
+    ctx_reset(repl_c);
+    let c = repl_c;
     let src = cget(c, 0);
     let mut sp = 0;
     if fhlen > 0 { sp = b_append_slice(src, sp, fn_hist, 0, fhlen); }
@@ -2896,6 +2997,7 @@ pub fn cmd_repl() -> i64 effects { io, fs_read, fs_write, shell, mem } {
       }
     }
   }
+  ctx_free(repl_c);
   mem_free(history);
   mem_free(fn_hist);
   mem_free(line_buf);
@@ -2955,6 +3057,7 @@ pub fn cmd_vm_rpc() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   mem_set_i64(rb, 0, mem_alloc(65536));
   mem_set_i64(rb, 1, 0);
   mem_set_i64(rb, 2, 0);
+  let rpc_c = ctx_new();
 
   while 1 != 0 {
     let n = vm_stdin_next_line(rb, line, 16000);
@@ -2970,7 +3073,8 @@ pub fn cmd_vm_rpc() -> i64 effects { io, fs_read, fs_write, shell, mem } {
     let t0 = sys_time_ms();
     if eq4(method, 0, ml, 'e', 'v', 'a', 'l') {
       let cl = rpc_extract_str(line, n, "code", code, 8000);
-      let c = ctx_new();
+      ctx_reset(rpc_c);
+      let c = rpc_c;
       let src = cget(c, 0);
       let mut sp = 0;
       sp = b_append_cstr(src, sp, "pub fn main() -> i64 effects { io, mem } { return ");
@@ -3035,7 +3139,8 @@ pub fn cmd_vm_rpc() -> i64 effects { io, fs_read, fs_write, shell, mem } {
       }
     } else if eq5(method, 0, ml, 'c', 'h', 'e', 'c', 'k') {
       let pl = rpc_extract_str(line, n, "path", path, 1000);
-      let c = ctx_new();
+      ctx_reset(rpc_c);
+      let c = rpc_c;
       let rn = fs_read_bytes(path, cget(c, 0), 2090000);
       if rn <= 0 {
         let fe = "{\"ok\":false,\"error\":{\"code\":\"E_RPC_READ\"}}\n";
@@ -3053,6 +3158,7 @@ pub fn cmd_vm_rpc() -> i64 effects { io, fs_read, fs_write, shell, mem } {
       }
     }
   }
+  ctx_free(rpc_c);
   mem_free(line);
   mem_free(method);
   mem_free(code);

@@ -1,7 +1,7 @@
-# Synapse Lang (`.sn` v4.0.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v5.0.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 4.0.0 (풀 프로덕션 0-Dep 셀프호스팅 `snc` v4.0.0 — SSA `-O3` + CPUID 가드 `i64`/`f64` AVX2/FMA3 + O(1) 스택 TCO + PGO/증분빌드 + 풀 제네릭/Trait 2.0/if표현식/튜플/슬라이스 + CFG Async/join/select + `Cell`/`RefCell` + 루프 불변식 + ARM64 풀 런타임/7-Cmd Mach-O/WASI WIT+JS/MSF7 PDB + SemVer/공개키 서명 + LSP 3.0/DAP)
-> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` 풀 syscall 런타임 / macOS Apple Silicon 7-Cmd Mach-O `arm64-macos` 다중 페이지 Ad-Hoc SHA-256 서명) · WebAssembly SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
+> **버전**: 5.0.0 (풀 프로덕션 0-Dep 셀프호스팅 `snc` v5.0.0 — 7-Size-Class Slab+FreeList + WASM 전체 Free-List 재사용 + Sparse Difference-Graph SMT + VM 슈퍼인스트럭션(`ADD_LOC_IMM`/`ADD_LOC_LOC`) + `--trace` Perfetto JSON + `#[cfg]` 조건부 컴파일 + 루프 `.await` + SSA-O3 배열 리터럴/인덱싱 + `std/handle.sn`(GenHandle/No-OOM SlotPool) + `std/ring.sn`(128B CachePadded Lock-Free MPMC & 비재귀 배압) + `--hardened`/`--fuel` 루프 연료 트랩 + Rustc 스타일 캐럿 스팬 진단)
+> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` / macOS Apple Silicon 7-Cmd Mach-O `arm64-macos`) · WebAssembly SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
 
@@ -9,11 +9,12 @@
 
 | 계층 | 구현 경로 | 역할 |
 |---|---|---|
-| **셀프호스팅 컴파일러 (`snc`)** | `selfhost/snc_self.sn` + 31개 모듈 | 3단계 고정점(`snc1 -> snc2 -> snc3`, `SHA256(snc2) == SHA256(snc3)`) 자가 빌드 네이티브 컴파일러 |
-| **SSA `-O3` & 자동 벡터화** | `snc_ssa.sn`, `snc_ssa_opt.sn`, `snc_regalloc.sn`, `snc_autovec.sn`, `snc_pgo_lto.sn` | Braun SSA IR, 비탈출 Struct SROA, GVN/LICM/If-Conversion/DCE, RPO + Loop-PHI 코얼레싱 + 루프 회전 + VEX3 `f64`, 14 GPR / 16 XMM 선형 스캔 RegAlloc, Leaf Frameless/Shrink-Wrap, AVX2 256-bit 자동 벡터화, 전체 프로그램 LTO/DFE & PGO |
-| **제네릭 · Trait 2.0 · Async · 매크로** | `snc_generics.sn`, `snc_traits.sn`, `snc_async.sn`, `snc_macro.sn` | 풀 제네릭 모노모피제이션, Trait Bounds(`E84`), 연관 타입(`Self::Item`), `dyn Trait` vtable 팻 포인터, `?`/`if let`/`while let`, 명시적 수명 `'a` & Polonius NLL v3, 스택리스 `async fn`/`.await`, `macro_rules!`, `#[derive(Clone, PartialEq, Default)]`, `unsafe` Micro-TCB 경계 감사 |
-| **크로스 타깃 백엔드 (ARM64 / Mach-O / WASM SIMD128)** | `snc_arm64.sn`, `snc_macho.sn`, `snc_wasm.sn`, `snc_dwarf_pdb.sn` | `--target arm64-linux` (ELF64 `EM_AARCH64`), `--target arm64-macos` (Mach-O 64 + Ad-Hoc SHA-256 `LC_CODE_SIGNATURE`), WASM SIMD128 (`0xFD` `f32x4.add`/`mul`), DWARF v5 바이너리 사이드카(`.dwarf`), HMAC-SHA256 락파일 서명(`snc pkg sign`/`verify-sig`) |
-| **독립 Micro-TCB 커널** | `selfhost/snc_tcb_kernel.sn` | 0-캐시 독립 검증 + FIPS 180-4 SHA-256 `verdict.assumptions.json` (`formatVersion: 1`, `unsafeBlockCount` 포함) 발행 |
+| **셀프호스팅 컴파일러 (`snc`)** | `selfhost/snc_self.sn` + 32개 모듈 | 3단계 고정점(`snc1 -> snc2 -> snc3`, `SHA256(snc2) == SHA256(snc3)`) 자가 빌드 네이티브 컴파일러 + `--trace <file.json>` Perfetto 프로파일러 + `--hardened`/`--fuel <N>` 루프 연료 계측 + Rustc 스타일 캐럿(`^^^`) 스팬 진단 |
+| **타깃별 Slab+FreeList 메모리 런타임** | `snc_runtime_x64.sn`, `snc_arm64.sn`, `snc_wasm.sn`, `snc_self.sn` | Linux x86-64 / ARM64 7-사이즈 클래스(32..2048B) O(1) Slab+FreeList + 원자적 스핀락 + 재사용 시 0-초기화, WASM 전체 Free-List 순회 재사용, REPL/RPC `ctx_reset(c)` 무누수 재사용 |
+| **SSA `-O3` & 자동 벡터화** | `snc_ssa.sn`, `snc_ssa_opt.sn`, `snc_regalloc.sn`, `snc_autovec.sn`, `snc_pgo_lto.sn` | Braun SSA IR, 비탈출 Struct SROA, 배열 리터럴/인덱싱(`arr[i]`) 네이티브 SSA-O3 지원, GVN/LICM/If-Conversion/DCE, 14 GPR / 16 XMM 선형 스캔 RegAlloc, AVX2 256-bit 자동 벡터화(`hdr_bb` 불변성 건전성 검증), LTO/DFE & PGO |
+| **조건부 컴파일 · 제네릭 · Trait 2.0 · Async · 매크로** | `snc_cfg.sn`, `snc_generics.sn`, `snc_traits.sn`, `snc_async.sn`, `snc_macro.sn` | `#[cfg(target_os/target_arch/not(...))]` 조건부 컴파일, 풀 제네릭 모노모피제이션, Trait Bounds(`E84`), 연관 타입, `dyn Trait`, 루프 내부(`while cond { ... .await; }`) 지원 스택리스 `async fn`/`.await`, `macro_rules!`, `#[derive(...)]` |
+| **Sparse Difference-Graph SMT & 독립 Micro-TCB** | `snc_verify_smt.sn`, `snc_tcb_kernel.sn` | 구간 해석 + 최대 32간선 Sparse Difference-Graph(`x - y <= c`, 1-hop 추이 추론)으로 엄격 기호 부등호(`ensures { result < n }`) 증명, 0-캐시 독립 검증 + SHA-256 `verdict.assumptions.json` |
+| **표준 라이브러리 (`std/`)** | `std/handle.sn`, `std/ring.sn`, `std/float.sn`, `std/map.sn`, `std/vec.sn`, `std/str.sn`, `std/async_rt.sn` | 64-bit `GenHandle` & No-OOM `SlotPool`, 128B `CachePadded` Lock-Free MPMC `BoundedRing` & 비재귀 배압(`ring_push_or_help`), IEEE 754-2008 정밀 `f64_min/max_precise`, 64-bit SplitMix64 인터리브드 `Map`, `try_get`/`try_pop`, 유휴 백오프 `async_rt` |
 | **Opaque 듀얼해시 캐시** | `snc_tcb_kernel.sn` + `snc_self.sn` | 엔트리 `body_sha256` + 의존 모듈 공개 `interface_sha256`(함수 본문 불투명) 증분 캐시 |
 | **세대-태그 안전 VM** | `selfhost/snc_vm.sn` | UAF/Double-Free/OOB/OOM/Leak 실시간 탐지, AI 샌드박스(`--sandbox`, `--max-steps`), REPL, NDJSON `vm-rpc` |
 | **WebAssembly 백엔드** | `selfhost/snc_wasm.sn` | 동적 `memory.grow` 선형 메모리, `let own`/`region`/`defer`, `f64_fma`, 단락 평가 `&&`/`||` |

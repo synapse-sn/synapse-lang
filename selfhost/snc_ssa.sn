@@ -566,17 +566,18 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
       else if v == '}' {
         depth = depth - 1;
         if depth <= 0 { return 1; }
-      } else if v == '[' || v == '|' || v == (':' * 256 + ':') || v == ('-' * 256 + '>') {
-        return 0; // 배열 리터럴/인덱싱, 람다, enum::variant는 레거시 폴백
+      } else if v == '|' || v == (':' * 256 + ':') || v == ('-' * 256 + '>') {
+        return 0; // 람다, enum::variant는 레거시 폴백 (배열 리터럴/인덱싱은 v5.0 SSA-O3 지원!)
       }
     } else if k == 2 {
       let tp = tk_pos(c, ti);
       let tl = tk_len(c, ti);
-      // 미지원 키워드 필터
+      // 미지원 키워드 필터 (let own/owned는 RAII 자동 드롭 경로 유지)
       if eq5(s, tp, tl, 'd', 'e', 'f', 'e', 'r')
         || eq5(s, tp, tl, 'm', 'a', 't', 'c', 'h')
         || eq6(s, tp, tl, 'r', 'e', 'g', 'i', 'o', 'n')
         || eq3(s, tp, tl, 'o', 'w', 'n')
+        || eq5(s, tp, tl, 'o', 'w', 'n', 'e', 'd')
         || eq5(s, tp, tl, 's', 'p', 'a', 'w', 'n')
         || eq6(s, tp, tl, 'e', 'x', 't', 'e', 'r', 'n')
         || eq7(s, tp, tl, 'T', 'a', 'i', 'n', 't', 'e', 'd')
@@ -899,6 +900,41 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
     let v = cur_v(c); adv(c);
     return ssa_emit_const_i(sc, v);
   }
+  // v5.0 배열 리터럴 `[e0, e1, ...]` 네이티브 SSA-O3 지원
+  if is_sym(c, '[') {
+    adv(c);
+    let evals = mem_alloc(512);
+    let mut ecnt = 0;
+    if !is_sym(c, ']') {
+      mem_set_i64(evals, ecnt, ssa_lower_expr(sc));
+      ecnt = ecnt + 1;
+      while is_sym(c, ',') && ecnt < 64 {
+        adv(c);
+        if !is_sym(c, ']') {
+          mem_set_i64(evals, ecnt, ssa_lower_expr(sc));
+          ecnt = ecnt + 1;
+        }
+      }
+    }
+    expect_sym(c, ']');
+    let mut alloc_n = ecnt;
+    if alloc_n <= 0 { alloc_n = 1; }
+    mem_set_i64(sc, 41, 1);
+    let sz_v = ssa_emit_const_i(sc, alloc_n * 8);
+    let cs = mem_get_i64(sc, 32);
+    if cs >= 4090 { mem_free(evals); return ssa_fail(sc, 107); }
+    mem_set_i64(mem_get_i64(sc, 31), cs, sz_v);
+    mem_set_i64(sc, 32, cs + 1);
+    if mem_get_i64(sc, 62) < 1 { mem_set_i64(sc, 62, 1); }
+    let ptr = ssa_emit(sc, 51, 0, 32, cs, 1, -1); // rt_alloc
+    let mut ei = 0;
+    while ei < ecnt {
+      ssa_emit(sc, 47, 0, ptr, mem_get_i64(evals, ei), 0, ei * 8);
+      ei = ei + 1;
+    }
+    mem_free(evals);
+    return ptr;
+  }
   if k == 6 {
     let fv = cur_v(c); adv(c);
     return ssa_emit_const_f(sc, fv);
@@ -1121,7 +1157,15 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
       return ssa_fail(sc, 114);
     }
     if vty >= 100 { return ssa_fail(sc, 115); }
-    return ssa_read_var(sc, mem_get_i64(sc, 18), vid);
+    let mut cur_v_id = ssa_read_var(sc, mem_get_i64(sc, 18), vid);
+    // v5.0 배열 인덱싱 읽기 `arr[idx]` (다차원 `a[i][j]` 포함) SSA-O3 지원
+    while is_sym(c, '[') {
+      adv(c);
+      let idx_v = ssa_lower_expr(sc);
+      expect_sym(c, ']');
+      cur_v_id = ssa_emit(sc, 40, 0, cur_v_id, idx_v, 0, 0);
+    }
+    return cur_v_id;
   }
   return ssa_fail(sc, 116);
 }
@@ -1290,9 +1334,10 @@ pub fn ssa_lower_expr(sc: i64) -> i64 effects { mem } {
 pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
   let c = mem_get_i64(sc, 0);
   if mem_get_i64(sc, 40) != 0 { return 0; }
-  // 1) let [mut] name [: ty] = expr;
+  // 1) let [own|owned] [mut] name [: ty] = expr;
   if is_kw3(c, 'l', 'e', 't') {
     adv(c);
+    if is_kw3(c, 'o', 'w', 'n') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') { adv(c); }
     if is_kw3(c, 'm', 'u', 't') { adv(c); }
     let np = cur_p(c); let nl = cur_l(c); adv(c);
     let mut ann_ty = -1;
@@ -1507,11 +1552,34 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     mem_set_i64(sc, 18, exit_bb);
     return 0;
   }
-  // 7) 대입문: `v = expr;` 또는 `v.f = expr;`
+  // 7) 대입문: `v = expr;`, `v[idx] = expr;` 또는 `v.f = expr;`
   if cur_k(c) == 2 {
     let ti0 = cget(c, 7);
     let k1 = tk_kind(c, ti0 + 1);
     let v1 = tk_val(c, ti0 + 1);
+    if k1 == 4 && v1 == '[' {
+      let mut scan_b = ti0 + 2;
+      let mut bd = 1;
+      while bd > 0 && tk_kind(c, scan_b) != 5 {
+        if tk_kind(c, scan_b) == 4 && tk_val(c, scan_b) == '[' { bd = bd + 1; }
+        else if tk_kind(c, scan_b) == 4 && tk_val(c, scan_b) == ']' { bd = bd - 1; }
+        scan_b = scan_b + 1;
+      }
+      if tk_kind(c, scan_b) == 4 && tk_val(c, scan_b) == '=' {
+        let np = cur_p(c); let nl = cur_l(c);
+        let vid = ssa_find_var(sc, np, nl);
+        if vid < 0 { return ssa_fail(sc, 123); }
+        adv(c); adv(c); // ident '['
+        let idx_v = ssa_lower_expr(sc);
+        expect_sym(c, ']');
+        expect_sym(c, '=');
+        let rhs = ssa_lower_expr(sc);
+        expect_sym(c, ';');
+        let ptr = ssa_read_var(sc, mem_get_i64(sc, 18), vid);
+        ssa_emit(sc, 41, 0, ptr, idx_v, rhs, 0);
+        return 0;
+      }
+    }
     if k1 == 4 && v1 == '=' {
       let np = cur_p(c); let nl = cur_l(c);
       adv(c); adv(c);

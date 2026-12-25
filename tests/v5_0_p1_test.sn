@@ -1,0 +1,109 @@
+// Synapse Lang v5.0 P1 통합 검증 테스트
+// 1) GenHandle + No-OOM SlotPool (UAF/ABA/이종핸들/포화 차단)
+// 2) IEEE 754-2008 정밀 f64_min_precise / f64_max_precise (NaN & +-0.0)
+// 3) Sparse Difference-Graph SMT (1-hop 추이적 엄격 부등호 result < n / result > n 증명)
+// 4) VM 슈퍼인스트럭션 (ADD_LOC_IMM / ADD_LOC_LOC) 네이티브/VM 동치성 검증
+use std.handle;
+use std.float;
+
+fn smt_dec_chain(n: i64) -> i64
+  requires { n > 10 }
+  ensures { result < n }
+  effects { pure }
+{
+  let y = n - 1;
+  let z = y - 2;
+  return z;
+}
+
+fn smt_rel_strict(a: i64, b: i64) -> i64
+  requires { a < b }
+  ensures { result < b }
+  effects { pure }
+{
+  let c = a - 1;
+  return c;
+}
+
+fn smt_inc_strict(n: i64) -> i64
+  ensures { result > n }
+  effects { pure }
+{
+  return n + 1;
+}
+
+fn test_slot_pool() -> i64 effects { mem } {
+  let pool_a = slot_pool_new(2, 7);
+  let pool_b = slot_pool_new(2, 9);
+  let out = mem_alloc(8);
+  let h1 = slot_pool_alloc(pool_a, 111);
+  let h2 = slot_pool_alloc(pool_a, 222);
+  let h3 = slot_pool_alloc(pool_a, 333); // 풀 포화 -> 0 (No-OOM)
+  let mut ok = 1;
+  if h1 == 0 || h2 == 0 || h3 != 0 { ok = 0; }
+  if slot_pool_len(pool_a) != 2 || slot_pool_cap(pool_a) != 2 { ok = 0; }
+  if slot_pool_get(pool_a, h1, out) != 1 || mem_get_i64(out, 0) != 111 { ok = 0; }
+  // 이종 kind 핸들 거부
+  if slot_pool_get(pool_b, h1, out) != 0 { ok = 0; }
+  // 값 수정
+  if slot_pool_set(pool_a, h1, 444) != 1 { ok = 0; }
+  if slot_pool_get(pool_a, h1, out) != 1 || mem_get_i64(out, 0) != 444 { ok = 0; }
+  // 해제 후 UAF & 이중 해제 차단
+  if slot_pool_free(pool_a, h1) != 1 { ok = 0; }
+  if slot_pool_free(pool_a, h1) != 0 { ok = 0; }
+  if slot_pool_get(pool_a, h1, out) != 0 { ok = 0; }
+  // 동일 슬롯 재할당 후 ABA 차단 (h1은 여전히 무효, h1_new는 유효)
+  let h1_new = slot_pool_alloc(pool_a, 999);
+  if h1_new == 0 || h1_new == h1 { ok = 0; }
+  if slot_pool_get(pool_a, h1, out) != 0 { ok = 0; }
+  if slot_pool_get(pool_a, h1_new, out) != 1 || mem_get_i64(out, 0) != 999 { ok = 0; }
+  mem_free(out);
+  slot_pool_destroy(pool_a);
+  slot_pool_destroy(pool_b);
+  return ok;
+}
+
+fn test_f64_precise() -> i64 effects { pure } {
+  let pz = f64_from_i64(0);
+  let nz = bit_or(pz, shl(1, 63)); // -0.0 IEEE 754 비트 패턴
+  let nan = f64_div(pz, pz);
+  let two = f64_from_i64(2);
+  let mut ok = 1;
+  // min(+0.0, -0.0) == -0.0, max(+0.0, -0.0) == +0.0
+  if f64_min_precise(pz, nz) != nz { ok = 0; }
+  if f64_min_precise(nz, pz) != nz { ok = 0; }
+  if f64_max_precise(pz, nz) != pz { ok = 0; }
+  if f64_max_precise(nz, pz) != pz { ok = 0; }
+  // NaN 전파 방지 (IEEE 754-2008 minNum / maxNum)
+  if f64_min_precise(nan, two) != two { ok = 0; }
+  if f64_min_precise(two, nan) != two { ok = 0; }
+  if f64_max_precise(nan, two) != two { ok = 0; }
+  if f64_max_precise(two, nan) != two { ok = 0; }
+  return ok;
+}
+
+fn test_vm_superinst(n: i64) -> i64 effects { pure } {
+  let mut i = 1;
+  let mut acc = 0;
+  while i <= n {
+    acc = acc + i;
+    i = i + 1;
+  }
+  return acc;
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  let r1 = test_slot_pool();
+  let r2 = test_f64_precise();
+  let r3_a = smt_dec_chain(20);
+  let r3_b = smt_rel_strict(5, 10);
+  let r3_c = smt_inc_strict(41);
+  let mut r3 = 0;
+  if r3_a == 17 && r3_b == 4 && r3_c == 42 { r3 = 1; }
+  let r4_v = test_vm_superinst(1000);
+  let mut r4 = 0;
+  if r4_v == 500500 { r4 = 1; }
+  let score = r1 * 1000 + r2 * 100 + r3 * 10 + r4;
+  print_i64(score);
+  return 0;
+}

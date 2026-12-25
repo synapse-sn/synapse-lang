@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v4.6.0
+﻿# ⚡ Synapse Lang (`snc`) v5.0.0
 
-> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`SSA-O3` + `CGO` + `AVX2/FMA3/NEON` + `Octagon SMT` + `Q16.16 SNN v2.0` + `RFC 8032 Ed25519` + `Central Registry` + `VS Code / Open VSX` + `LSP 3.0 WS` + `Live Breakpoint DAP`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`7-Class Slab+FreeList` + `SSA-O3 Arrays` + `Sparse Diff-Graph SMT` + `VM SuperInstructions` + `--trace` Perfetto JSON + `#[cfg]` + `Loop .await` + `No-OOM GenHandle` + `128B CachePadded MPMC Ring` + `--hardened` Fuel Trap) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v5.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -29,17 +29,17 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/4.6.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\4.6.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.0.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.0.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`1,894,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage Fixed Point) from [v4.6.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v4.6.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,958,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage Fixed Point) from [v5.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksum (v4.6.0 --release --icon 3-Stage Fixed Point)
+# Verify SHA-256 checksum (v5.0.0 --release --icon 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 64F3AC09F7B4E31CBAD8BEC65008932301FB3402EE6DFEF559C66F21D5820B2D
+# Expected: 13B239F73E0E6BBE5935DF45078C4F7AE823CC7AE4C7669473081791DBBC1033
 
 # Install from Visual Studio Code Marketplace (official)
 code --install-extension synapse-sn.synapse-snc
@@ -57,10 +57,19 @@ cd my_app
 # Strict Micro-TCB verification (zero unsafe, SMT contract + Ownership v2 + Effect checks)
 ..\bin\snc.exe verify src\main.sn --strict --forbid-unsafe
 
-# Instant bytecode VM run or native release build
+# Instant bytecode VM run (with fused superinstructions) or native release build with Perfetto trace
 ..\bin\snc.exe run src\main.sn --vm --sandbox --leak-fail
-..\bin\snc.exe build src\main.sn --release --incremental -o out\my_app.exe
+..\bin\snc.exe build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
+
+# Opt-in --hardened build (injects deterministic loop fuel trap for untrusted code; 0 overhead by default)
+..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
 ```
+
+### ✨ What's New in `v5.0.0`
+- **P0 Memory & Stdlib Overhaul**: 7-size-class O(1) Slab+FreeList allocators with atomic spinlocks & zero-init on reuse for Linux x86-64 & ARM64; full WASM free-list traversal (30,000 alloc/free cycles in 1×64KB page); `ctx_reset(c)` zero-leak REPL/RPC context reuse; 64-bit SplitMix64 interleaved `std/map.sn`, `try_get`/`try_pop` APIs, bulk `std/str.sn`, and idle backoff `std/async_rt.sn`.
+- **P1 SMT, VM & Profiling**: Sparse Difference-Graph SMT (`x - y <= c`, 1-hop transitive proofs for strict `ensures { result < n }`); jump-target-safe VM superinstructions (`ADD_LOC_IMM`/`ADD_LOC_LOC`) + Sentinel `HALT`; 0-Dep `--trace <file.json>` Chrome Trace Event JSON (`ui.perfetto.dev`); `std/handle.sn` (64-bit `GenHandle` & No-OOM `SlotPool`); IEEE 754-2008 `f64_min_precise`/`f64_max_precise`.
+- **P2 Language & SSA Core**: `#[cfg(target_os/target_arch/not(...))]` conditional compilation; loop-aware `while cond { let v = expr.await; ... }` state machines; SSA-O3 native array literals `[...]` & indexing `arr[i]` + `hdr_bb` auto-vectorization soundness fix.
+- **P3 Multicore & Hardening**: `std/ring.sn` (128B `CachePadded` Vyukov Lock-Free MPMC `BoundedRing` + non-recursive "Join the Party" backpressure); opt-in `--hardened` / `--fuel <N>` native loop fuel trap (`ud2`); Rustc-style span gutter & `^^^` caret diagnostics.
 
 ---
 

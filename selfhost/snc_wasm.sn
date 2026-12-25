@@ -71,33 +71,59 @@ pub fn w_add_loc(wc: i64, p: i64, l: i64) -> i64 effects { mem } {
   return n;
 }
 
-// 동적 memory.grow + O(1) 프리리스트 재사용 할당기 (16B 헤더: [blk+0]=payload_sz, [blk+8]=next_free, [8]=free_head)
+// 동적 memory.grow + 풀 순회 프리리스트 재사용 할당기 (16B 헤더: [blk+0]=payload_sz, [blk+8]=next_free, [8]=free_head)
 pub fn w_emit_dyn_alloc_locals(wc: i64, tcur: i64, tsz: i64) -> i64 effects { mem } {
   let tnext = w_add_loc(wc, 0, 0);
   let tlim = w_add_loc(wc, 0, 0);
   let ttot = w_add_loc(wc, 0, 0);
-  // 1) 프리리스트 [8]에서 크기 충족 블록 O(1) 팝 시도
+  let tprev = w_add_loc(wc, 0, 0);
+  // 1) 프리리스트 [8] 전체 순회(first-fit): tprev=0, tcur=[8], ttot=0 (히트 시 tcur+16)
+  w_op_s(wc, 0x42, 0); w_op_u(wc, 0x21, tprev);
+  w_op_s(wc, 0x42, 0); w_op_u(wc, 0x21, ttot);
   w_op_s(wc, 0x41, 8); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // i64.load [8]
-  w_op_u(wc, 0x22, tcur);
-  w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // tcur != 0
-  w_op(wc, 0x04); w_op(wc, 0x7E); // if (result i64)
-    w_op_u(wc, 0x20, tcur); w_op(wc, 0xA7); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // [tcur+0] = blk_sz
-    w_op_u(wc, 0x20, tsz); w_op(wc, 0x5A); // blk_sz >= tsz (i64.ge_u)
-    w_op(wc, 0x04); w_op(wc, 0x7E); // if (result i64) -> 재사용 히트!
-      // [8] = [tcur + 8]
-      w_op_s(wc, 0x41, 8);
+  w_op_u(wc, 0x21, tcur);
+  w_op(wc, 0x02); w_op(wc, 0x40); // block $done
+    w_op(wc, 0x03); w_op(wc, 0x40); // loop $scan
+      w_op_u(wc, 0x20, tcur); w_op(wc, 0x50); // tcur == 0 (i64.eqz)
+      w_op_u(wc, 0x0D, 1); // br_if 1 ($done)
+      w_op_u(wc, 0x20, tcur); w_op(wc, 0xA7); w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00); // [tcur+0] = blk_sz
+      w_op_u(wc, 0x20, tsz); w_op(wc, 0x5A); // blk_sz >= tsz (i64.ge_u)
+      w_op(wc, 0x04); w_op(wc, 0x40); // if (void) -> 히트! 리스트에서 unlink 후 탈출
+        // tnext = [tcur + 8]
+        w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 8); w_op(wc, 0x7C); w_op(wc, 0xA7);
+        w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00);
+        w_op_u(wc, 0x21, tnext);
+        w_op_u(wc, 0x20, tprev); w_op(wc, 0x50); // tprev == 0
+        w_op(wc, 0x04); w_op(wc, 0x40);
+          w_op_s(wc, 0x41, 8); w_op_u(wc, 0x20, tnext); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+        w_op(wc, 0x05);
+          w_op_u(wc, 0x20, tprev); w_op_s(wc, 0x42, 8); w_op(wc, 0x7C); w_op(wc, 0xA7);
+          w_op_u(wc, 0x20, tnext); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+        w_op(wc, 0x0B);
+        w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 16); w_op(wc, 0x7C); w_op_u(wc, 0x21, ttot);
+        // 재사용 블록 payload 0-초기화 (Windows/Linux/ARM64와 동일 규약 보장)
+        w_op_u(wc, 0x20, ttot); w_op_u(wc, 0x21, tnext);
+        w_op_u(wc, 0x20, ttot); w_op_u(wc, 0x20, tsz); w_op(wc, 0x7C); w_op_u(wc, 0x21, tlim);
+        w_op(wc, 0x02); w_op(wc, 0x40); // block $zdone
+          w_op(wc, 0x03); w_op(wc, 0x40); // loop $zloop
+            w_op_u(wc, 0x20, tnext); w_op_u(wc, 0x20, tlim); w_op(wc, 0x5A); // tnext >= tlim
+            w_op_u(wc, 0x0D, 1); // br_if 1 ($zdone)
+            w_op_u(wc, 0x20, tnext); w_op(wc, 0xA7); w_op_s(wc, 0x42, 0); w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
+            w_op_u(wc, 0x20, tnext); w_op_s(wc, 0x42, 8); w_op(wc, 0x7C); w_op_u(wc, 0x21, tnext);
+            w_op_u(wc, 0x0C, 0);
+          w_op(wc, 0x0B);
+        w_op(wc, 0x0B);
+        w_op_u(wc, 0x0C, 2); // br 2 ($done: if->0, loop->1, block->2)
+      w_op(wc, 0x0B);
+      // tprev = tcur; tcur = [tcur + 8]; br $scan
+      w_op_u(wc, 0x20, tcur); w_op_u(wc, 0x21, tprev);
       w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 8); w_op(wc, 0x7C); w_op(wc, 0xA7);
       w_op(wc, 0x29); w_op(wc, 0x03); w_op(wc, 0x00);
-      w_op(wc, 0x37); w_op(wc, 0x03); w_op(wc, 0x00);
-      w_op_u(wc, 0x20, tcur); w_op_s(wc, 0x42, 16); w_op(wc, 0x7C); // return tcur + 16
-    w_op(wc, 0x05);
-      w_op_s(wc, 0x42, 0); // miss sentinel
+      w_op_u(wc, 0x21, tcur);
+      w_op_u(wc, 0x0C, 0); // br 0 ($scan)
     w_op(wc, 0x0B);
-  w_op(wc, 0x05);
-    w_op_s(wc, 0x42, 0);
   w_op(wc, 0x0B);
-  w_op_u(wc, 0x22, ttot); // reuse_ptr (0이면 범프 할당)
-  w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // reuse_ptr != 0
+  w_op_u(wc, 0x20, ttot); w_op_s(wc, 0x42, 0); w_op(wc, 0x52); // reuse_ptr != 0
   w_op(wc, 0x04); w_op(wc, 0x7E);
     w_op_u(wc, 0x20, ttot);
   w_op(wc, 0x05);

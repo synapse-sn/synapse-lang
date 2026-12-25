@@ -1,0 +1,79 @@
+// Synapse Lang v5.0 P2 통합 검증 테스트
+// 1) #[cfg(target_os / target_arch / not(...))] 조건부 컴파일
+// 2) while 루프 내부 .await 상태 머신 (Pending 2틱 양보 x 5회 반복 합산)
+// 3) SSA-O3 배열 리터럴 + arr[idx] 읽기/쓰기 + let own 지원 (-O0 vs -O3 동치성)
+use std.async_rt;
+
+#[cfg(target_os = "windows")]
+fn platform_os_code() -> i64 effects { pure } {
+  return 101;
+}
+
+#[cfg(target_os = "linux")]
+fn platform_os_code() -> i64 effects { pure } {
+  return 202;
+}
+
+#[cfg(target_os = "macos")]
+fn platform_os_code() -> i64 effects { pure } {
+  return 303;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn arch_is_native() -> i64 effects { pure } {
+  return 1;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn arch_is_native() -> i64 effects { pure } {
+  return 0;
+}
+
+async fn async_loop_sum(n: i64) -> i64 effects { mem, ffi } {
+  let mut i = 1;
+  let mut total = 0;
+  while i <= n {
+    let v = fut_yield_n(2, i * 10).await;
+    total = total + v;
+    i = i + 1;
+  }
+  return total;
+}
+
+fn ssa_array_test(scale: i64) -> i64 effects { mem } {
+  let arr = [10, 20, 30, 40, 50];
+  let mut i = 0;
+  let mut sum = 0;
+  while i < 5 {
+    arr[i] = arr[i] * scale;
+    sum = sum + arr[i];
+    i = i + 1;
+  }
+  mem_free(arr);
+  return sum;
+}
+
+fn own_autodrop_test() -> i64 effects { mem } {
+  let own buf = mem_alloc(32);
+  mem_set_i64(buf, 0, 77);
+  return mem_get_i64(buf, 0);
+}
+
+pub fn main() -> i32 effects { io, mem, ffi } {
+  let r1_os = platform_os_code();
+  let r1_nat = arch_is_native();
+  let mut r1 = 0;
+  if r1_os == 101 && r1_nat == 1 { r1 = 1; }
+
+  let r2_val = block_on(async_loop_sum(5)); // (1+2+3+4+5)*10 = 150
+  let mut r2 = 0;
+  if r2_val == 150 { r2 = 1; }
+
+  let r3_val = ssa_array_test(3); // (10+20+30+40+50)*3 = 450
+  let r3_own = own_autodrop_test();
+  let mut r3 = 0;
+  if r3_val == 450 && r3_own == 77 { r3 = 1; }
+
+  print_i64(r1 * 100 + r2 * 10 + r3);
+  return 0;
+}

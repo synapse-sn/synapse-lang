@@ -60,11 +60,29 @@ pub fn fut_free(f: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// 단일 Future를 완료까지 구동 후 결과 반환 및 프레임 해제
+// 유휴 폴링 백오프: 초반 64회는 즉각 반응, 이후 OS 양보(SwitchToThread/Sleep)로 100% CPU 스핀 방지
+fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
+  if idle_ticks < 64 { return 0; }
+  let k32 = dll_open("kernel32.dll");
+  if k32 != 0 {
+    if idle_ticks < 256 {
+      let sw = dll_sym(k32, "SwitchToThread");
+      if sw != 0 { dll_call0(sw); }
+    } else {
+      let sl = dll_sym(k32, "Sleep");
+      if sl != 0 { dll_call1(sl, 1); }
+    }
+  }
+  return 0;
+}
+
+// 단일 Future를 완료까지 구동 후 결과 반환 및 프레임 해제 (적응형 백오프 적용)
 pub fn block_on(f: i64) -> i64 effects { mem, ffi } {
   if f == 0 { return 0; }
+  let mut idle = 0;
   while fut_poll(f) == 0 {
-    let yield_tick = 0;
+    idle = idle + 1;
+    rt_park_backoff(idle);
   }
   let res = fut_result(f);
   fut_free(f);
@@ -104,7 +122,9 @@ pub fn rt_run_all_sum(rt: i64) -> i64 effects { mem, ffi } {
   let cnt = mem_get_i64(rt, 1);
   let mut rem = cnt;
   let mut polls = 0;
+  let mut idle_rounds = 0;
   while rem > 0 {
+    let prev_rem = rem;
     let mut i = 0;
     while i < cnt {
       let f = mem_get_i64(arr, i);
@@ -121,6 +141,12 @@ pub fn rt_run_all_sum(rt: i64) -> i64 effects { mem, ffi } {
       let f = mem_get_i64(arr, i);
       if f != 0 && mem_get_i64(f, 2) == 0 { rem = rem + 1; }
       i = i + 1;
+    }
+    if rem > 0 && rem == prev_rem {
+      idle_rounds = idle_rounds + 1;
+      rt_park_backoff(idle_rounds);
+    } else {
+      idle_rounds = 0;
     }
   }
   mem_set_i64(rt, 3, polls);

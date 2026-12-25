@@ -115,15 +115,136 @@ fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// Linux x86-64 커널 syscall 직결 풀 런타임 (0% libc, 정적 PIE / 동적 PIE 공용)
+fn e_lea_r11_slab_meta(c: i64) -> i64 effects { mem } {
+  // lea r11, [rip + disp32] (sid = -2 -> ELF64 RW 슬랩 메타데이터 128B)
+  e3(c, 0x4C, 0x8D, 0x1D);
+  let ppos = cget(c, 9);
+  e_u32(c, 0);
+  let nrip = cget(c, 9);
+  let ni = cget(c, 19);
+  mem_set_i64(cget(c, 16), ni, ppos);
+  mem_set_i64(cget(c, 17), ni, nrip);
+  mem_set_i64(cget(c, 18), ni, -2);
+  cset(c, 19, ni + 1);
+  return 0;
+}
+
+// Linux x86-64 커널 syscall 직결 풀 런타임 (0% libc, 7-Size-Class 64KB 슬랩 + 프리리스트 + XCHG 스핀락)
 fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
-  // 1) rt_alloc(size=rcx) -> SYS_mmap(0, size+16, PROT_RW, MAP_PRIV|MAP_ANON, -1, 0), [p-16]=len
+  // 1) rt_alloc(size=rcx): <=2048B는 7단계 Size-Class 프리리스트/64KB 슬랩(syscall 0회!), >2048B는 직접 SYS_mmap
   bind_lbl(c, cget(c, 32));
   e_rt_pro(c);
   let la_pos = new_lbl(c);
+  let la_big = new_lbl(c);
+  let la_cloop = new_lbl(c);
+  let la_cdone = new_lbl(c);
+  let la_spin = new_lbl(c);
+  let la_carve = new_lbl(c);
+  let la_newslab = new_lbl(c);
+  let la_slab_ok = new_lbl(c);
+  let la_ok = new_lbl(c);
+
   e_cmp_ri(c, 1, 0); e_jcc(c, 0xF, la_pos);
   e_mov_ri32(c, 1, 8);
   bind_lbl(c, la_pos);
+  e_cmp_ri(c, 1, 2048); e_jcc(c, 0xF, la_big); // jg > 2048 -> direct mmap
+
+  // Size class: r9 = cls (0..6), r10 = slot (32,64,128,256,512,1024,2048)
+  e_xor_rr(c, 9, 9);
+  e_mov_ri32(c, 10, 32);
+  bind_lbl(c, la_cloop);
+  e3(c, 0x49, 0x39, 0xCA); // cmp r10, rcx
+  e_jcc(c, 0xD, la_cdone); // jge
+  e3(c, 0x49, 0xD1, 0xE2); // shl r10, 1
+  e3(c, 0x49, 0xFF, 0xC1); // inc r9
+  e_jmp(c, la_cloop);
+  bind_lbl(c, la_cdone);
+
+  e_lea_r11_slab_meta(c);
+  // 스핀락 획득: xchg [r11+16], eax
+  bind_lbl(c, la_spin);
+  e_mov_ri32(c, 0, 1);
+  e4(c, 0x41, 0x87, 0x43, 0x10); // xchg [r11+16], eax (implicit LOCK)
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, la_spin);
+
+  // rdx=slot 보존, r8=head = [r11 + r9*8 + 24]
+  e_mov_rr(c, 2, 10);
+  e4(c, 0x4D, 0x8B, 0x44, 0xCB); e1(c, 0x18); // mov r8, [r11 + r9*8 + 24]
+  e_test_rr(c, 8, 8);
+  e_jcc(c, 0x4, la_carve);
+
+  // 프리리스트 히트! head 팝 + 스핀락 해제 + payload 0 초기화(rep stosq)
+  e4(c, 0x49, 0x8B, 0x40, 0x08); // mov rax, [r8+8] (next_free)
+  e4(c, 0x4B, 0x89, 0x44, 0xCB); e1(c, 0x18); // mov [r11 + r9*8 + 24], rax
+  e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock
+  e_mov_rr(c, 7, 8);
+  e_add_ri32(c, 7, 16);
+  e_mov_mr_rbp(c, -24, 7);       // save return ptr
+  e_mov_rr(c, 1, 2);             // rcx = slot
+  e4(c, 0x48, 0xC1, 0xE9, 3);    // shr rcx, 3 (qwords)
+  e_xor_rr(c, 0, 0);             // rax = 0
+  e3(c, 0xF3, 0x48, 0xAB);       // rep stosq
+  e_mov_rm_rbp(c, 0, -24);
+  e_rt_epi(c);
+
+  // 슬랩에서 total = rdx(slot) + 16 바이트 절단
+  bind_lbl(c, la_carve);
+  e_mov_rr(c, 8, 2);
+  e_add_ri32(c, 8, 16);          // r8 = total
+  e3(c, 0x49, 0x8B, 0x03);       // mov rax, [r11+0] (slab_cur)
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x4, la_newslab);
+  e_mov_rr(c, 1, 0);
+  e_add_rr(c, 1, 8);             // rcx = slab_cur + total
+  e4(c, 0x49, 0x3B, 0x4B, 0x08); // cmp rcx, [r11+8] (slab_end)
+  e_jcc(c, 0x7, la_newslab);     // ja > slab_end
+  e3(c, 0x49, 0x89, 0x0B);       // mov [r11+0], rcx
+  // [rax+0] = -(r9 + 1)
+  e_mov_rr(c, 2, 9);
+  e_add_ri32(c, 2, 1);
+  e_neg(c, 2);
+  e3(c, 0x48, 0x89, 0x10);       // mov [rax], rdx
+  e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock
+  e_add_ri32(c, 0, 16);
+  e_rt_epi(c);
+
+  // 새 64KB 슬랩 SYS_mmap 할당 (r9=cls, r8=total 스택 보존)
+  bind_lbl(c, la_newslab);
+  e_mov_mr_rbp(c, -24, 9);       // cls
+  e_mov_mr_rbp(c, -32, 8);       // total
+  e_xor_rr(c, 7, 7);
+  e_mov_ri32(c, 6, 65536);       // 64KB 슬랩
+  e_mov_ri32(c, 2, 3);           // PROT_READ | PROT_WRITE
+  e_mov_ri32(c, 10, 0x22);       // MAP_PRIVATE | MAP_ANONYMOUS
+  e_mov_ri32(c, 8, -1);
+  e_xor_rr(c, 9, 9);
+  e_mov_ri32(c, 0, 9);           // SYS_mmap
+  e2(c, 0x0F, 0x05);
+  e_lea_r11_slab_meta(c);
+  e_cmp_ri(c, 0, -4095); e_jcc(c, 0x2, la_slab_ok);
+  e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock on OOM
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
+  bind_lbl(c, la_slab_ok);
+  e_mov_rm_rbp(c, 9, -24);       // cls
+  e_mov_rm_rbp(c, 8, -32);       // total
+  e_mov_rr(c, 1, 0);
+  e_add_rr(c, 1, 8);             // slab_cur = base + total
+  e3(c, 0x49, 0x89, 0x0B);       // mov [r11+0], rcx
+  e_mov_rr(c, 2, 0);
+  e_add_ri32(c, 2, 65536);       // slab_end = base + 65536
+  e4(c, 0x49, 0x89, 0x53, 0x08); // mov [r11+8], rdx
+  e_mov_rr(c, 2, 9);
+  e_add_ri32(c, 2, 1);
+  e_neg(c, 2);
+  e3(c, 0x48, 0x89, 0x10);       // [base+0] = -(cls + 1)
+  e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock
+  e_add_ri32(c, 0, 16);
+  e_rt_epi(c);
+
+  // 대형 할당 (>2048B): 직접 SYS_mmap(size + 16), [p-16] = +len
+  bind_lbl(c, la_big);
   e_add_ri32(c, 1, 16);
   e_mov_mr_rbp(c, -24, 1);
   e_xor_rr(c, 7, 7);          // rdi = 0
@@ -134,7 +255,6 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_xor_rr(c, 9, 9);          // r9  = 0
   e_mov_ri32(c, 0, 9);        // SYS_mmap
   e2(c, 0x0F, 0x05);
-  let la_ok = new_lbl(c);
   e_cmp_ri(c, 0, -4095); e_jcc(c, 0x2, la_ok); // jb (unsigned < -4095)
   e_xor_rr(c, 0, 0);
   e_rt_epi(c);
@@ -144,14 +264,37 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_add_ri32(c, 0, 16);       // 16B 정렬 유지
   e_rt_epi(c);
 
-  // 2) rt_mem_free(ptr=rcx) -> SYS_munmap(ptr-16, [ptr-16])
+  // 2) rt_mem_free(ptr=rcx): tag<0이면 Size-Class 프리리스트 O(1) 회수, tag>0이면 SYS_munmap
   bind_lbl(c, cget(c, 70));
   e_rt_pro(c);
   let lf_dn = new_lbl(c);
+  let lf_mmap = new_lbl(c);
+  let lf_spin = new_lbl(c);
   e_test_rr(c, 1, 1); e_jcc(c, 0x4, lf_dn);
-  e_sub_ri32(c, 1, 16);
+  e_sub_ri32(c, 1, 16);       // rcx = base = ptr - 16
+  e3(c, 0x48, 0x8B, 0x01);    // mov rax, [rcx] (tag)
+  e_cmp_ri(c, 0, 0);
+  e_jcc(c, 0xF, lf_mmap);     // jg > 0 -> direct munmap
+  e_jcc(c, 0x4, lf_dn);       // je == 0 -> skip
+  // cls = (-tag) - 1 (0..6 범위 확인)
+  e_neg(c, 0);
+  e_sub_ri32(c, 0, 1);
+  e_cmp_ri(c, 0, 7); e_jcc(c, 0xD, lf_dn); // jge >= 7 -> invalid
+  e_mov_rr(c, 9, 0);          // r9 = cls
+  e_lea_r11_slab_meta(c);
+  bind_lbl(c, lf_spin);
+  e_mov_ri32(c, 0, 1);
+  e4(c, 0x41, 0x87, 0x43, 0x10); // xchg [r11+16], eax
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, lf_spin);
+  e4(c, 0x4B, 0x8B, 0x44, 0xCB); e1(c, 0x18); // mov rax, [r11 + r9*8 + 24] (old_head)
+  e4(c, 0x48, 0x89, 0x41, 0x08);              // mov [rcx+8], rax
+  e4(c, 0x4B, 0x89, 0x4C, 0xCB); e1(c, 0x18); // mov [r11 + r9*8 + 24], rcx
+  e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock
+  e_jmp(c, lf_dn);
+  bind_lbl(c, lf_mmap);
   e_mov_rr(c, 7, 1);          // rdi = ptr - 16
-  e3(c, 0x48, 0x8B, 0x31);    // mov rsi, [rcx]
+  e_mov_rr(c, 6, 0);          // rsi = mmap_len
   e_mov_ri32(c, 0, 11);       // SYS_munmap
   e2(c, 0x0F, 0x05);
   bind_lbl(c, lf_dn);
