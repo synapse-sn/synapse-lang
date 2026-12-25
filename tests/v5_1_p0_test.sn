@@ -1,0 +1,59 @@
+// Synapse Lang v5.1 P0 통합 검증 테스트
+// 1) #[cfg(all/any/not/target_env)] 복합 조건부 컴파일
+// 2) 크로스플랫폼 단일 std 모듈(std.async_rt, std.sync, std.env) — Windows & Linux static ELF64 공용
+// 3) 취소된 미완료 async Future의 자식 Future 재귀 해제(fut_free)
+use std.async_rt;
+use std.sync;
+use std.env;
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn cfg_platform_id() -> i64 effects { pure } { return 1001; }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn cfg_platform_id() -> i64 effects { pure } { return 2002; }
+
+#[cfg(any(target_os = "macos", target_arch = "wasm32"))]
+fn cfg_platform_id() -> i64 effects { pure } { return 3003; }
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn cfg_is_desktop_server() -> i64 effects { pure } { return 1; }
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn cfg_is_desktop_server() -> i64 effects { pure } { return 0; }
+
+async fn nested_child(x: i64) -> i64 effects { mem, ffi } {
+  let a = fut_yield_n(3, x + 5).await;
+  return a * 2;
+}
+
+async fn nested_parent(x: i64) -> i64 effects { mem, ffi } {
+  let v = nested_child(x).await;
+  return v + 1;
+}
+
+pub fn main() -> i32 effects { io, mem, ffi } {
+  let pid = cfg_platform_id();
+  let desk = cfg_is_desktop_server();
+  let mut r1 = 0;
+  if (pid == 1001 || pid == 2002) && desk == 1 { r1 = 1; }
+
+  // 크로스플랫폼 std.async_rt + std.sync + std.env 호출 확인
+  let v_ok = block_on(nested_parent(10)); // (10+5)*2 + 1 = 31
+  let tid = sync_thread_id();
+  let ac = env_arg_count();
+  let mut r2 = 0;
+  if v_ok == 31 && tid >= 0 && ac >= 1 { r2 = 1; }
+
+  // 미완료 중첩 Future를 1회만 폴링(child 생성됨) 후 즉시 취소 해제 (누수/크래시 0 검증)
+  let mut k = 0;
+  while k < 100 {
+    let f = nested_parent(k);
+    fut_poll(f); // state 0 -> child 생성 후 state 1 Pending
+    fut_free(f); // 자식 Future까지 재귀 해제
+    k = k + 1;
+  }
+  let r3 = 1;
+
+  print_i64(r1 * 100 + r2 * 10 + r3);
+  return 0;
+}

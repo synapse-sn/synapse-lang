@@ -1,0 +1,78 @@
+// Synapse Lang v5.1 P1 통합 검증 테스트
+// 1) SSA-O3 + ARM64 네이티브 enum(무페이로드/박스형) + match + 함수 스코프 let own RAII
+// 2) pub async fn + 중첩 while/if 다중 .await + 전/후 동기 문장 + 조기 return
+use std.async_rt;
+
+enum Expr {
+  Const(i64),
+  Add(i64, i64),
+  Zero,
+}
+
+fn eval_expr_ssa(e: Expr) -> i64 effects { mem } {
+  let mut ans = 0;
+  match e {
+    Expr::Const(v) => { ans = v; },
+    Expr::Add(a, b) => { ans = a + b; },
+    Expr::Zero => { ans = 0; },
+  }
+  return ans;
+}
+
+fn ssa_own_raii_test(n: i64) -> i64 effects { mem } {
+  let own buf = mem_alloc(32);
+  mem_set_i64(buf, 0, n);
+  mem_set_i64(buf, 1, n * 3);
+  if n < 0 {
+    return -1; // 조기 반환 시에도 buf 자동 해제!
+  }
+  let total = mem_get_i64(buf, 0) + mem_get_i64(buf, 1);
+  return total;
+}
+
+pub async fn async_nested_multi(limit: i64) -> i64 effects { mem, ffi } {
+  let mut i = 1;
+  let mut acc = 0;
+  while i <= limit {
+    let base = i * 2;
+    let a = fut_yield_n(1, base).await;
+    if i % 2 == 0 {
+      let bonus = fut_yield_n(1, 10).await;
+      acc = acc + a + bonus;
+    } else {
+      acc = acc + a;
+    }
+    i = i + 1;
+  }
+  return acc;
+}
+
+pub fn main() -> i32 effects { io, mem, ffi } {
+  let e1 = Expr::Const(15);
+  let e2 = Expr::Add(20, 7);
+  let e3 = Expr::Zero;
+  let v1 = eval_expr_ssa(e1);
+  let v2 = eval_expr_ssa(e2);
+  let v3 = eval_expr_ssa(e3);
+  mem_free(e1);
+  mem_free(e2);
+  mem_free(e3);
+  let mut r1 = 0;
+  if v1 == 15 && v2 == 27 && v3 == 0 { r1 = 1; }
+
+  let mut r2 = 1;
+  let mut k = 0;
+  while k < 200 {
+    if ssa_own_raii_test(10) != 40 { r2 = 0; }
+    if ssa_own_raii_test(-5) != -1 { r2 = 0; }
+    k = k + 1;
+  }
+
+  // limit=4: i=1 -> 2; i=2 -> 4+10=14; i=3 -> 6; i=4 -> 8+10=18 => sum = 40
+  let av = block_on(async_nested_multi(4));
+  let mut r3 = 0;
+  if av == 40 { r3 = 1; }
+
+  print_i64(r1 * 100 + r2 * 10 + r3);
+  return 0;
+}

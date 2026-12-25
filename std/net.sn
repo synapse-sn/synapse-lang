@@ -1,10 +1,23 @@
-// Synapse Lang 표준 라이브러리 — Win32 ws2_32.dll TCP/HTTP 클라이언트 (std/net.sn)
-// System32 전용 로드(`LoadLibraryExA` + `LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800`) 및 핸들 캐싱으로
-// DLL 하이재킹·참조 카운트 누수 원천 차단 + x64 Win32 32비트 int(-1) 부호 확장 정확 판별
+// Synapse Lang 표준 라이브러리 — 크로스플랫폼 TCP/HTTP 클라이언트·서버 (std/net.sn)
+// v5.1: #[cfg] 단일 모듈 통합 (Win32 ws2_32.dll System32 안전 로드 / Linux dynamic libc.so.6 / static·WASM 안전 폴백)
 
+#[cfg(target_os = "windows")]
 extern "C" from "kernel32.dll" {
   fn net_k32_get_mod(name: i64) -> i64 as "GetModuleHandleA";
   fn net_k32_load_ex(name: i64, hfile: i64, flags: i32) -> i64 as "LoadLibraryExA";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn net_lc_socket(domain: i64, ty: i64, proto: i64) -> i64 as "socket";
+  fn net_lc_setsockopt(fd: i64, level: i64, optname: i64, optval: i64, optlen: i64) -> i64 as "setsockopt";
+  fn net_lc_bind(fd: i64, addr: i64, len: i64) -> i64 as "bind";
+  fn net_lc_listen(fd: i64, backlog: i64) -> i64 as "listen";
+  fn net_lc_accept(fd: i64, addr: i64, len_ptr: i64) -> i64 as "accept";
+  fn net_lc_connect(fd: i64, addr: i64, len: i64) -> i64 as "connect";
+  fn net_lc_send(fd: i64, buf: i64, len: i64, flags: i64) -> i64 as "send";
+  fn net_lc_recv(fd: i64, buf: i64, len: i64, flags: i64) -> i64 as "recv";
+  fn net_lc_close(fd: i64) -> i64 as "close";
 }
 
 pub fn net_sext_i32(v: i64) -> i64 effects { pure } {
@@ -15,12 +28,14 @@ pub fn net_sext_i32(v: i64) -> i64 effects { pure } {
   return lo;
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_ws2_open() -> i64 effects { ffi, mem } {
   let existing = net_k32_get_mod("ws2_32.dll");
   if existing != 0 { return existing; }
   return net_k32_load_ex("ws2_32.dll", 0, 0x0800); // LOAD_LIBRARY_SEARCH_SYSTEM32
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_init() -> i64 effects { ffi, mem } {
   let h = net_ws2_open();
   if h == 0 { return -1; }
@@ -39,6 +54,7 @@ pub fn net_init() -> i64 effects { ffi, mem } {
   return rc;
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_cleanup() -> i64 effects { ffi, mem } {
   let h = net_ws2_open();
   if h == 0 { return -1; }
@@ -53,6 +69,7 @@ pub fn net_cleanup() -> i64 effects { ffi, mem } {
   return net_sext_i32(dll_call0(fp));
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } {
   if a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 {
     return -1;
@@ -107,6 +124,7 @@ pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 ef
   return sock;
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
   if sock < 0 || buf == 0 || len <= 0 || len > 16777216 { return -1; }
   let h = net_ws2_open();
@@ -120,6 +138,7 @@ pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
   return net_sext_i32(dll_call4(fp, sock, buf, len, 0));
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
   if sock < 0 || buf == 0 || max_len <= 0 || max_len > 16777216 { return -1; }
   let h = net_ws2_open();
@@ -133,6 +152,7 @@ pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
   return net_sext_i32(dll_call4(fp, sock, buf, max_len, 0));
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_close(sock: i64) -> i64 effects { ffi, mem } {
   if sock < 0 { return -1; }
   let h = net_ws2_open();
@@ -202,6 +222,7 @@ pub fn net_http_get_localhost(port: i64, out_buf: i64, max_len: i64) -> i64 effe
 }
 
 // Win32 TCP 서버 리스너 (bind + listen -> listen_sock 또는 -1)
+#[cfg(target_os = "windows")]
 pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } {
   if a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255 || port < 1 || port > 65535 {
     return -1;
@@ -243,6 +264,7 @@ pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i
   return sock;
 }
 
+#[cfg(target_os = "windows")]
 pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } {
   if listen_sock < 0 { return -1; }
   let h = net_ws2_open();
@@ -253,6 +275,7 @@ pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } {
 }
 
 // Win32 DNS IPv4 해석 (ws2_32.dll getaddrinfo -> out_4bytes[0..3]에 IPv4 옥텟 기록, 성공=0)
+#[cfg(target_os = "windows")]
 pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } {
   if host_cstr == 0 || out_4bytes == 0 { return -1; }
   let h = net_ws2_open();
@@ -292,3 +315,97 @@ pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ff
   dll_call1(fp_fai, ai);
   return 0;
 }
+
+// ===================== Linux dynamic (libc.so.6) 통합 구현 =====================
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_init() -> i64 effects { ffi, mem } { return 0; }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_cleanup() -> i64 effects { ffi, mem } { return 0; }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn net_lc_make_addr(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { mem } {
+  let addr = mem_alloc(16);
+  if addr == 0 { return 0; }
+  mem_set_u8(addr, 0, 2); mem_set_u8(addr, 1, 0);
+  mem_set_u8(addr, 2, shr(port, 8)); mem_set_u8(addr, 3, bit_and(port, 255));
+  mem_set_u8(addr, 4, a); mem_set_u8(addr, 5, b); mem_set_u8(addr, 6, c); mem_set_u8(addr, 7, d);
+  return addr;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 { return -1; }
+  let fd = net_sext_i32(net_lc_socket(2, 1, 6));
+  if fd < 0 { return -1; }
+  let addr = net_lc_make_addr(a, b, c, d, port);
+  if addr == 0 { net_lc_close(fd); return -1; }
+  let rc = net_sext_i32(net_lc_connect(fd, addr, 16));
+  mem_free(addr);
+  if rc != 0 { net_lc_close(fd); return -1; }
+  return fd;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 || buf == 0 || len <= 0 { return -1; }
+  return net_lc_send(sock, buf, len, 0);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 || buf == 0 || max_len <= 0 { return -1; }
+  return net_lc_recv(sock, buf, max_len, 0);
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_close(sock: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 { return -1; }
+  return net_sext_i32(net_lc_close(sock));
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 { return -1; }
+  let fd = net_sext_i32(net_lc_socket(2, 1, 6));
+  if fd < 0 { return -1; }
+  let opt = mem_alloc(8);
+  if opt != 0 { mem_set_u8(opt, 0, 1); net_lc_setsockopt(fd, 1, 2, opt, 4); mem_free(opt); }
+  let addr = net_lc_make_addr(a, b, c, d, port);
+  if addr == 0 { net_lc_close(fd); return -1; }
+  let brc = net_sext_i32(net_lc_bind(fd, addr, 16));
+  mem_free(addr);
+  if brc != 0 { net_lc_close(fd); return -1; }
+  let mut bl = backlog; if bl <= 0 { bl = 16; }
+  if net_sext_i32(net_lc_listen(fd, bl)) != 0 { net_lc_close(fd); return -1; }
+  return fd;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } {
+  if listen_sock < 0 { return -1; }
+  return net_sext_i32(net_lc_accept(listen_sock, 0, 0));
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } { return -1; }
+
+// ===================== 정적 ELF64 / WASM / macOS 안전 폴백 =====================
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_init() -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_cleanup() -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_close(sock: i64) -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } { return -1; }
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } { return -1; }

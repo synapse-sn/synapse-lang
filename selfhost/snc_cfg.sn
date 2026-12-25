@@ -1,8 +1,9 @@
-// Synapse Lang v5.0 조건부 컴파일 전처리기 (`selfhost/snc_cfg.sn`)
+// Synapse Lang v5.1 조건부 컴파일 전처리기 (`selfhost/snc_cfg.sn`)
 // - `#[cfg(target_os = "windows"|"linux"|"macos"|"wasm"|"wasi")]`
 // - `#[cfg(target_arch = "x86_64"|"aarch64"|"wasm32")]`
-// - `#[cfg(not(...))]` 부정 조건 지원
-// - 비활성 아이템은 줄바꿈(`\n`)만 유지하고 제거하여 진단 라인 번호 100% 보존!
+// - `#[cfg(target_env = "msvc"|"gnu"|"static"|"musl"|"darwin"|"wasm")]`
+// - `#[cfg(not(...))]`, `#[cfg(all(...))]`, `#[cfg(any(...))]` 중첩 복합 조건 지원
+// - 비활성 아이템(`fn`/`struct`/`enum`/`extern "C" { ... }` 등)은 줄바꿈(`\n`)만 유지하고 제거하여 진단 라인 번호 100% 보존!
 
 pub fn cfg_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
   let mut i = 0;
@@ -64,10 +65,62 @@ pub fn cfg_eval_atom(s: i64, k_p: i64, k_l: i64, v_p: i64, v_l: i64, tgt: i64) -
     if cfg_str_eq(s, v_p, v_l, "wasm32") != 0 { if is_wasm { return 1; } return 0; }
     return 0;
   }
+  if cfg_str_eq(s, k_p, k_l, "target_env") != 0 {
+    let is_gnu = tgt == 3 || tgt == 6;
+    let is_static = tgt == 2 || tgt == 7;
+    if cfg_str_eq(s, v_p, v_l, "msvc") != 0 { if is_win { return 1; } return 0; }
+    if cfg_str_eq(s, v_p, v_l, "gnu") != 0 { if is_gnu { return 1; } return 0; }
+    if cfg_str_eq(s, v_p, v_l, "static") != 0 || cfg_str_eq(s, v_p, v_l, "musl") != 0 { if is_static { return 1; } return 0; }
+    if cfg_str_eq(s, v_p, v_l, "darwin") != 0 { if is_mac { return 1; } return 0; }
+    if cfg_str_eq(s, v_p, v_l, "wasm") != 0 { if is_wasm { return 1; } return 0; }
+    return 0;
+  }
   return 0;
 }
 
-// `#[cfg(...)]` 내부 표현식 [cs, ce) 평가
+// `all(...)` / `any(...)` 쉼표 구분 인자 평가 (is_all=1: 모두 참, is_all=0: 하나 이상 참)
+pub fn cfg_eval_list(s: i64, cs0: i64, ce0: i64, tgt: i64, is_all: i64) -> i64 effects { mem } {
+  let mut i = cs0;
+  let mut seg_s = cs0;
+  let mut depth = 0;
+  let mut in_str = 0;
+  let mut saw_any = 0;
+  while i <= ce0 {
+    let mut is_sep = 0;
+    if i == ce0 {
+      is_sep = 1;
+    } else {
+      let ch = mem_get_u8(s, i);
+      if in_str != 0 {
+        if ch == '\\' && i + 1 < ce0 { i = i + 2; continue; }
+        if ch == '"' { in_str = 0; }
+      } else {
+        if ch == '"' { in_str = 1; }
+        else if ch == '(' { depth = depth + 1; }
+        else if ch == ')' && depth > 0 { depth = depth - 1; }
+        else if ch == ',' && depth == 0 { is_sep = 1; }
+      }
+    }
+    if is_sep != 0 {
+      let a_s = tr_skip_ws(s, i, seg_s);
+      let mut a_e = i;
+      while a_e > a_s && is_ws(mem_get_u8(s, a_e - 1)) { a_e = a_e - 1; }
+      if a_e > a_s {
+        saw_any = 1;
+        let r = cfg_eval_pred(s, a_s, a_e, tgt);
+        if is_all != 0 && r == 0 { return 0; }
+        if is_all == 0 && r != 0 { return 1; }
+      }
+      seg_s = i + 1;
+    }
+    i = i + 1;
+  }
+  if is_all != 0 { return 1; }
+  if saw_any == 0 { return 0; }
+  return 0;
+}
+
+// `#[cfg(...)]` 내부 표현식 [cs, ce) 평가 (not / all / any / key = "val")
 pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64) -> i64 effects { mem } {
   let mut cs = tr_skip_ws(s, ce0, cs0);
   let mut ce = ce0;
@@ -79,6 +132,19 @@ pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64) -> i64 effects { mem 
       let inner = cfg_eval_pred(s, lp + 1, ce - 1, tgt);
       if inner == 0 { return 1; }
       return 0;
+    }
+  }
+  // `all(...)` / `any(...)` 복합 조건 지원
+  if cs + 4 < ce && mem_get_u8(s, cs) == 'a' && mem_get_u8(s, cs + 1) == 'l' && mem_get_u8(s, cs + 2) == 'l' {
+    let lp = tr_skip_ws(s, ce, cs + 3);
+    if lp < ce && mem_get_u8(s, lp) == '(' && mem_get_u8(s, ce - 1) == ')' {
+      return cfg_eval_list(s, lp + 1, ce - 1, tgt, 1);
+    }
+  }
+  if cs + 4 < ce && mem_get_u8(s, cs) == 'a' && mem_get_u8(s, cs + 1) == 'n' && mem_get_u8(s, cs + 2) == 'y' {
+    let lp = tr_skip_ws(s, ce, cs + 3);
+    if lp < ce && mem_get_u8(s, lp) == '(' && mem_get_u8(s, ce - 1) == ')' {
+      return cfg_eval_list(s, lp + 1, ce - 1, tgt, 0);
     }
   }
   // `key = "val"` 파싱
@@ -115,11 +181,15 @@ pub fn cfg_skip_item(s: i64, n: i64, start: i64) -> i64 effects { mem } {
       if i < n { i = i + 1; }
     } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
       while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < n && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { i = i + 1; }
+      if i + 1 < n { i = i + 2; }
     } else if ch == ';' {
       return i + 1;
     } else if ch == '{' {
       let mut prev_kw_clause = 0;
-      // requires/ensures/effects 블록이면 함수 본문 `{ ... }`까지 계속 진행
+      // requires/ensures/effects 블록이면 함수 본문 `{ ... }`까지 계속 진행 (`extern "C" { ... }` 등은 단일 블록 전체 스킵!)
       let end_b = tr_skip_balanced(s, n, i, '{', '}');
       let nxt = tr_skip_ws(s, n, end_b);
       if nxt < n && (mem_get_u8(s, nxt) == '{'
@@ -143,10 +213,10 @@ pub fn cfg_expand_source(c: i64) -> i64 effects { mem } {
   let n = cget(c, 1);
   if cfg_needs_expand(s, n) == 0 { return 0; }
   let tgt = cget(c, 56);
-  let out = mem_alloc(4194304);
+  let out = mem_alloc(8388608);
   let mut op = 0;
   let mut i = 0;
-  while i < n && op < 4000000 {
+  while i < n && op < 8300000 {
     let ch = mem_get_u8(s, i);
     if ch == '"' {
       op = b_ch(out, op, ch); i = i + 1;

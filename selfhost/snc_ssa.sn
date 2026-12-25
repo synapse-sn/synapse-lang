@@ -76,7 +76,7 @@
 pub fn ssa_get_ctx(c: i64) -> i64 effects { mem } {
   let mut sc = cget(c, 177);
   if sc != 0 { return sc; }
-  sc = mem_alloc(640);
+  sc = mem_alloc(768);
   mem_set_i64(sc, 0, c);
   mem_set_i64(sc, 2, mem_alloc(32768));   // op[4096]
   mem_set_i64(sc, 3, mem_alloc(32768));   // ty[4096]
@@ -129,6 +129,8 @@ pub fn ssa_get_ctx(c: i64) -> i64 effects { mem } {
   mem_set_i64(sc, 68, mem_alloc(4096));   // rpo_order[512]
   mem_set_i64(sc, 69, mem_alloc(4096));   // bb_rpo[512]
   mem_set_i64(sc, 70, 0);                 // n_rpo
+  mem_set_i64(sc, 78, mem_alloc(256));    // own_vars[32] (v5.1 함수 스코프 let own RAII; 71..76은 regalloc 전용!)
+  mem_set_i64(sc, 79, 0);                 // own_cnt
   cset(c, 177, sc);
   return sc;
 }
@@ -153,6 +155,7 @@ pub fn ssa_reset(sc: i64, pidx: i64, ret_ty: i64, eff_mask: i64, fn_idx: i64) ->
   mem_set_i64(sc, 64, -1);
   mem_set_i64(sc, 65, 0);
   mem_set_i64(sc, 66, 0);
+  mem_set_i64(sc, 79, 0);
   let cpf = mem_get_i64(sc, 58);
   let mut i = 0;
   while i < 16 { mem_set_i64(cpf, i, 0); i = i + 1; }
@@ -543,41 +546,47 @@ pub fn ssa_check_var_sroa_safe(c: i64, bt: i64, vp: i64, vl: i64) -> i64 effects
 pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64, ret_ty: i64, ret_sec: i64) -> i64 effects { mem } {
   if pidx > 8 { return 0; }
   if ret_sec != 0 { return 0; }
-  if ret_ty != 0 && ret_ty != 1 { return 0; } // i64/i32/bool 또는 f64 반환 지원
+  if ret_ty != 0 && ret_ty != 1 && ret_ty < 200 { return 0; } // i64/i32/bool, f64, enum(>=200) 지원
   let mut pi = 0;
   while pi < pidx {
     let pt = mem_get_i64(p_ty_arr, pi);
     if pt != 0 && pt != 1 && pt < 100 { return 0; }
-    if pt >= 200 { return 0; } // enum 파라미터는 레거시 폴백
     if mem_get_i64(p_sec_arr, pi) != 0 { return 0; }
     pi = pi + 1;
   }
   let s = cget(c, 0);
   if tk_kind(c, bt) != 4 || tk_val(c, bt) != '{' { return 0; }
+  let is_a64 = cget(c, 56) == 7 || cget(c, 56) == 8;
+  let mut tok_cap = 2800;
+  if is_a64 { tok_cap = 8000; }
   let mut ti = bt;
   let mut depth = 0;
   let mut tcnt = 0;
+  let mut has_own = 0;
   while tk_kind(c, ti) != 5 {
     let k = tk_kind(c, ti);
     let v = tk_val(c, ti);
-    // 문자열 리터럴(k == 3)은 OP_STR(6)으로 SSA-O3 네이티브 지원!
+    // 문자열 리터럴(k == 3), 배열([...]), enum(::), match는 v5.1 SSA-O3 네이티브 지원!
     if k == 4 {
       if v == '{' { depth = depth + 1; }
       else if v == '}' {
         depth = depth - 1;
         if depth <= 0 { return 1; }
-      } else if v == '|' || v == (':' * 256 + ':') || v == ('-' * 256 + '>') {
-        return 0; // 람다, enum::variant는 레거시 폴백 (배열 리터럴/인덱싱은 v5.0 SSA-O3 지원!)
+      } else if v == '|' || v == ('-' * 256 + '>') {
+        return 0; // 람다는 레거시 폴백
       }
     } else if k == 2 {
       let tp = tk_pos(c, ti);
       let tl = tk_len(c, ti);
-      // 미지원 키워드 필터 (let own/owned는 RAII 자동 드롭 경로 유지)
+      if eq3(s, tp, tl, 'o', 'w', 'n') || eq5(s, tp, tl, 'o', 'w', 'n', 'e', 'd') {
+        has_own = 1;
+        if depth > 1 { return 0; } // 중첩 루프/분기 let own은 레거시 경로 유지
+      }
+      // 미지원 키워드 필터 (move/drop 동반 let own은 레거시 경로 유지)
       if eq5(s, tp, tl, 'd', 'e', 'f', 'e', 'r')
-        || eq5(s, tp, tl, 'm', 'a', 't', 'c', 'h')
         || eq6(s, tp, tl, 'r', 'e', 'g', 'i', 'o', 'n')
-        || eq3(s, tp, tl, 'o', 'w', 'n')
-        || eq5(s, tp, tl, 'o', 'w', 'n', 'e', 'd')
+        || eq4(s, tp, tl, 'm', 'o', 'v', 'e')
+        || eq4(s, tp, tl, 'd', 'r', 'o', 'p')
         || eq5(s, tp, tl, 's', 'p', 'a', 'w', 'n')
         || eq6(s, tp, tl, 'e', 'x', 't', 'e', 'r', 'n')
         || eq7(s, tp, tl, 'T', 'a', 'i', 'n', 't', 'e', 'd')
@@ -616,20 +625,20 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
             }
             if m_ok == 0 { return 0; }
           } else {
-            // 사용자 함수 검증: 제네릭/보안태그/미지원 반환형이면 폴백
+            // 사용자 함수 검증: 제네릭/보안태그/미지원 반환형이면 폴백 (enum 반환 >= 200 허용)
             let fidx = find_fn_idx(c, tp, tl);
             if fidx < 0 { return 0; }
             if mem_get_i64(cget(c, 158), fidx) != 0 { return 0; }
             if mem_get_i64(cget(c, 132), fidx) != 0 { return 0; }
             let rty = mem_get_i64(cget(c, 91), fidx);
-            if rty != 0 && rty != 1 { return 0; }
+            if rty != 0 && rty != 1 && rty < 200 { return 0; }
           }
         }
       }
     }
     ti = ti + 1;
     tcnt = tcnt + 1;
-    if tcnt > 2800 { return 0; } // 초대형 함수는 폴백
+    if tcnt > tok_cap { return 0; } // 초대형 함수는 폴백
   }
   return 0;
 }
@@ -650,6 +659,18 @@ pub fn ssa_try_inline_call(sc: i64, fidx: i64, arg_vals: i64, argc: i64) -> i64 
   let fbody = mem_get_i64(cget(c, 161), fidx);
   let flen = mem_get_i64(cget(c, 162), fidx);
   if fbody <= 0 || flen <= 0 || flen > 96 { return -1; }
+  // v5.1 안전 가드: let own/owned/match 포함 함수는 인라이닝 금지 (RAII 해제 스코프 혼선/이중해제 원천 차단!)
+  let s_inl = cget(c, 0);
+  let mut iti = fbody;
+  while iti < fbody + flen {
+    if tk_kind(c, iti) == 2 {
+      let itp = tk_pos(c, iti); let itl = tk_len(c, iti);
+      if eq3(s_inl, itp, itl, 'o', 'w', 'n') || eq5(s_inl, itp, itl, 'o', 'w', 'n', 'e', 'd') || eq5(s_inl, itp, itl, 'm', 'a', 't', 'c', 'h') {
+        return -1;
+      }
+    }
+    iti = iti + 1;
+  }
   let fdecl = mem_get_i64(cget(c, 160), fidx);
   if fdecl < 0 { return -1; }
   // 피호출자 파라미터 수집
@@ -1042,6 +1063,49 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
       }
       return cid;
     }
+    // Enum::Variant[(args...)] v5.1 SSA-O3 네이티브 지원 (무페이로드 즉시태그 + 박스형 힙할당)
+    if is_sym(c, ':' * 256 + ':') {
+      adv(c);
+      let vp = cur_p(c); let vl = cur_l(c); adv(c);
+      let eid = find_enum_idx(c, np, nl);
+      if eid < 0 { return ssa_fail(sc, 110); }
+      let vidx = find_enum_variant(c, eid, vp, vl);
+      if vidx < 0 { fail_err(c, 40); return ssa_fail(sc, 110); }
+      let varity = enum_variant_arity(c, eid, vidx);
+      let boxed = enum_is_boxed(c, eid);
+      if boxed == 0 {
+        return ssa_emit_const_i(sc, vidx);
+      }
+      require_eff(c, 64);
+      let pvals = mem_alloc(64);
+      let mut vc = 0;
+      if varity > 0 {
+        expect_sym(c, '(');
+        while vc < varity && vc < 8 {
+          if vc > 0 { expect_sym(c, ','); }
+          mem_set_i64(pvals, vc, ssa_lower_expr(sc));
+          vc = vc + 1;
+        }
+        expect_sym(c, ')');
+      }
+      mem_set_i64(sc, 41, 1);
+      let sz_v = ssa_emit_const_i(sc, (1 + varity) * 8);
+      let cs = mem_get_i64(sc, 32);
+      if cs >= 4090 { mem_free(pvals); return ssa_fail(sc, 107); }
+      mem_set_i64(mem_get_i64(sc, 31), cs, sz_v);
+      mem_set_i64(sc, 32, cs + 1);
+      if mem_get_i64(sc, 62) < 1 { mem_set_i64(sc, 62, 1); }
+      let ptr = ssa_emit(sc, 51, 0, 32, cs, 1, -1); // rt_alloc
+      let tag_v = ssa_emit_const_i(sc, vidx);
+      ssa_emit(sc, 47, 0, ptr, tag_v, 0, 0);
+      let mut kv = 0;
+      while kv < vc {
+        ssa_emit(sc, 47, 0, ptr, mem_get_i64(pvals, kv), 0, (kv + 1) * 8);
+        kv = kv + 1;
+      }
+      mem_free(pvals);
+      return ptr;
+    }
     // Struct 리터럴 (비-SROA 힙 할당)
     let sid_lit = find_struct_idx(c, np, nl);
     if sid_lit >= 0 && is_sym(c, '{') {
@@ -1331,13 +1395,37 @@ pub fn ssa_lower_expr(sc: i64) -> i64 effects { mem } {
 
 // ===================== 문장 하향 (let / SROA / assign / if / while / for / return) =====================
 
+// v5.1 함수 스코프 let own 변수 역순(LIFO) 자동 해제 방출 (비인라인 최상위 반환 직전 호출)
+pub fn ssa_emit_own_drops(sc: i64) -> i64 effects { mem } {
+  let ocnt = mem_get_i64(sc, 79);
+  if ocnt <= 0 { return 0; }
+  let ovars = mem_get_i64(sc, 78);
+  let cur_bb = mem_get_i64(sc, 18);
+  mem_set_i64(sc, 41, 1);
+  let mut i = ocnt - 1;
+  while i >= 0 {
+    let vid = mem_get_i64(ovars, i);
+    let ptr = ssa_read_var(sc, cur_bb, vid);
+    let cs = mem_get_i64(sc, 32);
+    if cs >= 4090 { return ssa_fail(sc, 107); }
+    mem_set_i64(mem_get_i64(sc, 31), cs, ptr);
+    mem_set_i64(sc, 32, cs + 1);
+    if mem_get_i64(sc, 62) < 1 { mem_set_i64(sc, 62, 1); }
+    ssa_emit(sc, 51, 0, 70, cs, 1, -1); // rt_mem_free
+    i = i - 1;
+  }
+  return 0;
+}
+
 pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
   let c = mem_get_i64(sc, 0);
   if mem_get_i64(sc, 40) != 0 { return 0; }
   // 1) let [own|owned] [mut] name [: ty] = expr;
-  if is_kw3(c, 'l', 'e', 't') {
-    adv(c);
-    if is_kw3(c, 'o', 'w', 'n') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') { adv(c); }
+  if is_kw3(c, 'l', 'e', 't') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') {
+    let mut is_own = 0;
+    if is_kw5(c, 'o', 'w', 'n', 'e', 'd') { is_own = 1; adv(c); }
+    if is_kw3(c, 'l', 'e', 't') { adv(c); }
+    if is_kw3(c, 'o', 'w', 'n') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') { is_own = 1; adv(c); }
     if is_kw3(c, 'm', 'u', 't') { adv(c); }
     let np = cur_p(c); let nl = cur_l(c); adv(c);
     let mut ann_ty = -1;
@@ -1346,8 +1434,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
       ann_ty = parse_type_code(c);
     }
     expect_sym(c, '=');
-    // 비탈출 Struct SROA 감지: `let [mut] v = StructName { ... };`
-    if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+    // 비탈출 Struct SROA 감지: `let [mut] v = StructName { ... };` (let own은 힙 소유 유지)
+    if is_own == 0 && cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
       let sid = find_struct_idx(c, cur_p(c), cur_l(c));
       if sid >= 0 {
         let fc = mem_get_i64(cget(c, 96), sid);
@@ -1392,6 +1480,16 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     let vid = ssa_add_var(sc, np, nl, vty);
     if ann_ty >= 100 && ann_ty < 200 { mem_set_i64(mem_get_i64(sc, 67), vid, ann_ty - 100); }
     ssa_write_var(sc, mem_get_i64(sc, 18), vid, rhs);
+    if is_own != 0 {
+      let cur_b = mem_get_i64(sc, 18);
+      if mem_get_i64(mem_get_i64(sc, 15), cur_b) > 0 || mem_get_i64(sc, 63) >= 0 {
+        return ssa_fail(sc, 129); // 루프 내부 또는 인라인 컨텍스트의 let own은 안전 폴백
+      }
+      let ocnt = mem_get_i64(sc, 79);
+      if ocnt >= 32 { return ssa_fail(sc, 129); }
+      mem_set_i64(mem_get_i64(sc, 78), ocnt, vid);
+      mem_set_i64(sc, 79, ocnt + 1);
+    }
     return 0;
   }
   // 2) return [expr];
@@ -1410,7 +1508,120 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
       ssa_emit_jmp(sc, inl_rbb);
       return 0;
     }
+    ssa_emit_own_drops(sc);
     ssa_emit(sc, 62, ssa_val_ty(sc, rv), rv, 0, 0, 0);
+    return 0;
+  }
+  // 2.5) match expr { pat => body, ... } (v5.1 SSA-O3 + ARM64 네이티브 지원 + Enum 완전성 E83)
+  if is_kw5(c, 'm', 'a', 't', 'c', 'h') {
+    adv(c);
+    let scr = ssa_lower_expr(sc);
+    let op_fat = '=' * 256 + '>';
+    let op_col2 = ':' * 256 + ':';
+    let cur_b = mem_get_i64(sc, 18);
+    let d = mem_get_i64(mem_get_i64(sc, 15), cur_b);
+    let lh = mem_get_i64(mem_get_i64(sc, 49), cur_b);
+    let end_bb = ssa_new_bb(sc, d, lh);
+    let mut matched_eid = -1;
+    let mut has_wildcard = 0;
+    let mut matched_mask = 0;
+    expect_sym(c, '{');
+    while !is_sym(c, '}') && cur_k(c) != 5 && mem_get_i64(sc, 40) == 0 {
+      if cur_k(c) == 2 && cur_l(c) == 1 && ch_at(cget(c, 0), cur_p(c)) == '_' {
+        has_wildcard = 1;
+        adv(c);
+        expect_sym(c, op_fat);
+        if is_sym(c, '{') { ssa_lower_block(sc, fn_bt); } else { ssa_lower_expr(sc); }
+        if is_sym(c, ',') { adv(c); }
+        let ab_e = mem_get_i64(sc, 18);
+        if ab_e >= 0 && mem_get_i64(mem_get_i64(sc, 61), ab_e) < 0 { ssa_emit_jmp(sc, end_bb); }
+        let dead_bb = ssa_new_bb(sc, d, lh);
+        ssa_seal_bb(sc, dead_bb);
+        mem_set_i64(sc, 18, dead_bb);
+      } else if cur_k(c) == 1 || (is_sym(c, '-') && tk_kind(c, cget(c, 7) + 1) == 1) {
+        let mut pv = 0;
+        if is_sym(c, '-') { adv(c); pv = 0 - cur_v(c); adv(c); }
+        else { pv = cur_v(c); adv(c); }
+        let pvc = ssa_emit_const_i(sc, pv);
+        let cond = ssa_emit(sc, 30, 0, scr, pvc, 0x4, 0); // scr == pv
+        let arm_bb = ssa_new_bb(sc, d, lh);
+        let nxt_bb = ssa_new_bb(sc, d, lh);
+        ssa_emit_br(sc, cond, arm_bb, nxt_bb);
+        ssa_seal_bb(sc, arm_bb);
+        ssa_seal_bb(sc, nxt_bb);
+        mem_set_i64(sc, 18, arm_bb);
+        expect_sym(c, op_fat);
+        if is_sym(c, '{') { ssa_lower_block(sc, fn_bt); } else { ssa_lower_expr(sc); }
+        if is_sym(c, ',') { adv(c); }
+        let ab_e = mem_get_i64(sc, 18);
+        if ab_e >= 0 && mem_get_i64(mem_get_i64(sc, 61), ab_e) < 0 { ssa_emit_jmp(sc, end_bb); }
+        mem_set_i64(sc, 18, nxt_bb);
+      } else if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == op_col2 {
+        let ep = cur_p(c); let el = cur_l(c); adv(c); adv(c);
+        let vp = cur_p(c); let vl = cur_l(c); adv(c);
+        let eid = find_enum_idx(c, ep, el);
+        let vidx = find_enum_variant(c, eid, vp, vl);
+        if eid < 0 || vidx < 0 { fail_err(c, 40); return ssa_fail(sc, 128); }
+        matched_eid = eid;
+        if vidx >= 0 && vidx < 63 { matched_mask = bit_or(matched_mask, shl(1, vidx)); }
+        let boxed = enum_is_boxed(c, eid);
+        let mut tag_v = scr;
+        if boxed != 0 { tag_v = ssa_emit(sc, 46, 0, scr, 0, 0, 0); }
+        let vc_i = ssa_emit_const_i(sc, vidx);
+        let cond = ssa_emit(sc, 30, 0, tag_v, vc_i, 0x4, 0);
+        let arm_bb = ssa_new_bb(sc, d, lh);
+        let nxt_bb = ssa_new_bb(sc, d, lh);
+        ssa_emit_br(sc, cond, arm_bb, nxt_bb);
+        ssa_seal_bb(sc, arm_bb);
+        ssa_seal_bb(sc, nxt_bb);
+        mem_set_i64(sc, 18, arm_bb);
+        let bind_start = mem_get_i64(sc, 19);
+        if is_sym(c, '(') {
+          adv(c);
+          let mut bi = 0;
+          while !is_sym(c, ')') && cur_k(c) != 5 {
+            let bp = cur_p(c); let bl = cur_l(c); adv(c);
+            let bvid = ssa_add_var(sc, bp, bl, 0);
+            let pv_load = ssa_emit(sc, 46, 0, scr, 0, 0, (bi + 1) * 8);
+            ssa_write_var(sc, arm_bb, bvid, pv_load);
+            bi = bi + 1;
+            if is_sym(c, ',') { adv(c); }
+          }
+          expect_sym(c, ')');
+        }
+        let bind_end = mem_get_i64(sc, 19);
+        expect_sym(c, op_fat);
+        if is_sym(c, '{') { ssa_lower_block(sc, fn_bt); } else { ssa_lower_expr(sc); }
+        if is_sym(c, ',') { adv(c); }
+        // 패턴 바인딩 심볼은 해당 arm 스코프 종료 후 숨김 (타 arm과 이름 충돌 방지)
+        let mut hbi = bind_start;
+        while hbi < bind_end {
+          mem_set_i64(mem_get_i64(sc, 21), hbi, -1);
+          hbi = hbi + 1;
+        }
+        let ab_e = mem_get_i64(sc, 18);
+        if ab_e >= 0 && mem_get_i64(mem_get_i64(sc, 61), ab_e) < 0 { ssa_emit_jmp(sc, end_bb); }
+        mem_set_i64(sc, 18, nxt_bb);
+      } else {
+        return ssa_fail(sc, 128);
+      }
+    }
+    expect_sym(c, '}');
+    if matched_eid >= 0 && has_wildcard == 0 && mem_get_i64(sc, 40) == 0 {
+      let vcnt = mem_get_i64(cget(c, 105), matched_eid);
+      let mut vi = 0;
+      while vi < vcnt && vi < 63 {
+        if bit_and(matched_mask, shl(1, vi)) == 0 {
+          fail_err(c, 83);
+          return ssa_fail(sc, 128);
+        }
+        vi = vi + 1;
+      }
+    }
+    let fall_bb = mem_get_i64(sc, 18);
+    if fall_bb >= 0 && mem_get_i64(mem_get_i64(sc, 61), fall_bb) < 0 { ssa_emit_jmp(sc, end_bb); }
+    ssa_seal_bb(sc, end_bb);
+    mem_set_i64(sc, 18, end_bb);
     return 0;
   }
   // 3) break; / continue;
@@ -1715,9 +1926,10 @@ pub fn ssa_build_fn(c: i64, bt: i64, p_pos_arr: i64, p_len_arr: i64, p_ty_arr: i
   cset(c, 7, bt);
   ssa_lower_block(sc, bt);
   if mem_get_i64(sc, 40) != 0 { return 0; }
-  // 암묵적 함수 끝 return 0 보충
+  // 암묵적 함수 끝 return 0 보충 (+ 함수 스코프 let own 자동 해제)
   let end_bb = mem_get_i64(sc, 18);
   if end_bb >= 0 && mem_get_i64(mem_get_i64(sc, 61), end_bb) < 0 {
+    ssa_emit_own_drops(sc);
     let mut z = 0;
     if ret_ty == 1 { z = ssa_emit_const_f(sc, 0); } else { z = ssa_emit_const_i(sc, 0); }
     ssa_emit(sc, 62, ret_ty, z, 0, 0, 0);

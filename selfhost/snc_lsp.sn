@@ -259,16 +259,34 @@ pub fn lsp_send_diagnostics_ctx(c: i64, uri: i64, err_code: i64) -> i64 effects 
   p = b_append_cstr_json(out, p, uri);
   p = b_append_cstr(out, p, "\",\"diagnostics\":[");
   if err_code != 0 {
-    let col_b = mem_alloc(16);
-    mem_set_i64(col_b, 0, 0);
+    let fbuf = mem_alloc(512);
+    let ln_b = mem_alloc(8);
+    let col_b = mem_alloc(8);
+    let ls_b = mem_alloc(8);
+    let imp_b = mem_alloc(8);
+    mem_set_u8(fbuf, 0, 0);
+    mem_set_i64(ln_b, 0, 1);
+    mem_set_i64(col_b, 0, 1);
+    mem_set_i64(imp_b, 0, 0);
     let mut ln = 0;
     let mut col = 0;
+    let mut imported = 0;
+    let mut imp_ln = 1;
     let ec = cget(c, 30);
     if cget(c, 129) > 0 && cget(c, 129) <= cget(c, 1) {
-      ln = lsp_offset_to_line_col(cget(c, 0), cget(c, 129), col_b);
-      col = mem_get_i64(col_b, 0);
+      resolve_source_span(c, cget(c, 129), fbuf, ln_b, col_b, ls_b, imp_b);
+      imported = mem_get_i64(imp_b, 0);
+      imp_ln = mem_get_i64(ln_b, 0);
+      if imported == 0 {
+        ln = imp_ln - 1; if ln < 0 { ln = 0; }
+        col = mem_get_i64(col_b, 0) - 1; if col < 0 { col = 0; }
+      } else {
+        // 임포트된 외부 모듈의 에러는 열린 문서의 엉뚱한 줄에 빨간줄이 가지 않도록 0:0 + [in file:line]으로 안전 매핑
+        ln = 0;
+        col = 0;
+      }
     }
-    mem_free(col_b);
+    mem_free(ln_b); mem_free(col_b); mem_free(ls_b); mem_free(imp_b);
     p = b_append_cstr(out, p, "{\"range\":{\"start\":{\"line\":");
     p = b_append_u64(out, p, ln);
     p = b_append_cstr(out, p, ",\"character\":");
@@ -278,6 +296,14 @@ pub fn lsp_send_diagnostics_ctx(c: i64, uri: i64, err_code: i64) -> i64 effects 
     p = b_append_cstr(out, p, ",\"character\":");
     p = b_append_u64(out, p, col + 1);
     p = b_append_cstr(out, p, "}},\"severity\":1,\"source\":\"snc-lsp\",\"message\":\"");
+    if imported != 0 && mem_get_u8(fbuf, 0) != 0 {
+      p = b_append_cstr(out, p, "[in ");
+      p = b_append_cstr_json(out, p, fbuf);
+      p = b_ch(out, p, ':');
+      p = b_append_u64(out, p, imp_ln);
+      p = b_append_cstr(out, p, "] ");
+    }
+    mem_free(fbuf);
     if ec != 0 {
       p = b_append_cstr(out, p, "E");
       p = b_append_u64(out, p, ec);
@@ -428,6 +454,7 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
       fp = fp + 1; ps = ps + 1;
     }
     mem_set_u8(fpath, fp, 0);
+    cset(c, 56, 0);
     load_uses(c, fpath);
     mem_free(fpath);
   }

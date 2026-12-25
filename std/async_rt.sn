@@ -7,12 +7,13 @@
 //   [4..] = 캡처된 상태 머신 변수 및 자식 Future 포인터
 
 pub fn fut_ready(val: i64) -> i64 effects { mem } {
-  let f = mem_alloc(32);
+  let f = mem_alloc(40);
   if f == 0 { return 0; }
   mem_set_i64(f, 0, -1);
   mem_set_i64(f, 1, val);
   mem_set_i64(f, 2, 1);
   mem_set_i64(f, 3, 0);
+  mem_set_i64(f, 4, 0);
   return f;
 }
 
@@ -28,7 +29,7 @@ fn __poll_yield_n(f: i64) -> i64 effects { mem } {
 
 // n회 Pending 양보(yield) 후 val로 완료되는 협력적 비동기 Future
 pub fn fut_yield_n(n: i64, val: i64) -> i64 effects { mem } {
-  let f = mem_alloc(32);
+  let f = mem_alloc(40);
   if f == 0 { return 0; }
   mem_set_i64(f, 0, n);
   mem_set_i64(f, 1, val);
@@ -36,6 +37,7 @@ pub fn fut_yield_n(n: i64, val: i64) -> i64 effects { mem } {
   if n <= 0 { rdy = 1; }
   mem_set_i64(f, 2, rdy);
   mem_set_i64(f, 3, fn_addr(__poll_yield_n));
+  mem_set_i64(f, 4, 0);
   return f;
 }
 
@@ -55,12 +57,58 @@ pub fn fut_result(f: i64) -> i64 effects { mem } {
   return mem_get_i64(f, 1);
 }
 
+// v5.1 취소 안전 해제:
+//  - join2/select2: 미완료 자식 Future([4], [5]) 재귀 해제
+//  - async fn(state bit 30 = 0x40000000): 활성 자식 Future([4]) 재귀 해제
+//  - 소유 원시 버퍼(bit 28 = 0x10000000 -> [4], bit 29 = 0x20000000 -> [5]): 안전 mem_free
 pub fn fut_free(f: i64) -> i64 effects { mem } {
-  if f != 0 { mem_free(f); }
+  if f == 0 { return 0; }
+  if mem_get_i64(f, 2) == 0 {
+    let pf = mem_get_i64(f, 3);
+    if pf == fn_addr(__poll_join2) || pf == fn_addr(__poll_select2) {
+      let ch1 = mem_get_i64(f, 4);
+      if ch1 != 0 {
+        mem_set_i64(f, 4, 0);
+        fut_free(ch1);
+      }
+      let ch2 = mem_get_i64(f, 5);
+      if ch2 != 0 {
+        mem_set_i64(f, 5, 0);
+        fut_free(ch2);
+      }
+    } else if pf != fn_addr(__poll_yield_n) {
+      let st = mem_get_i64(f, 0);
+      if st > 0 {
+        if bit_and(st, 1073741824) != 0 {
+          let ch1 = mem_get_i64(f, 4);
+          if ch1 != 0 {
+            mem_set_i64(f, 4, 0);
+            fut_free(ch1);
+          }
+        }
+        if bit_and(st, 268435456) != 0 {
+          let p4 = mem_get_i64(f, 4);
+          if p4 != 0 {
+            mem_set_i64(f, 4, 0);
+            mem_free(p4);
+          }
+        }
+        if bit_and(st, 536870912) != 0 {
+          let p5 = mem_get_i64(f, 5);
+          if p5 != 0 {
+            mem_set_i64(f, 5, 0);
+            mem_free(p5);
+          }
+        }
+      }
+    }
+  }
+  mem_free(f);
   return 0;
 }
 
-// 유휴 폴링 백오프: 초반 64회는 즉각 반응, 이후 OS 양보(SwitchToThread/Sleep)로 100% CPU 스핀 방지
+// 유휴 폴링 백오프: Windows는 OS 양보(SwitchToThread/Sleep), 비-Windows는 크로스플랫폼 안전 폴백
+#[cfg(target_os = "windows")]
 fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   if idle_ticks < 64 { return 0; }
   let k32 = dll_open("kernel32.dll");
@@ -73,6 +121,14 @@ fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
       if sl != 0 { dll_call1(sl, 1); }
     }
   }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
+  if idle_ticks < 64 { return 0; }
+  let mut spin = 0;
+  while spin < 64 { spin = spin + 1; }
   return 0;
 }
 

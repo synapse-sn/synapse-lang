@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.0.0
+﻿# ⚡ Synapse Lang (`snc`) v5.1.0
 
-> **100% 순수 `.sn` 셀프호스팅 최적화 컴파일러 (`7-Class Slab+FreeList` · `SSA-O3 배열` · `Sparse Diff-Graph SMT` · `VM 슈퍼인스트럭션` · `--trace` Perfetto JSON · `#[cfg]` · `루프 .await` · `No-OOM GenHandle` · `128B CachePadded MPMC Ring` · `--hardened` 연료 트랩) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 크로스-OS 셀프호스팅 최적화 컴파일러 (`멀티파일 SourceMap` · `#[cfg(all/any/target_env)]` · `Linux x86-64 네이티브 셀프호스팅 고정점` · `SSA-O3/ARM64 enum/match/own` · `일반화 중첩 async & E87 차용 가드` · `1024 로컬 + 4KB 스택 프로브` · `VM v4 CMP_JZ 슈퍼인스트럭션` · `3-Hop SMT`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v5.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v5.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -16,9 +16,14 @@
 
 ### 1. 1줄 자동 설치 · 패키지 매니저 · 공식 에디터 확장
 
-**방법 A — Windows 1줄 공식 설치 (권장: `snc.exe` 다운로드 + `PATH` 등록 + `.sn`/`.snb` 탐색기 아이콘 자동 연결, 관리자 권한 불필요):**
+**방법 A — 1줄 공식 자동 설치 (Windows PowerShell 및 Linux x86-64 셸 — 관리자 권한 불필요):**
 ```powershell
+# Windows (snc.exe 다운로드 + PATH 등록 + .sn/.snb 탐색기 아이콘 자동 연결)
 irm https://synapse.minseok.online/install.ps1 | iex
+```
+```bash
+# Linux x86-64 (네이티브 셀프호스팅 snc-linux-x86_64 자동 설치)
+curl -fsSL https://synapse.minseok.online/install.sh | sh
 ```
 
 **방법 B — 패키지 매니저 (Scoop / WinGet):**
@@ -29,24 +34,24 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.0.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.0.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.1.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.1.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v5.0.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0)에서 `snc.exe` (`1,958,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage 고정점)를 내려받아 `bin/snc.exe`(또는 `PATH`)에 배치하면 즉시 사용할 수 있습니다.
+[v5.1.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0)에서 Windows `snc.exe` (`1,986,048 B`, `--release --icon assets\synapse.ico` 3-Stage 고정점) 또는 Linux `snc-linux-x86_64` (`1,952,292 B`, 크로스-OS 자가 컴파일 고정점)를 내려받아 즉시 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v5.0.0 --release --icon 3-Stage 고정점)
+# Windows SHA-256 무결성 검증 (v5.1.0 --release --icon 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: 13B239F73E0E6BBE5935DF45078C4F7AE823CC7AE4C7669473081791DBBC1033
+# 기대값: 703043303E0D2C12AEAA61AEC37847BB0424656D9CFFD634DC1AC68437BA5AE0
+# Linux snc-linux-x86_64 SHA-256 (크로스-OS 자가 컴파일 고정점):
+# 기대값: 1DA37F62214A547825039306AFEB0AE8115EBF85E9B334498045BCBD1BACBCA6
 
-# VS Code 공식 마켓플레이스에서 설치
+# VS Code 공식 마켓플레이스에서 설치 (v5.1.0)
 code --install-extension synapse-sn.synapse-snc
 
 # Open VSX (Cursor / Windsurf / VSCodium): synapse-sn.synapse-lang
-# 또는 오프라인 .vsix 수동 설치:
-code --install-extension synapse-snc-4.6.0.vsix
 ```
 
 ### 2. 프로젝트 생성 · 엄격 검증 · 빌드 및 실행
@@ -65,7 +70,13 @@ cd my_app
 ..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
 ```
 
-### ✨ `v5.0.0` 주요 개편 사항
+### ✨ `v5.1.0` 주요 개편 사항
+- **P0 멀티파일 SourceMap · `#[cfg]` 복합 조건 · 크로스플랫폼 통합 `std/`**: 임포트 모듈 오류의 정확한 `file:line:col` + 캐럿 진단(LSP 안전 매핑 포함) 및 8MB 전처리 버퍼; `#[cfg(all/any/not/target_env)]` 및 `b3:` 타깃 인식 증분 캐시; `std/sync`·`env`·`thread`·`net`·`async_rt`(상태 비트 규약 기반 취소 안전 재귀 `fut_free`) 크로스플랫폼 통합; Linux x86-64 `rt_alloc` REX 수정, `dll_call0..4` 간접 호출 및 ELF `0755` 자동 권한 부여.
+- **P1 SSA-O3/ARM64 `enum`/`match`/`let own` · 일반화 `async fn` · Linux 네이티브 셀프호스팅**: `enum`/`match`(`E83` 전수 검사)·안전 `let own` 자동 해제를 SSA-O3로 승격 + ARM64 `LOAD_OFF`/`STORE_OFF`; 임의 중첩 `while`/`if`/`else`·다중 `.await`·조기 `return`·`pub async fn` 지원 및 `.await` 경계 차용 차단(`E87` `SN-ASYNC-001`); **Linux x86-64 네이티브 `snc-linux-x86_64` 자가 컴파일 고정점(Windows 크로스 빌드와 비트 100% 일치)**.
+- **P2 1024 로컬 슬롯 & Windows 4KB 스택 프로브 · VM v4 `CMP_JZ` · 3-Hop SMT**: 컴파일러·VM 로컬 한도 `256 → 1024` 확장 + Windows `>= 4KB` 프레임 4KB `__chkstk` 프로브(4KB 미만 오버헤드 0); `.snb` v4 동일 라인 `BLT_LOC_LOC_JZ`/`BLE_LOC_LOC_JZ` 슈퍼인스트럭션; 3-hop Bellman-Ford SMT 추이 폐포 + 오버플로우/음수 사이클 가드.
+- **P3 CI·VS Code 확장 `5.1.0`·듀얼 플랫폼 배포**: CI에 Linux 네이티브 자가 컴파일 비트 동치 검증 및 `diff_fuzz --cases 50` 추가, 레거시 `editors/vscode/` 제거, `editors/vscode-synapse/` `5.1.0`(`--trace`/`--hardened` 명령 및 스니펫 4종 추가), Windows(`snc.exe`) + Linux(`snc-linux-x86_64`) 듀얼 릴리즈 배포.
+
+### ✨ `v5.0.0` 핵심 기반 사항
 - **P0 메모리·표준 라이브러리 개편**: Linux x86-64 / ARM64 7-사이즈 클래스 O(1) Slab+FreeList 할당기(원자적 스핀락 + 재사용 0-초기화), WASM 전체 Free-List 순회(64KB 단일 페이지 30,000회 할당/해제), REPL/RPC `ctx_reset(c)` 무누수 재사용, 64비트 SplitMix64 인터리브드 `std/map.sn` + `try_get`/`try_pop` + 벌크 `std/str.sn` + 유휴 백오프 `std/async_rt.sn`.
 - **P1 SMT·VM·프로파일러**: Sparse Difference-Graph SMT(`x - y <= c`, 1-hop 추이적 엄격 부등호 `ensures { result < n }` 증명), 점프 안전 VM 슈퍼인스트럭션(`ADD_LOC_IMM`/`ADD_LOC_LOC`) + Sentinel `HALT`, 0-Dep `--trace <file.json>` Perfetto 호환 프로파일러, `std/handle.sn`(64비트 `GenHandle` & No-OOM `SlotPool`), IEEE 754-2008 정밀 `f64_min/max_precise`.
 - **P2 언어·SSA 코어**: `#[cfg(target_os/target_arch/not(...))]` 조건부 컴파일, `while cond { let v = expr.await; ... }` 루프 `.await` 상태 머신, SSA-O3 배열 리터럴/인덱싱(`arr[i]`) 네이티브 지원 및 AVX2 자동 벡터화 `hdr_bb` 불변성 버그 수정.
@@ -118,7 +129,7 @@ snc build app.sn --target bytecode -o app.snb
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `snc build <in.sn> [--release] [--incremental] [--lto] [--icon <f.ico>] [--target <t>] [-o <out>]` | 듀얼해시 `b2:` Opaque 증분 캐시, PE32+ `.rsrc` 아이콘 임베드 및 8종 타깃 네이티브/WASM/바이트코드 빌드 |
+| `snc build <in.sn> [--release] [--incremental] [--lto] [--trace <f.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target <t>] [-o <out>]` | 듀얼해시 `b3:` 타깃 인식 Opaque 증분 캐시, PE32+ `.rsrc` 아이콘 임베드 및 8종 타깃 네이티브/WASM/바이트코드 빌드 |
 | `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Micro-TCB 정적 증명(SMT 관계형 계약, 소유권 v2, 효과 격리, `unsafe` 금지) |
 | `snc check <in.sn> [--strict] [--json]` | 고속 증분 타입·효과·소유권 검사 + AI Fix-It JSON 출력 |
 | `snc run` / `snc test` / `snc eval` / `snc repl` / `snc vm-rpc` | 네이티브 및 세대-태그 힙 가드 VM(`--vm --sandbox --leak-fail`) 즉시 실행 |

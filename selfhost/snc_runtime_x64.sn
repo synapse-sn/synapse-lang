@@ -168,9 +168,9 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_test_rr(c, 0, 0);
   e_jcc(c, 0x5, la_spin);
 
-  // rdx=slot 보존, r8=head = [r11 + r9*8 + 24]
+  // rdx=slot 보존, r8=head = [r11 + r9*8 + 24] (REX=0x4F: W=1,R=1(r8),X=1(r9),B=1(r11))
   e_mov_rr(c, 2, 10);
-  e4(c, 0x4D, 0x8B, 0x44, 0xCB); e1(c, 0x18); // mov r8, [r11 + r9*8 + 24]
+  e4(c, 0x4F, 0x8B, 0x44, 0xCB); e1(c, 0x18); // mov r8, [r11 + r9*8 + 24]
   e_test_rr(c, 8, 8);
   e_jcc(c, 0x4, la_carve);
 
@@ -361,13 +361,22 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_rt_epi(c);
 
   // 6) rt_write(path=rcx, buf=rdx, len=r8) -> SYS_open(O_WRONLY|O_CREAT|O_TRUNC) + loop SYS_write + SYS_close
+  // v5.1: ELF 매직(\x7FELF) 출력 시 자동으로 0755 실행 권한 부여, 일반 파일은 0644 유지!
   bind_lbl(c, cget(c, 34));
   e_rt_pro(c);
   e_mov_mr_rbp(c, -24, 2);    // buf
   e_mov_mr_rbp(c, -32, 8);    // len
+  e_mov_ri32(c, 10, 420);     // 기본 모드 0644
+  let lw_no_elf = new_lbl(c);
+  e_cmp_ri(c, 8, 4); e_jcc(c, 0xC, lw_no_elf);
+  e2(c, 0x8B, 0x02);          // mov eax, dword ptr [rdx]
+  e1(c, 0x3D); e_u32(c, 0x464C457F); // cmp eax, 0x464C457F ("\x7FELF")
+  e_jcc(c, 0x5, lw_no_elf);
+  e_mov_ri32(c, 10, 493);     // ELF 실행 권한 0755
+  bind_lbl(c, lw_no_elf);
   e_mov_rr(c, 7, 1);          // rdi = path
   e_mov_ri32(c, 6, 577);      // rsi = O_WRONLY|O_CREAT|O_TRUNC (1|64|512)
-  e_mov_ri32(c, 2, 420);      // rdx = 0644
+  e_mov_rr(c, 2, 10);         // rdx = mode (0644 or 0755)
   e_mov_ri32(c, 0, 2);        // SYS_open
   e2(c, 0x0F, 0x05);
   let lw_fail = new_lbl(c);
@@ -538,11 +547,55 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   // 10) 문자열 헬퍼 (str_cat, str_from_i64) 공유 방출
   emit_rt_str_helpers(c);
 
-  // 11) Win32 동적 DLL 헬퍼 폴백
+  // 11) Linux 정적 PIE 동적 DLL 스텁(dll_open/dll_sym) + 네이티브 간접 함수 포인터 호출(dll_call0..4: async/fn_addr/dyn Trait 핵심!)
   bind_lbl(c, cget(c, 48)); bind_lbl(c, cget(c, 49));
-  bind_lbl(c, cget(c, 50)); bind_lbl(c, cget(c, 51)); bind_lbl(c, cget(c, 52));
-  bind_lbl(c, cget(c, 53)); bind_lbl(c, cget(c, 54));
   e_xor_rr(c, 0, 0);
+  e1(c, 0xC3);
+
+  bind_lbl(c, cget(c, 50)); // dll_call0(fn=rcx)
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  bind_lbl(c, cget(c, 51)); // dll_call1(fn=rcx, a0=rdx)
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  bind_lbl(c, cget(c, 52)); // dll_call2(fn=rcx, a0=rdx, a1=r8)
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  bind_lbl(c, cget(c, 53)); // dll_call3(fn=rcx, a0=rdx, a1=r8, a2=r9)
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_mov_rr(c, 8, 9);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
+  e1(c, 0xC3);
+
+  bind_lbl(c, cget(c, 54)); // dll_call4(fn=rcx, a0=rdx, a1=r8, a2=r9, a3=[rsp+40])
+  e_mov_rm_rsp(c, 10, 40);
+  e_sub_rsp(c, 40);
+  e_mov_rr(c, 0, 1);
+  e_mov_rr(c, 1, 2);
+  e_mov_rr(c, 2, 8);
+  e_mov_rr(c, 8, 9);
+  e_mov_rr(c, 9, 10);
+  e_call_r(c, 0);
+  e_add_rsp(c, 40);
   e1(c, 0xC3);
   return emit_rt_cpu_features(c, 0);
 }

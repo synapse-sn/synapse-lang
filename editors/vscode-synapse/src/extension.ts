@@ -349,6 +349,8 @@ export function activate(context: any): void {
 
     vscode.commands.registerCommand('synapse.verifyStrict', () => runSncInTerminal(['verify', '${file}', '--strict', '--forbid-unsafe'], 'Verify')),
     vscode.commands.registerCommand('synapse.buildRelease', () => runSncInTerminal(['build', '${file}', '--release'], 'Build')),
+    vscode.commands.registerCommand('synapse.buildTrace', () => runSncInTerminal(['build', '${file}', '--release', '--trace', 'snc_trace.json'], 'Trace Build')),
+    vscode.commands.registerCommand('synapse.buildHardened', () => runSncInTerminal(['build', '${file}', '--hardened', '--fuel', '10000000'], 'Hardened Build')),
     vscode.commands.registerCommand('synapse.runVm', () => runSncInTerminal(['run', '${file}', '--vm', '--sandbox', '--leak-fail'], 'VM Run')),
     vscode.commands.registerCommand('synapse.restartLsp', () => {
       lspClient?.start();

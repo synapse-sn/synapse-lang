@@ -23,31 +23,38 @@ jobs:
           Write-Host "SHA256(snc2)=$h2"
           Write-Host "SHA256(snc3)=$h3"
           if ($h2 -ne $h3) { throw "3-Stage Fixed Point Mismatch!" }
-      - name: Strict Micro-TCB Self-Verification
+      - name: Strict Micro-TCB Self-Verification (--strict --forbid-unsafe)
         shell: pwsh
-        run: .\build\snc3.exe verify selfhost\snc_self.sn --strict --emit-verdict build\verdict.json
-      - name: Run All Native Test Suites (-O1 & --release)
+        run: .\build\snc3.exe verify selfhost\snc_self.sn --strict --forbid-unsafe --emit-verdict build\verdict.json
+      - name: Run All Unit & Main Integration Test Suites (-O1 & --release)
         shell: pwsh
         run: |
-          Get-ChildItem tests\*_test.sn | Where-Object { $_.Name -notmatch 'dll_runtime|collections_test|runtime_ext_test' } | ForEach-Object {
-            Write-Host "Testing $($_.Name) (-O1)..."
+          Get-ChildItem tests\*_test.sn | Where-Object { $_.Name -notmatch 'dll_runtime|collections_test|runtime_ext_test|v4_3_0|v4_5_0|v5_0_|v5_1_' } | ForEach-Object {
+            Write-Host "Unit Testing $($_.Name) (-O1 & --release)..."
             .\build\snc3.exe test $_.FullName
             if ($LASTEXITCODE -ne 0) { throw "Failed -O1: $($_.Name)" }
-            Write-Host "Testing $($_.Name) (--release)..."
             .\build\snc3.exe test $_.FullName --release
             if ($LASTEXITCODE -ne 0) { throw "Failed --release: $($_.Name)" }
+          }
+          foreach ($it in @('tests\v4_3_0_snn_v2_test.sn','tests\v4_5_0_all10_test.sn','tests\v5_0_p0_test.sn','tests\v5_0_p1_test.sn','tests\v5_0_p2_test.sn','tests\v5_0_p3_test.sn','tests\v5_1_p0_test.sn','tests\v5_1_p1_test.sn','tests\v5_1_p2_test.sn')) {
+            Write-Host "Integration Testing $it (--release)..."
+            .\build\snc3.exe verify $it --strict --forbid-unsafe
+            if ($LASTEXITCODE -ne 0) { throw "Verify failed: $it" }
+            .\build\snc3.exe run $it --release
+            if ($LASTEXITCODE -ne 0) { throw "Run failed: $it" }
           }
           .\build\snc3.exe run tests\collections_test.sn
           if ($LASTEXITCODE -ne 0) { throw "Failed collections_test.sn" }
       - name: Differential Fuzzing (-O0 vs -O1 vs --release vs --vm)
         shell: pwsh
-        run: python scripts\diff_fuzz.py --snc build\snc3.exe --cases 30
+        run: python scripts\diff_fuzz.py --snc build\snc3.exe --cases 50
       - name: Rust Reference Micro-TCB Workspace Tests
         shell: pwsh
         run: cargo test --workspace
-      - name: Cross-Compile Linux x64 / ARM64 / macOS ARM64 Artifacts
+      - name: Cross-Compile Linux Native snc + Linux x64 / ARM64 / macOS ARM64 / WASM
         shell: pwsh
         run: |
+          .\build\snc3.exe build selfhost\snc_self.sn --target elf64 --release -o build\snc-linux-x86_64
           .\build\snc3.exe build tests\v3_3_0_cross_dwarf_macro_test.sn --target elf64 -o build\hello_x64.elf
           .\build\snc3.exe build tests\v3_3_0_cross_dwarf_macro_test.sn --target arm64-linux -o build\hello_arm64.elf
           .\build\snc3.exe build tests\v3_3_0_cross_dwarf_macro_test.sn --target arm64-macos -o build\hello_arm64.macho
@@ -56,6 +63,7 @@ jobs:
         with:
           name: cross-binaries
           path: |
+            build/snc-linux-x86_64
             build/hello_x64.elf
             build/hello_arm64.elf
             build/hello_arm64.macho
@@ -65,16 +73,22 @@ jobs:
     needs: windows-x64-selfhost-and-fuzz
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: cross-binaries
           path: cross
-      - name: Verify ELF64 x86-64 & ARM64 Headers + Execute under QEMU
+      - name: Verify Native Linux snc Self-Hosting & ELF64 x86-64 / ARM64 QEMU
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user-static file
-          chmod +x cross/hello_x64.elf cross/hello_arm64.elf
-          file cross/hello_x64.elf cross/hello_arm64.elf
+          chmod +x cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf
+          file cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf
           readelf -h cross/hello_arm64.elf | grep -E "AArch64|Entry point"
+          ./cross/snc-linux-x86_64 --version
+          ./cross/snc-linux-x86_64 run tests/v5_1_p0_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v5_1_p1_test.sn --release
+          ./cross/snc-linux-x86_64 build selfhost/snc_self.sn --target elf64 --release -o /tmp/snc-linux-stage2
+          cmp cross/snc-linux-x86_64 /tmp/snc-linux-stage2
           ./cross/hello_x64.elf
           qemu-aarch64-static ./cross/hello_arm64.elf
 

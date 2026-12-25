@@ -1,8 +1,8 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.0.0
+﻿# ⚡ Synapse Lang (`snc`) v5.1.0
 
-> **100% Pure `.sn` Self-Hosting Optimizing Compiler (`7-Class Slab+FreeList` + `SSA-O3 Arrays` + `Sparse Diff-Graph SMT` + `VM SuperInstructions` + `--trace` Perfetto JSON + `#[cfg]` + `Loop .await` + `No-OOM GenHandle` + `128B CachePadded MPMC Ring` + `--hardened` Fuel Trap) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Cross-OS Self-Hosting Optimizing Compiler (`Multi-File SourceMap` + `#[cfg(all/any/target_env)]` + `Linux x86-64 Native Self-Hosting` + `SSA-O3/ARM64 Enum & Own` + `Generalized Nested Async & E87 Borrow Guard` + `1024 Locals + 4KB Stack Probe` + `VM v4 CMP_JZ SuperInst` + `3-Hop SMT Closure`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v5.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v5.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -16,9 +16,14 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 
 ### 1. One-Line Install, Package Managers & Official Editor Extensions
 
-**Option A — Windows One-Line Installer (Recommended: downloads `snc.exe`, adds `PATH`, and registers `.sn`/`.snb` Explorer icons — no admin required):**
+**Option A — One-Line Official Installer (Windows PowerShell & Linux x86-64 shell — no admin required):**
 ```powershell
+# Windows (downloads snc.exe, adds PATH, registers .sn/.snb Explorer icons)
 irm https://synapse.minseok.online/install.ps1 | iex
+```
+```bash
+# Linux x86-64 (downloads native self-hosted snc-linux-x86_64)
+curl -fsSL https://synapse.minseok.online/install.sh | sh
 ```
 
 **Option B — Package Managers (Scoop / WinGet):**
@@ -29,24 +34,24 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.0.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.0.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.1.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.1.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`1,958,912 B`, `--release --icon assets\synapse.ico` SSA-O3 3-Stage Fixed Point) from [v5.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.0.0) and place it in `bin/snc.exe` (or on your `PATH`). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,986,048 B`, Windows `--release --icon assets\synapse.ico` 3-Stage Fixed Point) or `snc-linux-x86_64` (`1,952,292 B`, Cross-OS Self-Hosting Fixed Point) from [v5.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.1.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksum (v5.0.0 --release --icon 3-Stage Fixed Point)
+# Verify Windows SHA-256 checksum (v5.1.0 --release --icon 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 13B239F73E0E6BBE5935DF45078C4F7AE823CC7AE4C7669473081791DBBC1033
+# Expected: 703043303E0D2C12AEAA61AEC37847BB0424656D9CFFD634DC1AC68437BA5AE0
+# Linux snc-linux-x86_64 SHA-256 (Cross-OS Fixed Point):
+# Expected: 1DA37F62214A547825039306AFEB0AE8115EBF85E9B334498045BCBD1BACBCA6
 
-# Install from Visual Studio Code Marketplace (official)
+# Install from Visual Studio Code Marketplace (official, v5.1.0)
 code --install-extension synapse-sn.synapse-snc
 
 # Or install from Open VSX Registry (VSCodium / Cursor / Windsurf): synapse-sn.synapse-lang
-# Or offline from GitHub Release .vsix:
-code --install-extension synapse-snc-4.6.0.vsix
 ```
 
 ### 2. Initialize, Verify, Build & Run
@@ -65,7 +70,13 @@ cd my_app
 ..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
 ```
 
-### ✨ What's New in `v5.0.0`
+### ✨ What's New in `v5.1.0`
+- **P0 Multi-File SourceMap, `#[cfg]` Complex Predicates & Unified `std/`**: Inline `// @sn_file` SourceMap resolving exact `file:line:col` across imported modules + LSP safe range mapping + 8MB preprocessor buffers; `#[cfg(all/any/not/target_env)]` + `b3:` target-aware incremental cache; unified cross-platform `std/sync`, `std/env`, `std/thread`, `std/net`, `std/async_rt` (cancellation-safe recursive `fut_free` with state-bit ownership flags); Linux x86-64 `rt_alloc` REX fix, native `dll_call0..4` indirect calls, and automatic `0755` ELF permissions.
+- **P1 SSA-O3/ARM64 `enum`/`match`/`let own`, Generalized `async fn` & Linux Self-Hosting**: Native SSA-O3 lowering for `enum`/`match` (`E83` exhaustiveness) and top-level `let own` auto-drop + ARM64 `LOAD_OFF`/`STORE_OFF`; arbitrary nested `while`/`if`/`else` + multi-`.await` + early `return` + `pub async fn` state machine + static `E87` (`SN-ASYNC-001`) borrow-across-`.await` guard; **Linux x86-64 native `snc-linux-x86_64` self-hosting bit-identical to Windows cross-build (`CROSS_OS_FIXED_POINT=True`)**.
+- **P2 1024 Locals + Windows 4KB Stack Probe, VM v4 `CMP_JZ` & 3-Hop SMT**: Compiler & VM local capacity expanded `256 → 1024` with Windows x64 4KB `__chkstk`-style stack probing for `>= 4KB` frames (0 overhead below 4KB); `.snb` v4 fused same-line `BLT_LOC_LOC_JZ`/`BLE_LOC_LOC_JZ` superinstructions; 3-hop Bellman-Ford Sparse Difference-Graph SMT closure with overflow & negative-cycle guard.
+- **P3 CI, VS Code Extension `5.1.0` & Packaging**: Upgraded CI with Linux native self-hosting bit-equality check & `diff_fuzz --cases 50`; removed legacy `editors/vscode/`; added `--trace` and `--hardened` commands + `cfgos`/`asyncfn`/`slotpool`/`mpmcring` snippets to `editors/vscode-synapse/` (`5.1.0`); dual Windows (`snc.exe`) + Linux (`snc-linux-x86_64`) GitHub Release assets.
+
+### ✨ Highlights from `v5.0.0`
 - **P0 Memory & Stdlib Overhaul**: 7-size-class O(1) Slab+FreeList allocators with atomic spinlocks & zero-init on reuse for Linux x86-64 & ARM64; full WASM free-list traversal (30,000 alloc/free cycles in 1×64KB page); `ctx_reset(c)` zero-leak REPL/RPC context reuse; 64-bit SplitMix64 interleaved `std/map.sn`, `try_get`/`try_pop` APIs, bulk `std/str.sn`, and idle backoff `std/async_rt.sn`.
 - **P1 SMT, VM & Profiling**: Sparse Difference-Graph SMT (`x - y <= c`, 1-hop transitive proofs for strict `ensures { result < n }`); jump-target-safe VM superinstructions (`ADD_LOC_IMM`/`ADD_LOC_LOC`) + Sentinel `HALT`; 0-Dep `--trace <file.json>` Chrome Trace Event JSON (`ui.perfetto.dev`); `std/handle.sn` (64-bit `GenHandle` & No-OOM `SlotPool`); IEEE 754-2008 `f64_min_precise`/`f64_max_precise`.
 - **P2 Language & SSA Core**: `#[cfg(target_os/target_arch/not(...))]` conditional compilation; loop-aware `while cond { let v = expr.await; ... }` state machines; SSA-O3 native array literals `[...]` & indexing `arr[i]` + `hdr_bb` auto-vectorization soundness fix.
@@ -125,7 +136,7 @@ snc build app.sn --target bytecode -o app.snb
 | Command | Description |
 | :--- | :--- |
 | `snc init [dir]` | Scaffold `synapse.toml` and starter `src/main.sn` |
-| `snc build <in.sn> [--release] [--incremental] [--lto] [--icon <f.ico>] [--target <t>] [--debug] [-o <out>]` | Build native PE32+ (with `.rsrc` icon embedding)/ELF64/ARM64/Mach-O/WASM/bytecode with dual-hash `b2:` Opaque incremental cache |
+| `snc build <in.sn> [--release] [--incremental] [--lto] [--trace <f.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target <t>] [--debug] [-o <out>]` | Build native PE32+ (with `.rsrc` icon embedding)/ELF64/ARM64/Mach-O/WASM/bytecode with dual-hash `b3:` target-aware Opaque incremental cache |
 | `snc check <in.sn> [--strict] [--json] [--no-cache]` | Fast incremental type, effect & Ownership v2 checker with AI Fix-It JSON |
 | `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Strict Micro-TCB audit (0-unsafe enforcement, SMT relational contracts, effect isolation) |
 | `snc run <in.sn> [--vm] [--sandbox] [--leak-fail] [--json]` | Run natively or inside the generational memory-guarded bytecode VM |

@@ -36,18 +36,29 @@ fn fill_bin_name(b: i64, which: i64) -> i64 effects { mem } {
   return p;
 }
 
+// v5.1 호스트 기본 타깃 판별 (Windows=0 PE32+, Linux=2 ELF64 정적 PIE)
+#[cfg(target_os = "linux")]
+fn host_default_target() -> i64 effects { pure } { return 2; }
+
+#[cfg(not(target_os = "linux"))]
+fn host_default_target() -> i64 effects { pure } { return 0; }
+
 fn fill_tmp_name(b: i64, which: i64, ts: i64) -> i64 effects { mem } {
-  // 0=_snc_run_<ts>.exe, 1=_snc_test_<ts>.exe, 2=_snc_test_src_<ts>.sn
+  // 0=[./]_snc_run_<ts>[.exe], 1=[./]_snc_test_<ts>[.exe], 2=_snc_test_src_<ts>.sn
+  let is_lin = host_default_target() == 2;
   let mut p = 0;
+  if is_lin && (which == 0 || which == 1) {
+    p = b_ch(b, p, '.'); p = b_ch(b, p, '/');
+  }
   p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '_');
   if which == 0 {
     p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '_');
     p = b_append_u64(b, p, ts);
-    p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+    if !is_lin { p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e'); }
   } else if which == 1 {
     p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
     p = b_append_u64(b, p, ts);
-    p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+    if !is_lin { p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e'); }
   } else {
     p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
     p = b_ch(b, p, 's'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '_');
@@ -169,7 +180,7 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
 
   let c = ctx_new();
   cset(c, 56, 0);
-  let n = fs_read_bytes(entry, cget(c, 0), 4190000);
+  let n = fs_read_bytes(entry, cget(c, 0), 8380000);
   if n <= 0 {
     say_err_code('C', 4);
     return 4;
@@ -328,7 +339,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut has_out = 0;
   let mut has_map = 0;
   let mut has_dbg = 0;
-  let mut is_dll = 0;
+  let mut is_dll = host_default_target();
   let mut opt_lvl = 1;
   let mut use_lto = 0;
   let mut use_pgo_gen = 0;
@@ -484,7 +495,8 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let inc_key = mem_alloc(2048);
   let mut has_inc_key = 0;
   if use_inc != 0 {
-    let en = fs_read_bytes(entry, cget(c, 0), 4190000);
+    cset(c, 56, is_dll); // v5.1: load_uses 안의 #[cfg]가 정확한 타깃으로 평가되도록 선행 세팅!
+    let en = fs_read_bytes(entry, cget(c, 0), 8380000);
     if en > 0 {
       cset(c, 1, en);
       let eh = mem_alloc(128);
@@ -494,7 +506,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       let dh = mem_alloc(128);
       tcb_hash_opaque_interface(cget(c, 0), en, full_len, dh);
       cset(c, 1, 0);
-      let mut kp = b_append_cstr(inc_key, 0, "b2:");
+      let mut kp = b_append_cstr(inc_key, 0, "b3:");
       kp = b_append_slice(inc_key, kp, eh, 0, 64);
       kp = b_ch(inc_key, kp, ':');
       kp = b_append_slice(inc_key, kp, dh, 0, 64);
@@ -602,7 +614,7 @@ fn cmd_run() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   fill_tmp_name(tmp_exe, 0, sys_time_ms());
   let rc_ctx = ctx_new();
   cset(rc_ctx, 170, opt_lvl);
-  let rc = compile_file_ctx(rc_ctx, entry, tmp_exe, 0, 0);
+  let rc = compile_file_ctx(rc_ctx, entry, tmp_exe, 0, host_default_target());
   if rc != 0 {
     say_err_ctx(rc_ctx, 'R', rc);
     return rc;
@@ -893,7 +905,7 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   fs_write_bytes(tmp_src, src, wlen);
   let t_ctx = ctx_new();
   cset(t_ctx, 170, opt_lvl);
-  let crc = compile_file_ctx(t_ctx, tmp_src, tmp_exe, 0, 0);
+  let crc = compile_file_ctx(t_ctx, tmp_src, tmp_exe, 0, host_default_target());
   if crc != 0 {
     fs_remove(tmp_src);
     say_err_code('T', crc);
