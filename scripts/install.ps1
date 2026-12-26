@@ -146,8 +146,13 @@ function Verify-SynapseChecksum([string]$FilePath, [string]$AssetName, [string]$
   $sumsUrl = "$BaseUrl/SHA256SUMS.txt"
   try {
     $resp = Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing -TimeoutSec 20
+    $sumsText = if ($resp.Content -is [byte[]]) {
+      [System.Text.Encoding]::UTF8.GetString($resp.Content)
+    } else {
+      [string]$resp.Content
+    }
     $expected = $null
-    foreach ($line in ($resp.Content -split "`r?`n")) {
+    foreach ($line in ($sumsText -split "`r?`n")) {
       $trim = $line.Trim()
       if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
         if ($Matches[2].Trim() -eq $AssetName) {
