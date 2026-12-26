@@ -1,0 +1,51 @@
+name: Publish CLI Package to npm Registry
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '패키지 검증 및 dry-run만 수행하고 실제 배포는 건너뛰기'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-npm:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Node 24 (for npm OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Verify package, SHA-256 Linux binary download, and dry-run with Bun
+        working-directory: packaging/npm
+        run: |
+          bun ./bin/snc.js --version
+          OUT=$(bun ./bin/snc.js eval "21 * 2")
+          echo "EVAL_RESULT=$OUT"
+          test "$OUT" = "42"
+          bun publish --dry-run --access public
+
+      - name: Publish to npm Registry (OIDC Trusted Publishing + Provenance)
+        if: ${{ inputs.dry_run != true }}
+        working-directory: packaging/npm
+        run: |
+          # OIDC Trusted Publishing(PAT 불필요)은 npm CLI 11.5+ OIDC 프로토콜을 통해 실행
+          bunx npm@latest publish --provenance --access public
