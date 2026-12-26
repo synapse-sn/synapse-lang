@@ -62,16 +62,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Verify failed: std/island.sn" }
           .\build\snc3.exe run tests\v5_3_0_prod_hardening_test.sn --release --cpu sse2
           if ($LASTEXITCODE -ne 0) { throw "Failed --cpu sse2 hardening test" }
-      - name: "Production Bytecode VM Interpreter Suite (--vm, .snb v5 cache, --sandbox traps)"
+      - name: "Production Bytecode VM Interpreter Suite (--vm, fixtures, .snb v5 cache, --sandbox traps)"
         shell: pwsh
         run: |
           $vmRun = @(
             'collections_test.sn','dsp_ui_lib_test.sn','hardening_suite_test.sn',
-            'own_island_compiler_e2e_test.sn','own_island_ga_closure_test.sn','p0_gui_abi_test.sn',
-            'ui_layout_test.sn','ui_math_theme_test.sn','ui_render_golden_test.sn','ui_web_engine_test.sn',
-            'v1_4_regression_test.sn','v3_5_0_verify_pgo_tco_test.sn','v4_0_0_ecosystem_test.sn',
-            'v4_1_0_hardening_ed25519_test.sn','v4_5_0_all10_test.sn','v5_0_p0_test.sn',
-            'v5_1_p0_test.sn','v5_2_0_test.sn','v5_3_0_prod_hardening_test.sn','vm_prod_interpreter_test.sn'
+            'island_ownership_bench_test.sn','own_island_compiler_e2e_test.sn','own_island_ga_closure_test.sn',
+            'p0_gui_abi_test.sn','snn_v4_dsp_audio_test.sn','ui_layout_test.sn','ui_math_theme_test.sn',
+            'ui_render_golden_test.sn','ui_web_engine_test.sn','v1_4_regression_test.sn',
+            'v3_5_0_verify_pgo_tco_test.sn','v4_0_0_ecosystem_test.sn','v4_1_0_hardening_ed25519_test.sn',
+            'v4_5_0_all10_test.sn','v5_0_p0_test.sn','v5_1_p0_test.sn','v5_2_0_test.sn',
+            'v5_3_0_prod_hardening_test.sn','vm_prod_interpreter_test.sn'
           )
           foreach ($t in $vmRun) {
             Write-Host "VM Integration Testing $t..."
@@ -83,6 +84,24 @@ jobs:
             Write-Host "VM Unit Testing $t..."
             .\build\snc3.exe test "tests\$t" --vm --no-cache
             if ($LASTEXITCODE -ne 0) { throw "Failed --vm test: $t (rc=$LASTEXITCODE)" }
+          }
+          # Fixture-backed AOT + VM verification (dynamic DLL host & local HTTP socket)
+          .\build\snc3.exe build tests\dll_runtime_lib.sn --dll -o tests\dll_runtime_lib.dll
+          if ($LASTEXITCODE -ne 0) { throw "Failed building dll_runtime_lib.dll" }
+          $httpSrv = Start-Process python -ArgumentList 'scripts\test_http_fixture.py', '--port', '18923' -PassThru
+          try {
+            Start-Sleep -Milliseconds 500
+            .\build\snc3.exe run tests\dll_runtime_host_test.sn --release
+            if ($LASTEXITCODE -ne 0) { throw "Failed AOT dll_runtime_host_test.sn" }
+            .\build\snc3.exe run tests\dll_runtime_host_test.sn --vm --no-cache
+            if ($LASTEXITCODE -ne 0) { throw "Failed VM dll_runtime_host_test.sn" }
+            .\build\snc3.exe run tests\runtime_ext_test.sn --release
+            if ($LASTEXITCODE -ne 0) { throw "Failed AOT runtime_ext_test.sn" }
+            .\build\snc3.exe run tests\runtime_ext_test.sn --vm --no-cache
+            if ($LASTEXITCODE -ne 0) { throw "Failed VM runtime_ext_test.sn" }
+          } finally {
+            if ($httpSrv -and -not $httpSrv.HasExited) { Stop-Process -Id $httpSrv.Id -Force -ErrorAction SilentlyContinue }
+            Remove-Item -Force tests\dll_runtime_lib.dll -ErrorAction SilentlyContinue
           }
           # .snb v5 bytecode cache save + warm load round-trip
           .\build\snc3.exe run tests\vm_prod_interpreter_test.sn --vm

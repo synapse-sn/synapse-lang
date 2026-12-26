@@ -2,6 +2,7 @@
 // - `#[cfg(target_os = "windows"|"linux"|"macos"|"wasm"|"wasi")]`
 // - `#[cfg(target_arch = "x86_64"|"aarch64"|"wasm32")]`
 // - `#[cfg(target_env = "msvc"|"gnu"|"static"|"musl"|"darwin"|"wasm")]`
+// - `#[cfg(vm)]`, `#[cfg(not(vm))]`, `#[cfg(engine = "vm"|"aot")]`
 // - `#[cfg(not(...))]`, `#[cfg(all(...))]`, `#[cfg(any(...))]` 중첩 복합 조건 지원
 // - 비활성 아이템(`fn`/`struct`/`enum`/`extern "C" { ... }` 등)은 줄바꿈(`\n`)만 유지하고 제거하여 진단 라인 번호 100% 보존!
 
@@ -52,7 +53,7 @@ pub fn cfg_str_eq(s: i64, p: i64, l: i64, lit: i64) -> i64 effects { mem } {
 //   5: windows / x86_64 (VM 호스트 기본값)
 //   7: linux / aarch64
 //   8: macos / aarch64
-pub fn cfg_eval_atom(s: i64, k_p: i64, k_l: i64, v_p: i64, v_l: i64, tgt: i64) -> i64 effects { mem } {
+pub fn cfg_eval_atom(s: i64, k_p: i64, k_l: i64, v_p: i64, v_l: i64, tgt: i64, is_vm: i64) -> i64 effects { mem } {
   let is_win = tgt == 0 || tgt == 1 || tgt == 5;
   let is_lin = tgt == 2 || tgt == 3 || tgt == 6 || tgt == 7;
   let is_mac = tgt == 8;
@@ -60,6 +61,11 @@ pub fn cfg_eval_atom(s: i64, k_p: i64, k_l: i64, v_p: i64, v_l: i64, tgt: i64) -
   let is_x64 = tgt == 0 || tgt == 1 || tgt == 2 || tgt == 3 || tgt == 5 || tgt == 6;
   let is_a64 = tgt == 7 || tgt == 8;
 
+  if cfg_str_eq(s, k_p, k_l, "engine") != 0 {
+    if cfg_str_eq(s, v_p, v_l, "vm") != 0 { if is_vm != 0 { return 1; } return 0; }
+    if cfg_str_eq(s, v_p, v_l, "aot") != 0 { if is_vm == 0 { return 1; } return 0; }
+    return 0;
+  }
   if cfg_str_eq(s, k_p, k_l, "target_os") != 0 {
     if cfg_str_eq(s, v_p, v_l, "windows") != 0 { if is_win { return 1; } return 0; }
     if cfg_str_eq(s, v_p, v_l, "linux") != 0 { if is_lin { return 1; } return 0; }
@@ -87,7 +93,7 @@ pub fn cfg_eval_atom(s: i64, k_p: i64, k_l: i64, v_p: i64, v_l: i64, tgt: i64) -
 }
 
 // `all(...)` / `any(...)` 쉼표 구분 인자 평가 (is_all=1: 모두 참, is_all=0: 하나 이상 참)
-pub fn cfg_eval_list(s: i64, cs0: i64, ce0: i64, tgt: i64, is_all: i64) -> i64 effects { mem } {
+pub fn cfg_eval_list(s: i64, cs0: i64, ce0: i64, tgt: i64, is_vm: i64, is_all: i64) -> i64 effects { mem } {
   let mut i = cs0;
   let mut seg_s = cs0;
   let mut depth = 0;
@@ -115,7 +121,7 @@ pub fn cfg_eval_list(s: i64, cs0: i64, ce0: i64, tgt: i64, is_all: i64) -> i64 e
       while a_e > a_s && is_ws(mem_get_u8(s, a_e - 1)) { a_e = a_e - 1; }
       if a_e > a_s {
         saw_any = 1;
-        let r = cfg_eval_pred(s, a_s, a_e, tgt);
+        let r = cfg_eval_pred(s, a_s, a_e, tgt, is_vm);
         if is_all != 0 && r == 0 { return 0; }
         if is_all == 0 && r != 0 { return 1; }
       }
@@ -128,8 +134,8 @@ pub fn cfg_eval_list(s: i64, cs0: i64, ce0: i64, tgt: i64, is_all: i64) -> i64 e
   return 0;
 }
 
-// `#[cfg(...)]` 내부 표현식 [cs, ce) 평가 (not / all / any / key = "val")
-pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64) -> i64 effects { mem } {
+// `#[cfg(...)]` 내부 표현식 [cs, ce) 평가 (not / all / any / vm / key = "val")
+pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64, is_vm: i64) -> i64 effects { mem } {
   let mut cs = tr_skip_ws(s, ce0, cs0);
   let mut ce = ce0;
   while ce > cs && is_ws(mem_get_u8(s, ce - 1)) { ce = ce - 1; }
@@ -137,7 +143,7 @@ pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64) -> i64 effects { mem 
   if cs + 4 < ce && mem_get_u8(s, cs) == 'n' && mem_get_u8(s, cs + 1) == 'o' && mem_get_u8(s, cs + 2) == 't' {
     let lp = tr_skip_ws(s, ce, cs + 3);
     if lp < ce && mem_get_u8(s, lp) == '(' && mem_get_u8(s, ce - 1) == ')' {
-      let inner = cfg_eval_pred(s, lp + 1, ce - 1, tgt);
+      let inner = cfg_eval_pred(s, lp + 1, ce - 1, tgt, is_vm);
       if inner == 0 { return 1; }
       return 0;
     }
@@ -146,14 +152,23 @@ pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64) -> i64 effects { mem 
   if cs + 4 < ce && mem_get_u8(s, cs) == 'a' && mem_get_u8(s, cs + 1) == 'l' && mem_get_u8(s, cs + 2) == 'l' {
     let lp = tr_skip_ws(s, ce, cs + 3);
     if lp < ce && mem_get_u8(s, lp) == '(' && mem_get_u8(s, ce - 1) == ')' {
-      return cfg_eval_list(s, lp + 1, ce - 1, tgt, 1);
+      return cfg_eval_list(s, lp + 1, ce - 1, tgt, is_vm, 1);
     }
   }
   if cs + 4 < ce && mem_get_u8(s, cs) == 'a' && mem_get_u8(s, cs + 1) == 'n' && mem_get_u8(s, cs + 2) == 'y' {
     let lp = tr_skip_ws(s, ce, cs + 3);
     if lp < ce && mem_get_u8(s, lp) == '(' && mem_get_u8(s, ce - 1) == ')' {
-      return cfg_eval_list(s, lp + 1, ce - 1, tgt, 0);
+      return cfg_eval_list(s, lp + 1, ce - 1, tgt, is_vm, 0);
     }
+  }
+  // 단독 불리언 플래그 (`vm`, `aot`) 지원
+  if cfg_str_eq(s, cs, ce - cs, "vm") != 0 {
+    if is_vm != 0 { return 1; }
+    return 0;
+  }
+  if cfg_str_eq(s, cs, ce - cs, "aot") != 0 {
+    if is_vm == 0 { return 1; }
+    return 0;
   }
   // `key = "val"` 파싱
   let k_s = cs;
@@ -167,7 +182,7 @@ pub fn cfg_eval_pred(s: i64, cs0: i64, ce0: i64, tgt: i64) -> i64 effects { mem 
   let mut v_e = v_s;
   while v_e < ce && mem_get_u8(s, v_e) != '"' { v_e = v_e + 1; }
   if v_e >= ce { return 0; }
-  return cfg_eval_atom(s, k_s, k_e - k_s, v_s, v_e - v_s, tgt);
+  return cfg_eval_atom(s, k_s, k_e - k_s, v_s, v_e - v_s, tgt, is_vm);
 }
 
 // 비활성 최상위 아이템 끝 오프셋 계산 (`fn`/`struct`/`enum`/`trait`/`impl` -> `}`, `const`/`use`/`extern` -> `;`)
@@ -225,6 +240,8 @@ pub fn cfg_expand_source(c: i64) -> i64 effects { mem } {
   let n = cget(c, 1);
   if cfg_needs_expand(s, n) == 0 { return 0; }
   let tgt = cget(c, 56);
+  let mut is_vm = 0;
+  if cget(c, 216) != 0 || tgt == 5 { is_vm = 1; }
   let out = mem_alloc(8388608);
   let mut op = 0;
   let mut i = 0;
@@ -263,7 +280,7 @@ pub fn cfg_expand_source(c: i64) -> i64 effects { mem } {
       let mut p_end = br_end - 1;
       while p_end > i + 6 && is_ws(mem_get_u8(s, p_end - 1)) { p_end = p_end - 1; }
       if p_end > i + 6 && mem_get_u8(s, p_end - 1) == ')' { p_end = p_end - 1; }
-      let active = cfg_eval_pred(s, i + 6, p_end, tgt);
+      let active = cfg_eval_pred(s, i + 6, p_end, tgt, is_vm);
       // 속성 자체의 개행 보존
       let mut k = i;
       while k < br_end {

@@ -184,17 +184,48 @@ fn test_correctness_v2() -> i64 effects { mem, gc } {
   return 0;
 }
 
+#[cfg(not(vm))]
+fn bench_n() -> i64 effects { pure } { return 100000; }
+#[cfg(vm)]
+fn bench_n() -> i64 effects { pure } { return 1000; }
+
+#[cfg(not(vm))]
+fn bench_rounds() -> i64 effects { pure } { return 10; }
+#[cfg(vm)]
+fn bench_rounds() -> i64 effects { pure } { return 2; }
+
+#[cfg(not(vm))]
+fn bench_fbip_iters() -> i64 effects { pure } { return 10000000; }
+#[cfg(vm)]
+fn bench_fbip_iters() -> i64 effects { pure } { return 10000; }
+
+#[cfg(not(vm))]
+fn bench_cslab_cap() -> i64 effects { pure } { return 65536; }
+#[cfg(vm)]
+fn bench_cslab_cap() -> i64 effects { pure } { return 2048; }
+
+#[cfg(not(vm))]
+fn bench_cslab_live() -> i64 effects { pure } { return 16384; }
+#[cfg(vm)]
+fn bench_cslab_live() -> i64 effects { pure } { return 256; }
+
+#[cfg(not(vm))]
+fn bench_cslab_dead() -> i64 effects { pure } { return 49152; }
+#[cfg(vm)]
+fn bench_cslab_dead() -> i64 effects { pure } { return 768; }
+
 pub fn main() -> i64 effects { io, mem, gc } {
   let rc = test_correctness_v2();
   if rc != 0 { print_i64(rc); return 1; }
 
-  let n = 100000;
+  let n = bench_n();
+  let rounds = bench_rounds();
 
-  // [Bench 1] 기준선: 개별 mem_alloc + 순환 연결 + 개별 mem_free (10라운드 x 100,000 = 1,000,000노드)
+  // [Bench 1] 기준선: 개별 mem_alloc + 순환 연결 + 개별 mem_free
   let ptrs = mem_alloc(n * 8);
   let t1_0 = sys_time_ms();
   let mut r = 0;
-  while r < 10 {
+  while r < rounds {
     let mut i = 0;
     while i < n {
       let nd = mem_alloc(24);
@@ -220,13 +251,14 @@ pub fn main() -> i64 effects { io, mem, gc } {
   let ms_baseline_1m = sys_time_ms() - t1_0;
   mem_free(ptrs);
 
-  // [Bench 2] Tier 1 Static FBIP: 10,000,000회 제자리 재사용
+  // [Bench 2] Tier 1 Static FBIP 제자리 재사용
   let fp = fbip_pool_new(24, 16);
   let mut cur_fp = fbip_acquire(fp);
   let t2_0 = sys_time_ms();
   let mut acc_fbip = 0;
+  let fbip_iters = bench_fbip_iters();
   let mut i = 0;
-  while i < 10000000 {
+  while i < fbip_iters {
     cur_fp = fbip_reuse_inplace(fp, cur_fp);
     mem_set_i64(cur_fp, 0, i);
     acc_fbip = acc_fbip + mem_get_i64(cur_fp, 0);
@@ -236,11 +268,11 @@ pub fn main() -> i64 effects { io, mem, gc } {
   fbip_release(fp, cur_fp);
   fbip_pool_free(fp);
 
-  // [Bench 3] Tier 2 Owned Island (1,000,000 순환 노드 + O(1) 벌크 drop)
+  // [Bench 3] Tier 2 Owned Island (순환 노드 + O(1) 벌크 drop)
   let t3_0 = sys_time_ms();
   let mut chunks_used = 0;
   r = 0;
-  while r < 10 {
+  while r < rounds {
     let isl = island_new(65536);
     let first = island_alloc(isl, 24);
     let mut prev_n = first;
@@ -261,11 +293,11 @@ pub fn main() -> i64 effects { io, mem, gc } {
   }
   let ms_isl_drop_1m = sys_time_ms() - t3_0;
 
-  // [Bench 3b] Tier 2 Owned Island Reset (10프레임 x 100,000 = 1,000,000 순환 노드)
+  // [Bench 3b] Tier 2 Owned Island Reset
   let isl_r = island_new(262144);
   let t3b_0 = sys_time_ms();
   let mut fr = 0;
-  while fr < 10 {
+  while fr < rounds {
     island_reset(isl_r);
     let f0 = island_alloc(isl_r, 24);
     let mut pr = f0;
@@ -282,15 +314,18 @@ pub fn main() -> i64 effects { io, mem, gc } {
   let ms_isl_reset_1m = sys_time_ms() - t3b_0;
   island_drop(isl_r);
 
-  // [Bench 4] Tier 3 Headerless Side-Bitmap Cyclic Slab v2.0 (10사이클 x 65,536 = 491,520 순환 가비지 수거)
-  let sl = cslab_new(65536, 24);
+  // [Bench 4] Tier 3 Headerless Side-Bitmap Cyclic Slab v2.0
+  let sl_cap = bench_cslab_cap();
+  let sl_live = bench_cslab_live();
+  let sl_dead = bench_cslab_dead();
+  let sl = cslab_new(sl_cap, 24);
   cslab_add_edge_field(sl, 1);
   cslab_add_edge_field(sl, 2);
   let lr = cslab_alloc(sl);
   cslab_pin(sl, lr);
   let mut lp = lr;
   i = 1;
-  while i < 16384 {
+  while i < sl_live {
     let h = cslab_alloc(sl);
     cslab_set_edge(sl, lp, 1, h);
     cslab_set_edge(sl, h, 2, lp);
@@ -303,11 +338,11 @@ pub fn main() -> i64 effects { io, mem, gc } {
   let mut ms_cslab_gc_10x = 0;
   let mut tot_swept = 0;
   r = 0;
-  while r < 10 {
+  while r < rounds {
     let dr = cslab_alloc(sl);
     let mut dp = dr;
     i = 1;
-    while i < 49152 {
+    while i < sl_dead {
       let h = cslab_alloc(sl);
       cslab_set_edge(sl, dp, 1, h);
       cslab_set_edge(sl, h, 2, dp);
@@ -324,7 +359,7 @@ pub fn main() -> i64 effects { io, mem, gc } {
   let live_after = cslab_live_count(sl);
   cslab_free(sl);
 
-  if tot_swept != 491520 || live_after != 16384 { print_i64(999); return 2; }
+  if tot_swept != sl_dead * rounds || live_after != sl_live { print_i64(999); return 2; }
 
   // 출력: magic(5002), baseline_1m_ms, fbip_10m_ms, isl_drop_1m_ms, isl_reset_1m_ms, chunks, cslab_gc_10x_ms, tot_swept
   print_i64(5002);
