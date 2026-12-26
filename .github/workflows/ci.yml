@@ -62,6 +62,51 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Verify failed: std/island.sn" }
           .\build\snc3.exe run tests\v5_3_0_prod_hardening_test.sn --release --cpu sse2
           if ($LASTEXITCODE -ne 0) { throw "Failed --cpu sse2 hardening test" }
+      - name: "Production Bytecode VM Interpreter Suite (--vm, .snb v5 cache, --sandbox traps)"
+        shell: pwsh
+        run: |
+          $vmRun = @(
+            'collections_test.sn','dsp_ui_lib_test.sn','hardening_suite_test.sn',
+            'own_island_compiler_e2e_test.sn','own_island_ga_closure_test.sn','p0_gui_abi_test.sn',
+            'ui_layout_test.sn','ui_math_theme_test.sn','ui_render_golden_test.sn','ui_web_engine_test.sn',
+            'v1_4_regression_test.sn','v3_5_0_verify_pgo_tco_test.sn','v4_0_0_ecosystem_test.sn',
+            'v4_1_0_hardening_ed25519_test.sn','v4_5_0_all10_test.sn','v5_0_p0_test.sn',
+            'v5_1_p0_test.sn','v5_2_0_test.sn','v5_3_0_prod_hardening_test.sn','vm_prod_interpreter_test.sn'
+          )
+          foreach ($t in $vmRun) {
+            Write-Host "VM Integration Testing $t..."
+            .\build\snc3.exe run "tests\$t" --vm --no-cache
+            if ($LASTEXITCODE -ne 0) { throw "Failed --vm run: $t (rc=$LASTEXITCODE)" }
+          }
+          $vmUnit = @('atomic_simd_test.sn','f128_dsp_test.sn','ownership_v2_test.sn','stdlib_test.sn','v2_6_0_generics_traits_test.sn','v2_8_0_async_sync_macro_test.sn')
+          foreach ($t in $vmUnit) {
+            Write-Host "VM Unit Testing $t..."
+            .\build\snc3.exe test "tests\$t" --vm --no-cache
+            if ($LASTEXITCODE -ne 0) { throw "Failed --vm test: $t (rc=$LASTEXITCODE)" }
+          }
+          # .snb v5 bytecode cache save + warm load round-trip
+          .\build\snc3.exe run tests\vm_prod_interpreter_test.sn --vm
+          if ($LASTEXITCODE -ne 0) { throw "Failed .snb v5 cache save" }
+          .\build\snc3.exe run tests\vm_prod_interpreter_test.sn --vm
+          if ($LASTEXITCODE -ne 0) { throw "Failed .snb v5 cache warm load" }
+          # eval & sandbox security trap checks (104/106/107/108/111)
+          $ev = (.\build\snc3.exe eval "21 * 2").Trim()
+          if ($LASTEXITCODE -ne 0 -or $ev -ne "42") { throw "Failed snc eval (rc=$LASTEXITCODE, out=$ev)" }
+          Set-Content build\_vm_t_steps.sn 'pub fn main() -> i64 effects { pure } { let mut i = 0; while i < 100000 { i = i + 1; } return i; }'
+          .\build\snc3.exe run build\_vm_t_steps.sn --sandbox --max-steps=5000 --no-cache
+          if ($LASTEXITCODE -ne 104) { throw "Expected E_VM_MAX_STEPS(104), got $LASTEXITCODE" }
+          Set-Content build\_vm_t_uaf.sn 'pub fn main() -> i64 effects { mem } { let p = mem_alloc(16); mem_free(p); return mem_get_i64(p, 0); }'
+          .\build\snc3.exe run build\_vm_t_uaf.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 107) { throw "Expected E_VM_UAF(107), got $LASTEXITCODE" }
+          Set-Content build\_vm_t_df.sn 'pub fn main() -> i64 effects { mem } { let p = mem_alloc(16); mem_free(p); mem_free(p); return 0; }'
+          .\build\snc3.exe run build\_vm_t_df.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 108) { throw "Expected E_VM_DOUBLE_FREE(108), got $LASTEXITCODE" }
+          Set-Content build\_vm_t_ffi.sn 'extern "C" from "kernel32.dll" { fn gp() -> i64 as "GetCurrentProcessId"; } pub fn main() -> i64 effects { ffi } { return gp(); }'
+          .\build\snc3.exe run build\_vm_t_ffi.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 106) { throw "Expected E_VM_EFFECT_DENIED(106), got $LASTEXITCODE" }
+          Set-Content build\_vm_t_leak.sn 'pub fn main() -> i64 effects { mem } { let p = mem_alloc(32); mem_set_i64(p, 0, 1); return 0; }'
+          .\build\snc3.exe run build\_vm_t_leak.sn --vm --leak-fail --no-cache
+          if ($LASTEXITCODE -ne 111) { throw "Expected E_VM_LEAK(111), got $LASTEXITCODE" }
       - name: "Differential Fuzzing (5-Mode -O0 vs -O1 vs avx2 vs sse2 vs --vm)"
         shell: pwsh
         run: python scripts\diff_fuzz.py --snc build\snc3.exe --cases 50
@@ -125,6 +170,12 @@ jobs:
           ./cross/snc-linux-x86_64 run tests/v5_3_0_prod_hardening_test.sn --release
           ./cross/snc-linux-x86_64 run tests/v5_3_0_prod_hardening_test.sn --release --cpu sse2
           ./cross/snc-linux-x86_64 run tests/own_island_ga_closure_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/vm_prod_interpreter_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/vm_prod_interpreter_test.sn --vm --no-cache
+          ./cross/snc-linux-x86_64 run tests/vm_prod_interpreter_test.sn --vm
+          ./cross/snc-linux-x86_64 run tests/v5_2_0_test.sn --vm --no-cache
+          ./cross/snc-linux-x86_64 run tests/v5_3_0_prod_hardening_test.sn --vm --no-cache
+          test "$(./cross/snc-linux-x86_64 eval '21 * 2')" = "42"
           ./cross/snc-linux-x86_64 build selfhost/snc_self.sn --target elf64 --release -o /tmp/snc-linux-stage2
           cmp cross/snc-linux-x86_64 /tmp/snc-linux-stage2
           ./cross/hello_x64.elf

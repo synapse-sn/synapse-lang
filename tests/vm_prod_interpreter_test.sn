@@ -1,0 +1,199 @@
+// Synapse Lang 프로덕션 바이트코드 VM 인터프리터 종합 검증 스위트 (Windows + Linux 크로스플랫폼)
+// 검증 항목:
+// 1) O(1) 힙 슬롯 재활용 (25,000회 할당/해제 순환, 구 4094 한계 돌파)
+// 2) 동적 힙 확장 (70,000개 동시 생존 객체 할당·무결성·일괄 해제)
+// 3) O(1) 스택 꼬리 호출 최적화 (OP_TAIL_CALL: 50,000 깊이 자기 꼬리 재귀)
+// 4) 표현식·제어흐름 완전 패리티 (if/match 표현식, boxed enum, loop, while invariant, unsafe, 커스텀 Drop)
+// 5) 렉시컬 캡처 클로저 (OP_CALL_CLOSURE: 무캡처·다중캡처·블록 본문)
+// 6) VM 태그 fn_addr + dll_call2/dll_call6 간접 콜백
+// 7) SIMD 픽셀 내장 함수 (simd_u32_fill, simd_u32_blend)
+// 8) 네이티브 extern "C" FFI (OP_CALL_EXT: Windows kernel32 / Linux libc)
+
+#[cfg(target_os = "windows")]
+extern "C" from "kernel32.dll" {
+  fn vm_os_pid() -> i64 as "GetCurrentProcessId";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn vm_os_pid() -> i64 as "getpid";
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+fn vm_os_pid() -> i64 effects { ffi } {
+  return 1;
+}
+
+enum VmResult {
+  Empty,
+  Val(i64),
+  Pair(i64, i64),
+}
+
+struct DropCounter {
+  slot: i64,
+}
+
+impl DropCounter {
+  pub fn drop(self: DropCounter) -> i64 effects { mem } {
+    let p = self.slot;
+    if p != 0 { mem_set_i64(p, 0, mem_get_i64(p, 0) + 100); }
+    return 0;
+  }
+}
+
+fn vm_tail_sum(n: i64, acc: i64) -> i64 effects { pure } {
+  if n <= 0 { return acc; }
+  return vm_tail_sum(n - 1, acc + n);
+}
+
+fn vm_cb_add(a: i64, b: i64) -> i64 effects { pure } {
+  return a + b;
+}
+
+fn vm_cb_sum6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 effects { pure } {
+  return a + b + c + d + e + f;
+}
+
+fn trigger_custom_drop(slot: i64) -> i64 effects { mem } {
+  let own dc: DropCounter = DropCounter { slot: slot };
+  return 1;
+}
+
+fn test_heap_recycling_and_growth() -> i64 effects { mem } {
+  // 1) 25,000회 할당/해제 슬롯 재활용 (구 4094 한계 완전 해소)
+  let mut i = 0;
+  let mut acc = 0;
+  while i < 25000 {
+    let p = mem_alloc(32);
+    if p == 0 { return 11; }
+    mem_set_i64(p, 0, i);
+    acc = acc + mem_get_i64(p, 0);
+    mem_free(p);
+    i = i + 1;
+  }
+  if acc != 312487500 { return 12; }
+
+  // 2) 70,000개 동시 생존 객체 동적 확장 (65,536 -> 131,072 자동 확장 검증)
+  let n = 70000;
+  let arr = mem_alloc(n * 8);
+  if arr == 0 { return 13; }
+  i = 0;
+  while i < n {
+    let b = mem_alloc(16);
+    if b == 0 { return 14; }
+    mem_set_i64(b, 0, i * 3 + 1);
+    mem_set_i64(arr, i, b);
+    i = i + 1;
+  }
+  let mut chk = 0;
+  i = 0;
+  while i < n {
+    let b = mem_get_i64(arr, i);
+    if mem_get_i64(b, 0) != i * 3 + 1 { chk = chk + 1; }
+    mem_free(b);
+    i = i + 1;
+  }
+  mem_free(arr);
+  if chk != 0 { return 15; }
+  return 0;
+}
+
+fn test_syntax_closures_and_callbacks() -> i64 effects { ffi, mem } {
+  // 3) 50,000 깊이 꼬리 재귀 (OP_TAIL_CALL O(1) 스택)
+  if vm_tail_sum(50000, 0) != 1250025000 { return 21; }
+
+  // 4) if / match 표현식 + boxed enum + loop + while invariant + unsafe + 커스텀 Drop
+  let x = 2;
+  let iv = if x == 1 { 10 } else if x == 2 { 20 } else { 30 };
+  if iv != 20 { return 22; }
+
+  let ev = VmResult::Pair(19, 23);
+  let mut mv = 0;
+  match ev {
+    VmResult::Empty => { mv = 0; },
+    VmResult::Val(v) => { mv = v; },
+    VmResult::Pair(a, b) => { mv = a + b; },
+  }
+  if mv != 42 { return 23; }
+
+  let mut lc = 0;
+  let mut lsum = 0;
+  while 1 != 0 {
+    lc = lc + 1;
+    if lc == 3 { continue; }
+    if lc > 6 { break; }
+    lsum = lsum + lc;
+  }
+  // 1 + 2 + 4 + 5 + 6 = 18
+  if lsum != 18 { return 24; }
+
+  let mut wi = 0;
+  let mut wsum = 0;
+  while wi < 10 invariant { wi >= 0 && wsum >= 0 } {
+    wsum = wsum + wi;
+    wi = wi + 1;
+  }
+  if wsum != 45 { return 25; }
+
+  let mut uv = 0;
+  unsafe { uv = 77; }
+  if uv != 77 { return 26; }
+
+  let dslot = mem_alloc(8);
+  mem_set_i64(dslot, 0, 5);
+  trigger_custom_drop(dslot);
+  let dval = mem_get_i64(dslot, 0);
+  mem_free(dslot);
+  if dval != 105 { return 27; }
+
+  // 5) 렉시컬 캡처 클로저
+  let triple = |n| n * 3;
+  if triple(14) != 42 { return 28; }
+
+  let factor = 10;
+  let bias = 7;
+  let affine = |a, b| a * factor + b + bias;
+  if affine(3, 5) != 42 { return 29; }
+
+  let blk = |v| {
+    let t = v + bias;
+    return t * factor;
+  };
+  if blk(5) != 120 { return 30; }
+
+  // 6) VM 태그 fn_addr + dll_call 간접 콜백
+  let f2 = fn_addr(vm_cb_add);
+  let f6 = fn_addr(vm_cb_sum6);
+  if dll_call2(f2, 17, 25) != 42 { return 31; }
+  if dll_call6(f6, 1, 2, 3, 4, 5, 6) != 21 { return 32; }
+
+  // 7) SIMD u32 fill & blend
+  let px = mem_alloc(64);
+  simd_u32_fill(px, 16, 0xFF102030);
+  if mem_get_u32(px, 0) != 0xFF102030 || mem_get_u32(px, 15) != 0xFF102030 {
+    mem_free(px);
+    return 33;
+  }
+  simd_u32_blend(px, 16, 0x80FFFFFF);
+  let blended = mem_get_u32(px, 0);
+  mem_free(px);
+  if blended == 0xFF102030 { return 34; }
+
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, ffi, mem } {
+  let r1 = test_heap_recycling_and_growth();
+  if r1 != 0 { print_i64(r1); return r1; }
+
+  let r2 = test_syntax_closures_and_callbacks();
+  if r2 != 0 { print_i64(r2); return r2; }
+
+  // 8) 네이티브 extern "C" FFI (OP_CALL_EXT)
+  let pid = vm_os_pid();
+  if pid <= 0 { print_i64(41); return 41; }
+
+  print_i64(7777);
+  return 0;
+}
