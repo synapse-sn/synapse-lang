@@ -1,0 +1,302 @@
+// Synapse UI Phase 1 — 중앙 디자인 토큰 & CSS 변수 테이블 (std/ui_theme.sn)
+// - 모든 UI 색상·간격·곡률·타이포그래피·프레임 예산을 중앙화하여 하드코딩 0% 보장
+// - 도메인 중립 프리셋(Dark / Light / HighContrast) + 최대 128개 동적 CSS Custom Properties (--var)
+//
+// UiTheme 헤더 레이아웃 (64B = 8 * i64):
+//   [0] = tokens_arr   (48 * 8B: 표준 디자인 토큰 배열)
+//   [1] = var_hashes   (128 * 8B: FNV-1a CSS 변수명 해시)
+//   [2] = var_vals     (128 * 8B: CSS 변수 정수/색상 값)
+//   [3] = var_kinds    (128 * 8B: 1=color, 2=px/int)
+//   [4] = var_cnt      (현재 등록된 동적 변수 개수)
+//   [5] = var_cap      (128)
+//   [6] = preset_id    (0=dark, 1=light, 2=high_contrast)
+
+use std.ui_math;
+
+// 표준 디자인 토큰 인덱스 상수 함수 (하드코딩 방지용 중앙 접근자)
+pub fn ui_tok_bg() -> i64 effects { pure } { return 0; }
+pub fn ui_tok_surface() -> i64 effects { pure } { return 1; }
+pub fn ui_tok_surface_hover() -> i64 effects { pure } { return 2; }
+pub fn ui_tok_surface_active() -> i64 effects { pure } { return 3; }
+pub fn ui_tok_border() -> i64 effects { pure } { return 4; }
+pub fn ui_tok_border_subtle() -> i64 effects { pure } { return 5; }
+pub fn ui_tok_text_primary() -> i64 effects { pure } { return 6; }
+pub fn ui_tok_text_secondary() -> i64 effects { pure } { return 7; }
+pub fn ui_tok_text_muted() -> i64 effects { pure } { return 8; }
+pub fn ui_tok_accent() -> i64 effects { pure } { return 9; }
+pub fn ui_tok_accent_hover() -> i64 effects { pure } { return 10; }
+pub fn ui_tok_accent_text() -> i64 effects { pure } { return 11; }
+pub fn ui_tok_ok() -> i64 effects { pure } { return 12; }
+pub fn ui_tok_warn() -> i64 effects { pure } { return 13; }
+pub fn ui_tok_danger() -> i64 effects { pure } { return 14; }
+pub fn ui_tok_focus_ring() -> i64 effects { pure } { return 15; }
+
+pub fn ui_tok_space_xs() -> i64 effects { pure } { return 16; }
+pub fn ui_tok_space_sm() -> i64 effects { pure } { return 17; }
+pub fn ui_tok_space_md() -> i64 effects { pure } { return 18; }
+pub fn ui_tok_space_lg() -> i64 effects { pure } { return 19; }
+pub fn ui_tok_space_xl() -> i64 effects { pure } { return 20; }
+pub fn ui_tok_space_2xl() -> i64 effects { pure } { return 21; }
+
+pub fn ui_tok_radius_sm() -> i64 effects { pure } { return 22; }
+pub fn ui_tok_radius_md() -> i64 effects { pure } { return 23; }
+pub fn ui_tok_radius_lg() -> i64 effects { pure } { return 24; }
+pub fn ui_tok_radius_xl() -> i64 effects { pure } { return 25; }
+pub fn ui_tok_radius_full() -> i64 effects { pure } { return 26; }
+
+pub fn ui_tok_font_xs() -> i64 effects { pure } { return 27; }
+pub fn ui_tok_font_sm() -> i64 effects { pure } { return 28; }
+pub fn ui_tok_font_md() -> i64 effects { pure } { return 29; }
+pub fn ui_tok_font_lg() -> i64 effects { pure } { return 30; }
+pub fn ui_tok_font_xl() -> i64 effects { pure } { return 31; }
+
+pub fn ui_tok_dur_fast_ms() -> i64 effects { pure } { return 32; }
+pub fn ui_tok_dur_base_ms() -> i64 effects { pure } { return 33; }
+pub fn ui_tok_target_fps() -> i64 effects { pure } { return 34; }
+
+// FNV-1a 64비트 해시 (CSS 변수명 및 위젯 ID 공용)
+pub fn ui_hash_slice(buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  if buf == 0 || len <= 0 { return 0; }
+  let mut h = 1469598103934665603;
+  let mut i = 0;
+  while i < len {
+    h = bit_xor(h, mem_get_u8(buf, pos + i));
+    h = h * 1099511628211;
+    i = i + 1;
+  }
+  return h;
+}
+
+pub fn ui_cstr_len(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let mut n = 0;
+  while mem_get_u8(s, n) != 0 { n = n + 1; }
+  return n;
+}
+
+pub fn ui_hash_cstr(s: i64) -> i64 effects { mem } {
+  return ui_hash_slice(s, 0, ui_cstr_len(s));
+}
+
+fn ui_theme_alloc_base(preset_id: i64) -> i64 effects { mem } {
+  let th = mem_alloc(64);
+  if th == 0 { return 0; }
+  let toks = mem_alloc(48 * 8);
+  let vh = mem_alloc(128 * 8);
+  let vv = mem_alloc(128 * 8);
+  let vk = mem_alloc(128 * 8);
+  if toks == 0 || vh == 0 || vv == 0 || vk == 0 {
+    if toks != 0 { mem_free(toks); }
+    if vh != 0 { mem_free(vh); }
+    if vv != 0 { mem_free(vv); }
+    if vk != 0 { mem_free(vk); }
+    mem_free(th);
+    return 0;
+  }
+  mem_set_i64(th, 0, toks);
+  mem_set_i64(th, 1, vh);
+  mem_set_i64(th, 2, vv);
+  mem_set_i64(th, 3, vk);
+  mem_set_i64(th, 4, 0);
+  mem_set_i64(th, 5, 128);
+  mem_set_i64(th, 6, preset_id);
+
+  // 공통 간격·곡률·타이포·모션 스케일 (4px 기본 그리드)
+  mem_set_i64(toks, 16, 4);
+  mem_set_i64(toks, 17, 8);
+  mem_set_i64(toks, 18, 12);
+  mem_set_i64(toks, 19, 16);
+  mem_set_i64(toks, 20, 24);
+  mem_set_i64(toks, 21, 32);
+
+  mem_set_i64(toks, 22, 4);
+  mem_set_i64(toks, 23, 8);
+  mem_set_i64(toks, 24, 12);
+  mem_set_i64(toks, 25, 16);
+  mem_set_i64(toks, 26, 9999);
+
+  mem_set_i64(toks, 27, 11);
+  mem_set_i64(toks, 28, 13);
+  mem_set_i64(toks, 29, 15);
+  mem_set_i64(toks, 30, 18);
+  mem_set_i64(toks, 31, 24);
+
+  mem_set_i64(toks, 32, 100);
+  mem_set_i64(toks, 33, 150);
+  mem_set_i64(toks, 34, 60);
+  return th;
+}
+
+fn ui_theme_sync_default_vars(th: i64) -> i64 effects { mem } {
+  ui_theme_set_var_cstr(th, "--bg", ui_theme_get(th, 0), 1);
+  ui_theme_set_var_cstr(th, "--surface", ui_theme_get(th, 1), 1);
+  ui_theme_set_var_cstr(th, "--surface-hover", ui_theme_get(th, 2), 1);
+  ui_theme_set_var_cstr(th, "--surface-active", ui_theme_get(th, 3), 1);
+  ui_theme_set_var_cstr(th, "--border", ui_theme_get(th, 4), 1);
+  ui_theme_set_var_cstr(th, "--border-subtle", ui_theme_get(th, 5), 1);
+  ui_theme_set_var_cstr(th, "--text-primary", ui_theme_get(th, 6), 1);
+  ui_theme_set_var_cstr(th, "--text-secondary", ui_theme_get(th, 7), 1);
+  ui_theme_set_var_cstr(th, "--text-muted", ui_theme_get(th, 8), 1);
+  ui_theme_set_var_cstr(th, "--accent", ui_theme_get(th, 9), 1);
+  ui_theme_set_var_cstr(th, "--accent-hover", ui_theme_get(th, 10), 1);
+  ui_theme_set_var_cstr(th, "--accent-text", ui_theme_get(th, 11), 1);
+  ui_theme_set_var_cstr(th, "--ok", ui_theme_get(th, 12), 1);
+  ui_theme_set_var_cstr(th, "--warn", ui_theme_get(th, 13), 1);
+  ui_theme_set_var_cstr(th, "--danger", ui_theme_get(th, 14), 1);
+  ui_theme_set_var_cstr(th, "--focus-ring", ui_theme_get(th, 15), 1);
+  return 0;
+}
+
+// 기본 다크 테마 (WCAG AA 4.5:1+ 대비 준수)
+pub fn ui_theme_dark() -> i64 effects { mem } {
+  let th = ui_theme_alloc_base(0);
+  if th == 0 { return 0; }
+  let t = mem_get_i64(th, 0);
+  mem_set_i64(t, 0, ui_rgb(14, 14, 16));       // #0E0E10 캔버스
+  mem_set_i64(t, 1, ui_rgb(24, 24, 28));       // 서피스 카드
+  mem_set_i64(t, 2, ui_rgb(34, 34, 40));       // 서피스 호버
+  mem_set_i64(t, 3, ui_rgb(44, 44, 52));       // 서피스 활성
+  mem_set_i64(t, 4, ui_rgba(255, 255, 255, 28));  // border-white/10
+  mem_set_i64(t, 5, ui_rgba(255, 255, 255, 14));  // border-white/5
+  mem_set_i64(t, 6, ui_rgba(255, 255, 255, 232)); // 주 텍스트 91%
+  mem_set_i64(t, 7, ui_rgba(255, 255, 255, 178)); // 보조 텍스트 70%
+  mem_set_i64(t, 8, ui_rgba(255, 255, 255, 128)); // 뮤트 라벨 50%
+  mem_set_i64(t, 9, ui_rgb(59, 130, 246));     // 기본 강조 블루
+  mem_set_i64(t, 10, ui_rgb(96, 165, 250));    // 강조 호버
+  mem_set_i64(t, 11, ui_rgb(255, 255, 255));   // 강조 위 텍스트
+  mem_set_i64(t, 12, ui_rgb(52, 199, 89));     // #34C759 정상
+  mem_set_i64(t, 13, ui_rgb(245, 158, 11));    // 경고 앰버
+  mem_set_i64(t, 14, ui_rgb(255, 59, 48));     // #FF3B30 에러/위험
+  mem_set_i64(t, 15, ui_rgb(96, 165, 250));    // 키보드 포커스 링
+  ui_theme_sync_default_vars(th);
+  return th;
+}
+
+// 기본 라이트 테마
+pub fn ui_theme_light() -> i64 effects { mem } {
+  let th = ui_theme_alloc_base(1);
+  if th == 0 { return 0; }
+  let t = mem_get_i64(th, 0);
+  mem_set_i64(t, 0, ui_rgb(246, 247, 249));
+  mem_set_i64(t, 1, ui_rgb(255, 255, 255));
+  mem_set_i64(t, 2, ui_rgb(241, 243, 247));
+  mem_set_i64(t, 3, ui_rgb(229, 233, 240));
+  mem_set_i64(t, 4, ui_rgba(15, 23, 42, 34));
+  mem_set_i64(t, 5, ui_rgba(15, 23, 42, 18));
+  mem_set_i64(t, 6, ui_rgb(15, 23, 42));
+  mem_set_i64(t, 7, ui_rgb(71, 85, 105));
+  mem_set_i64(t, 8, ui_rgb(100, 116, 139));
+  mem_set_i64(t, 9, ui_rgb(37, 99, 235));
+  mem_set_i64(t, 10, ui_rgb(29, 78, 216));
+  mem_set_i64(t, 11, ui_rgb(255, 255, 255));
+  mem_set_i64(t, 12, ui_rgb(22, 163, 74));
+  mem_set_i64(t, 13, ui_rgb(217, 119, 6));
+  mem_set_i64(t, 14, ui_rgb(220, 38, 38));
+  mem_set_i64(t, 15, ui_rgb(37, 99, 235));
+  ui_theme_sync_default_vars(th);
+  return th;
+}
+
+// 고대비 접근성 테마 (WCAG AAA 7:1+ 대비)
+pub fn ui_theme_high_contrast() -> i64 effects { mem } {
+  let th = ui_theme_alloc_base(2);
+  if th == 0 { return 0; }
+  let t = mem_get_i64(th, 0);
+  mem_set_i64(t, 0, ui_rgb(0, 0, 0));
+  mem_set_i64(t, 1, ui_rgb(18, 18, 18));
+  mem_set_i64(t, 2, ui_rgb(38, 38, 38));
+  mem_set_i64(t, 3, ui_rgb(56, 56, 56));
+  mem_set_i64(t, 4, ui_rgb(255, 255, 255));
+  mem_set_i64(t, 5, ui_rgb(180, 180, 180));
+  mem_set_i64(t, 6, ui_rgb(255, 255, 255));
+  mem_set_i64(t, 7, ui_rgb(230, 230, 230));
+  mem_set_i64(t, 8, ui_rgb(190, 190, 190));
+  mem_set_i64(t, 9, ui_rgb(255, 214, 10));
+  mem_set_i64(t, 10, ui_rgb(255, 235, 102));
+  mem_set_i64(t, 11, ui_rgb(0, 0, 0));
+  mem_set_i64(t, 12, ui_rgb(74, 222, 128));
+  mem_set_i64(t, 13, ui_rgb(251, 191, 36));
+  mem_set_i64(t, 14, ui_rgb(255, 82, 82));
+  mem_set_i64(t, 15, ui_rgb(255, 255, 0));
+  ui_theme_sync_default_vars(th);
+  return th;
+}
+
+pub fn ui_theme_get(th: i64, tok_id: i64) -> i64 effects { mem } {
+  if th == 0 || tok_id < 0 || tok_id >= 48 { return 0; }
+  return mem_get_i64(mem_get_i64(th, 0), tok_id);
+}
+
+pub fn ui_theme_set(th: i64, tok_id: i64, val: i64) -> i64 effects { mem } {
+  if th == 0 || tok_id < 0 || tok_id >= 48 { return 0; }
+  mem_set_i64(mem_get_i64(th, 0), tok_id, val);
+  return 1;
+}
+
+// CSS 커스텀 변수 등록/갱신 (예: "--dsp-accent", 0xFFFF5A00, 1)
+pub fn ui_theme_set_var_slice(th: i64, buf: i64, pos: i64, len: i64, val: i64, kind: i64) -> i64 effects { mem } {
+  if th == 0 || buf == 0 || len <= 0 { return 0; }
+  let h = ui_hash_slice(buf, pos, len);
+  let vh = mem_get_i64(th, 1);
+  let vv = mem_get_i64(th, 2);
+  let vk = mem_get_i64(th, 3);
+  let cnt = mem_get_i64(th, 4);
+  let cap = mem_get_i64(th, 5);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(vh, i) == h {
+      mem_set_i64(vv, i, val);
+      mem_set_i64(vk, i, kind);
+      return 1;
+    }
+    i = i + 1;
+  }
+  if cnt >= cap { return 0; }
+  mem_set_i64(vh, cnt, h);
+  mem_set_i64(vv, cnt, val);
+  mem_set_i64(vk, cnt, kind);
+  mem_set_i64(th, 4, cnt + 1);
+  return 1;
+}
+
+pub fn ui_theme_set_var_cstr(th: i64, name: i64, val: i64, kind: i64) -> i64 effects { mem } {
+  return ui_theme_set_var_slice(th, name, 0, ui_cstr_len(name), val, kind);
+}
+
+// CSS 변수 조회: 발견 시 out_val[0]에 기록 후 1, 미발견 시 0 반환
+pub fn ui_theme_get_var_slice(th: i64, buf: i64, pos: i64, len: i64, out_val: i64) -> i64 effects { mem } {
+  if th == 0 || buf == 0 || len <= 0 { return 0; }
+  let h = ui_hash_slice(buf, pos, len);
+  let vh = mem_get_i64(th, 1);
+  let vv = mem_get_i64(th, 2);
+  let cnt = mem_get_i64(th, 4);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(vh, i) == h {
+      if out_val != 0 { mem_set_i64(out_val, 0, mem_get_i64(vv, i)); }
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn ui_theme_get_var_cstr(th: i64, name: i64, fallback: i64) -> i64 effects { mem } {
+  let box_v = mem_alloc(8);
+  if box_v == 0 { return fallback; }
+  let ok = ui_theme_get_var_slice(th, name, 0, ui_cstr_len(name), box_v);
+  let mut res = fallback;
+  if ok != 0 { res = mem_get_i64(box_v, 0); }
+  mem_free(box_v);
+  return res;
+}
+
+pub fn ui_theme_free(th: i64) -> i64 effects { mem } {
+  if th == 0 { return 0; }
+  mem_free(mem_get_i64(th, 0));
+  mem_free(mem_get_i64(th, 1));
+  mem_free(mem_get_i64(th, 2));
+  mem_free(mem_get_i64(th, 3));
+  mem_free(th);
+  return 0;
+}

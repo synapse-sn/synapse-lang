@@ -1,0 +1,63 @@
+// Synapse Lang v5.3.0 프로덕션 하드닝 통합 테스트
+// 1) 12-파라미터 함수 호출 (8 -> 16 파라미터 상한 확장 검증)
+// 2) f64_fma / f64_fnma 정확성 (avx2 FMA3 vs sse2 Dekker 폴백)
+// 3) assert(cond) 통과 검증
+// 4) Tier 2 OWN-ISLAND SSA 인라인 범프 할당 + 동결 가드 검증
+use std.island;
+
+fn sum12(
+  a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64,
+  a6: i64, a7: i64, a8: i64, a9: i64, a10: i64, a11: i64
+) -> i64 effects { pure } {
+  return a0 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6
+       + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10 + a10 * 11 + a11 * 12;
+}
+
+fn check_fma_and_fnma() -> i64 effects { pure } {
+  // (1 + 2^-52)*(1 - 2^-52) - 1.0 = -2^-104 (단일 반올림 FMA3/Dekker 정확 일치!)
+  let a = 4607182418800017409;
+  let b = 4607182418800017406;
+  let neg1 = -4616189618054758400;
+  let r1 = f64_fma(a, b, neg1);
+  assert(r1 == -5084563979301289984);
+
+  let r2 = f64_fnma(3.5, 4.0, 20.0); // 20.0 - 14.0 = 6.0
+  assert(f64_to_i64(r2) == 6);
+  return 1;
+}
+
+fn alloc_via_handle(h: i64, sz: i64) -> i64 effects { mem } {
+  return island_alloc(h, sz);
+}
+
+fn check_island_inline() -> i64 effects { mem } {
+  let isl = island_new(4096);
+  let mut sum = 0;
+  let mut i = 0;
+  while i < 64 {
+    let p = island_alloc(isl, 16);
+    assert(p != 0);
+    mem_set_i64(p, 0, i * 3);
+    sum = sum + mem_get_i64(p, 0);
+    i = i + 1;
+  }
+  let raw_h = isl + 0;
+  island_freeze(isl);
+  // 동결된 섬에는 SSA 인라인 패스트패스도 cur[1]==cur[2] 클램핑으로 느린 경로로 폴백하여 0 반환!
+  let denied = alloc_via_handle(raw_h, 16);
+  assert(denied == 0);
+  island_drop(isl);
+  assert(sum == 6048);
+  return 1;
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  let s12 = sum12(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
+  assert(s12 == 78);
+  let f_ok = check_fma_and_fnma();
+  let i_ok = check_island_inline();
+  assert(f_ok == 1);
+  assert(i_ok == 1);
+  print_i64(s12 * 10 + f_ok + i_ok);
+  return 0;
+}

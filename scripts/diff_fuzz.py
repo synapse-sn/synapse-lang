@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Synapse Lang Differential Fuzzer: -O0 vs -O1 vs --release vs --vm.
+"""Synapse Lang Differential Fuzzer v2: -O0 vs -O1 vs --release(--cpu avx2) vs --release(--cpu sse2) vs --vm.
 
-결정적 시드 기반으로 무작위 산술·분기·루프·배열·부동소수점·함수호출 프로그램을 생성하고
-snc의 4개 실행 경로(-O0, -O1, --release, --vm)의 출력과 종료 코드가 100% 일치하는지 검증합니다.
+결정적 시드 기반으로 무작위 산술·분기·루프·배열·f64/FMA·10-인자 함수·assert 프로그램을 생성하고
+snc의 5개 실행 경로(-O0, -O1, --release --cpu avx2, --release --cpu sse2, --vm)의 출력과 종료 코드가
+100% 비트 일치하는지 검증합니다.
 """
 import argparse
 import os
@@ -28,11 +29,15 @@ def gen_expr(rng: random.Random, vars_list: list[str], depth: int) -> str:
 def gen_program(seed: int) -> str:
     rng = random.Random(seed)
     c1, c2, c3 = rng.randint(2, 17), rng.randint(3, 29), rng.randint(1, 13)
-    n_loop = rng.randint(5, 35)
+    n_loop = rng.randint(6, 35)
     e1 = gen_expr(rng, ["a", "b", "c"], 2)
     e2 = gen_expr(rng, ["x", "acc", "i"], 2)
     cond_lim = rng.randint(-100, 100)
-    return f"""// Auto-generated differential fuzz case seed={seed}
+    # 정확히 표현 가능한 2진 분수(0.25, 0.5, 0.75, 1.25, 1.5)로 FMA3/SSE2/VM 100% 동치 검증
+    f_vals = ["0.25", "0.5", "0.75", "1.25", "1.5", "2.0"]
+    fa, fb, fc = rng.choice(f_vals), rng.choice(f_vals), rng.choice(f_vals)
+    p10_vals = [rng.randint(1, 20) for _ in range(10)]
+    return f"""// Auto-generated differential fuzz case v2 seed={seed}
 fn helper_{seed}(a: i64, b: i64, c: i64) -> i64 effects {{ pure }} {{
   let t = {e1};
   if t > {cond_lim} {{
@@ -40,6 +45,31 @@ fn helper_{seed}(a: i64, b: i64, c: i64) -> i64 effects {{ pure }} {{
   }} else {{
     return t - {c2};
   }}
+}}
+
+fn sum10_{seed}(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, p6: i64, p7: i64, p8: i64, p9: i64) -> i64 effects {{ pure }} {{
+  return p0 * 1 + p1 * 2 + p2 * 3 + p3 * 4 + p4 * 5 + p5 * 6 + p6 * 7 + p7 * 8 + p8 * 9 + p9 * 10;
+}}
+
+fn fma_loop_{seed}(n: i64) -> i64 effects {{ mem }} {{
+  let buf = mem_alloc(32);
+  mem_set_f64(buf, 0, {fa});
+  mem_set_f64(buf, 1, {fb});
+  mem_set_f64(buf, 2, {fc});
+  let mut acc = 0.0;
+  let a = mem_get_f64(buf, 0);
+  let b = mem_get_f64(buf, 1);
+  let c = mem_get_f64(buf, 2);
+  let mut i = 0;
+  while i < n {{
+    acc = f64_fma(a, b, acc);
+    acc = f64_fnma(c, 0.25, acc);
+    i = i + 1;
+  }}
+  mem_set_f64(buf, 3, acc);
+  let out = f64_to_i64(f64_mul(mem_get_f64(buf, 3), 1024.0));
+  mem_free(buf);
+  return out;
 }}
 
 fn main() -> i64 effects {{ io, mem }} {{
@@ -72,7 +102,10 @@ fn main() -> i64 effects {{ io, mem }} {{
     i = i + 1;
   }}
   mem_free(arr);
-  print_i64(acc + s);
+  let p10 = sum10_{seed}({", ".join(str(v) for v in p10_vals)});
+  let fm = fma_loop_{seed}({n_loop});
+  assert(p10 > 0);
+  print_i64(acc + s + p10 + fm);
   return 0;
 }}
 """
@@ -86,7 +119,7 @@ def run_cmd(cmd: list[str], timeout: int = 20) -> tuple[int, str, str]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--snc", default=os.path.join("bin", "snc.exe"))
-    ap.add_argument("--cases", type=int, default=30)
+    ap.add_argument("--cases", type=int, default=50)
     ap.add_argument("--seed", type=int, default=42000)
     args = ap.parse_args()
 
@@ -107,7 +140,8 @@ def main() -> int:
             for mode, flags in [
                 ("O0", ["-O0"]),
                 ("O1", ["-O1"]),
-                ("release", ["--release"]),
+                ("rel_avx2", ["--release", "--cpu", "avx2"]),
+                ("rel_sse2", ["--release", "--cpu", "sse2"]),
             ]:
                 exe_path = os.path.join(td, f"fuzz_{seed}_{mode}.exe")
                 rc, _, err = run_cmd([snc, "build", src_path, "-o", exe_path] + flags)
@@ -127,7 +161,7 @@ def main() -> int:
                 print(f"[MISMATCH] seed={seed}: {results}")
                 failures += 1
 
-    print(f"DIFF_FUZZ_DONE cases={args.cases} failures={failures}")
+    print(f"DIFF_FUZZ_DONE cases={args.cases} modes=5 failures={failures}")
     return 1 if failures else 0
 
 

@@ -1,0 +1,399 @@
+// Synapse Lang v4.0 실시간 48kHz 오디오 DSP 뉴로모픽 SNN 파이프라인 (std/snn_dsp.sn)
+// - 오디오 콜백 경로 동적 할당 0회(Zero-Alloc) · 순수 정수 Q16.16 결정론 · NaN/Denormal 원천 차단
+// - 구성:
+//   1) 16채널 뉴로모픽 오디오 특징 추출기 (snn_dsp_fe_*):
+//      - [0..7]   8-밴드 Q16 1차 IIR 필터뱅크 로그-압축 에너지 (Rate Coding)
+//      - [8..11]  4-밴드 Spectral Flux ON 변화량 (Delta Coding, 온셋/트랜지언트)
+//      - [12]     풀밴드 MAV 엔벨로프
+//      - [13]     Zero-Crossing Rate (ZCR — 저역/고역/노이즈 판별)
+//      - [14]     Peak-to-MAV Crest Factor (타악기 어택 vs 지속음 판별)
+//      - [15]     Temporal Onset Rise (직전 블록 대비 급상승 에너지)
+//   2) 실시간 RSNN+ALIF 오디오 분류기 & 스마트 노이즈 게이트 (snn_dsp_detector_*)
+//   3) 48kHz / 128-샘플 블록(2.67ms 예산) 대비 < 50us (CPU < 2%) 처리 목표
+
+use std.snn_deep;
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn dsp_snn_q16_one() -> i64 effects { pure } { return 65536; }
+fn dsp_snn_n_bands() -> i64 effects { pure } { return 8; }
+fn dsp_snn_n_feats() -> i64 effects { pure } { return 16; }
+
+// Q16 빠른 조각선형 로그 근사 압축: [0, 65536+] -> [0, 65536] (약신호/강신호 동적 범위 확장)
+pub fn snn_dsp_log_compress(x_q16: i64) -> i64 effects { pure } {
+  if x_q16 <= 0 { return 0; }
+  if x_q16 < 2048 { return shl(x_q16, 3); }                         // 0..0.031 -> 0..0.25
+  if x_q16 < 8192 { return 16384 + shl(x_q16 - 2048, 2); }          // 0.031..0.125 -> 0.25..0.625 (clamped)
+  if x_q16 < 32768 { return 40960 + sar(x_q16 - 8192, 0); }         // 0.125..0.5 -> 0.625..1.0
+  return 65536;
+}
+
+// f32 PCM 버퍼 -> Q16.16 정수 버퍼 변환 (외부 오디오 인터페이스 연결용, 무할당)
+pub fn snn_dsp_f32_to_q16(pcm_f32: i64, out_q16: i64, n_samples: i64) -> i64 effects { mem } {
+  if pcm_f32 == 0 || out_q16 == 0 || n_samples <= 0 { return 0; }
+  let scale = f64_from_i64(65536);
+  let mut i = 0;
+  while i < n_samples {
+    let fv = f32_to_f64(mem_get_f32(pcm_f32, i));
+    let qv = dsnn_clamp(f64_to_i64(f64_mul(fv, scale)), -131072, 131072);
+    mem_set_i64(out_q16, i, qv);
+    i = i + 1;
+  }
+  return n_samples;
+}
+
+// ===================== 1) 16채널 무할당 오디오 특징 추출기 =====================
+// 핸들 fe 레이아웃 (20 * 8 = 160B):
+//  0: sample_rate
+//  1: lp_coeff[8]  (Q16 1차 로우패스 계수 — 옥타브 분할)
+//  2: lp_state[8]  (필터 내부 상태 8개)
+//  3: prev_band[8] (직전 블록 8밴드 에너지 — Spectral Flux Delta 계산)
+//  4: cur_band[8]  (현재 블록 8밴드 에너지)
+//  5: prev_sample  (블록 경계 ZCR 연속성 보존)
+//  6: prev_env     (직전 블록 풀밴드 MAV 엔벨로프)
+//  7: last_onset   (최근 계산된 온셋 강도 Q16)
+//  8: last_env     (최근 풀밴드 MAV Q16)
+//  9: last_zcr     (최근 ZCR Q16)
+// 10: last_crest   (최근 Crest Factor Q16)
+
+pub fn snn_dsp_fe_free(fe: i64) -> i64 effects { mem } {
+  if fe == 0 { return 0; }
+  let p1 = mem_get_i64(fe, 1); if p1 != 0 { mem_free(p1); }
+  let p2 = mem_get_i64(fe, 2); if p2 != 0 { mem_free(p2); }
+  let p3 = mem_get_i64(fe, 3); if p3 != 0 { mem_free(p3); }
+  let p4 = mem_get_i64(fe, 4); if p4 != 0 { mem_free(p4); }
+  mem_free(fe);
+  return 0;
+}
+
+pub fn snn_dsp_fe_reset(fe: i64) -> i64 effects { mem } {
+  if fe == 0 { return 0; }
+  let st = mem_get_i64(fe, 2);
+  let pb = mem_get_i64(fe, 3);
+  let cb = mem_get_i64(fe, 4);
+  let mut k = 0;
+  while k < 8 {
+    mem_set_i64(st, k, 0);
+    mem_set_i64(pb, k, 0);
+    mem_set_i64(cb, k, 0);
+    k = k + 1;
+  }
+  mem_set_i64(fe, 5, 0);
+  mem_set_i64(fe, 6, 0);
+  mem_set_i64(fe, 7, 0);
+  mem_set_i64(fe, 8, 0);
+  mem_set_i64(fe, 9, 0);
+  mem_set_i64(fe, 10, 0);
+  return 1;
+}
+
+pub fn snn_dsp_fe_new(sample_rate: i64) -> i64 effects { mem } {
+  let fe = mem_alloc(160);
+  if fe == 0 { return 0; }
+  let mut zi = 0;
+  while zi < 20 { mem_set_i64(fe, zi, 0); zi = zi + 1; }
+  let lc = mem_alloc(64);
+  let ls = mem_alloc(64);
+  let pb = mem_alloc(64);
+  let cb = mem_alloc(64);
+  mem_set_i64(fe, 0, dsnn_clamp(sample_rate, 8000, 192000));
+  mem_set_i64(fe, 1, lc);
+  mem_set_i64(fe, 2, ls);
+  mem_set_i64(fe, 3, pb);
+  mem_set_i64(fe, 4, cb);
+  if lc == 0 || ls == 0 || pb == 0 || cb == 0 {
+    snn_dsp_fe_free(fe);
+    return 0;
+  }
+  // 48kHz 기준 8개 로그 스케일 컷오프(1-pole alpha_q16):
+  // ~100Hz, ~250Hz, ~550Hz, ~1.2kHz, ~2.5kHz, ~5kHz, ~10kHz, ~20kHz
+  mem_set_i64(lc, 0, 860);
+  mem_set_i64(lc, 1, 2100);
+  mem_set_i64(lc, 2, 4600);
+  mem_set_i64(lc, 3, 9800);
+  mem_set_i64(lc, 4, 18500);
+  mem_set_i64(lc, 5, 31000);
+  mem_set_i64(lc, 6, 46000);
+  mem_set_i64(lc, 7, 58000);
+  snn_dsp_fe_reset(fe);
+  return fe;
+}
+
+// 무할당 오디오 블록 특징 추출 -> out_feat16[0..15] (Q16.16 스파이크 전류 [0, 65536])
+pub fn snn_dsp_fe_process(fe: i64, pcm_q16: i64, n_samples: i64, out_feat16: i64) -> i64 effects { mem } {
+  if fe == 0 { return 0; }
+  if pcm_q16 == 0 { return 0; }
+  if out_feat16 == 0 { return 0; }
+  if n_samples <= 0 { return 0; }
+
+  let lc = mem_get_i64(fe, 1);
+  let ls = mem_get_i64(fe, 2);
+  let pb = mem_get_i64(fe, 3);
+  let cb = mem_get_i64(fe, 4);
+
+  let a0 = mem_get_i64(lc, 0); let a1 = mem_get_i64(lc, 1);
+  let a2 = mem_get_i64(lc, 2); let a3 = mem_get_i64(lc, 3);
+  let a4 = mem_get_i64(lc, 4); let a5 = mem_get_i64(lc, 5);
+  let a6 = mem_get_i64(lc, 6);
+
+  let mut s0 = mem_get_i64(ls, 0); let mut s1 = mem_get_i64(ls, 1);
+  let mut s2 = mem_get_i64(ls, 2); let mut s3 = mem_get_i64(ls, 3);
+  let mut s4 = mem_get_i64(ls, 4); let mut s5 = mem_get_i64(ls, 5);
+  let mut s6 = mem_get_i64(ls, 6);
+
+  let mut e0 = 0; let mut e1 = 0; let mut e2 = 0; let mut e3 = 0;
+  let mut e4 = 0; let mut e5 = 0; let mut e6 = 0; let mut e7 = 0;
+  let mut mav_sum = 0;
+  let mut peak = 0;
+  let mut zcr_cnt = 0;
+  let mut prev_x = mem_get_i64(fe, 5);
+
+  let mut i = 0;
+  while i < n_samples {
+    let x = mem_get_i64(pcm_q16, i);
+    let mut ax = x;
+    if ax < 0 { ax = 0 - ax; }
+    mav_sum = mav_sum + ax;
+    if ax > peak { peak = ax; }
+    if (x >= 0 && prev_x < 0) || (x < 0 && prev_x >= 0) { zcr_cnt = zcr_cnt + 1; }
+    prev_x = x;
+
+    // 7개 1차 로우패스 캐스케이드 차분 -> 8개 완벽 분해 대역 (할당 0, 스칼라 레지스터 고정!)
+    s0 = s0 + sar((x - s0) * a0, 16);
+    s1 = s1 + sar((x - s1) * a1, 16);
+    s2 = s2 + sar((x - s2) * a2, 16);
+    s3 = s3 + sar((x - s3) * a3, 16);
+    s4 = s4 + sar((x - s4) * a4, 16);
+    s5 = s5 + sar((x - s5) * a5, 16);
+    s6 = s6 + sar((x - s6) * a6, 16);
+
+    let b0 = abs(s0);
+    let b1 = abs(s1 - s0);
+    let b2 = abs(s2 - s1);
+    let b3 = abs(s3 - s2);
+    let b4 = abs(s4 - s3);
+    let b5 = abs(s5 - s4);
+    let b6 = abs(s6 - s5);
+    let b7 = abs(x - s6);
+
+    e0 = e0 + b0; e1 = e1 + b1; e2 = e2 + b2; e3 = e3 + b3;
+    e4 = e4 + b4; e5 = e5 + b5; e6 = e6 + b6; e7 = e7 + b7;
+    i = i + 1;
+  }
+
+  mem_set_i64(ls, 0, s0); mem_set_i64(ls, 1, s1); mem_set_i64(ls, 2, s2);
+  mem_set_i64(ls, 3, s3); mem_set_i64(ls, 4, s4); mem_set_i64(ls, 5, s5);
+  mem_set_i64(ls, 6, s6);
+  mem_set_i64(fe, 5, prev_x);
+
+  // 블록 평균 에너지 정규화 & 로그 압축
+  let m0 = snn_dsp_log_compress(e0 / n_samples);
+  let m1 = snn_dsp_log_compress(e1 / n_samples);
+  let m2 = snn_dsp_log_compress(e2 / n_samples);
+  let m3 = snn_dsp_log_compress(e3 / n_samples);
+  let m4 = snn_dsp_log_compress(e4 / n_samples);
+  let m5 = snn_dsp_log_compress(e5 / n_samples);
+  let m6 = snn_dsp_log_compress(e6 / n_samples);
+  let m7 = snn_dsp_log_compress(e7 / n_samples);
+
+  mem_set_i64(cb, 0, m0); mem_set_i64(cb, 1, m1); mem_set_i64(cb, 2, m2); mem_set_i64(cb, 3, m3);
+  mem_set_i64(cb, 4, m4); mem_set_i64(cb, 5, m5); mem_set_i64(cb, 6, m6); mem_set_i64(cb, 7, m7);
+
+  // [0..7] 8-밴드 Rate Coding 전류
+  let mut k = 0;
+  while k < 8 {
+    mem_set_i64(out_feat16, k, mem_get_i64(cb, k));
+    k = k + 1;
+  }
+
+  // [8..11] 4-그룹 Spectral Flux ON (양의 상승 변화량만 증폭 — 트랜지언트 감도 극대화)
+  let f_lo = dsnn_clamp(((m0 - mem_get_i64(pb, 0)) + (m1 - mem_get_i64(pb, 1))) * 2, 0, 65536);
+  let f_lm = dsnn_clamp(((m2 - mem_get_i64(pb, 2)) + (m3 - mem_get_i64(pb, 3))) * 2, 0, 65536);
+  let f_hm = dsnn_clamp(((m4 - mem_get_i64(pb, 4)) + (m5 - mem_get_i64(pb, 5))) * 2, 0, 65536);
+  let f_hi = dsnn_clamp(((m6 - mem_get_i64(pb, 6)) + (m7 - mem_get_i64(pb, 7))) * 2, 0, 65536);
+  mem_set_i64(out_feat16, 8, f_lo);
+  mem_set_i64(out_feat16, 9, f_lm);
+  mem_set_i64(out_feat16, 10, f_hm);
+  mem_set_i64(out_feat16, 11, f_hi);
+
+  k = 0;
+  while k < 8 {
+    mem_set_i64(pb, k, mem_get_i64(cb, k));
+    k = k + 1;
+  }
+
+  // [12] 풀밴드 MAV 엔벨로프
+  let env_raw = mav_sum / n_samples;
+  let env_q16 = snn_dsp_log_compress(env_raw);
+  mem_set_i64(out_feat16, 12, env_q16);
+
+  // [13] Zero-Crossing Rate (ZCR): [0, 65536]
+  let zcr_q16 = dsnn_clamp((zcr_cnt * 65536) / n_samples, 0, 65536);
+  mem_set_i64(out_feat16, 13, zcr_q16);
+
+  // [14] Crest Factor = (peak / max(env_raw, 256)) 정규화
+  let mut env_div = env_raw;
+  if env_div < 256 { env_div = 256; } else { }
+  let crest_q16 = dsnn_clamp(((peak * 16384) / env_div), 0, 65536);
+  mem_set_i64(out_feat16, 14, crest_q16);
+
+  // [15] Temporal Onset Rise (직전 블록 대비 급격한 상승)
+  let prev_env = mem_get_i64(fe, 6);
+  let onset_q16 = dsnn_clamp((env_q16 - prev_env) * 3, 0, 65536);
+  mem_set_i64(out_feat16, 15, onset_q16);
+
+  mem_set_i64(fe, 6, env_q16);
+  mem_set_i64(fe, 7, onset_q16);
+  mem_set_i64(fe, 8, env_q16);
+  mem_set_i64(fe, 9, zcr_q16);
+  mem_set_i64(fe, 10, crest_q16);
+  return onset_q16;
+}
+
+// ===================== 2) 실시간 RSNN 오디오 분류·온셋·스마트 게이트 엔진 =====================
+// 핸들 det 레이아웃 (12 * 8 = 96B):
+//  0: fe (16채널 프론트엔드)
+//  1: net (16 -> 16(RSNN+ALIF) -> n_classes)
+//  2: feat_buf (16 * 8 = 128B 사전 할당 스크래치 -> 콜백 할당 0회!)
+//  3: n_classes
+//  4: last_class
+//  5: gate_gain_q16 (0..65536 부드러운 어택/릴리즈 게이트 게인)
+//  6: ticks_per_block (기본 4틱 — 초저지연!)
+//  7: gate_attack_q16 (기본 32768 = 빠른 어택)
+//  8: gate_release_q16 (기본 8192 = 부드러운 릴리즈)
+
+pub fn snn_dsp_detector_free(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  let fe = mem_get_i64(det, 0); if fe != 0 { snn_dsp_fe_free(fe); }
+  let net = mem_get_i64(det, 1); if net != 0 { dsnn_free(net); }
+  let fb = mem_get_i64(det, 2); if fb != 0 { mem_free(fb); }
+  mem_free(det);
+  return 0;
+}
+
+pub fn snn_dsp_detector_new(sample_rate: i64, n_classes: i64, seed: i64) -> i64 effects { mem } {
+  if n_classes < 2 || n_classes > 16 { return 0; }
+  let det = mem_alloc(96);
+  if det == 0 { return 0; }
+  let mut zi = 0;
+  while zi < 12 { mem_set_i64(det, zi, 0); zi = zi + 1; }
+
+  let fe = snn_dsp_fe_new(sample_rate);
+  let dims = mem_alloc(24);
+  if fe == 0 || dims == 0 {
+    if fe != 0 { snn_dsp_fe_free(fe); }
+    if dims != 0 { mem_free(dims); }
+    mem_free(det);
+    return 0;
+  }
+  mem_set_i64(dims, 0, dsp_snn_n_feats());
+  mem_set_i64(dims, 1, 16);
+  mem_set_i64(dims, 2, n_classes);
+  let net = dsnn_new(dims, 3, seed);
+  mem_free(dims);
+  let fb = mem_alloc(dsp_snn_n_feats() * 8);
+
+  mem_set_i64(det, 0, fe);
+  mem_set_i64(det, 1, net);
+  mem_set_i64(det, 2, fb);
+  mem_set_i64(det, 3, n_classes);
+  mem_set_i64(det, 4, 0);
+  mem_set_i64(det, 5, 65536);
+  mem_set_i64(det, 6, 4);
+  mem_set_i64(det, 7, 32768);
+  mem_set_i64(det, 8, 8192);
+
+  if net == 0 || fb == 0 {
+    snn_dsp_detector_free(det);
+    return 0;
+  }
+  // 오디오 시계열용 ALIF + 순환 RSNN + 출력 WTA 설정
+  dsnn_set_layer_cfg(net, 1, 57344, 65536, 1, 8192, 63488, 1, 0);
+  dsnn_set_layer_cfg(net, 2, 57344, 65536, 1, 4096, 61440, 1, 8192);
+  dsnn_enable_recurrent(net, 1, seed + 7919, 24576);
+  return det;
+}
+
+pub fn snn_dsp_detector_reset(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  snn_dsp_fe_reset(mem_get_i64(det, 0));
+  dsnn_reset_state(mem_get_i64(det, 1));
+  mem_set_i64(det, 4, 0);
+  mem_set_i64(det, 5, 65536);
+  return 1;
+}
+
+// 오디오 블록 지도 학습 (128-샘플 블록 -> 16채널 추출 -> RSNN 지도 갱신)
+pub fn snn_dsp_detector_train_block(det: i64, pcm_q16: i64, n_samples: i64, target_class: i64, lr_q16: i64) -> i64 effects { mem } {
+  if det == 0 || pcm_q16 == 0 || n_samples <= 0 { return 0; }
+  let fe = mem_get_i64(det, 0);
+  let net = mem_get_i64(det, 1);
+  let fb = mem_get_i64(det, 2);
+  let ticks = mem_get_i64(det, 6);
+  snn_dsp_fe_process(fe, pcm_q16, n_samples, fb);
+  dsnn_set_input_buf(net, fb);
+  let ok = dsnn_train_supervised(net, target_class, ticks, lr_q16);
+  mem_set_i64(det, 4, dsnn_predict_class(net));
+  return ok;
+}
+
+// 실시간 무할당 추론 스텝 (48kHz / 128-샘플 콜백 직접 호출 가능!)
+pub fn snn_dsp_detector_step(det: i64, pcm_q16: i64, n_samples: i64) -> i64 effects { mem } {
+  if det == 0 || pcm_q16 == 0 || n_samples <= 0 { return -1; }
+  let fe = mem_get_i64(det, 0);
+  let net = mem_get_i64(det, 1);
+  let fb = mem_get_i64(det, 2);
+  let ticks = mem_get_i64(det, 6);
+  snn_dsp_fe_process(fe, pcm_q16, n_samples, fb);
+  dsnn_set_input_buf(net, fb);
+  dsnn_step_infer(net, ticks);
+  let pred = dsnn_predict_class(net);
+  mem_set_i64(det, 4, pred);
+  return pred;
+}
+
+// 실시간 RSNN 스마트 노이즈 게이트 (클릭 없는 부드러운 어택/릴리즈 게인 램핑, 무할당)
+pub fn snn_dsp_process_gate_inplace(det: i64, pcm_q16: i64, n_samples: i64, noise_class: i64) -> i64 effects { mem } {
+  if det == 0 || pcm_q16 == 0 || n_samples <= 0 { return -1; }
+  let pred = snn_dsp_detector_step(det, pcm_q16, n_samples);
+  let mut tgt_g = 65536;
+  if pred == noise_class { tgt_g = 4096; } // 노이즈 구간 -24dB 부드럽게 감쇠
+  let cur_g = mem_get_i64(det, 5);
+  let mut coeff = mem_get_i64(det, 8); // release
+  if tgt_g > cur_g { coeff = mem_get_i64(det, 7); } // attack
+  let next_g = cur_g + sar((tgt_g - cur_g) * coeff, 16);
+  mem_set_i64(det, 5, dsnn_clamp(next_g, 0, 65536));
+
+  let mut i = 0;
+  while i < n_samples {
+    mem_set_i64(pcm_q16, i, sar(mem_get_i64(pcm_q16, i) * next_g, 16));
+    i = i + 1;
+  }
+  return pred;
+}
+
+// ===================== 3) 실시간 텔레메트리 조회 (DSP UI 위젯 바인딩용) =====================
+
+pub fn snn_dsp_get_band_q16(det: i64, band: i64) -> i64 effects { mem } {
+  if det == 0 || band < 0 || band >= 8 { return 0; }
+  return mem_get_i64(mem_get_i64(mem_get_i64(det, 0), 4), band);
+}
+
+pub fn snn_dsp_get_onset_q16(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return mem_get_i64(mem_get_i64(det, 0), 7);
+}
+
+pub fn snn_dsp_get_env_q16(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return mem_get_i64(mem_get_i64(det, 0), 8);
+}
+
+pub fn snn_dsp_get_gate_gain_q16(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return mem_get_i64(det, 5);
+}
+
+pub fn snn_dsp_get_sparsity_q16(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return dsnn_get_sparsity_q16(mem_get_i64(det, 1));
+}

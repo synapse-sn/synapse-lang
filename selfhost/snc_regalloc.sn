@@ -112,34 +112,84 @@ pub fn ra_e_mov_mr_base(c: i64, base: i64, disp: i64, src: i64) -> i64 effects {
   return ra_e_base_disp(c, src, base, disp);
 }
 
-pub fn ra_e_movsd_xmm_rbp(c: i64, x: i64, disp: i64) -> i64 effects { mem } {
-  e1(c, 0xF2);
-  if x >= 8 { e1(c, 0x44); }
-  e2(c, 0x0F, 0x10);
-  e1(c, modrm(2, x, 5));
-  return e_u32(c, disp);
-}
-
-pub fn ra_e_movsd_rbp_xmm(c: i64, disp: i64, x: i64) -> i64 effects { mem } {
-  e1(c, 0xF2);
-  if x >= 8 { e1(c, 0x44); }
-  e2(c, 0x0F, 0x11);
-  e1(c, modrm(2, x, 5));
-  return e_u32(c, disp);
-}
-
-pub fn ra_e_ucomisd(c: i64, xa: i64, xb: i64) -> i64 effects { mem } {
-  e1(c, 0x66);
-  let rex = 0x40 + shr(xa, 3) * 4 + shr(xb, 3);
-  if rex != 0x40 { e1(c, rex); }
-  return e3(c, 0x0F, 0x2E, modrm(3, xa, xb));
-}
-
-pub fn ra_e_sqrtsd(c: i64, xd: i64, xs: i64) -> i64 effects { mem } {
+pub fn ra_e_sse2_sd_rr(c: i64, op: i64, xd: i64, xs: i64) -> i64 effects { mem } {
   e1(c, 0xF2);
   let rex = 0x40 + shr(xd, 3) * 4 + shr(xs, 3);
   if rex != 0x40 { e1(c, rex); }
-  return e3(c, 0x0F, 0x51, modrm(3, xd, xs));
+  return e3(c, 0x0F, op, modrm(3, xd, xs));
+}
+
+pub fn ra_e_vmovapd(c: i64, xd: i64, xs: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    e1(c, 0x66);
+    let rex = 0x40 + shr(xd, 3) * 4 + shr(xs, 3);
+    if rex != 0x40 { e1(c, rex); }
+    return e3(c, 0x0F, 0x28, modrm(3, xd, xs));
+  }
+  let r_inv = 1 - shr(xd, 3);
+  let b_inv = 1 - shr(xs, 3);
+  let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 1;
+  e4(c, 0xC4, b1, 0x79, 0x28);
+  return e1(c, modrm(3, xd, xs));
+}
+
+pub fn ra_e_vmovsd_base(c: i64, op: i64, x: i64, base: i64, disp: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    e1(c, 0xF2);
+    let rex = 0x40 + shr(x, 3) * 4 + shr(base, 3);
+    if rex != 0x40 { e1(c, rex); }
+    e2(c, 0x0F, op);
+    return ra_e_base_disp(c, x, base, disp);
+  }
+  let r_inv = 1 - shr(x, 3);
+  let b_inv = 1 - shr(base, 3);
+  let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 1;
+  e4(c, 0xC4, b1, 0x7B, op);
+  return ra_e_base_disp(c, x, base, disp);
+}
+
+pub fn ra_e_vmovsd_sib(c: i64, op: i64, x: i64, base: i64, idx: i64, scale_bits: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    e1(c, 0xF2);
+    let rex = 0x40 + shr(x, 3) * 4 + shr(idx, 3) * 2 + shr(base, 3);
+    if rex != 0x40 { e1(c, rex); }
+    e2(c, 0x0F, op);
+    return ra_e_sib(c, x, base, idx, scale_bits);
+  }
+  let r_inv = 1 - shr(x, 3);
+  let x_inv = 1 - shr(idx, 3);
+  let b_inv = 1 - shr(base, 3);
+  let b1 = shl(r_inv, 7) + shl(x_inv, 6) + shl(b_inv, 5) + 1;
+  e4(c, 0xC4, b1, 0x7B, op);
+  return ra_e_sib(c, x, base, idx, scale_bits);
+}
+
+pub fn ra_e_movsd_xmm_rbp(c: i64, x: i64, disp: i64) -> i64 effects { mem } {
+  return ra_e_vmovsd_base(c, 0x10, x, 5, disp);
+}
+
+pub fn ra_e_movsd_rbp_xmm(c: i64, disp: i64, x: i64) -> i64 effects { mem } {
+  return ra_e_vmovsd_base(c, 0x11, x, 5, disp);
+}
+
+pub fn ra_e_ucomisd(c: i64, xa: i64, xb: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    e1(c, 0x66);
+    let rex = 0x40 + shr(xa, 3) * 4 + shr(xb, 3);
+    if rex != 0x40 { e1(c, rex); }
+    return e3(c, 0x0F, 0x2E, modrm(3, xa, xb));
+  }
+  let r_inv = 1 - shr(xa, 3);
+  let b_inv = 1 - shr(xb, 3);
+  let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 1;
+  e4(c, 0xC4, b1, 0x79, 0x2E);
+  return e1(c, modrm(3, xa, xb));
+}
+
+pub fn ra_e_sqrtsd(c: i64, xd: i64, xs: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 { return ra_e_sse2_sd_rr(c, 0x51, xd, xs); }
+  // VEX vsqrtsd xd, xs, xs (거짓 레지스터 의존성 0, SSE/VEX 혼용 패널티 0!)
+  return ra_e_vex_sd3(c, 0x51, xd, xs, xs);
 }
 
 pub fn ra_e_cvtsi2sd(c: i64, xd: i64, gpr: i64) -> i64 effects { mem } {
@@ -155,10 +205,19 @@ pub fn ra_e_cvttsd2si(c: i64, gpr: i64, xs: i64) -> i64 effects { mem } {
 }
 
 pub fn ra_e_xorpd(c: i64, xd: i64, xs: i64) -> i64 effects { mem } {
-  e1(c, 0x66);
-  let rex = 0x40 + shr(xd, 3) * 4 + shr(xs, 3);
-  if rex != 0x40 { e1(c, rex); }
-  return e3(c, 0x0F, 0x57, modrm(3, xd, xs));
+  if cget(c, 214) == 1 {
+    e1(c, 0x66);
+    let rex = 0x40 + shr(xd, 3) * 4 + shr(xs, 3);
+    if rex != 0x40 { e1(c, rex); }
+    return e3(c, 0x0F, 0x57, modrm(3, xd, xs));
+  }
+  // VEX vxorpd xd, xd, xs (xd==xs 시 0사이클 제로잉 이디엄!)
+  let r_inv = 1 - shr(xd, 3);
+  let b_inv = 1 - shr(xs, 3);
+  let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 1;
+  let b2 = shl(15 - xd, 3) + 1;
+  e4(c, 0xC4, b1, b2, 0x57);
+  return e1(c, modrm(3, xd, xs));
 }
 
 pub fn ra_e_shl_cl(c: i64, r: i64) -> i64 effects { mem } {
@@ -169,6 +228,11 @@ pub fn ra_e_shl_cl(c: i64, r: i64) -> i64 effects { mem } {
 pub fn ra_e_shr_cl(c: i64, r: i64) -> i64 effects { mem } {
   e_rex(c, 1, 0, 0, shr(r, 3));
   return e2(c, 0xD3, modrm(3, 5, r));
+}
+
+pub fn ra_e_sar_cl(c: i64, r: i64) -> i64 effects { mem } {
+  e_rex(c, 1, 0, 0, shr(r, 3));
+  return e2(c, 0xD3, modrm(3, 7, r));
 }
 
 pub fn ra_e_cqo(c: i64) -> i64 effects { mem } {
@@ -189,14 +253,44 @@ pub fn ra_e_align16(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// VEX 3-오퍼랜드 스칼라 f64: v<op>sd xmm(dst), xmm(src1), xmm(src2) (movsd 복사 0회, IEEE 754 비트 동일!)
+// VEX 3-오퍼랜드 스칼라 f64 (cpu_mode==1(--cpu sse2) 시 순수 SSE2 2-오퍼랜드로 무손실 다운그레이드!)
 pub fn ra_e_vex_sd3(c: i64, op: i64, dst: i64, src1: i64, src2: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    if dst == src2 && dst != src1 {
+      if op == 0x58 || op == 0x59 {
+        return ra_e_sse2_sd_rr(c, op, dst, src1);
+      }
+      if src1 != 0 { ra_e_vmovapd(c, 0, src1); }
+      ra_e_sse2_sd_rr(c, op, 0, src2);
+      return ra_e_vmovapd(c, dst, 0);
+    }
+    if dst != src1 { ra_e_vmovapd(c, dst, src1); }
+    return ra_e_sse2_sd_rr(c, op, dst, src2);
+  }
   let r_inv = 1 - shr(dst, 3);
   let b_inv = 1 - shr(src2, 3);
   let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 1; // R X=1 B mmmmm=00001 (0F)
   let b2 = shl(15 - src1, 3) + 3;                 // W=0 vvvv L=0 pp=11 (F2)
   e4(c, 0xC4, b1, b2, op);
   return e1(c, modrm(3, dst, src2));
+}
+
+// VEX FMA3 스칼라 f64: 0xA9=vfmadd213sd(src1*dst+src2), 0xB9=vfmadd231sd(src1*src2+dst), 0xBD=vfnmadd231sd(dst-src1*src2)
+pub fn ra_e_vex_fma3(c: i64, op: i64, dst: i64, src1: i64, src2: i64) -> i64 effects { mem } {
+  let r_inv = 1 - shr(dst, 3);
+  let b_inv = 1 - shr(src2, 3);
+  let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 2; // R X=1 B mmmmm=00010 (0F38)
+  let b2 = 128 + shl(15 - src1, 3) + 1;           // W=1 vvvv L=0 pp=01 (66)
+  e4(c, 0xC4, b1, b2, op);
+  return e1(c, modrm(3, dst, src2));
+}
+
+pub fn ra_e_vex_fma3_rbp(c: i64, op: i64, dst: i64, src1: i64, disp: i64) -> i64 effects { mem } {
+  let r_inv = 1 - shr(dst, 3);
+  let b1 = shl(r_inv, 7) + 64 + 32 + 2;           // R X=1 B=1(rbp) mmmmm=00010 (0F38)
+  let b2 = 128 + shl(15 - src1, 3) + 1;           // W=1 vvvv L=0 pp=01 (66)
+  e4(c, 0xC4, b1, b2, op);
+  return ra_e_base_disp(c, dst, 5, disp);
 }
 
 // ===================== 생애 구간 분석 & Fused CMP 감지 =====================
@@ -235,9 +329,9 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
   let bb_start = mem_alloc(nbb * 8 + 64);
   let bb_end = mem_alloc(nbb * 8 + 64);
   let use_cnt = mem_alloc(ninst * 8 + 64);
-  let call_pos = mem_alloc(512 * 8);
-  let div_pos = mem_alloc(512 * 8);
-  let vsh_pos = mem_alloc(512 * 8);
+  let call_pos = mem_alloc(2048 * 8);
+  let div_pos = mem_alloc(2048 * 8);
+  let vsh_pos = mem_alloc(2048 * 8);
   let mut call_cnt = 0;
   let mut div_cnt = 0;
   let mut vsh_cnt = 0;
@@ -270,11 +364,11 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
         mem_set_i64(li_start, id, pos);
         mem_set_i64(li_end, id, pos);
         let op = mem_get_i64(ops, id);
-        if (op == 50 || op == 51) && call_cnt < 500 {
+        if (op == 50 || op == 51) && call_cnt < 2040 {
           mem_set_i64(call_pos, call_cnt, pos); call_cnt = call_cnt + 1;
-        } else if (op == 13 || op == 14) && div_cnt < 500 {
+        } else if (op == 13 || op == 14) && div_cnt < 2040 {
           mem_set_i64(div_pos, div_cnt, pos); div_cnt = div_cnt + 1;
-        } else if (op == 19 || op == 20) && ssa_is_const_i(sc, mem_get_i64(b_arr, id)) == 0 && vsh_cnt < 500 {
+        } else if (op == 19 || op == 20 || op == 39) && ssa_is_const_i(sc, mem_get_i64(b_arr, id)) == 0 && vsh_cnt < 2040 {
           mem_set_i64(vsh_pos, vsh_cnt, pos); vsh_cnt = vsh_cnt + 1;
         }
         pos = pos + 2;
@@ -301,7 +395,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
             let pv = mem_get_i64(pval_arr, cur);
             if pv >= 0 && pb >= 0 && mem_get_i64(bb_rpo, pb) >= 0 {
               mem_set_i64(use_cnt, pv, mem_get_i64(use_cnt, pv) + 1);
-              ra_extend_end(li_end, pv, mem_get_i64(bb_end, pb));
+              ra_extend_end(li_end, pv, mem_get_i64(bb_end, pb) - 1);
             }
             cur = mem_get_i64(pnext, cur);
           }
@@ -311,12 +405,12 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
             mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1);
             ra_extend_end(li_end, oa, p);
           }
-        } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
+        } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 39 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
           let oa = mem_get_i64(a_arr, id);
           let ob = mem_get_i64(b_arr, id);
           if oa >= 0 { mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1); ra_extend_end(li_end, oa, p); }
           if ob >= 0 { mem_set_i64(use_cnt, ob, mem_get_i64(use_cnt, ob) + 1); ra_extend_end(li_end, ob, p); }
-        } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 {
+        } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 || op == 52 || op == 53 {
           let oa = mem_get_i64(a_arr, id);
           let ob = mem_get_i64(b_arr, id);
           let oc = mem_get_i64(cop_arr, id);
@@ -479,9 +573,9 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
                               k = k + 1;
                             }
                           } else {
-                            let has_a = uop == 5 || (uop >= 10 && uop <= 49) || uop == 61 || uop == 62;
-                            let has_b = (uop >= 10 && uop <= 24) || uop == 30 || uop == 31 || uop == 32 || uop == 34 || uop == 35 || (uop >= 40 && uop <= 45) || uop == 47 || uop == 48 || uop == 49;
-                            let has_c = uop == 32 || uop == 41 || uop == 43 || uop == 45 || uop == 49;
+                            let has_a = uop == 5 || (uop >= 10 && uop <= 49) || uop == 52 || uop == 53 || uop == 61 || uop == 62;
+                            let has_b = (uop >= 10 && uop <= 24) || uop == 30 || uop == 31 || uop == 32 || uop == 34 || uop == 35 || uop == 39 || (uop >= 40 && uop <= 45) || uop == 47 || uop == 48 || uop == 49 || uop == 52 || uop == 53;
+                            let has_c = uop == 32 || uop == 41 || uop == 43 || uop == 45 || uop == 49 || uop == 52 || uop == 53;
                             if has_a && mem_get_i64(a_arr, uid) == pid { conflict = 1; }
                             if has_b && mem_get_i64(b_arr, uid) == pid { conflict = 1; }
                             if has_c && mem_get_i64(cop_arr, uid) == pid { conflict = 1; }
@@ -557,7 +651,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
       let flg = mem_get_i64(flags, id);
       if bit_and(flg, 1) == 0 && bit_and(flg, 16) == 0 && mem_get_i64(coal_into, id) < 0 {
         let op = mem_get_i64(ops, id);
-        let produces = op != 1 && op != 5 && op != 41 && op != 43 && op != 45 && op != 47 && op != 60 && op != 61 && op != 62;
+        let produces = op != 1 && op != 5 && op != 41 && op != 43 && op != 45 && op != 47 && op != 49 && op != 60 && op != 61 && op != 62;
         if produces != 0 {
           mem_set_i64(work, wcnt, id);
           wcnt = wcnt + 1;
@@ -607,7 +701,29 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
       let mut start_r = 0;
       if bit_and(cr, 1) != 0 { start_r = 5; }
       let vop = mem_get_i64(ops, v);
-      if (vop >= 10 && vop <= 20) || vop == 34 || vop == 35 {
+      if vop == 4 {
+        // 루프 프리헤더 PHI 초기값 소멸 레지스터 직결 힌트 (루프 진입 mov 0회!)
+        let mut hpc = mem_get_i64(phead, v);
+        while hpc >= 0 && pick < 0 {
+          let hpv = mem_get_i64(pval_arr, hpc);
+          if hpv >= 0 && mem_get_i64(li_end, hpv) <= cur_s {
+            let hrg_p = mem_get_i64(reg_of, hpv);
+            if hrg_p >= 0 && hrg_p < 16 {
+              r = start_r;
+              while r < 12 && pick < 0 {
+                if ra_gpr_from_idx(r) == hrg_p && mem_get_i64(gpr_owner, r) < 0 {
+                  let mut okp = 1;
+                  if r == 2 && bit_and(cr, 4) != 0 { okp = 0; }
+                  if (r == 3 || r == 4) && bit_and(cr, 2) != 0 { okp = 0; }
+                  if okp != 0 { pick = r; }
+                }
+                r = r + 1;
+              }
+            }
+          }
+          hpc = mem_get_i64(pnext, hpc);
+        }
+      } else if (vop >= 10 && vop <= 20) || vop == 34 || vop == 35 || vop == 39 {
         let ha = mem_get_i64(a_arr, v);
         if ha >= 0 && mem_get_i64(li_end, ha) <= cur_s {
           let hrg = mem_get_i64(reg_of, ha);
@@ -687,7 +803,41 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
       let mut start_x = 0;
       if bit_and(cr, 1) != 0 { start_x = 4; }
       let vop = mem_get_i64(ops, v);
-      if vop >= 21 && vop <= 24 {
+      if vop == 4 {
+        // 루프 프리헤더 XMM PHI 초기값 소멸 레지스터 직결 힌트 (루프 진입 movsd 0회 + 스필 해소!)
+        let mut hpc_x = mem_get_i64(phead, v);
+        while hpc_x >= 0 && pick < 0 {
+          let hpv_x = mem_get_i64(pval_arr, hpc_x);
+          if hpv_x >= 0 && mem_get_i64(li_end, hpv_x) <= cur_s {
+            let hrg_px = mem_get_i64(reg_of, hpv_x);
+            if hrg_px >= 102 && hrg_px <= 115 {
+              let hidx_px = hrg_px - 102;
+              if hidx_px >= start_x && mem_get_i64(xmm_owner, hidx_px) < 0 { pick = hidx_px; }
+            }
+          }
+          hpc_x = mem_get_i64(pnext, hpc_x);
+        }
+      } else if vop == 52 || vop == 53 {
+        // FMA3 0-복사 힌트: 소멸하는 누산기 c 우선(vfmadd231sd), 없으면 소멸하는 a(vfmadd213sd)
+        let hc = mem_get_i64(cop_arr, v);
+        if hc >= 0 && mem_get_i64(li_end, hc) <= cur_s {
+          let hrg_c = mem_get_i64(reg_of, hc);
+          if hrg_c >= 102 && hrg_c <= 115 {
+            let hidx_c = hrg_c - 102;
+            if hidx_c >= start_x && mem_get_i64(xmm_owner, hidx_c) < 0 { pick = hidx_c; }
+          }
+        }
+        if pick < 0 {
+          let ha_f = mem_get_i64(a_arr, v);
+          if ha_f >= 0 && mem_get_i64(li_end, ha_f) <= cur_s {
+            let hrg_a = mem_get_i64(reg_of, ha_f);
+            if hrg_a >= 102 && hrg_a <= 115 {
+              let hidx_a = hrg_a - 102;
+              if hidx_a >= start_x && mem_get_i64(xmm_owner, hidx_a) < 0 { pick = hidx_a; }
+            }
+          }
+        }
+      } else if vop >= 21 && vop <= 24 {
         let ha = mem_get_i64(a_arr, v);
         if ha >= 0 && mem_get_i64(li_end, ha) <= cur_s {
           let hrg = mem_get_i64(reg_of, ha);
@@ -828,7 +978,7 @@ pub fn ra_load_f_to(c: i64, sc: i64, v: i64, scratch_x: i64, ngpr: i64) -> i64 e
 pub fn ra_store_f_from(c: i64, sc: i64, v: i64, src_x: i64, ngpr: i64) -> i64 effects { mem } {
   let rg = mem_get_i64(mem_get_i64(sc, 52), v);
   if rg >= 100 {
-    if rg - 100 != src_x { e_movsd_rr(c, rg - 100, src_x); }
+    if rg - 100 != src_x { ra_e_vmovapd(c, rg - 100, src_x); }
     return 0;
   }
   if rg >= 0 && rg < 16 {
@@ -854,7 +1004,7 @@ pub fn ra_emit_loc_copy(c: i64, dst: i64, src: i64, ngpr: i64) -> i64 effects { 
   // GPR <-> GPR
   if dst < 16 && src < 16 { return e_mov_rr(c, dst, src); }
   // XMM <-> XMM
-  if dst >= 100 && dst < 116 && src >= 100 && src < 116 { return e_movsd_rr(c, dst - 100, src - 100); }
+  if dst >= 100 && dst < 116 && src >= 100 && src < 116 { return ra_e_vmovapd(c, dst - 100, src - 100); }
   // GPR <-> XMM
   if dst < 16 && src >= 100 && src < 116 { return e_movq_r_xmm(c, dst, src - 100); }
   if dst >= 100 && dst < 116 && src < 16 { return e_movq_xmm_r(c, dst - 100, src); }
@@ -1275,13 +1425,15 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     return ra_store_i_from(c, sc, id, dst, ngpr);
   }
 
-  // SHL(19) / SHR(20)
-  if op == 19 || op == 20 {
+  // SHL(19) / SHR(20) / SAR(39)
+  if op == 19 || op == 20 || op == 39 {
     let dst = ra_pick_gpr(drg);
     if ssa_is_const_i(sc, ob) != 0 {
       let sh = bit_and(ssa_const_i_val(sc, ob), 63);
       ra_mov_i_into(c, sc, oa, dst, ngpr);
-      if op == 19 { e_shl_ri8(c, dst, sh); } else { e_shr_ri8(c, dst, sh); }
+      if op == 19 { e_shl_ri8(c, dst, sh); }
+      else if op == 39 { e_sar_ri8(c, dst, sh); }
+      else { e_shr_ri8(c, dst, sh); }
       return ra_store_i_from(c, sc, id, dst, ngpr);
     }
     // 가변 시프트: cl(rcx) 사용
@@ -1293,7 +1445,9 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     if ra == 1 { src_a = 10; }
     ra_mov_i_into(c, sc, ob, 1, ngpr);
     if safe_dst != src_a { e_mov_rr(c, safe_dst, src_a); }
-    if op == 19 { ra_e_shl_cl(c, safe_dst); } else { ra_e_shr_cl(c, safe_dst); }
+    if op == 19 { ra_e_shl_cl(c, safe_dst); }
+    else if op == 39 { ra_e_sar_cl(c, safe_dst); }
+    else { ra_e_shr_cl(c, safe_dst); }
     return ra_store_i_from(c, sc, id, safe_dst, ngpr);
   }
 
@@ -1308,6 +1462,72 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let xb = ra_load_f_to(c, sc, ob, 1, ngpr);
     ra_e_vex_sd3(c, fop, dst_x, xa, xb);
     return ra_store_f_from(c, sc, id, dst_x, ngpr);
+  }
+
+  // FMADD(52: a*b+c) / FNMADD(53: c-a*b) — 하드웨어 FMA3 (1명령 단일 반올림, --cpu sse2 시 VEX 0바이트 SSE2 폴백)
+  if op == 52 || op == 53 {
+    let dst_x = ra_pick_xmm(drg);
+    let xa = ra_load_f_to(c, sc, oa, 0, ngpr);
+    let xb = ra_load_f_to(c, sc, ob, 1, ngpr);
+    if cget(c, 214) == 1 {
+      ra_e_vex_sd3(c, 0x59, 0, xa, xb);
+      let xc_s2 = ra_load_f_to(c, sc, oc, 1, ngpr);
+      if op == 52 { ra_e_vex_sd3(c, 0x58, dst_x, 0, xc_s2); }
+      else { ra_e_vex_sd3(c, 0x5C, dst_x, xc_s2, 0); }
+      return ra_store_f_from(c, sc, id, dst_x, ngpr);
+    }
+    let mut fop231 = 0xB9;
+    let mut fop213 = 0xA9;
+    if op == 53 { fop231 = 0xBD; fop213 = 0xAD; }
+    // Case 1: dst_x가 독립 XMM(>=2)이고 xa/xb와 겹치지 않으면 0-복사 직접 vfmadd231sd dst_x, xa, xb
+    if dst_x >= 2 && dst_x != xa && dst_x != xb {
+      let xc = ra_load_f_to(c, sc, oc, dst_x, ngpr);
+      if xc != dst_x { ra_e_vmovapd(c, dst_x, xc); }
+      ra_e_vex_fma3(c, fop231, dst_x, xa, xb);
+      return ra_store_f_from(c, sc, id, dst_x, ngpr);
+    }
+    // Case 2: dst_x == xa (>=2) -> xmm0 자유(xa!=0), 0-복사 vfmadd213sd dst_x, xb, xc
+    if dst_x >= 2 && dst_x == xa {
+      let xc_a = ra_load_f_to(c, sc, oc, 0, ngpr);
+      ra_e_vex_fma3(c, fop213, dst_x, xb, xc_a);
+      return ra_store_f_from(c, sc, id, dst_x, ngpr);
+    }
+    // Case 3: dst_x == xb (>=2) -> xmm1 자유(xb!=1), 0-복사 vfmadd213sd dst_x, xa, xc
+    if dst_x >= 2 && dst_x == xb {
+      let xc_b = ra_load_f_to(c, sc, oc, 1, ngpr);
+      ra_e_vex_fma3(c, fop213, dst_x, xa, xc_b);
+      return ra_store_f_from(c, sc, id, dst_x, ngpr);
+    }
+    // Case 4: 목적지가 스필/GP(dst_x == 0): xmm0 <- xa 후 vfmadd213sd xmm0, xb, xc (xb는 항상 1 또는 2..15이므로 != 0!)
+    if xa != 0 { ra_e_vmovapd(c, 0, xa); }
+    let rc_reg2 = mem_get_i64(mem_get_i64(sc, 52), oc);
+    if rc_reg2 >= 100 && rc_reg2 < 116 {
+      ra_e_vex_fma3(c, fop213, 0, xb, rc_reg2 - 100);
+      return ra_store_f_from(c, sc, id, 0, ngpr);
+    }
+    let sl_c2 = mem_get_i64(mem_get_i64(sc, 53), oc);
+    if sl_c2 >= 0 {
+      ra_e_vex_fma3_rbp(c, fop213, 0, xb, ra_spill_disp(sl_c2, ngpr));
+      return ra_store_f_from(c, sc, id, 0, ngpr);
+    }
+    if xb != 1 {
+      let xc_s = ra_load_f_to(c, sc, oc, 1, ngpr);
+      ra_e_vex_fma3(c, fop213, 0, xb, xc_s);
+      return ra_store_f_from(c, sc, id, 0, ngpr);
+    }
+    let sl_b2 = mem_get_i64(mem_get_i64(sc, 53), ob);
+    if sl_b2 >= 0 {
+      let xc_m = ra_load_f_to(c, sc, oc, 1, ngpr);
+      if xc_m != 1 { ra_e_vmovapd(c, 1, xc_m); }
+      ra_e_vex_fma3_rbp(c, fop231, 1, 0, ra_spill_disp(sl_b2, ngpr));
+      return ra_store_f_from(c, sc, id, 1, ngpr);
+    }
+    // 최후 폴백 (모든 3개 오퍼랜드가 레지스터/스필 없는 상수/GP인 극희귀 경우)
+    ra_e_vex_sd3(c, 0x59, 0, 0, xb);
+    let xc2 = ra_load_f_to(c, sc, oc, 1, ngpr);
+    if op == 52 { ra_e_vex_sd3(c, 0x58, 0, 0, xc2); }
+    else { ra_e_vex_sd3(c, 0x5C, 0, xc2, 0); }
+    return ra_store_f_from(c, sc, id, 0, ngpr);
   }
 
   // FSQRT(25)
@@ -1338,7 +1558,7 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let xa = ra_load_f_to(c, sc, oa, 1, ngpr);
     e_mov_imm(c, 10, shl(1, 63));
     e_movq_xmm_r(c, 0, 10);
-    if dst_x != xa { e_movsd_rr(c, dst_x, xa); }
+    if dst_x != xa { ra_e_vmovapd(c, dst_x, xa); }
     ra_e_xorpd(c, dst_x, 0);
     return ra_store_f_from(c, sc, id, dst_x, ngpr);
   }
@@ -1625,49 +1845,33 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let rval = ra_load_i_to(c, sc, ob, 11, ngpr);
     return ra_e_mov_mr_base(c, rbase, oim, rval);
   }
-  // LOAD_F64(48): movsd xmm(dst), [rbase + ridx*8]
+  // LOAD_F64(48): VEX vmovsd xmm(dst), [rbase + ridx*8] (SSE/VEX 혼용 패널티 0!)
   if op == 48 {
     let dst_x = ra_pick_xmm(drg);
     let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
     if ssa_is_const_i(sc, ob) != 0 {
       let disp = ssa_const_i_val(sc, ob) * 8;
       if ra_fits_i32(disp) != 0 {
-        e1(c, 0xF2);
-        let rex = 0x40 + shr(dst_x, 3) * 4 + shr(rbase, 3);
-        if rex != 0x40 { e1(c, rex); }
-        e2(c, 0x0F, 0x10);
-        ra_e_base_disp(c, dst_x, rbase, disp);
+        ra_e_vmovsd_base(c, 0x10, dst_x, rbase, disp);
         return ra_store_f_from(c, sc, id, dst_x, ngpr);
       }
     }
     let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
-    e1(c, 0xF2);
-    let rex = 0x40 + shr(dst_x, 3) * 4 + shr(ridx, 3) * 2 + shr(rbase, 3);
-    if rex != 0x40 { e1(c, rex); }
-    e2(c, 0x0F, 0x10);
-    ra_e_sib(c, dst_x, rbase, ridx, 3);
+    ra_e_vmovsd_sib(c, 0x10, dst_x, rbase, ridx, 3);
     return ra_store_f_from(c, sc, id, dst_x, ngpr);
   }
-  // STORE_F64(49): movsd [rbase + ridx*8], xmm(val)
+  // STORE_F64(49): VEX vmovsd [rbase + ridx*8], xmm(val)
   if op == 49 {
     let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
     let vx = ra_load_f_to(c, sc, oc, 0, ngpr);
     if ssa_is_const_i(sc, ob) != 0 {
       let disp = ssa_const_i_val(sc, ob) * 8;
       if ra_fits_i32(disp) != 0 {
-        e1(c, 0xF2);
-        let rex = 0x40 + shr(vx, 3) * 4 + shr(rbase, 3);
-        if rex != 0x40 { e1(c, rex); }
-        e2(c, 0x0F, 0x11);
-        return ra_e_base_disp(c, vx, rbase, disp);
+        return ra_e_vmovsd_base(c, 0x11, vx, rbase, disp);
       }
     }
     let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
-    e1(c, 0xF2);
-    let rex = 0x40 + shr(vx, 3) * 4 + shr(ridx, 3) * 2 + shr(rbase, 3);
-    if rex != 0x40 { e1(c, rex); }
-    e2(c, 0x0F, 0x11);
-    return ra_e_sib(c, vx, rbase, ridx, 3);
+    return ra_e_vmovsd_sib(c, 0x11, vx, rbase, ridx, 3);
   }
 
   // CALL(50) / CALL_RT(51)

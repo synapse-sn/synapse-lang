@@ -1,0 +1,241 @@
+// Synapse Lang OWN-ISLAND 5-Tier 고정밀 실증 벤치마크 (x86-64 AVX2 + ARM64 NEON/LL-SC)
+// 틱 해상도(Windows 15.6ms) 오차를 없애기 위해 수백만~수억 연산 규모로 실측
+
+use std.island;
+
+fn scalar_bm_andnot(dst: i64, alive: i64, mark: i64, nw: i64) -> i64 effects { mem } {
+  let mut any_d = 0;
+  let mut i = 0;
+  while i < nw {
+    let aw = mem_get_i64(alive, i);
+    let mw = mem_get_i64(mark, i);
+    let dw = bit_and(aw, bit_xor(mw, -1));
+    mem_set_i64(dst, i, dw);
+    mem_set_i64(alive, i, bit_and(aw, mw));
+    if dw != 0 { any_d = 1; }
+    i = i + 1;
+  }
+  return any_d;
+}
+
+pub fn main() -> i64 effects { io, mem, gc } {
+  let n = 100000;
+
+  // [1] 기준선: mem_alloc(24) + 순환 연결 + mem_free (20라운드 x 100k = 2,000,000노드)
+  let ptrs = mem_alloc(n * 8);
+  let t1_0 = sys_time_ms();
+  let mut t1_free = 0;
+  let mut r = 0;
+  while r < 20 {
+    let mut i = 0;
+    while i < n {
+      let nd = mem_alloc(24);
+      mem_set_i64(nd, 0, i);
+      mem_set_i64(ptrs, i, nd);
+      i = i + 1;
+    }
+    i = 0;
+    while i < n {
+      let cur = mem_get_i64(ptrs, i);
+      let mut ni = i + 1;
+      if ni == n { ni = 0; }
+      mem_set_i64(cur, 1, mem_get_i64(ptrs, ni));
+      i = i + 1;
+    }
+    let tf0 = sys_time_ms();
+    i = 0;
+    while i < n {
+      mem_free(mem_get_i64(ptrs, i));
+      i = i + 1;
+    }
+    t1_free = t1_free + (sys_time_ms() - tf0);
+    r = r + 1;
+  }
+  let ms_base_2m = sys_time_ms() - t1_0;
+  mem_free(ptrs);
+
+  // [2] Tier 1 Static FBIP: 50,000,000회 제자리 재사용
+  let fp = fbip_pool_new(24, 16);
+  let mut cur_fp = fbip_acquire(fp);
+  let t2_0 = sys_time_ms();
+  let mut acc_fb = 0;
+  let mut i = 0;
+  while i < 50000000 {
+    cur_fp = fbip_reuse_inplace(fp, cur_fp);
+    mem_set_i64(cur_fp, 0, i);
+    acc_fb = acc_fb + mem_get_i64(cur_fp, 0);
+    i = i + 1;
+  }
+  let ms_fbip_50m = sys_time_ms() - t2_0;
+  fbip_release(fp, cur_fp);
+  fbip_pool_free(fp);
+
+  // [3] Tier 2 Owned Island (20라운드 x 100k = 2,000,000 순환 노드 생성 + O(1) 벌크 drop)
+  let t3_0 = sys_time_ms();
+  let mut t3_drop = 0;
+  r = 0;
+  while r < 20 {
+    let isl = island_new(65536);
+    let first = island_alloc(isl, 24);
+    let mut prev_n = first;
+    i = 1;
+    while i < n {
+      let nd = island_alloc(isl, 24);
+      mem_set_i64(nd, 0, i);
+      mem_set_i64(prev_n, 1, nd);
+      mem_set_i64(nd, 2, prev_n);
+      prev_n = nd;
+      i = i + 1;
+    }
+    mem_set_i64(prev_n, 1, first);
+    mem_set_i64(first, 2, prev_n);
+    let td0 = sys_time_ms();
+    island_drop(isl);
+    t3_drop = t3_drop + (sys_time_ms() - td0);
+    r = r + 1;
+  }
+  let ms_isl_drop_2m = sys_time_ms() - t3_0;
+
+  // [4] Tier 2 Owned Island Reset (50프레임 x 100k = 5,000,000 순환 노드, 0-syscall 재사용)
+  let isl_r = island_new(262144);
+  let t4_0 = sys_time_ms();
+  r = 0;
+  while r < 50 {
+    island_reset(isl_r);
+    let f0 = island_alloc(isl_r, 24);
+    let mut pr = f0;
+    i = 1;
+    while i < n {
+      let nd = island_alloc(isl_r, 24);
+      mem_set_i64(nd, 0, i);
+      mem_set_i64(pr, 1, nd);
+      pr = nd;
+      i = i + 1;
+    }
+    mem_set_i64(pr, 1, f0);
+    r = r + 1;
+  }
+  let ms_isl_reset_5m = sys_time_ms() - t4_0;
+  island_drop(isl_r);
+
+  // [5] Tier 3 Headerless Side-Bitmap Cyclic Slab (30사이클 x 65,536 = 1,474,560 순환 가비지 수거)
+  let sl = cslab_new(65536, 24);
+  cslab_add_edge_field(sl, 1);
+  cslab_add_edge_field(sl, 2);
+  let lr = cslab_alloc(sl);
+  cslab_pin(sl, lr);
+  let mut lp = lr;
+  i = 1;
+  while i < 16384 {
+    let h = cslab_alloc(sl);
+    cslab_set_edge(sl, lp, 1, h);
+    cslab_set_edge(sl, h, 2, lp);
+    lp = h;
+    i = i + 1;
+  }
+  cslab_set_edge(sl, lp, 1, lr);
+  cslab_set_edge(sl, lr, 2, lp);
+
+  let mut ms_cslab_30x = 0;
+  let mut tot_swept = 0;
+  r = 0;
+  while r < 30 {
+    let dr = cslab_alloc(sl);
+    let mut dp = dr;
+    i = 1;
+    while i < 49152 {
+      let h = cslab_alloc(sl);
+      cslab_set_edge(sl, dp, 1, h);
+      cslab_set_edge(sl, h, 2, dp);
+      dp = h;
+      i = i + 1;
+    }
+    cslab_set_edge(sl, dp, 1, dr);
+    cslab_set_edge(sl, dr, 2, dp);
+    let tg0 = sys_time_ms();
+    tot_swept = tot_swept + cslab_collect_full(sl);
+    ms_cslab_30x = ms_cslab_30x + (sys_time_ms() - tg0);
+    r = r + 1;
+  }
+  cslab_free(sl);
+
+  // [6] Phase C SIMD 스위핑(AVX2 vpandn / NEON BIC) vs 스칼라 정면 대결
+  //     16,384워드(=1,048,576객체) x 1,000회 = 1,048,576,000 객체 스위핑!
+  let nw = 16384;
+  let b_dead = mem_alloc(nw * 8);
+  let b_alive = mem_alloc(nw * 8);
+  let b_mark = mem_alloc(nw * 8);
+  i = 0;
+  while i < nw {
+    mem_set_i64(b_alive, i, -1);
+    mem_set_i64(b_mark, i, 255);
+    i = i + 1;
+  }
+  let t6s_0 = sys_time_ms();
+  let mut sc_acc = 0;
+  r = 0;
+  while r < 1000 {
+    sc_acc = sc_acc + scalar_bm_andnot(b_dead, b_alive, b_mark, nw);
+    r = r + 1;
+  }
+  let ms_bm_scalar_1b = sys_time_ms() - t6s_0;
+
+  let t6v_0 = sys_time_ms();
+  let mut v_acc = 0;
+  r = 0;
+  while r < 1000 {
+    v_acc = v_acc + simd_bm_andnot(b_dead, b_alive, b_mark, nw);
+    r = r + 1;
+  }
+  let ms_bm_simd_1b = sys_time_ms() - t6v_0;
+  mem_free(b_dead); mem_free(b_alive); mem_free(b_mark);
+
+  // [7] Tier 4 Frozen Island (단일 원자카운트 공유) vs 객체당 Arc(10,000노드 x 1,000회 핸드오프 = 20,000,000 atomic_add)
+  let arc_cnts = mem_alloc(10000 * 8);
+  i = 0;
+  while i < 10000 { mem_set_i64(arc_cnts, i, 1); i = i + 1; }
+  let t7a_0 = sys_time_ms();
+  r = 0;
+  while r < 1000 {
+    i = 0;
+    while i < 10000 {
+      atomic_add(arc_cnts + i * 8, 1);
+      atomic_add(arc_cnts + i * 8, -1);
+      i = i + 1;
+    }
+    r = r + 1;
+  }
+  let ms_arc_10k_x1k = sys_time_ms() - t7a_0;
+  mem_free(arc_cnts);
+
+  let fisl = island_new(65536);
+  i = 0;
+  while i < 10000 { island_alloc(fisl, 24); i = i + 1; }
+  freeze(fisl);
+  let t7f_0 = sys_time_ms();
+  r = 0;
+  while r < 1000000 {
+    let sh = island_share_clone(fisl);
+    island_share_release(sh);
+    r = r + 1;
+  }
+  let ms_frozen_1m = sys_time_ms() - t7f_0; // 무려 1,000,000회(1,000배 더 많이!) 10,000노드 그래프 공유
+  island_share_release(fisl);
+
+  // 출력 포맷: 9001, base_2m, base_free_2m, fbip_50m, isl_drop_2m, isl_drop_only_2m, isl_reset_5m, cslab_30x, swept, bm_scalar_1b, bm_simd_1b, arc_10kx1k, frozen_10kx1m
+  print_i64(9001);
+  print_i64(ms_base_2m);
+  print_i64(t1_free);
+  print_i64(ms_fbip_50m);
+  print_i64(ms_isl_drop_2m);
+  print_i64(t3_drop);
+  print_i64(ms_isl_reset_5m);
+  print_i64(ms_cslab_30x);
+  print_i64(tot_swept);
+  print_i64(ms_bm_scalar_1b);
+  print_i64(ms_bm_simd_1b);
+  print_i64(ms_arc_10k_x1k);
+  print_i64(ms_frozen_1m);
+  if acc_fb == -1 || sc_acc == -1 || v_acc == -1 { return 9; }
+  return 0;
+}

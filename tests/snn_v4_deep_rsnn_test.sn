@@ -1,0 +1,319 @@
+// Synapse Lang SNN v4.0 Phase 1 + 2 + 3 통합 정량 검증 테스트
+// 1) 4층 심층 SNN (2->12->12->2, Skip + Homeostasis) 비선형 XOR 100% 수렴
+// 2) 4층 심층 SNN (8->16->16->4, Skip + Mini-Batch Momentum/WD) 4-클래스 100% 수렴 + 배치 추론
+// 3) RSNN + ALIF + O(1) 온라인 e-prop 지연 시계열 과제:
+//    (a) Delayed Cue-Recall (Cue -> 8틱 무음 지연 -> Recall, 피드포워드 불가 과제) 100%
+//    (b) 시퀀스 순서 판별 (A->B vs B->A) 100%
+// 4) "SNS4" 저장/복원 + INT8 양자화("SNQ4") 100% 정확도 유지 & 6배+ 압축률 실측
+// 5) 16->16->4 (T=8) 10,000회 고속 희소 AVX2 추론 벤치마크 (v3.0 109ms 대비 대폭 가속)
+
+use std.snn_deep;
+
+fn test_deep_xor() -> i64 effects { mem, fs_write, fs_read } {
+  let dims = mem_alloc(32);
+  mem_set_i64(dims, 0, 2);
+  mem_set_i64(dims, 1, 12);
+  mem_set_i64(dims, 2, 12);
+  mem_set_i64(dims, 3, 2);
+  let net = dsnn_new(dims, 4, 424242);
+  mem_free(dims);
+  if net == 0 { return 101; }
+  // 잔차 Skip Connection: 은닉층1 -> 은닉층2 (항등 스킵), 출력층 WTA 활성화
+  dsnn_add_skip(net, 1, 2, 24576);
+  dsnn_set_layer_cfg(net, 3, 57344, 65536, 1, 4096, 61440, 1, 12288);
+
+  let mut ep = 0;
+  let mut streak = 0;
+  while ep < 180 && streak < 6 {
+    let mut ok = 0;
+    dsnn_set_input(net, 0, 0);     dsnn_set_input(net, 1, 0);     ok = ok + dsnn_train_supervised(net, 0, 10, 6144);
+    dsnn_set_input(net, 0, 65536); dsnn_set_input(net, 1, 0);     ok = ok + dsnn_train_supervised(net, 1, 10, 6144);
+    dsnn_set_input(net, 0, 0);     dsnn_set_input(net, 1, 65536); ok = ok + dsnn_train_supervised(net, 1, 10, 6144);
+    dsnn_set_input(net, 0, 65536); dsnn_set_input(net, 1, 65536); ok = ok + dsnn_train_supervised(net, 0, 10, 6144);
+    if ok == 4 { streak = streak + 1; } else { streak = 0; }
+    ep = ep + 1;
+  }
+
+  let mut acc = 0;
+  dsnn_set_input(net, 0, 0);     dsnn_set_input(net, 1, 0);     dsnn_step_infer(net, 10); if dsnn_predict_class(net) == 0 { acc = acc + 1; }
+  dsnn_set_input(net, 0, 65536); dsnn_set_input(net, 1, 0);     dsnn_step_infer(net, 10); if dsnn_predict_class(net) == 1 { acc = acc + 1; }
+  dsnn_set_input(net, 0, 0);     dsnn_set_input(net, 1, 65536); dsnn_step_infer(net, 10); if dsnn_predict_class(net) == 1 { acc = acc + 1; }
+  dsnn_set_input(net, 0, 65536); dsnn_set_input(net, 1, 65536); dsnn_step_infer(net, 10); if dsnn_predict_class(net) == 0 { acc = acc + 1; }
+
+  // SNS4 직렬화 저장/복원 후 100% 동일 재현 검증
+  let saved = dsnn_save(net, "out/t_deep_xor.sns4");
+  dsnn_free(net);
+  if acc != 4 { return 110 + acc; }
+  if saved <= 0 { return 120; }
+
+  let net2 = dsnn_load("out/t_deep_xor.sns4");
+  fs_remove("out/t_deep_xor.sns4");
+  if net2 == 0 { return 121; }
+  let mut acc2 = 0;
+  dsnn_set_input(net2, 0, 0);     dsnn_set_input(net2, 1, 0);     dsnn_step_infer(net2, 10); if dsnn_predict_class(net2) == 0 { acc2 = acc2 + 1; }
+  dsnn_set_input(net2, 0, 65536); dsnn_set_input(net2, 1, 0);     dsnn_step_infer(net2, 10); if dsnn_predict_class(net2) == 1 { acc2 = acc2 + 1; }
+  dsnn_set_input(net2, 0, 0);     dsnn_set_input(net2, 1, 65536); dsnn_step_infer(net2, 10); if dsnn_predict_class(net2) == 1 { acc2 = acc2 + 1; }
+  dsnn_set_input(net2, 0, 65536); dsnn_set_input(net2, 1, 65536); dsnn_step_infer(net2, 10); if dsnn_predict_class(net2) == 0 { acc2 = acc2 + 1; }
+  dsnn_free(net2);
+  if acc2 != 4 { return 130 + acc2; }
+  return 0;
+}
+
+fn fill_4class_sample(buf: i64, cls: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 8 { mem_set_i64(buf, i, 0); i = i + 1; }
+  mem_set_i64(buf, cls * 2, 65536);
+  mem_set_i64(buf, cls * 2 + 1, 49152);
+  return 0;
+}
+
+fn test_deep_4class_batch_and_int8() -> i64 effects { mem, fs_write, fs_read } {
+  let dims = mem_alloc(32);
+  mem_set_i64(dims, 0, 8);
+  mem_set_i64(dims, 1, 16);
+  mem_set_i64(dims, 2, 16);
+  mem_set_i64(dims, 3, 4);
+  let net = dsnn_new(dims, 4, 987654);
+  mem_free(dims);
+  if net == 0 { return 201; }
+  dsnn_add_skip(net, 1, 2, 24576);
+  dsnn_set_layer_cfg(net, 3, 57344, 65536, 1, 4096, 61440, 1, 12288);
+
+  let batch_x = mem_alloc(4 * 8 * 8);
+  let preds = mem_alloc(4 * 8);
+  let mut c = 0;
+  while c < 4 {
+    fill_4class_sample(batch_x + c * 64, c);
+    c = c + 1;
+  }
+
+  // 미니배치 기울기 누적 + 모멘텀(0.5) + Weight Decay 학습
+  let mut ep = 0;
+  let mut streak = 0;
+  while ep < 160 && streak < 10 {
+    dsnn_zero_grad(net);
+    let mut ok = 0;
+    c = 0;
+    while c < 4 {
+      dsnn_set_input_buf(net, batch_x + c * 64);
+      ok = ok + dsnn_accum_grad(net, c, 10);
+      c = c + 1;
+    }
+    dsnn_step_opt(net, 16384, 32768, 16);
+    if ok == 4 { streak = streak + 1; } else { streak = 0; }
+    ep = ep + 1;
+  }
+
+  // 미니배치 추론 검증
+  dsnn_infer_batch(net, batch_x, preds, 4, 10);
+  let mut b_ok = 0;
+  c = 0;
+  while c < 4 {
+    if mem_get_i64(preds, c) == c { b_ok = b_ok + 1; }
+    c = c + 1;
+  }
+  if b_ok != 4 { mem_free(batch_x); mem_free(preds); dsnn_free(net); return 210 + b_ok; }
+
+  // INT8 양자화("SNQ4") 저장 및 복원 정확도 100% 검증
+  let sz_full = dsnn_save(net, "out/t_4cls.sns4");
+  let sz_q8 = dsnn_save_quant_i8(net, "out/t_4cls.snq4");
+  dsnn_free(net);
+  if sz_full <= 0 || sz_q8 <= 0 { mem_free(batch_x); mem_free(preds); return 220; }
+
+  let qnet = dsnn_load_quant_i8("out/t_4cls.snq4");
+  fs_remove("out/t_4cls.sns4");
+  fs_remove("out/t_4cls.snq4");
+  if qnet == 0 { mem_free(batch_x); mem_free(preds); return 221; }
+
+  dsnn_infer_batch(qnet, batch_x, preds, 4, 10);
+  let mut q_ok = 0;
+  c = 0;
+  while c < 4 {
+    if mem_get_i64(preds, c) == c { q_ok = q_ok + 1; }
+    c = c + 1;
+  }
+  dsnn_free(qnet);
+  mem_free(batch_x);
+  mem_free(preds);
+  if q_ok != 4 { return 230 + q_ok; }
+
+  // 대형 모델(64->64->16) INT8 압축률 >= 6배 검증
+  let d_big = mem_alloc(24);
+  mem_set_i64(d_big, 0, 64); mem_set_i64(d_big, 1, 64); mem_set_i64(d_big, 2, 16);
+  let bnet = dsnn_new(d_big, 3, 13579);
+  mem_free(d_big);
+  let bf = dsnn_save(bnet, "out/t_big.sns4");
+  let bq = dsnn_save_quant_i8(bnet, "out/t_big.snq4");
+  dsnn_free(bnet);
+  fs_remove("out/t_big.sns4");
+  fs_remove("out/t_big.snq4");
+  if bf <= 0 || bq <= 0 || bf < bq * 6 { return 240; }
+  return 0;
+}
+
+// Phase 2A: Delayed Cue-Recall (Cue 3틱 -> 완전 무음 지연 8틱 -> Recall 3틱)
+// 순수 피드포워드 SNN으로는 불가능(최대 50%), RSNN+ALIF+온라인 e-prop으로 100% 해결!
+fn run_delayed_trial(net: i64, cue_cls: i64, lr_q16: i64) -> i64 effects { mem } {
+  dsnn_reset_state(net);
+  let inp = mem_alloc(32);
+  let mut pred = -1;
+  let mut t = 0;
+  while t < 14 {
+    mem_set_i64(inp, 0, 0); mem_set_i64(inp, 1, 0); mem_set_i64(inp, 2, 0); mem_set_i64(inp, 3, 0);
+    if t < 3 {
+      // 단서(Cue) 구간: ch0=Cue A, ch1=Cue B
+      mem_set_i64(inp, cue_cls, 65536);
+    } else if t >= 11 {
+      // 무음 지연 8틱(t=3..10) 후 Recall 신호: 양 클래스 모두 동일한 ch2(GO) 입력!
+      mem_set_i64(inp, 2, 65536);
+    }
+    let mut tgt = -1;
+    if t >= 11 && lr_q16 > 0 { tgt = cue_cls; }
+    pred = dsnn_step_online(net, inp, tgt, lr_q16);
+    t = t + 1;
+  }
+  mem_free(inp);
+  return pred;
+}
+
+fn test_rsnn_delayed_cue_and_order() -> i64 effects { mem, fs_write, fs_read } {
+  // 1) Delayed Cue-Recall (4 -> 16(RSNN+ALIF) -> 2)
+  let dims = mem_alloc(24);
+  mem_set_i64(dims, 0, 4);
+  mem_set_i64(dims, 1, 16);
+  mem_set_i64(dims, 2, 2);
+  let rnet = dsnn_new(dims, 3, 551199);
+  mem_free(dims);
+  if rnet == 0 { return 301; }
+  // 장기 기억 ALIF 설정 (rho = 64512 = 0.9844, beta = 16384 = 0.25) + 순환 연결 활성화!
+  dsnn_set_layer_cfg(rnet, 1, 57344, 65536, 1, 16384, 64512, 1, 0);
+  dsnn_set_layer_cfg(rnet, 2, 49152, 65536, 0, 0, 61440, 1, 0);
+  dsnn_enable_recurrent(rnet, 1, 773311, 49152);
+  dsnn_enable_online_eprop(rnet);
+
+  let mut ep = 0;
+  let mut streak = 0;
+  while ep < 120 && streak < 5 {
+    let p0 = run_delayed_trial(rnet, 0, 6144);
+    let p1 = run_delayed_trial(rnet, 1, 6144);
+    if p0 == 0 && p1 == 1 { streak = streak + 1; } else { streak = 0; }
+    ep = ep + 1;
+  }
+  let eval0 = run_delayed_trial(rnet, 0, 0);
+  let eval1 = run_delayed_trial(rnet, 1, 0);
+  // RSNN SNS4 직렬화 왕복 검증
+  let rsz = dsnn_save(rnet, "out/t_rsnn.sns4");
+  dsnn_free(rnet);
+  if eval0 != 0 || eval1 != 1 { return 310 + eval0 * 2 + eval1; }
+  if rsz <= 0 { return 320; }
+  let rnet2 = dsnn_load("out/t_rsnn.sns4");
+  fs_remove("out/t_rsnn.sns4");
+  if rnet2 == 0 { return 321; }
+  let rv0 = run_delayed_trial(rnet2, 0, 0);
+  let rv1 = run_delayed_trial(rnet2, 1, 0);
+  dsnn_free(rnet2);
+  if rv0 != 0 || rv1 != 1 { return 325; }
+
+  // 2) 시퀀스 순서 판별: A->B (cls=0) vs B->A (cls=1)
+  let dims2 = mem_alloc(24);
+  mem_set_i64(dims2, 0, 3);
+  mem_set_i64(dims2, 1, 16);
+  mem_set_i64(dims2, 2, 2);
+  let onet = dsnn_new(dims2, 3, 246801);
+  mem_free(dims2);
+  if onet == 0 { return 330; }
+  dsnn_set_layer_cfg(onet, 1, 57344, 65536, 1, 16384, 64512, 1, 0);
+  dsnn_set_layer_cfg(onet, 2, 49152, 65536, 0, 0, 61440, 1, 0);
+  dsnn_enable_recurrent(onet, 1, 135791, 49152);
+  dsnn_enable_online_eprop(onet);
+
+  let inp = mem_alloc(24);
+  ep = 0;
+  streak = 0;
+  while ep < 120 && streak < 5 {
+    let mut cls = 0;
+    let mut ok = 0;
+    while cls < 2 {
+      dsnn_reset_state(onet);
+      let mut t = 0;
+      let mut pr = -1;
+      while t < 10 {
+        mem_set_i64(inp, 0, 0); mem_set_i64(inp, 1, 0); mem_set_i64(inp, 2, 0);
+        if t < 3 {
+          if cls == 0 { mem_set_i64(inp, 0, 65536); } else { mem_set_i64(inp, 1, 65536); }
+        } else if t >= 4 && t < 7 {
+          if cls == 0 { mem_set_i64(inp, 1, 65536); } else { mem_set_i64(inp, 0, 65536); }
+        } else if t >= 7 {
+          mem_set_i64(inp, 2, 65536);
+        }
+        let mut tgt = -1;
+        if t >= 7 { tgt = cls; }
+        pr = dsnn_step_online(onet, inp, tgt, 6144);
+        t = t + 1;
+      }
+      if pr == cls { ok = ok + 1; }
+      cls = cls + 1;
+    }
+    if ok == 2 { streak = streak + 1; } else { streak = 0; }
+    ep = ep + 1;
+  }
+  // 추론 평가 (lr = 0)
+  let mut o_ok = 0;
+  let mut cls = 0;
+  while cls < 2 {
+    dsnn_reset_state(onet);
+    let mut t = 0;
+    let mut pr = -1;
+    while t < 10 {
+      mem_set_i64(inp, 0, 0); mem_set_i64(inp, 1, 0); mem_set_i64(inp, 2, 0);
+      if t < 3 {
+        if cls == 0 { mem_set_i64(inp, 0, 65536); } else { mem_set_i64(inp, 1, 65536); }
+      } else if t >= 4 && t < 7 {
+        if cls == 0 { mem_set_i64(inp, 1, 65536); } else { mem_set_i64(inp, 0, 65536); }
+      } else if t >= 7 {
+        mem_set_i64(inp, 2, 65536);
+      }
+      pr = dsnn_step_online(onet, inp, -1, 0);
+      t = t + 1;
+    }
+    if pr == cls { o_ok = o_ok + 1; }
+    cls = cls + 1;
+  }
+  mem_free(inp);
+  dsnn_free(onet);
+  if o_ok != 2 { return 340 + o_ok; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, mem, fs_write, fs_read } {
+  let r1 = test_deep_xor();
+  if r1 != 0 { print_i64(r1); return 1; }
+  let r2 = test_deep_4class_batch_and_int8();
+  if r2 != 0 { print_i64(r2); return 2; }
+  let r3 = test_rsnn_delayed_cue_and_order();
+  if r3 != 0 { print_i64(r3); return 3; }
+
+  // 성능 벤치마크: 16->16->4 (T=8) 10,000회 이벤트 드리븐 희소 AVX2 추론 (v3.0: 109ms)
+  let dims = mem_alloc(24);
+  mem_set_i64(dims, 0, 16); mem_set_i64(dims, 1, 16); mem_set_i64(dims, 2, 4);
+  let bnet = dsnn_new(dims, 3, 2026);
+  mem_free(dims);
+  let mut k = 0;
+  while k < 16 { dsnn_set_input(bnet, k, (k + 1) * 4096); k = k + 1; }
+  let t0 = sys_time_ms();
+  let mut iter = 0;
+  let mut tot_sp = 0;
+  while iter < 10000 {
+    tot_sp = tot_sp + dsnn_step_infer(bnet, 8);
+    iter = iter + 1;
+  }
+  let dt = sys_time_ms() - t0;
+  let sparsity = dsnn_get_sparsity_q16(bnet);
+  dsnn_free(bnet);
+
+  print_i64(4100);
+  print_i64(dt);
+  print_i64(tot_sp);
+  print_i64(sparsity);
+  return 0;
+}

@@ -1,0 +1,139 @@
+// Synapse DSP UI 독립 라이브러리 — <dsp-meter> 락프리 스테레오 레벨 미터 (packages/synapse-dsp-ui/src/tag_meter.sn)
+// - HTML 사용 예: <dsp-meter label="OUT" source="meter_ring" />
+// - 오디오 스레드가 std/ring.sn 에 dsp_meter_pack(l_0_1000, r_0_1000) 로 푸시하면 UI 스레드가 락프리 소비
+
+use std.ring;
+use std.ui_math;
+use std.ui_scene;
+use std.ui_html;
+use std.ui_dom;
+use dsp_ui.dsp_tokens;
+
+// 오디오 스레드 전용 락프리 패킹: L(0..1000) | R(0..1000) -> 64비트 1슬롯
+pub fn dsp_meter_pack(l_milli: i64, r_milli: i64) -> i64 effects { pure } {
+  let cl = ui_clamp_i64(l_milli, 0, 1200);
+  let cr = ui_clamp_i64(r_milli, 0, 1200);
+  return bit_or(shl(cl, 16), cr);
+}
+
+// 노드별 스무딩/피크홀드 상태 (32B): [0]=cur_l, [1]=cur_r, [2]=peak_l, [3]=peak_r
+fn meter_get_state(dom: i64, idx: i64) -> i64 effects { mem } {
+  let mut st = ui_dom_get_node_state(dom, idx);
+  if st == 0 {
+    st = mem_alloc(32);
+    if st != 0 {
+      mem_set_i64(st, 0, 0); mem_set_i64(st, 1, 0);
+      mem_set_i64(st, 2, 0); mem_set_i64(st, 3, 0);
+      ui_dom_set_node_state(dom, idx, st);
+    }
+  }
+  return st;
+}
+
+pub fn dsp_meter_drop(dom: i64, idx: i64, st: i64) -> i64 effects { mem } {
+  if st != 0 { mem_free(st); }
+  return 0;
+}
+
+pub fn dsp_meter_measure(dom: i64, idx: i64, avail_w: i64, out_wh: i64) -> i64 effects { mem } {
+  mem_set_i64(out_wh, 0, 68);
+  mem_set_i64(out_wh, 1, 180);
+  return 0;
+}
+
+fn meter_draw_bar(scene: i64, bx: i64, by: i64, bw: i64, bh: i64, lv: i64, pk: i64) -> i64 effects { mem } {
+  ui_draw_rect(scene, bx, by, bw, bh, dsp_col_track(), 3, 0, 0);
+  let norm = ui_clamp_i64(lv, 0, 1000);
+  let fill_h = (bh * norm) / 1000;
+  if fill_h > 0 {
+    // 3구간 세그먼트 색상: 0~75% 초록(#34C759), 75~92% 앰버, 92~100% 클립 빨강(#FF3B30)
+    let g_cap = (bh * 75) / 100;
+    let y_cap = (bh * 92) / 100;
+    let gh = ui_min_i64(fill_h, g_cap);
+    if gh > 0 {
+      ui_draw_rect(scene, bx, by + bh - gh, bw, gh, dsp_col_ok(), 2, 0, 0);
+    }
+    if fill_h > g_cap {
+      let yh = ui_min_i64(fill_h, y_cap) - g_cap;
+      if yh > 0 {
+        ui_draw_rect(scene, bx, by + bh - g_cap - yh, bw, yh, dsp_col_warn(), 0, 0, 0);
+      }
+    }
+    if fill_h > y_cap {
+      let rh = fill_h - y_cap;
+      ui_draw_rect(scene, bx, by + bh - fill_h, bw, rh, dsp_col_clip(), 2, 0, 0);
+    }
+  }
+  // 피크 홀드 바
+  let pn = ui_clamp_i64(pk, 0, 1000);
+  if pn > 10 {
+    let py = by + bh - (bh * pn) / 1000;
+    let mut pcol = ui_rgb(255, 255, 255);
+    if pk >= 980 { pcol = dsp_col_clip(); }
+    ui_draw_rect(scene, bx, py, bw, 2, pcol, 0, 0, 0);
+  }
+  return 0;
+}
+
+pub fn dsp_meter_paint(dom: i64, idx: i64, scene: i64, rect: i64) -> i64 effects { mem } {
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let st = meter_get_state(dom, idx);
+  if st == 0 { return 0; }
+
+  // 락프리 링버퍼에서 최신 스테레오 프레임 드레인 (오디오 스레드 무블로킹!)
+  let pl = mem_alloc(16);
+  let mut cur_l = ui_max_i64(mem_get_i64(st, 0) - 25, 0);
+  let mut cur_r = ui_max_i64(mem_get_i64(st, 1) - 25, 0);
+  let mut pk_l = ui_max_i64(mem_get_i64(st, 2) - 8, 0);
+  let mut pk_r = ui_max_i64(mem_get_i64(st, 3) - 8, 0);
+
+  if ui_html_get_attr(doc, idx, "source", pl) != 0 {
+    let rptr = ui_dom_get_resource_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+    if rptr != 0 {
+      let out_v = mem_alloc(8);
+      let mut drained = 0;
+      while drained < 64 && ring_try_pop(rptr, out_v) != 0 {
+        let packed = mem_get_i64(out_v, 0);
+        let nl = bit_and(shr(packed, 16), 65535);
+        let nr = bit_and(packed, 65535);
+        if nl > cur_l { cur_l = nl; }
+        if nr > cur_r { cur_r = nr; }
+        drained = drained + 1;
+      }
+      mem_free(out_v);
+    }
+  }
+  if cur_l > pk_l { pk_l = cur_l; }
+  if cur_r > pk_r { pk_r = cur_r; }
+  mem_set_i64(st, 0, cur_l); mem_set_i64(st, 1, cur_r);
+  mem_set_i64(st, 2, pk_l);  mem_set_i64(st, 3, pk_r);
+
+  if ui_html_get_attr(doc, idx, "label", pl) != 0 {
+    ui_draw_text(scene, rx, ry + 4, src + mem_get_i64(pl, 0), mem_get_i64(pl, 1), 10, dsp_col_muted(), ui_text_flag_bold() + ui_text_flag_center_x(), rw);
+  }
+  mem_free(pl);
+
+  let bar_y = ry + 22;
+  let bar_h = ui_max_i64(rh - 46, 40);
+  let bar_w = ui_clamp_i64((rw - 24) / 2, 8, 22);
+  let cx = rx + rw / 2;
+  meter_draw_bar(scene, cx - bar_w - 3, bar_y, bar_w, bar_h, cur_l, pk_l);
+  meter_draw_bar(scene, cx + 3, bar_y, bar_w, bar_h, cur_r, pk_r);
+
+  // 하단 클립/피크 수치 병행 표시 (색상만으로 상태 전달 금지 — WCAG AA 준수)
+  let max_pk = ui_max_i64(pk_l, pk_r);
+  if max_pk >= 980 {
+    ui_draw_text_cstr(scene, rx, ry + rh - 18, "CLIP", 10, dsp_col_clip(), ui_text_flag_bold() + ui_text_flag_center_x(), rw);
+  } else {
+    // 선형 0..1000 -> 근사 dBFS (-60.0..0.0) 표시
+    let db_milli = ((max_pk - 1000) * 60);
+    let db_buf = mem_alloc(32);
+    let dl = ui_fmt_milli(db_milli, 1, db_buf, 32);
+    ui_draw_text(scene, rx, ry + rh - 18, db_buf, dl, 10, dsp_col_text(), ui_text_flag_tabular() + ui_text_flag_center_x(), rw);
+    mem_free(db_buf);
+  }
+  return 0;
+}

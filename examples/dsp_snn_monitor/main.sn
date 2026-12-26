@@ -1,0 +1,56 @@
+// Synapse Lang v4.0 실시간 DSP 오디오 RSNN 모니터 예제 (examples/dsp_snn_monitor/main.sn)
+// - std.snn_dsp(48kHz/128-샘플 Zero-Alloc RSNN) + packages/synapse-dsp-ui 실시간 텔레메트리 연동
+// - 빌드: snc build examples/dsp_snn_monitor/main.sn --release -o out/dsp_snn_monitor.exe
+
+use std.snn_dsp;
+use std.ring;
+use std.ui_theme;
+use std.ui_text;
+use std.ui_dom;
+use dsp_ui;
+
+pub fn main() -> i64 effects { io, fs_read, ffi, mem } {
+  let det = snn_dsp_detector_new(48000, 4, 2026);
+  let pcm = mem_alloc(128 * 8);
+  let meter_ring = ring_new(128);
+  let scope_ring = ring_new(512);
+  let th = ui_theme_dark();
+  let fa = ui_font_atlas_new(1);
+  let dom = ui_dom_new(th, fa);
+  dsp_ui_register_all(dom);
+  dsp_ui_bind_ring(dom, "snn_meter", meter_ring);
+  dsp_ui_bind_ring(dom, "snn_scope", scope_ring);
+
+  let html = "<div class=\"p-4 bg-zinc-950\"><dsp-meter label=\"RSNN GATE\" source=\"snn_meter\" /><dsp-scope label=\"SPIKE ENV\" source=\"snn_scope\" /></div>";
+  let css = ":root { --dsp-bg: #0E0E10; --dsp-accent: #FF5A00; }";
+  ui_dom_mount_hybrid(dom, "", "", html, css);
+
+  // 8프레임 실시간 오디오 버퍼 합성 -> RSNN 추론 -> DSP UI 링 버퍼 피드
+  let mut frame = 0;
+  while frame < 8 {
+    let mut i = 0;
+    while i < 128 {
+      let ph = (frame * 128 + i) % 64;
+      let mut s = 32768 - ph * 1024;
+      if frame >= 4 { s = sar(s, 4); }
+      mem_set_i64(pcm, i, s);
+      ring_try_push(scope_ring, sar(s * 1000, 16));
+      i = i + 1;
+    }
+    let pred = snn_dsp_process_gate_inplace(det, pcm, 128, 0);
+    let env_m = (snn_dsp_get_env_q16(det) * 1000) / 65536;
+    let gate_m = (snn_dsp_get_gate_gain_q16(det) * 1000) / 65536;
+    ring_try_push(meter_ring, dsp_meter_pack(env_m, gate_m));
+    if frame == 7 { print_i64(pred); }
+    frame = frame + 1;
+  }
+
+  ui_dom_free(dom);
+  ui_font_atlas_free(fa);
+  ui_theme_free(th);
+  ring_free(meter_ring);
+  ring_free(scope_ring);
+  mem_free(pcm);
+  snn_dsp_detector_free(det);
+  return 0;
+}

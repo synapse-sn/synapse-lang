@@ -1,0 +1,513 @@
+// Synapse UI Phase 3B — 다국어(한글/UTF-8) 텍스트 엔진 & 글리프 아틀라스 (std/ui_text.sn)
+// - 계층 1 (0-Dep): 내장 5x7 비트맵 폰트 (ASCII + 기호 + tabular-nums, 헤드리스 CI 100% 결정적)
+// - 계층 2 (Windows 네이티브): gdi32.dll GetGlyphOutlineW(GGO_GRAY8_BITMAP) 기반
+//   한글 완성형 11,172자 + UTF-8 유니코드 전체 온디맨드 래스터화 -> 1024x1024 알파 아틀라스 LRU 캐시
+// - 계층 2 비Windows/헤드리스: 내장 폰트 + 안전한 멀티바이트 폴백 (크래시 0%)
+//
+// UiFontAtlas 헤더 (96B = 12 * i64):
+//   [0]  = atlas_px    (1024 * 1024 bytes, 8-bit 알파 커버리지 0..255)
+//   [1]  = atlas_w     (1024)
+//   [2]  = atlas_h     (1024)
+//   [3]  = shelf_x     (현재 셸프 X 커서)
+//   [4]  = shelf_y     (현재 셸프 Y 커서)
+//   [5]  = shelf_h     (현재 셸프 최대 높이)
+//   [6]  = entries     (2048 * 8 * 8B: 해시 테이블 [key, ax, ay, gw, gh, bx, by, adv])
+//   [7]  = use_os_font (1=OS GDI 한글 글리프 활성, 0=순수 내장 0-Dep 결정적 모드)
+//   [8]  = gdi_hdc     (Windows 메모리 HDC, 비Windows=0)
+//   [9]  = gdi_hfont   (현재 캐시된 HFONT)
+//   [10] = gdi_fsize   (현재 HFONT 크기)
+//   [11] = gdi_bold    (현재 HFONT 볼드 여부)
+
+use std.ui_math;
+use std.ffi;
+
+#[cfg(target_os = "windows")]
+extern "C" from "gdi32.dll" {
+  fn CreateCompatibleDC(hdc: i64) -> i64;
+  fn DeleteDC(hdc: i64) -> i32;
+  fn CreateFontIndirectA(lplf: i64) -> i64;
+  fn SelectObject(hdc: i64, h: i64) -> i64;
+  fn DeleteObject(ho: i64) -> i32;
+  fn GetGlyphOutlineW(
+    hdc: i64, uChar: i64, fuFormat: i64,
+    lpgm: i64, cjBuffer: i64, pvBuffer: i64, lpmat2: i64
+  ) -> i64;
+}
+
+// ===================== UTF-8 디코더 (1~4바이트 -> 코드포인트 + 소비 바이트 수) =====================
+
+pub fn ui_utf8_next(buf: i64, pos: i64, end_pos: i64, out_cp: i64) -> i64 effects { mem } {
+  if buf == 0 || pos >= end_pos {
+    if out_cp != 0 { mem_set_i64(out_cp, 0, 0); }
+    return 0;
+  }
+  let b0 = mem_get_u8(buf, pos);
+  if b0 < 128 {
+    if out_cp != 0 { mem_set_i64(out_cp, 0, b0); }
+    return 1;
+  }
+  if bit_and(b0, 224) == 192 && pos + 1 < end_pos {
+    let b1 = mem_get_u8(buf, pos + 1);
+    let cp = bit_or(shl(bit_and(b0, 31), 6), bit_and(b1, 63));
+    if out_cp != 0 { mem_set_i64(out_cp, 0, cp); }
+    return 2;
+  }
+  if bit_and(b0, 240) == 224 && pos + 2 < end_pos {
+    let b1 = mem_get_u8(buf, pos + 1);
+    let b2 = mem_get_u8(buf, pos + 2);
+    let cp = bit_or(bit_or(shl(bit_and(b0, 15), 12), shl(bit_and(b1, 63), 6)), bit_and(b2, 63));
+    if out_cp != 0 { mem_set_i64(out_cp, 0, cp); }
+    return 3;
+  }
+  if bit_and(b0, 248) == 240 && pos + 3 < end_pos {
+    let b1 = mem_get_u8(buf, pos + 1);
+    let b2 = mem_get_u8(buf, pos + 2);
+    let b3 = mem_get_u8(buf, pos + 3);
+    let cp = bit_or(
+      bit_or(shl(bit_and(b0, 7), 18), shl(bit_and(b1, 63), 12)),
+      bit_or(shl(bit_and(b2, 63), 6), bit_and(b3, 63))
+    );
+    if out_cp != 0 { mem_set_i64(out_cp, 0, cp); }
+    return 4;
+  }
+  if out_cp != 0 { mem_set_i64(out_cp, 0, 63); } // '?'
+  return 1;
+}
+
+// ===================== 0-Dep 내장 5x7 비트맵 폰트 (35비트 행 패킹) =====================
+// 각 행 5비트(MSB=왼쪽): r0(상단)..r6(하단) -> bit (row*5 + col)
+
+fn pack5x7(r0: i64, r1: i64, r2: i64, r3: i64, r4: i64, r5: i64, r6: i64) -> i64 effects { pure } {
+  return bit_or(
+    bit_or(bit_or(r0, shl(r1, 5)), bit_or(shl(r2, 10), shl(r3, 15))),
+    bit_or(bit_or(shl(r4, 20), shl(r5, 25)), shl(r6, 30))
+  );
+}
+
+pub fn ui_builtin_glyph_bits(cp: i64) -> i64 effects { pure } {
+  let mut c = cp;
+  if c >= 'a' && c <= 'z' { c = c - 32; } // 소문자는 선명한 스몰캡/대문자 글리프 매핑
+  if c == ' ' { return 0; }
+  if c == '0' { return pack5x7(14, 17, 19, 21, 25, 17, 14); }
+  if c == '1' { return pack5x7(4, 12, 4, 4, 4, 4, 14); }
+  if c == '2' { return pack5x7(14, 17, 1, 6, 8, 16, 31); }
+  if c == '3' { return pack5x7(14, 17, 1, 6, 1, 17, 14); }
+  if c == '4' { return pack5x7(2, 6, 10, 18, 31, 2, 2); }
+  if c == '5' { return pack5x7(31, 16, 30, 1, 1, 17, 14); }
+  if c == '6' { return pack5x7(6, 8, 16, 30, 17, 17, 14); }
+  if c == '7' { return pack5x7(31, 1, 2, 4, 8, 8, 8); }
+  if c == '8' { return pack5x7(14, 17, 17, 14, 17, 17, 14); }
+  if c == '9' { return pack5x7(14, 17, 17, 15, 1, 2, 12); }
+
+  if c == 'A' { return pack5x7(14, 17, 17, 31, 17, 17, 17); }
+  if c == 'B' { return pack5x7(30, 17, 17, 30, 17, 17, 30); }
+  if c == 'C' { return pack5x7(14, 17, 16, 16, 16, 17, 14); }
+  if c == 'D' { return pack5x7(30, 17, 17, 17, 17, 17, 30); }
+  if c == 'E' { return pack5x7(31, 16, 16, 30, 16, 16, 31); }
+  if c == 'F' { return pack5x7(31, 16, 16, 30, 16, 16, 16); }
+  if c == 'G' { return pack5x7(14, 17, 16, 23, 17, 17, 15); }
+  if c == 'H' { return pack5x7(17, 17, 17, 31, 17, 17, 17); }
+  if c == 'I' { return pack5x7(14, 4, 4, 4, 4, 4, 14); }
+  if c == 'J' { return pack5x7(7, 2, 2, 2, 18, 18, 12); }
+  if c == 'K' { return pack5x7(17, 18, 20, 24, 20, 18, 17); }
+  if c == 'L' { return pack5x7(16, 16, 16, 16, 16, 16, 31); }
+  if c == 'M' { return pack5x7(17, 27, 21, 21, 17, 17, 17); }
+  if c == 'N' { return pack5x7(17, 25, 21, 19, 17, 17, 17); }
+  if c == 'O' { return pack5x7(14, 17, 17, 17, 17, 17, 14); }
+  if c == 'P' { return pack5x7(30, 17, 17, 30, 16, 16, 16); }
+  if c == 'Q' { return pack5x7(14, 17, 17, 17, 21, 18, 13); }
+  if c == 'R' { return pack5x7(30, 17, 17, 30, 20, 18, 17); }
+  if c == 'S' { return pack5x7(15, 16, 16, 14, 1, 1, 30); }
+  if c == 'T' { return pack5x7(31, 4, 4, 4, 4, 4, 4); }
+  if c == 'U' { return pack5x7(17, 17, 17, 17, 17, 17, 14); }
+  if c == 'V' { return pack5x7(17, 17, 17, 17, 17, 10, 4); }
+  if c == 'W' { return pack5x7(17, 17, 17, 21, 21, 27, 17); }
+  if c == 'X' { return pack5x7(17, 17, 10, 4, 10, 17, 17); }
+  if c == 'Y' { return pack5x7(17, 17, 10, 4, 4, 4, 4); }
+  if c == 'Z' { return pack5x7(31, 1, 2, 4, 8, 16, 31); }
+
+  if c == '.' { return pack5x7(0, 0, 0, 0, 0, 12, 12); }
+  if c == ',' { return pack5x7(0, 0, 0, 0, 4, 4, 8); }
+  if c == ':' { return pack5x7(0, 4, 4, 0, 4, 4, 0); }
+  if c == ';' { return pack5x7(0, 4, 4, 0, 4, 4, 8); }
+  if c == '-' { return pack5x7(0, 0, 0, 31, 0, 0, 0); }
+  if c == '+' { return pack5x7(0, 4, 4, 31, 4, 4, 0); }
+  if c == '=' { return pack5x7(0, 0, 31, 0, 31, 0, 0); }
+  if c == '/' { return pack5x7(1, 1, 2, 4, 8, 16, 16); }
+  if c == '%' { return pack5x7(25, 25, 2, 4, 8, 19, 19); }
+  if c == '(' { return pack5x7(2, 4, 8, 8, 8, 4, 2); }
+  if c == ')' { return pack5x7(8, 4, 2, 2, 2, 4, 8); }
+  if c == '[' { return pack5x7(14, 8, 8, 8, 8, 8, 14); }
+  if c == ']' { return pack5x7(14, 2, 2, 2, 2, 2, 14); }
+  if c == '!' { return pack5x7(4, 4, 4, 4, 4, 0, 4); }
+  if c == '?' { return pack5x7(14, 17, 2, 4, 4, 0, 4); }
+  if c == '#' { return pack5x7(10, 10, 31, 10, 31, 10, 10); }
+  if c == '_' { return pack5x7(0, 0, 0, 0, 0, 0, 31); }
+  if c == '<' { return pack5x7(2, 4, 8, 16, 8, 4, 2); }
+  if c == '>' { return pack5x7(8, 4, 2, 1, 2, 4, 8); }
+  // 미지원/한글 폴백(헤드리스 모드): 깔끔한 사각 테두리 글리프
+  return pack5x7(31, 17, 17, 17, 17, 17, 31);
+}
+
+// ===================== 글리프 아틀라스 관리 =====================
+
+#[cfg(target_os = "windows")]
+fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
+  if use_os_font != 0 {
+    let hdc = CreateCompatibleDC(0);
+    mem_set_i64(fa, 8, hdc);
+  }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { pure } {
+  return 0;
+}
+
+#[cfg(target_os = "windows")]
+fn os_font_free_dc(fa: i64) -> i64 effects { ffi, mem } {
+  let hf = mem_get_i64(fa, 9);
+  let hdc = mem_get_i64(fa, 8);
+  if hf != 0 { DeleteObject(hf); }
+  if hdc != 0 { DeleteDC(hdc); }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_font_free_dc(fa: i64) -> i64 effects { pure } {
+  return 0;
+}
+
+pub fn ui_font_atlas_new(use_os_font: i64) -> i64 effects { ffi, mem } {
+  let fa = mem_alloc(96);
+  if fa == 0 { return 0; }
+  let px = mem_alloc(1048576); // 1024 x 1024 8-bit 알파 아틀라스
+  let ents = mem_alloc(2048 * 8 * 8); // 2048 슬롯 해시 테이블
+  if px == 0 || ents == 0 {
+    if px != 0 { mem_free(px); }
+    if ents != 0 { mem_free(ents); }
+    mem_free(fa);
+    return 0;
+  }
+  ffi_zero(px, 1048576);
+  ffi_zero(ents, 2048 * 8 * 8);
+  mem_set_i64(fa, 0, px);
+  mem_set_i64(fa, 1, 1024);
+  mem_set_i64(fa, 2, 1024);
+  mem_set_i64(fa, 3, 2);
+  mem_set_i64(fa, 4, 2);
+  mem_set_i64(fa, 5, 0);
+  mem_set_i64(fa, 6, ents);
+  mem_set_i64(fa, 7, use_os_font);
+  mem_set_i64(fa, 8, 0);
+  mem_set_i64(fa, 9, 0);
+  mem_set_i64(fa, 10, 0);
+  mem_set_i64(fa, 11, 0);
+  os_font_init_dc(fa, use_os_font);
+  return fa;
+}
+
+pub fn ui_font_atlas_free(fa: i64) -> i64 effects { ffi, mem } {
+  if fa == 0 { return 0; }
+  os_font_free_dc(fa);
+  mem_free(mem_get_i64(fa, 0));
+  mem_free(mem_get_i64(fa, 6));
+  mem_free(fa);
+  return 0;
+}
+
+// 아틀라스 셸프 패커 (공간 부족 시 아틀라스 리셋 후 재할당 -> No-OOM)
+fn atlas_pack_rect(fa: i64, gw: i64, gh: i64, out_xy: i64) -> i64 effects { mem } {
+  let aw = mem_get_i64(fa, 1);
+  let ah = mem_get_i64(fa, 2);
+  let mut sx = mem_get_i64(fa, 3);
+  let mut sy = mem_get_i64(fa, 4);
+  let mut sh = mem_get_i64(fa, 5);
+  if sx + gw + 2 > aw {
+    sx = 2;
+    sy = sy + sh + 2;
+    sh = 0;
+  }
+  if sy + gh + 2 > ah {
+    // 아틀라스 가득 참 -> 안전 리셋
+    ffi_zero(mem_get_i64(fa, 0), aw * ah);
+    ffi_zero(mem_get_i64(fa, 6), 2048 * 8 * 8);
+    sx = 2; sy = 2; sh = 0;
+  }
+  mem_set_i64(out_xy, 0, sx);
+  mem_set_i64(out_xy, 1, sy);
+  mem_set_i64(fa, 3, sx + gw + 2);
+  mem_set_i64(fa, 4, sy);
+  if gh > sh { mem_set_i64(fa, 5, gh); }
+  return 1;
+}
+
+#[cfg(target_os = "windows")]
+fn gdi_ensure_font(fa: i64, font_size: i64, bold: i64) -> i64 effects { ffi, mem } {
+  let hdc = mem_get_i64(fa, 8);
+  if hdc == 0 { return 0; }
+  if mem_get_i64(fa, 9) != 0 && mem_get_i64(fa, 10) == font_size && mem_get_i64(fa, 11) == bold {
+    return 1;
+  }
+  let mut weight = 400;
+  if bold != 0 { weight = 700; }
+  // LOGFONTA (60B): Windows 기본 한글/영문 고품질 고딕 "Malgun Gothic"
+  let lf = mem_alloc(64);
+  if lf == 0 { return 0; }
+  ffi_zero(lf, 64);
+  ffi_put_u32(lf, 0, 0 - font_size); // lfHeight
+  ffi_put_u32(lf, 16, weight);       // lfWeight
+  mem_set_u8(lf, 23, 1);             // DEFAULT_CHARSET
+  mem_set_u8(lf, 26, 4);             // ANTIALIASED_QUALITY
+  let face = "Malgun Gothic";
+  let mut fi = 0;
+  while mem_get_u8(face, fi) != 0 && fi < 31 {
+    mem_set_u8(lf, 28 + fi, mem_get_u8(face, fi));
+    fi = fi + 1;
+  }
+  let hfont = CreateFontIndirectA(lf);
+  mem_free(lf);
+  if hfont == 0 { return 0; }
+  let old = SelectObject(hdc, hfont);
+  let prev = mem_get_i64(fa, 9);
+  if prev != 0 { DeleteObject(prev); }
+  mem_set_i64(fa, 9, hfont);
+  mem_set_i64(fa, 10, font_size);
+  mem_set_i64(fa, 11, bold);
+  return 1;
+}
+
+#[cfg(target_os = "windows")]
+fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { ffi, mem } {
+  if mem_get_i64(fa, 7) == 0 || gdi_ensure_font(fa, fsz, bold) == 0 { return 0; }
+  let hdc = mem_get_i64(fa, 8);
+  let gm = mem_alloc(32);
+  let mat = mem_alloc(16);
+  let mut raster_ok = 0;
+  let mut ax = 0; let mut ay = 0;
+  let mut gw = 0; let mut gh = 0;
+  let mut bx = 0; let mut by = 0;
+  let mut adv = (fsz * 6) / 10;
+  if gm != 0 && mat != 0 {
+    ffi_zero(gm, 32);
+    ffi_zero(mat, 16);
+    ffi_put_u32(mat, 0, 65536);
+    ffi_put_u32(mat, 12, 65536);
+    // GGO_GRAY8_BITMAP = 6
+    let need = GetGlyphOutlineW(hdc, cp, 6, gm, 0, 0, mat);
+    if need >= 0 && need < 65536 {
+      gw = ffi_get_u32(gm, 0);
+      gh = ffi_get_u32(gm, 4);
+      bx = ffi_get_i32(gm, 8);
+      by = ffi_get_i32(gm, 12);
+      let inc_raw = ffi_get_u16(gm, 16);
+      if inc_raw >= 32768 { adv = inc_raw - 65536; } else { adv = inc_raw; }
+      if adv <= 0 { adv = fsz / 2; }
+      if need > 0 && gw > 0 && gh > 0 {
+        let gbuf = mem_alloc(need + 16);
+        let xy = mem_alloc(16);
+        if gbuf != 0 && xy != 0 {
+          let r2 = GetGlyphOutlineW(hdc, cp, 6, gm, need, gbuf, mat);
+          if r2 >= 0 {
+            atlas_pack_rect(fa, gw, gh, xy);
+            ax = mem_get_i64(xy, 0);
+            ay = mem_get_i64(xy, 1);
+            let pitch = bit_and(gw + 3, -4);
+            let apx = mem_get_i64(fa, 0);
+            let aw = mem_get_i64(fa, 1);
+            let mut gy = 0;
+            while gy < gh {
+              let mut gx = 0;
+              while gx < gw {
+                let v64 = mem_get_u8(gbuf, gy * pitch + gx);
+                let mut v255 = v64 * 4;
+                if v255 > 255 { v255 = 255; }
+                mem_set_u8(apx, (ay + gy) * aw + (ax + gx), v255);
+                gx = gx + 1;
+              }
+              gy = gy + 1;
+            }
+            raster_ok = 1;
+          }
+        }
+        if gbuf != 0 { mem_free(gbuf); }
+        if xy != 0 { mem_free(xy); }
+      } else {
+        raster_ok = 1;
+      }
+    }
+  }
+  if gm != 0 { mem_free(gm); }
+  if mat != 0 { mem_free(mat); }
+  if raster_ok != 0 {
+    mem_set_i64(out_g, 0, ax); mem_set_i64(out_g, 1, ay);
+    mem_set_i64(out_g, 2, gw); mem_set_i64(out_g, 3, gh);
+    mem_set_i64(out_g, 4, bx); mem_set_i64(out_g, 5, by);
+    mem_set_i64(out_g, 6, adv);
+  }
+  return raster_ok;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { pure } {
+  return 0;
+}
+
+// 글리프 조회 또는 온디맨드 래스터화 -> out_g[0..6] = [ax, ay, gw, gh, bx, by, adv]
+pub fn ui_font_get_glyph(fa: i64, cp: i64, font_size: i64, bold: i64, out_g: i64) -> i64 effects { ffi, mem } {
+  if fa == 0 || out_g == 0 { return 0; }
+  let fsz = ui_clamp_i64(font_size, 8, 96);
+  let key = bit_or(bit_or(shl(cp, 16), shl(fsz, 1)), bit_and(bold, 1)) + 1;
+  let ents = mem_get_i64(fa, 6);
+  let mask = 2047;
+  let mut slot = bit_and(key * 11400714819323198485, mask);
+  let mut probe = 0;
+  while probe < 32 {
+    let e = ents + slot * 64;
+    let ek = mem_get_i64(e, 0);
+    if ek == key {
+      mem_set_i64(out_g, 0, mem_get_i64(e, 1));
+      mem_set_i64(out_g, 1, mem_get_i64(e, 2));
+      mem_set_i64(out_g, 2, mem_get_i64(e, 3));
+      mem_set_i64(out_g, 3, mem_get_i64(e, 4));
+      mem_set_i64(out_g, 4, mem_get_i64(e, 5));
+      mem_set_i64(out_g, 5, mem_get_i64(e, 6));
+      mem_set_i64(out_g, 6, mem_get_i64(e, 7));
+      return 1;
+    }
+    if ek == 0 { break; }
+    slot = bit_and(slot + 1, mask);
+    probe = probe + 1;
+  }
+
+  // 캐시 미스 -> OS GDI 한글/유니코드 래스터화 시도
+  let mut ax = 0; let mut ay = 0;
+  let mut gw = 0; let mut gh = 0;
+  let mut bx = 0; let mut by = 0;
+  let mut adv = (fsz * 6) / 10;
+  let raster_ok = os_font_rasterize_glyph(fa, cp, fsz, bold, out_g);
+  if raster_ok != 0 {
+    ax = mem_get_i64(out_g, 0); ay = mem_get_i64(out_g, 1);
+    gw = mem_get_i64(out_g, 2); gh = mem_get_i64(out_g, 3);
+    bx = mem_get_i64(out_g, 4); by = mem_get_i64(out_g, 5);
+    adv = mem_get_i64(out_g, 6);
+  }
+
+  // 계층 1: 0-Dep 내장 5x7 비트맵 폰트 폴백 (결정적 헤드리스 CI 및 비Windows 환경)
+  if raster_ok == 0 {
+    let mut scale = fsz / 8;
+    if scale < 1 { scale = 1; }
+    gw = 5 * scale;
+    gh = 7 * scale;
+    bx = 0;
+    by = gh;
+    adv = 6 * scale;
+    if cp != ' ' {
+      let xy = mem_alloc(16);
+      if xy != 0 {
+        atlas_pack_rect(fa, gw, gh, xy);
+        ax = mem_get_i64(xy, 0);
+        ay = mem_get_i64(xy, 1);
+        mem_free(xy);
+        let bits = ui_builtin_glyph_bits(cp);
+        let apx = mem_get_i64(fa, 0);
+        let aw = mem_get_i64(fa, 1);
+        let mut r = 0;
+        while r < 7 {
+          let mut c = 0;
+          while c < 5 {
+            let bit_idx = r * 5 + (4 - c);
+            if bit_and(shr(bits, bit_idx), 1) != 0 {
+              let mut sy = 0;
+              while sy < scale {
+                let mut sx = 0;
+                while sx < scale {
+                  mem_set_u8(apx, (ay + r * scale + sy) * aw + (ax + c * scale + sx), 255);
+                  sx = sx + 1;
+                }
+                sy = sy + 1;
+              }
+            }
+            c = c + 1;
+          }
+          r = r + 1;
+        }
+      }
+    } else {
+      gw = 0; gh = 0;
+    }
+  }
+
+  // 해시 캐시 저장
+  let e = ents + slot * 64;
+  mem_set_i64(e, 0, key);
+  mem_set_i64(e, 1, ax); mem_set_i64(e, 2, ay);
+  mem_set_i64(e, 3, gw); mem_set_i64(e, 4, gh);
+  mem_set_i64(e, 5, bx); mem_set_i64(e, 6, by);
+  mem_set_i64(e, 7, adv);
+
+  mem_set_i64(out_g, 0, ax); mem_set_i64(out_g, 1, ay);
+  mem_set_i64(out_g, 2, gw); mem_set_i64(out_g, 3, gh);
+  mem_set_i64(out_g, 4, bx); mem_set_i64(out_g, 5, by);
+  mem_set_i64(out_g, 6, adv);
+  return 1;
+}
+
+// 텍스트 폭/높이 측정 (tabular-nums 및 UTF-8 멀티바이트 한글 지원)
+pub fn ui_text_measure(
+  fa: i64, text_ptr: i64, text_len: i64,
+  font_size: i64, flags: i64, out_wh: i64
+) -> i64 effects { ffi, mem } {
+  if out_wh == 0 { return 0; }
+  let fsz = ui_clamp_i64(font_size, 8, 96);
+  if text_ptr == 0 || text_len <= 0 {
+    mem_set_i64(out_wh, 0, 0);
+    mem_set_i64(out_wh, 1, (fsz * 13) / 10);
+    return 0;
+  }
+  let bold = bit_and(shr(flags, 1), 1);
+  let tabular = bit_and(flags, 1);
+  let cp_box = mem_alloc(8);
+  let g_box = mem_alloc(64);
+  if cp_box == 0 || g_box == 0 {
+    if cp_box != 0 { mem_free(cp_box); }
+    if g_box != 0 { mem_free(g_box); }
+    return 0;
+  }
+  let mut tab_adv = 0;
+  if tabular != 0 && fa != 0 {
+    ui_font_get_glyph(fa, '0', fsz, bold, g_box);
+    tab_adv = mem_get_i64(g_box, 6);
+  }
+  let mut pos = 0;
+  let mut cur_w = 0;
+  let mut max_w = 0;
+  let mut lines = 1;
+  while pos < text_len {
+    let adv_b = ui_utf8_next(text_ptr, pos, text_len, cp_box);
+    if adv_b <= 0 { break; }
+    let cp = mem_get_i64(cp_box, 0);
+    if cp == 10 {
+      if cur_w > max_w { max_w = cur_w; }
+      cur_w = 0;
+      lines = lines + 1;
+    } else if fa != 0 {
+      ui_font_get_glyph(fa, cp, fsz, bold, g_box);
+      let mut cw = mem_get_i64(g_box, 6);
+      if tabular != 0 && cp >= '0' && cp <= '9' && tab_adv > 0 { cw = tab_adv; }
+      cur_w = cur_w + cw;
+    } else {
+      let mut sc = fsz / 8;
+      if sc < 1 { sc = 1; }
+      cur_w = cur_w + 6 * sc;
+    }
+    pos = pos + adv_b;
+  }
+  if cur_w > max_w { max_w = cur_w; }
+  mem_free(cp_box);
+  mem_free(g_box);
+  mem_set_i64(out_wh, 0, max_w);
+  mem_set_i64(out_wh, 1, lines * ((fsz * 13) / 10));
+  return max_w;
+}

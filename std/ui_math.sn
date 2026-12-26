@@ -1,0 +1,295 @@
+// Synapse UI Phase 1 — 순수 기하 수학 · 해석적 SDF · 색상 연산 모듈 (std/ui_math.sn)
+// - 도메인 중립 100%, 외부 의존성 0%, unsafe 0건
+// - 내부 색상 포맷: 32비트 BGRA 리틀엔디안 정수 0xAARRGGBB (Win32 DIBSection 제로카피 호환)
+
+// ===================== 정수/실수 기하 헬퍼 =====================
+
+pub fn ui_min_i64(a: i64, b: i64) -> i64 effects { pure } {
+  if a < b { return a; }
+  return b;
+}
+
+pub fn ui_max_i64(a: i64, b: i64) -> i64 effects { pure } {
+  if a > b { return a; }
+  return b;
+}
+
+pub fn ui_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
+  if v < lo { return lo; }
+  if v > hi { return hi; }
+  return v;
+}
+
+pub fn ui_f64_abs(x: f64) -> f64 effects { pure } {
+  if f64_lt(x, 0.0) != 0 { return f64_sub(0.0, x); }
+  return x;
+}
+
+pub fn ui_f64_min(a: f64, b: f64) -> f64 effects { pure } {
+  if f64_lt(a, b) != 0 { return a; }
+  return b;
+}
+
+pub fn ui_f64_max(a: f64, b: f64) -> f64 effects { pure } {
+  if f64_lt(a, b) != 0 { return b; }
+  return a;
+}
+
+pub fn ui_f64_clamp(x: f64, lo: f64, hi: f64) -> f64 effects { pure } {
+  if f64_lt(x, lo) != 0 { return lo; }
+  if f64_lt(hi, x) != 0 { return hi; }
+  return x;
+}
+
+pub fn ui_f64_floor_i64(x: f64) -> i64 effects { pure } {
+  let ti = f64_to_i64(x);
+  let tf = f64_from_i64(ti);
+  if f64_lt(x, tf) != 0 { return ti - 1; }
+  return ti;
+}
+
+pub fn ui_f64_round_i64(x: f64) -> i64 effects { pure } {
+  if f64_lt(x, 0.0) != 0 { return f64_to_i64(f64_sub(x, 0.5)); }
+  return f64_to_i64(f64_add(x, 0.5));
+}
+
+pub fn ui_f64_ceil_i64(x: f64) -> i64 effects { pure } {
+  let ti = f64_to_i64(x);
+  let tf = f64_from_i64(ti);
+  if f64_lt(tf, x) != 0 { return ti + 1; }
+  return ti;
+}
+
+pub fn ui_lerp_f64(a: f64, b: f64, t: f64) -> f64 effects { pure } {
+  return f64_add(a, f64_mul(f64_sub(b, a), t));
+}
+
+pub fn ui_smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 effects { pure } {
+  let denom = f64_sub(edge1, edge0);
+  if f64_eq(denom, 0.0) != 0 {
+    if f64_lt(x, edge0) != 0 { return 0.0; }
+    return 1.0;
+  }
+  let t = ui_f64_clamp(f64_div(f64_sub(x, edge0), denom), 0.0, 1.0);
+  return f64_mul(f64_mul(t, t), f64_sub(3.0, f64_mul(2.0, t)));
+}
+
+pub fn ui_ease_out_cubic(t: f64) -> f64 effects { pure } {
+  let u = f64_sub(1.0, ui_f64_clamp(t, 0.0, 1.0));
+  return f64_sub(1.0, f64_mul(f64_mul(u, u), u));
+}
+
+// ===================== 해석적 SDF (안티앨리어싱·히트테스트·그림자 공용) =====================
+
+// 중심 (cx, cy), 반크기 (hw, hh), 반지름 r 인 라운드 사각형의 부호 거리 (내부 < 0, 경계 = 0, 외부 > 0)
+pub fn ui_sdf_round_rect(px: f64, py: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: f64) -> f64 effects { pure } {
+  let mr = ui_f64_min(r, ui_f64_min(hw, hh));
+  let cr = ui_f64_max(mr, 0.0);
+  let qx = f64_sub(ui_f64_abs(f64_sub(px, cx)), f64_sub(hw, cr));
+  let qy = f64_sub(ui_f64_abs(f64_sub(py, cy)), f64_sub(hh, cr));
+  let ox = ui_f64_max(qx, 0.0);
+  let oy = ui_f64_max(qy, 0.0);
+  let out_d = f64_sqrt(f64_add(f64_mul(ox, ox), f64_mul(oy, oy)));
+  let in_d = ui_f64_min(ui_f64_max(qx, qy), 0.0);
+  return f64_sub(f64_add(out_d, in_d), cr);
+}
+
+pub fn ui_sdf_circle(px: f64, py: f64, cx: f64, cy: f64, r: f64) -> f64 effects { pure } {
+  let dx = f64_sub(px, cx);
+  let dy = f64_sub(py, cy);
+  return f64_sub(f64_sqrt(f64_add(f64_mul(dx, dx), f64_mul(dy, dy))), r);
+}
+
+// 점 (px, py) 에서 선분 (x1, y1)-(x2, y2) 까지의 최소 거리 (오실로스코프·EQ 커브 SDF용)
+pub fn ui_dist_point_seg(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 effects { pure } {
+  let vx = f64_sub(x2, x1);
+  let vy = f64_sub(y2, y1);
+  let wx = f64_sub(px, x1);
+  let wy = f64_sub(py, y1);
+  let len2 = f64_add(f64_mul(vx, vx), f64_mul(vy, vy));
+  let mut t = 0.0;
+  if f64_lt(0.000001, len2) != 0 {
+    t = ui_f64_clamp(f64_div(f64_add(f64_mul(wx, vx), f64_mul(wy, vy)), len2), 0.0, 1.0);
+  }
+  let dx = f64_sub(wx, f64_mul(vx, t));
+  let dy = f64_sub(wy, f64_mul(vy, t));
+  return f64_sqrt(f64_add(f64_mul(dx, dx), f64_mul(dy, dy)));
+}
+
+// ===================== 사각형 연산 (정수 픽셀 좌표) =====================
+
+pub fn ui_rect_contains(rx: i64, ry: i64, rw: i64, rh: i64, px: i64, py: i64) -> i64 effects { pure } {
+  if rw <= 0 || rh <= 0 { return 0; }
+  if px < rx || py < ry || px >= rx + rw || py >= ry + rh { return 0; }
+  return 1;
+}
+
+// 두 사각형의 교집합을 out_rect[0..3] = [x, y, w, h] 에 기록 (비어 있으면 0, 유효하면 1)
+pub fn ui_rect_intersect(
+  ax: i64, ay: i64, aw: i64, ah: i64,
+  bx: i64, by: i64, bw: i64, bh: i64,
+  out_rect: i64
+) -> i64 effects { mem } {
+  if out_rect == 0 || aw <= 0 || ah <= 0 || bw <= 0 || bh <= 0 {
+    if out_rect != 0 {
+      mem_set_i64(out_rect, 0, 0); mem_set_i64(out_rect, 1, 0);
+      mem_set_i64(out_rect, 2, 0); mem_set_i64(out_rect, 3, 0);
+    }
+    return 0;
+  }
+  let x0 = ui_max_i64(ax, bx);
+  let y0 = ui_max_i64(ay, by);
+  let x1 = ui_min_i64(ax + aw, bx + bw);
+  let y1 = ui_min_i64(ay + ah, by + bh);
+  if x1 <= x0 || y1 <= y0 {
+    mem_set_i64(out_rect, 0, 0); mem_set_i64(out_rect, 1, 0);
+    mem_set_i64(out_rect, 2, 0); mem_set_i64(out_rect, 3, 0);
+    return 0;
+  }
+  mem_set_i64(out_rect, 0, x0);
+  mem_set_i64(out_rect, 1, y0);
+  mem_set_i64(out_rect, 2, x1 - x0);
+  mem_set_i64(out_rect, 3, y1 - y0);
+  return 1;
+}
+
+pub fn ui_rect_union(
+  ax: i64, ay: i64, aw: i64, ah: i64,
+  bx: i64, by: i64, bw: i64, bh: i64,
+  out_rect: i64
+) -> i64 effects { mem } {
+  if out_rect == 0 { return 0; }
+  if aw <= 0 || ah <= 0 {
+    mem_set_i64(out_rect, 0, bx); mem_set_i64(out_rect, 1, by);
+    mem_set_i64(out_rect, 2, bw); mem_set_i64(out_rect, 3, bh);
+    if bw > 0 && bh > 0 { return 1; }
+    return 0;
+  }
+  if bw <= 0 || bh <= 0 {
+    mem_set_i64(out_rect, 0, ax); mem_set_i64(out_rect, 1, ay);
+    mem_set_i64(out_rect, 2, aw); mem_set_i64(out_rect, 3, ah);
+    return 1;
+  }
+  let x0 = ui_min_i64(ax, bx);
+  let y0 = ui_min_i64(ay, by);
+  let x1 = ui_max_i64(ax + aw, bx + bw);
+  let y1 = ui_max_i64(ay + ah, by + bh);
+  mem_set_i64(out_rect, 0, x0);
+  mem_set_i64(out_rect, 1, y0);
+  mem_set_i64(out_rect, 2, x1 - x0);
+  mem_set_i64(out_rect, 3, y1 - y0);
+  return 1;
+}
+
+// ===================== 색상 패킹 · 알파 블렌딩 · CSS Hex 파싱 =====================
+
+pub fn ui_rgba(r: i64, g: i64, b: i64, a: i64) -> i64 effects { pure } {
+  let cr = ui_clamp_i64(r, 0, 255);
+  let cg = ui_clamp_i64(g, 0, 255);
+  let cb = ui_clamp_i64(b, 0, 255);
+  let ca = ui_clamp_i64(a, 0, 255);
+  return bit_or(bit_or(shl(ca, 24), shl(cr, 16)), bit_or(shl(cg, 8), cb));
+}
+
+pub fn ui_rgb(r: i64, g: i64, b: i64) -> i64 effects { pure } {
+  return ui_rgba(r, g, b, 255);
+}
+
+pub fn ui_color_a(c: i64) -> i64 effects { pure } { return bit_and(shr(c, 24), 255); }
+pub fn ui_color_r(c: i64) -> i64 effects { pure } { return bit_and(shr(c, 16), 255); }
+pub fn ui_color_g(c: i64) -> i64 effects { pure } { return bit_and(shr(c, 8), 255); }
+pub fn ui_color_b(c: i64) -> i64 effects { pure } { return bit_and(c, 255); }
+
+pub fn ui_color_with_alpha(c: i64, a: i64) -> i64 effects { pure } {
+  let ca = ui_clamp_i64(a, 0, 255);
+  return bit_or(shl(ca, 24), bit_and(c, 0x00FFFFFF));
+}
+
+// SDF 커버리지/글리프 알파(cov 0..255)를 기존 색상의 알파 채널에 곱함
+pub fn ui_color_scale_alpha(c: i64, cov: i64) -> i64 effects { pure } {
+  let a = ui_color_a(c);
+  let cc = ui_clamp_i64(cov, 0, 255);
+  let na = shr(a * cc + 127, 8);
+  let mut out_a = na;
+  if a == 255 && cc == 255 { out_a = 255; }
+  return bit_or(shl(out_a, 24), bit_and(c, 0x00FFFFFF));
+}
+
+// Porter-Duff SrcOver 스칼라 블렌딩 (simd_u32_blend 와 100% 동일 수식)
+pub fn ui_color_blend_over(dst: i64, src: i64) -> i64 effects { pure } {
+  let a = ui_color_a(src);
+  if a == 0 { return dst; }
+  if a == 255 { return src; }
+  let a256 = a + shr(a, 7);
+  let inv = 256 - a256;
+  let r = shr(ui_color_r(src) * a256 + ui_color_r(dst) * inv, 8);
+  let g = shr(ui_color_g(src) * a256 + ui_color_g(dst) * inv, 8);
+  let b = shr(ui_color_b(src) * a256 + ui_color_b(dst) * inv, 8);
+  return ui_rgba(r, g, b, 255);
+}
+
+// 정수 가중치 t(0..255) 기반 선형 색상 보간 (그라디언트·애니메이션용)
+pub fn ui_color_lerp(c0: i64, c1: i64, t_255: i64) -> i64 effects { pure } {
+  let t = ui_clamp_i64(t_255, 0, 255);
+  let t256 = t + shr(t, 7);
+  let inv = 256 - t256;
+  let a = shr(ui_color_a(c0) * inv + ui_color_a(c1) * t256, 8);
+  let r = shr(ui_color_r(c0) * inv + ui_color_r(c1) * t256, 8);
+  let g = shr(ui_color_g(c0) * inv + ui_color_g(c1) * t256, 8);
+  let b = shr(ui_color_b(c0) * inv + ui_color_b(c1) * t256, 8);
+  return ui_rgba(r, g, b, a);
+}
+
+// BGRA(0xAARRGGBB) -> WASM Canvas2D ImageData RGBA 바이트 순서(0xAABBGGRR) 변환
+pub fn ui_bgra_to_rgba_u32(bgra: i64) -> i64 effects { pure } {
+  let a = ui_color_a(bgra);
+  let r = ui_color_r(bgra);
+  let g = ui_color_g(bgra);
+  let b = ui_color_b(bgra);
+  return bit_or(bit_or(shl(a, 24), shl(b, 16)), bit_or(shl(g, 8), r));
+}
+
+fn hex_nibble(ch: i64) -> i64 effects { pure } {
+  if ch >= '0' && ch <= '9' { return ch - '0'; }
+  if ch >= 'a' && ch <= 'f' { return 10 + (ch - 'a'); }
+  if ch >= 'A' && ch <= 'F' { return 10 + (ch - 'A'); }
+  return -1;
+}
+
+// CSS 16진 색상 파서: #RGB / #RGBA / #RRGGBB / #RRGGBBAA (유효하지 않으면 -1 반환)
+pub fn ui_parse_hex_color(buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  if buf == 0 || len < 4 { return -1; }
+  if mem_get_u8(buf, pos) != '#' { return -1; }
+  let d = len - 1;
+  if d == 3 || d == 4 {
+    let r = hex_nibble(mem_get_u8(buf, pos + 1));
+    let g = hex_nibble(mem_get_u8(buf, pos + 2));
+    let b = hex_nibble(mem_get_u8(buf, pos + 3));
+    if r < 0 || g < 0 || b < 0 { return -1; }
+    let mut a = 255;
+    if d == 4 {
+      let an = hex_nibble(mem_get_u8(buf, pos + 4));
+      if an < 0 { return -1; }
+      a = an * 17;
+    }
+    return ui_rgba(r * 17, g * 17, b * 17, a);
+  }
+  if d == 6 || d == 8 {
+    let r0 = hex_nibble(mem_get_u8(buf, pos + 1));
+    let r1 = hex_nibble(mem_get_u8(buf, pos + 2));
+    let g0 = hex_nibble(mem_get_u8(buf, pos + 3));
+    let g1 = hex_nibble(mem_get_u8(buf, pos + 4));
+    let b0 = hex_nibble(mem_get_u8(buf, pos + 5));
+    let b1 = hex_nibble(mem_get_u8(buf, pos + 6));
+    if r0 < 0 || r1 < 0 || g0 < 0 || g1 < 0 || b0 < 0 || b1 < 0 { return -1; }
+    let mut a = 255;
+    if d == 8 {
+      let a0 = hex_nibble(mem_get_u8(buf, pos + 7));
+      let a1 = hex_nibble(mem_get_u8(buf, pos + 8));
+      if a0 < 0 || a1 < 0 { return -1; }
+      a = a0 * 16 + a1;
+    }
+    return ui_rgba(r0 * 16 + r1, g0 * 16 + g1, b0 * 16 + b1, a);
+  }
+  return -1;
+}

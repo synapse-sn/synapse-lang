@@ -1,0 +1,106 @@
+// Synapse UI Phase 4A — 통합 입력 이벤트 모델 & 링 큐 (std/ui_input.sn)
+// - 플랫폼 중립 이벤트(마우스·휠·키보드·UTF-32 한글 IME 텍스트·리사이즈·종료)
+// - 이벤트당 6 * i64 (48B), 고정 256슬롯 원형 버퍼 (런타임 할당 0회)
+//
+// UiEventQueue 헤더 (32B = 4 * i64):
+//   [0] = buf  (256 * 48B)
+//   [1] = head (읽기 커서)
+//   [2] = tail (쓰기 커서)
+//   [3] = cap  (256)
+
+// 이벤트 종류 상수
+pub fn ui_ev_none() -> i64 effects { pure } { return 0; }
+pub fn ui_ev_mouse_move() -> i64 effects { pure } { return 1; }
+pub fn ui_ev_mouse_down() -> i64 effects { pure } { return 2; }
+pub fn ui_ev_mouse_up() -> i64 effects { pure } { return 3; }
+pub fn ui_ev_mouse_wheel() -> i64 effects { pure } { return 4; }
+pub fn ui_ev_key_down() -> i64 effects { pure } { return 5; }
+pub fn ui_ev_key_up() -> i64 effects { pure } { return 6; }
+pub fn ui_ev_text_input() -> i64 effects { pure } { return 7; }
+pub fn ui_ev_resize() -> i64 effects { pure } { return 8; }
+pub fn ui_ev_close() -> i64 effects { pure } { return 9; }
+
+// 마우스 버튼
+pub fn ui_btn_left() -> i64 effects { pure } { return 1; }
+pub fn ui_btn_right() -> i64 effects { pure } { return 2; }
+pub fn ui_btn_middle() -> i64 effects { pure } { return 3; }
+
+// 표준 키코드 (Win32 VK 호환)
+pub fn ui_key_backspace() -> i64 effects { pure } { return 8; }
+pub fn ui_key_tab() -> i64 effects { pure } { return 9; }
+pub fn ui_key_enter() -> i64 effects { pure } { return 13; }
+pub fn ui_key_esc() -> i64 effects { pure } { return 27; }
+pub fn ui_key_space() -> i64 effects { pure } { return 32; }
+pub fn ui_key_left() -> i64 effects { pure } { return 37; }
+pub fn ui_key_up() -> i64 effects { pure } { return 38; }
+pub fn ui_key_right() -> i64 effects { pure } { return 39; }
+pub fn ui_key_down() -> i64 effects { pure } { return 40; }
+pub fn ui_key_delete() -> i64 effects { pure } { return 46; }
+
+// 모디파이어 비트마스크
+pub fn ui_mod_shift() -> i64 effects { pure } { return 1; }
+pub fn ui_mod_ctrl() -> i64 effects { pure } { return 2; }
+pub fn ui_mod_alt() -> i64 effects { pure } { return 4; }
+
+pub fn ui_evq_new() -> i64 effects { mem } {
+  let q = mem_alloc(32);
+  let buf = mem_alloc(256 * 48);
+  if q == 0 || buf == 0 {
+    if buf != 0 { mem_free(buf); }
+    if q != 0 { mem_free(q); }
+    return 0;
+  }
+  mem_set_i64(q, 0, buf);
+  mem_set_i64(q, 1, 0);
+  mem_set_i64(q, 2, 0);
+  mem_set_i64(q, 3, 256);
+  return q;
+}
+
+pub fn ui_evq_free(q: i64) -> i64 effects { mem } {
+  if q == 0 { return 0; }
+  mem_free(mem_get_i64(q, 0));
+  mem_free(q);
+  return 0;
+}
+
+pub fn ui_evq_push(q: i64, kind: i64, a: i64, b: i64, c: i64, d: i64, mods: i64) -> i64 effects { mem } {
+  if q == 0 { return 0; }
+  let head = mem_get_i64(q, 1);
+  let tail = mem_get_i64(q, 2);
+  let cap = mem_get_i64(q, 3);
+  if tail - head >= cap { return 0; } // 포화 시 안전 드롭
+  let slot = bit_and(tail, cap - 1);
+  let base = mem_get_i64(q, 0) + slot * 48;
+  mem_set_i64(base, 0, kind);
+  mem_set_i64(base, 1, a);
+  mem_set_i64(base, 2, b);
+  mem_set_i64(base, 3, c);
+  mem_set_i64(base, 4, d);
+  mem_set_i64(base, 5, mods);
+  mem_set_i64(q, 2, tail + 1);
+  return 1;
+}
+
+// out_ev[0..5] = [kind, a, b, c, d, mods] 채우고 1 반환 (큐가 비어 있으면 0)
+pub fn ui_evq_pop(q: i64, out_ev: i64) -> i64 effects { mem } {
+  if q == 0 || out_ev == 0 { return 0; }
+  let head = mem_get_i64(q, 1);
+  let tail = mem_get_i64(q, 2);
+  if head >= tail { return 0; }
+  let cap = mem_get_i64(q, 3);
+  let slot = bit_and(head, cap - 1);
+  let base = mem_get_i64(q, 0) + slot * 48;
+  let mut i = 0;
+  while i < 6 {
+    mem_set_i64(out_ev, i, mem_get_i64(base, i));
+    i = i + 1;
+  }
+  mem_set_i64(q, 1, head + 1);
+  return 1;
+}
+
+pub fn ui_evq_len(q: i64) -> i64 effects { mem } {
+  if q == 0 { return 0; }
+  return mem_get_i64(q, 2) - mem_get_i64(q, 1);
+}

@@ -1,0 +1,158 @@
+// Synapse DSP Studio 네이티브 단일 .exe 데모 (examples/dsp_studio_app/main.sn)
+// - 빌드(GUI 서브시스템, 콘솔창 없음):
+//     snc build examples/dsp_studio_app/main.sn --release --subsystem gui -o out/dsp_studio.exe
+// - WebView 0% · HTML/CSS(+Tailwind) 핫리로드 + 독립 packages/synapse-dsp-ui + std/audio.sn + std/ring.sn
+
+use std.audio;
+use std.ring;
+use std.math;
+use std.ui_theme;
+use std.ui_scene;
+use std.ui_text;
+use std.ui_render_sw;
+use std.ui_render_gl;
+use std.ui_input;
+use std.ui_window;
+use std.ui_dom;
+use dsp_ui;
+
+fn on_toggle_bypass(dom: i64, node_idx: i64, ctx: i64) -> i64 effects { mem } {
+  let cur = mem_get_i64(ctx, 0);
+  let mut nxt = 1;
+  if cur != 0 { nxt = 0; }
+  mem_set_i64(ctx, 0, nxt);
+  if nxt != 0 { ui_dom_set_state_str(dom, "bypass_lbl", "BYPASS ON"); }
+  else { ui_dom_set_state_str(dom, "bypass_lbl", "DSP ACTIVE"); }
+  return 0;
+}
+
+fn on_reset_all(dom: i64, node_idx: i64, ctx: i64) -> i64 effects { mem } {
+  ui_dom_set_state_milli(dom, "gain_db", 0);
+  ui_dom_set_state_milli(dom, "master_db", 0);
+  ui_dom_set_state_milli(dom, "eq_freq", 1000000);
+  ui_dom_set_state_milli(dom, "eq_gain", 0);
+  ui_dom_set_state_milli(dom, "eq_q", 1400);
+  return 0;
+}
+
+// 실시간 오디오 버퍼 합성 + Biquad DSP 필터 처리 -> 락프리 링 푸시
+fn dsp_audio_step(
+  bq: i64, pcm_buf: i64, phase_box: i64,
+  gain_milli: i64, master_milli: i64, bypass: i64,
+  meter_ring: i64, scope_ring: i64
+) -> i64 effects { mem } {
+  let mut ph = mem_get_i64(phase_box, 0);
+  let gain_lin = f64_exp(f64_mul(f64_from_i64(gain_milli + master_milli), 0.00011512925)); // 10^(dB/20)
+  let mut i = 0;
+  while i < 64 {
+    let ang = f64_mul(f64_from_i64(ph), 0.14);
+    let s = f64_add(f64_mul(f64_sin(ang), 0.65), f64_mul(f64_sin(f64_mul(ang, 2.5)), 0.25));
+    let scaled = ui_f64_clamp(f64_mul(s, gain_lin), -1.0, 1.0);
+    mem_set_f32(pcm_buf, i, f32_from_f64(scaled));
+    ph = ph + 1;
+    i = i + 1;
+  }
+  mem_set_i64(phase_box, 0, ph);
+
+  if bypass == 0 {
+    biquad_process_f32(bq, pcm_buf, 64);
+  }
+
+  let mut peak = 0;
+  i = 0;
+  while i < 64 {
+    let v = f32_to_f64(mem_get_f32(pcm_buf, i));
+    let mv = ui_clamp_i64(f64_to_i64(f64_mul(v, 950.0)), -1000, 1000);
+    ring_try_push(scope_ring, mv);
+    let av = abs(mv);
+    if av > peak { peak = av; }
+    i = i + 1;
+  }
+  ring_try_push(meter_ring, dsp_meter_pack(peak, (peak * 92) / 100));
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, ffi, mem } {
+  let win = ui_window_new("Synapse Vesper DSP 스튜디오 (Zero-WebView)", 1080, 620);
+  if win == 0 { return 1; }
+  let ren = ui_renderer_new(win, 1); // OpenGL 3.3 GPU 자동 시도 -> 미지원 시 AVX2 SW 폴백
+  let th = ui_theme_dark();
+  let fa = ui_font_atlas_new(1);
+  let sc = ui_scene_new(4096);
+  let dom = ui_dom_new(th, fa);
+
+  // 독립 DSP 커스텀 태그 라이브러리 1줄 장착
+  dsp_ui_register_all(dom);
+
+  let meter_ring = ring_new(128);
+  let scope_ring = ring_new(1024);
+  dsp_ui_bind_ring(dom, "meter_ring", meter_ring);
+  dsp_ui_bind_ring(dom, "scope_ring", scope_ring);
+
+  let bypass_box = mem_alloc(8);
+  mem_set_i64(bypass_box, 0, 0);
+  ui_dom_on_action(dom, "on_toggle_bypass", fn_addr(on_toggle_bypass), bypass_box);
+  ui_dom_on_action(dom, "on_reset_all", fn_addr(on_reset_all), bypass_box);
+  ui_dom_set_state_str(dom, "bypass_lbl", "DSP ACTIVE");
+  ui_dom_set_state_milli(dom, "gain_db", 0);
+  ui_dom_set_state_milli(dom, "master_db", -2000);
+  ui_dom_set_state_milli(dom, "eq_freq", 1000000);
+  ui_dom_set_state_milli(dom, "eq_gain", 3500);
+  ui_dom_set_state_milli(dom, "eq_q", 1400);
+
+  let embed_css = ":root { --dsp-bg: #0E0E10; --dsp-accent: #FF5A00; } .dsp-card { background-color: #17171B; border: 1px solid #FFFFFF1A; border-radius: 12px; }";
+  let embed_html = "<div class=\"flex flex-col gap-4 p-4 w-full h-full\"><header class=\"flex justify-between items-center p-4 dsp-card\"><h2 class=\"text-lg font-bold\">Synapse Vesper DSP 스튜디오</h2><button class=\"bg-accent rounded-lg px-4 py-2\" on:click=\"on_toggle_bypass\">{{ bypass_lbl }}</button></header><main class=\"flex flex-row gap-4 flex-1\"><section class=\"flex flex-row gap-3 p-4 dsp-card items-center\"><dsp-knob label=\"DRIVE\" bind:value=\"gain_db\" min=\"-24\" max=\"12\" default=\"0\" unit=\"dB\" /><dsp-fader label=\"MASTER\" bind:value=\"master_db\" min=\"-60\" max=\"6\" default=\"0\" /><dsp-meter label=\"OUT\" source=\"meter_ring\" /></section><section class=\"flex flex-col gap-4 p-4 dsp-card flex-1\"><dsp-eq label=\"PARAMETRIC EQ\" bind:freq=\"eq_freq\" bind:gain=\"eq_gain\" bind:q=\"eq_q\" class=\"w-full flex-1\" /><dsp-scope label=\"OSCILLOSCOPE\" source=\"scope_ring\" class=\"w-full flex-1\" /></section></main></div>";
+
+  // 하이브리드 마운트: 디스크 파일이 있으면 실시간 핫리로드, 없으면 내장 HTML/CSS로 단일 .exe 실행!
+  ui_dom_mount_hybrid(
+    dom,
+    "examples/dsp_studio_app/ui/studio.html",
+    "examples/dsp_studio_app/ui/studio.css",
+    embed_html,
+    embed_css
+  );
+
+  // 오디오 DSP 버퍼 + Biquad 필터 초기화
+  let pcm = mem_alloc(64 * 4);
+  audio_lock_ram(pcm, 64 * 4);
+  let bq = biquad_new(0.25, 0.5, 0.25, -0.2, 0.2);
+  let phase_box = mem_alloc(8);
+  mem_set_i64(phase_box, 0, 0);
+  let ev = mem_alloc(48);
+
+  while ui_window_should_close(win) == 0 {
+    ui_window_poll(win);
+    while ui_evq_pop(ui_window_evq(win), ev) != 0 {
+      ui_dom_handle_event(dom, ev);
+    }
+    let now = sys_time_ms();
+    ui_dom_poll_hot_reload(dom, now);
+
+    dsp_audio_step(
+      bq, pcm, phase_box,
+      ui_dom_get_state_milli(dom, "gain_db", 0),
+      ui_dom_get_state_milli(dom, "master_db", 0),
+      mem_get_i64(bypass_box, 0),
+      meter_ring, scope_ring
+    );
+
+    ui_dom_layout(dom, ui_window_w(win), ui_window_h(win));
+    ui_dom_paint(dom, sc);
+    ui_renderer_present(ren, sc, fa);
+    ui_sleep_ms(16); // ~60 FPS 페이싱
+  }
+
+  mem_free(ev);
+  mem_free(phase_box);
+  biquad_free(bq);
+  audio_unlock_ram(pcm, 64 * 4);
+  mem_free(pcm);
+  mem_free(bypass_box);
+  ui_dom_free(dom);
+  ui_scene_free(sc);
+  ui_font_atlas_free(fa);
+  ui_theme_free(th);
+  ui_renderer_free(ren);
+  ui_window_destroy(win);
+  return 0;
+}

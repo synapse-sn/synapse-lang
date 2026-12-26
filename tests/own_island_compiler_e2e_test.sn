@@ -1,0 +1,167 @@
+// Synapse Lang OWN-ISLAND 컴파일러 통합 E2E 테스트 (Phase A ~ E 전 기능 실기기 검증)
+// - Phase A: @acyclic 구조체 + @fbip 함수 검증
+// - Phase B: island r(cap) { ... } 4-백엔드 디슈가링 + 조기 return 자동 드롭 + return move/freeze disarm + 함수 간 전달
+// - Phase C: effects { gc } + gc_register_type(dom, Struct, cap) 자동 Type Trace Descriptor + simd_bm_andnot AVX2/NEON 검증
+// - Phase D: freeze() + ARMv8.0 LL/SC & x86-64 atomic_load/store/add/cas/fence 실기기 검증
+
+use std.island;
+
+@acyclic
+struct Point2D {
+  x: i64,
+  y: i64
+}
+
+struct DomNodeA {
+  tag: i64,
+  child_b: Gc<DomNodeB>
+}
+
+struct DomNodeB {
+  val: i64,
+  back_a: Gc<DomNodeA>
+}
+
+@fbip
+fn fbip_bump(pool: i64, ptr: i64, delta: i64) -> i64 effects { mem } {
+  let reused = fbip_reuse_inplace(pool, ptr);
+  mem_set_i64(reused, 0, mem_get_i64(reused, 0) + delta);
+  return reused;
+}
+
+// 함수 간 Island 전달 (파라미터 isl은 v_scope==0이므로 내부 할당 포인터 반환 정적 허용!)
+fn alloc_cyclic_pair(isl: i64, v1: i64, v2: i64) -> i64 effects { mem } {
+  let a = island_alloc(isl, 24);
+  let b = island_alloc(isl, 24);
+  mem_set_i64(a, 0, v1); mem_set_i64(a, 1, b);
+  mem_set_i64(b, 0, v2); mem_set_i64(b, 1, a);
+  return a;
+}
+
+// Phase B: island 블록 + 조기 return 자동 정리 검증
+fn test_island_early_return(flag: i64) -> i64 effects { mem } {
+  island tmp(4096) {
+    let a = alloc_cyclic_pair(tmp, 111, 222);
+    if flag != 0 {
+      return mem_get_i64(a, 0) + mem_get_i64(mem_get_i64(a, 1), 0); // 값 복사 후 tmp 자동 drop!
+    }
+  }
+  return 0;
+}
+
+// Phase B + D: island 블록에서 return freeze(r); 로 동결 + defer disarm 소유권 반환!
+fn build_frozen_snapshot() -> i64 effects { mem } {
+  island snap(4096) {
+    let n = island_alloc(snap, 24);
+    mem_set_i64(n, 0, 4242);
+    return freeze(snap);
+  }
+  return 0;
+}
+
+// Phase C: gc_register_type 자동 Type Trace Descriptor + 이종 순환 A <-> B 수거 검증!
+fn test_auto_gc_domain() -> i64 effects { mem, gc } {
+  let dom = gcdom_new();
+  if dom == 0 { return 1; }
+  let sid_a = gc_register_type(dom, DomNodeA, 64);
+  let sid_b = gc_register_type(dom, DomNodeB, 64);
+
+  // 생존 이종 순환: a1 -> b1 -> a1 (a1만 pin)
+  let a1 = gcdom_alloc(dom, sid_a);
+  let b1 = gcdom_alloc(dom, sid_b);
+  mem_set_i64(gcdom_get_ptr(dom, b1), 0, 7777);
+  gcdom_pin(dom, a1);
+  gcdom_set_edge(dom, a1, 1, b1);
+  gcdom_set_edge(dom, b1, 1, a1);
+
+  // 고아 이종 순환: a2 -> b2 -> a2 (unpinned)
+  let a2 = gcdom_alloc(dom, sid_a);
+  let b2 = gcdom_alloc(dom, sid_b);
+  gcdom_set_edge(dom, a2, 1, b2);
+  gcdom_set_edge(dom, b2, 1, a2);
+
+  let swept = gcdom_collect_full(dom);
+  if swept != 2 || gcdom_live_count(dom) != 2 { gcdom_free(dom); return 2; }
+  if gcdom_get_ptr(dom, a2) != 0 || gcdom_get_ptr(dom, b2) != 0 { gcdom_free(dom); return 3; }
+  if mem_get_i64(gcdom_get_ptr(dom, b1), 0) != 7777 { gcdom_free(dom); return 4; }
+  gcdom_free(dom);
+  return 0;
+}
+
+// Phase C: simd_bm_andnot AVX2/NEON 비트 정확성 직접 검증 (9워드 = SIMD 메인 + 스칼라 꼬리 동시 검증!)
+fn test_simd_bm_andnot() -> i64 effects { mem } {
+  let nw = 9;
+  let dead = mem_alloc(nw * 8);
+  let alive = mem_alloc(nw * 8);
+  let mark = mem_alloc(nw * 8);
+  let mut i = 0;
+  while i < nw {
+    mem_set_i64(alive, i, 255); // 0xFF
+    mem_set_i64(mark, i, 15);   // 0x0F
+    mem_set_i64(dead, i, 0);
+    i = i + 1;
+  }
+  let any1 = simd_bm_andnot(dead, alive, mark, nw);
+  if any1 != 1 { mem_free(dead); mem_free(alive); mem_free(mark); return 1; }
+  i = 0;
+  while i < nw {
+    // dead = 0xFF & ~0x0F = 0xF0 (240), alive = 0xFF & 0x0F = 0x0F (15)
+    if mem_get_i64(dead, i) != 240 || mem_get_i64(alive, i) != 15 {
+      mem_free(dead); mem_free(alive); mem_free(mark); return 2;
+    }
+    i = i + 1;
+  }
+  // 2차 호출: 모두 생존(alive==mark==15) -> dead==0, any2==0 필수!
+  let any2 = simd_bm_andnot(dead, alive, mark, nw);
+  mem_free(dead); mem_free(alive); mem_free(mark);
+  if any2 != 0 { return 3; }
+  return 0;
+}
+
+// Phase D: ARMv8.0 LL/SC + x86-64 원자 연산 전종 검증 (Cortex-A53 SIGILL 0건 실측!)
+fn test_atomics_cross_arch() -> i64 effects { mem } {
+  let slot = mem_alloc(16);
+  mem_set_i64(slot, 0, 10);
+  if atomic_load(slot) != 10 { mem_free(slot); return 1; }
+  let old1 = atomic_store(slot, 25);
+  if old1 != 10 || atomic_load(slot) != 25 { mem_free(slot); return 2; }
+  let old2 = atomic_add(slot, 17);
+  if old2 != 25 || atomic_load(slot) != 42 { mem_free(slot); return 3; }
+  if atomic_cas(slot, 99, 100) != 0 { mem_free(slot); return 4; }
+  if atomic_cas(slot, 42, 100) != 1 || atomic_load(slot) != 100 { mem_free(slot); return 5; }
+  atomic_fence();
+  mem_free(slot);
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, mem, gc } {
+  // 1) Phase A @fbip
+  let fp = fbip_pool_new(16, 8);
+  let mut p = fbip_acquire(fp);
+  mem_set_i64(p, 0, 50);
+  p = fbip_bump(fp, p, 7);
+  if mem_get_i64(p, 0) != 57 { fbip_pool_free(fp); print_i64(11); return 1; }
+  fbip_release(fp, p);
+  fbip_pool_free(fp);
+
+  // 2) Phase B island + early return + return freeze disarm + atomic share
+  if test_island_early_return(1) != 333 { print_i64(21); return 2; }
+  let fsnap = build_frozen_snapshot();
+  if fsnap == 0 { print_i64(22); return 2; }
+  let c1 = island_share_clone(fsnap);
+  if island_share_release(c1) != 1 { print_i64(23); return 2; }
+  if island_share_release(fsnap) != 0 { print_i64(24); return 2; }
+
+  // 3) Phase C auto gc_register_type + simd_bm_andnot
+  let r_gc = test_auto_gc_domain();
+  if r_gc != 0 { print_i64(30 + r_gc); return 3; }
+  let r_bm = test_simd_bm_andnot();
+  if r_bm != 0 { print_i64(40 + r_bm); return 4; }
+
+  // 4) Phase D atomics
+  let r_at = test_atomics_cross_arch();
+  if r_at != 0 { print_i64(50 + r_at); return 5; }
+
+  print_i64(7777);
+  return 0;
+}

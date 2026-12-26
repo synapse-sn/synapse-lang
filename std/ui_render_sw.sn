@@ -1,0 +1,795 @@
+// Synapse UI Phase 3C — AVX2/SSE2 + 해석적 SDF 소프트웨어 래스터라이저 (std/ui_render_sw.sn)
+// - 플랫폼 중립 DisplayList(std/ui_scene.sn) 소비 -> BGRA8888 프레임버퍼 렌더링
+// - 최적화: 불투명 내부 영역은 AVX2 simd_u32_fill, 반투명 영역은 SSE2 simd_u32_blend,
+//           라운드 모서리 구간만 픽셀당 해석적 SDF 1px 안티앨리어싱
+// - Win32 CreateDIBSection 포인터 제로카피 래핑(ui_fb_wrap) + 헤드리스 CI용 PPM 저장 & FNV-64 해시 내장
+//
+// UiFramebuffer 헤더 (48B = 6 * i64):
+//   [0] = pixels    (BGRA8888 u32 배열)
+//   [1] = w
+//   [2] = h
+//   [3] = stride_px
+//   [4] = owns_mem  (1=해제 필요, 0=외부 DIBSection 버퍼)
+//   [5] = clip_stk  (32 * 4 * 8B 중첩 클리핑 스택)
+
+use std.ui_math;
+use std.ui_scene;
+use std.ui_text;
+use std.math;
+
+pub fn ui_fb_new(w: i64, h: i64) -> i64 effects { mem } {
+  if w <= 0 || h <= 0 || w > 16384 || h > 16384 { return 0; }
+  let fb = mem_alloc(48);
+  let px = mem_alloc(w * h * 4);
+  let cstk = mem_alloc(32 * 4 * 8);
+  if fb == 0 || px == 0 || cstk == 0 {
+    if px != 0 { mem_free(px); }
+    if cstk != 0 { mem_free(cstk); }
+    if fb != 0 { mem_free(fb); }
+    return 0;
+  }
+  mem_set_i64(fb, 0, px);
+  mem_set_i64(fb, 1, w);
+  mem_set_i64(fb, 2, h);
+  mem_set_i64(fb, 3, w);
+  mem_set_i64(fb, 4, 1);
+  mem_set_i64(fb, 5, cstk);
+  return fb;
+}
+
+// 외부 메모리(Win32 CreateDIBSection 등) 제로카피 래핑
+pub fn ui_fb_wrap(ext_pixels: i64, w: i64, h: i64, stride_px: i64) -> i64 effects { mem } {
+  if ext_pixels == 0 || w <= 0 || h <= 0 { return 0; }
+  let fb = mem_alloc(48);
+  let cstk = mem_alloc(32 * 4 * 8);
+  if fb == 0 || cstk == 0 {
+    if cstk != 0 { mem_free(cstk); }
+    if fb != 0 { mem_free(fb); }
+    return 0;
+  }
+  mem_set_i64(fb, 0, ext_pixels);
+  mem_set_i64(fb, 1, w);
+  mem_set_i64(fb, 2, h);
+  mem_set_i64(fb, 3, stride_px);
+  mem_set_i64(fb, 4, 0);
+  mem_set_i64(fb, 5, cstk);
+  return fb;
+}
+
+pub fn ui_fb_free(fb: i64) -> i64 effects { mem } {
+  if fb == 0 { return 0; }
+  if mem_get_i64(fb, 4) != 0 { mem_free(mem_get_i64(fb, 0)); }
+  mem_free(mem_get_i64(fb, 5));
+  mem_free(fb);
+  return 0;
+}
+
+pub fn ui_fb_pixels(fb: i64) -> i64 effects { mem } { return mem_get_i64(fb, 0); }
+pub fn ui_fb_w(fb: i64) -> i64 effects { mem } { return mem_get_i64(fb, 1); }
+pub fn ui_fb_h(fb: i64) -> i64 effects { mem } { return mem_get_i64(fb, 2); }
+
+// ===================== SIMD 스캔라인 프리미티브 =====================
+
+#[cfg(target_os = "wasm")]
+fn sw_span_fill_or_blend(px: i64, row_off: i64, x0: i64, count: i64, color: i64) -> i64 effects { mem } {
+  if count <= 0 { return 0; }
+  let a = ui_color_a(color);
+  if a == 0 { return 0; }
+  let dst = px + (row_off + x0) * 4;
+  let mut i = 0;
+  if a == 255 {
+    while i < count { mem_set_u32(dst, i, color); i = i + 1; }
+  } else {
+    while i < count {
+      mem_set_u32(dst, i, ui_color_blend_over(mem_get_u32(dst, i), color));
+      i = i + 1;
+    }
+  }
+  return 0;
+}
+
+#[cfg(not(target_os = "wasm"))]
+fn sw_span_fill_or_blend(px: i64, row_off: i64, x0: i64, count: i64, color: i64) -> i64 effects { mem } {
+  if count <= 0 { return 0; }
+  let a = ui_color_a(color);
+  if a == 0 { return 0; }
+  let dst = px + (row_off + x0) * 4;
+  if a == 255 {
+    simd_u32_fill(dst, count, color);
+  } else {
+    simd_u32_blend(dst, count, color);
+  }
+  return 0;
+}
+
+fn sw_blend_pixel(px: i64, idx: i64, color: i64) -> i64 effects { mem } {
+  let a = ui_color_a(color);
+  if a == 0 { return 0; }
+  if a == 255 {
+    mem_set_u32(px, idx, color);
+    return 0;
+  }
+  mem_set_u32(px, idx, ui_color_blend_over(mem_get_u32(px, idx), color));
+  return 0;
+}
+
+// 해석적 SDF 라운드 사각형 + 테두리 (내부 평탄 스캔라인은 SIMD 고속 경로!)
+fn sw_draw_rect(
+  px: i64, stride: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  rx: i64, ry: i64, rw: i64, rh: i64,
+  fill_c: i64, radius: i64, bw: i64, border_c: i64
+) -> i64 effects { mem } {
+  let x0 = ui_max_i64(rx, cx0);
+  let y0 = ui_max_i64(ry, cy0);
+  let x1 = ui_min_i64(rx + rw, cx1);
+  let y1 = ui_min_i64(ry + rh, cy1);
+  if x0 >= x1 || y0 >= y1 { return 0; }
+
+  let mut r = ui_clamp_i64(radius, 0, ui_min_i64(rw / 2, rh / 2));
+  let has_fill = ui_color_a(fill_c) > 0;
+  let has_border = bw > 0 && ui_color_a(border_c) > 0;
+
+  // 고속 직사각형 경로 (r == 0)
+  if r == 0 {
+    if has_fill {
+      let mut y = y0;
+      while y < y1 {
+        sw_span_fill_or_blend(px, y * stride, x0, x1 - x0, fill_c);
+        y = y + 1;
+      }
+    }
+    if has_border {
+      // 상/하 테두리
+      let mut y = y0;
+      while y < ui_min_i64(ry + bw, y1) {
+        sw_span_fill_or_blend(px, y * stride, x0, x1 - x0, border_c);
+        y = y + 1;
+      }
+      y = ui_max_i64(ry + rh - bw, ui_min_i64(ry + bw, y1));
+      while y < y1 {
+        sw_span_fill_or_blend(px, y * stride, x0, x1 - x0, border_c);
+        y = y + 1;
+      }
+      // 좌/우 테두리
+      let mid_y0 = ui_max_i64(y0, ry + bw);
+      let mid_y1 = ui_min_i64(y1, ry + rh - bw);
+      let lx1 = ui_min_i64(rx + bw, x1);
+      let rx0 = ui_max_i64(rx + rw - bw, x0);
+      y = mid_y0;
+      while y < mid_y1 {
+        if lx1 > x0 { sw_span_fill_or_blend(px, y * stride, x0, lx1 - x0, border_c); }
+        if x1 > rx0 { sw_span_fill_or_blend(px, y * stride, rx0, x1 - rx0, border_c); }
+        y = y + 1;
+      }
+    }
+    return 0;
+  }
+
+  // 라운드 사각형 하이브리드 경로: 모서리 구간만 SDF AA, 중앙 평탄부는 SIMD!
+  let fcx = f64_add(f64_from_i64(rx), f64_mul(f64_from_i64(rw), 0.5));
+  let fcy = f64_add(f64_from_i64(ry), f64_mul(f64_from_i64(rh), 0.5));
+  let fhw = f64_mul(f64_from_i64(rw), 0.5);
+  let fhh = f64_mul(f64_from_i64(rh), 0.5);
+  let fr = f64_from_i64(r);
+  let fbw = f64_from_i64(bw);
+  let pad_band = ui_max_i64(r, bw) + 1;
+  let mid_y0 = ry + pad_band;
+  let mid_y1 = ry + rh - pad_band;
+  let mid_x0 = ui_max_i64(x0, rx + pad_band);
+  let mid_x1 = ui_min_i64(x1, rx + rw - pad_band);
+
+  let mut y = y0;
+  while y < y1 {
+    let roff = y * stride;
+    let fy = f64_add(f64_from_i64(y), 0.5);
+    if y >= mid_y0 && y < mid_y1 {
+      // 중앙 행: 좌/우 테두리 띠만 처리하고 내부 전체는 SIMD 단일 호출!
+      let mut x = x0;
+      let left_end = ui_min_i64(rx + bw + 1, x1);
+      while x < left_end {
+        let fx = f64_add(f64_from_i64(x), 0.5);
+        let d = ui_sdf_round_rect(fx, fy, fcx, fcy, fhw, fhh, fr);
+        if f64_lt(d, 0.5) != 0 {
+          let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.5, d), 255.0)), 0, 255);
+          if has_border && f64_lt(f64_sub(0.0, fbw), d) != 0 {
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(border_c, cov));
+          } else if has_fill {
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(fill_c, cov));
+          }
+        }
+        x = x + 1;
+      }
+      let right_start = ui_max_i64(rx + rw - bw - 1, left_end);
+      if has_fill && right_start > left_end {
+        sw_span_fill_or_blend(px, roff, left_end, right_start - left_end, fill_c);
+      }
+      x = right_start;
+      while x < x1 {
+        let fx = f64_add(f64_from_i64(x), 0.5);
+        let d = ui_sdf_round_rect(fx, fy, fcx, fcy, fhw, fhh, fr);
+        if f64_lt(d, 0.5) != 0 {
+          let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.5, d), 255.0)), 0, 255);
+          if has_border && f64_lt(f64_sub(0.0, fbw), d) != 0 {
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(border_c, cov));
+          } else if has_fill {
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(fill_c, cov));
+          }
+        }
+        x = x + 1;
+      }
+    } else {
+      // 상/하 모서리 행: 좌측 코너 SDF -> 중앙 직선 스팬(SIMD!) -> 우측 코너 SDF
+      let mut x = x0;
+      let mut lc_end = mid_x0;
+      if has_border && (y < ry + bw + 1 || y >= ry + rh - bw - 1) { lc_end = x1; }
+      while x < lc_end {
+        let fx = f64_add(f64_from_i64(x), 0.5);
+        let d = ui_sdf_round_rect(fx, fy, fcx, fcy, fhw, fhh, fr);
+        if f64_lt(d, 0.5) != 0 {
+          let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.5, d), 255.0)), 0, 255);
+          if has_border && f64_lt(f64_sub(0.0, fbw), d) != 0 {
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(border_c, cov));
+          } else if has_fill {
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(fill_c, cov));
+          }
+        }
+        x = x + 1;
+      }
+      if lc_end < x1 {
+        if has_fill && mid_x1 > lc_end {
+          sw_span_fill_or_blend(px, roff, lc_end, mid_x1 - lc_end, fill_c);
+        }
+        x = ui_max_i64(mid_x1, lc_end);
+        while x < x1 {
+          let fx = f64_add(f64_from_i64(x), 0.5);
+          let d = ui_sdf_round_rect(fx, fy, fcx, fcy, fhw, fhh, fr);
+          if f64_lt(d, 0.5) != 0 {
+            let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.5, d), 255.0)), 0, 255);
+            if has_border && f64_lt(f64_sub(0.0, fbw), d) != 0 {
+              sw_blend_pixel(px, roff + x, ui_color_scale_alpha(border_c, cov));
+            } else if has_fill {
+              sw_blend_pixel(px, roff + x, ui_color_scale_alpha(fill_c, cov));
+            }
+          }
+          x = x + 1;
+        }
+      }
+    }
+    y = y + 1;
+  }
+  return 0;
+}
+
+fn sw_draw_gradient(
+  px: i64, stride: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  rx: i64, ry: i64, rw: i64, rh: i64,
+  c0: i64, c1: i64, radius: i64, horiz: i64
+) -> i64 effects { mem } {
+  let x0 = ui_max_i64(rx, cx0);
+  let y0 = ui_max_i64(ry, cy0);
+  let x1 = ui_min_i64(rx + rw, cx1);
+  let y1 = ui_min_i64(ry + rh, cy1);
+  if x0 >= x1 || y0 >= y1 { return 0; }
+  let fcx = f64_add(f64_from_i64(rx), f64_mul(f64_from_i64(rw), 0.5));
+  let fcy = f64_add(f64_from_i64(ry), f64_mul(f64_from_i64(rh), 0.5));
+  let fhw = f64_mul(f64_from_i64(rw), 0.5);
+  let fhh = f64_mul(f64_from_i64(rh), 0.5);
+  let fr = f64_from_i64(ui_clamp_i64(radius, 0, ui_min_i64(rw / 2, rh / 2)));
+  let mut y = y0;
+  while y < y1 {
+    let roff = y * stride;
+    if horiz == 0 && radius == 0 {
+      let t = ((y - ry) * 255) / ui_max_i64(rh - 1, 1);
+      sw_span_fill_or_blend(px, roff, x0, x1 - x0, ui_color_lerp(c0, c1, t));
+    } else {
+      let fy = f64_add(f64_from_i64(y), 0.5);
+      let mut x = x0;
+      while x < x1 {
+        let mut t = ((y - ry) * 255) / ui_max_i64(rh - 1, 1);
+        if horiz != 0 { t = ((x - rx) * 255) / ui_max_i64(rw - 1, 1); }
+        let col = ui_color_lerp(c0, c1, t);
+        if radius == 0 {
+          sw_blend_pixel(px, roff + x, col);
+        } else {
+          let d = ui_sdf_round_rect(f64_add(f64_from_i64(x), 0.5), fy, fcx, fcy, fhw, fhh, fr);
+          if f64_lt(d, 0.5) != 0 {
+            let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.5, d), 255.0)), 0, 255);
+            sw_blend_pixel(px, roff + x, ui_color_scale_alpha(col, cov));
+          }
+        }
+        x = x + 1;
+      }
+    }
+    y = y + 1;
+  }
+  return 0;
+}
+
+// 해석적 SDF 소프트 박스 그림자
+fn sw_draw_shadow(
+  px: i64, stride: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  rx: i64, ry: i64, rw: i64, rh: i64,
+  radius: i64, blur: i64, ox: i64, oy: i64, color: i64
+) -> i64 effects { mem } {
+  let sx = rx + ox;
+  let sy = ry + oy;
+  let x0 = ui_max_i64(sx - blur, cx0);
+  let y0 = ui_max_i64(sy - blur, cy0);
+  let x1 = ui_min_i64(sx + rw + blur, cx1);
+  let y1 = ui_min_i64(sy + rh + blur, cy1);
+  if x0 >= x1 || y0 >= y1 || blur <= 0 { return 0; }
+  let fcx = f64_add(f64_from_i64(sx), f64_mul(f64_from_i64(rw), 0.5));
+  let fcy = f64_add(f64_from_i64(sy), f64_mul(f64_from_i64(rh), 0.5));
+  let fhw = f64_mul(f64_from_i64(rw), 0.5);
+  let fhh = f64_mul(f64_from_i64(rh), 0.5);
+  let fr = f64_from_i64(radius);
+  let fbl = f64_from_i64(blur);
+  let mut y = y0;
+  while y < y1 {
+    let roff = y * stride;
+    let fy = f64_add(f64_from_i64(y), 0.5);
+    let mut x = x0;
+    while x < x1 {
+      let d = ui_sdf_round_rect(f64_add(f64_from_i64(x), 0.5), fy, fcx, fcy, fhw, fhh, fr);
+      if f64_lt(d, fbl) != 0 {
+        let mut t = 1.0;
+        if f64_lt(0.0, d) != 0 {
+          let u = f64_sub(1.0, f64_div(d, fbl));
+          t = f64_mul(u, u);
+        }
+        let cov = ui_clamp_i64(f64_to_i64(f64_mul(t, 255.0)), 0, 255);
+        if cov > 0 { sw_blend_pixel(px, roff + x, ui_color_scale_alpha(color, cov)); }
+      }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return 0;
+}
+
+// SDF 안티앨리어싱 선분 (오실로스코프·EQ 커브·SVG)
+fn sw_draw_line(
+  px: i64, stride: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  lx1: i64, ly1: i64, lx2: i64, ly2: i64,
+  thick_x100: i64, color: i64
+) -> i64 effects { mem } {
+  let half_t = f64_mul(f64_from_i64(ui_max_i64(thick_x100, 100)), 0.005);
+  let pad = f64_to_i64(half_t) + 2;
+  let x0 = ui_max_i64(ui_min_i64(lx1, lx2) - pad, cx0);
+  let y0 = ui_max_i64(ui_min_i64(ly1, ly2) - pad, cy0);
+  let x1 = ui_min_i64(ui_max_i64(lx1, lx2) + pad + 1, cx1);
+  let y1 = ui_min_i64(ui_max_i64(ly1, ly2) + pad + 1, cy1);
+  if x0 >= x1 || y0 >= y1 { return 0; }
+  let fx1 = f64_add(f64_from_i64(lx1), 0.5);
+  let fy1 = f64_add(f64_from_i64(ly1), 0.5);
+  let fx2 = f64_add(f64_from_i64(lx2), 0.5);
+  let fy2 = f64_add(f64_from_i64(ly2), 0.5);
+  let mut y = y0;
+  while y < y1 {
+    let roff = y * stride;
+    let fy = f64_add(f64_from_i64(y), 0.5);
+    let mut x = x0;
+    while x < x1 {
+      let d = f64_sub(ui_dist_point_seg(f64_add(f64_from_i64(x), 0.5), fy, fx1, fy1, fx2, fy2), half_t);
+      if f64_lt(d, 0.6) != 0 {
+        let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.6, d), 220.0)), 0, 255);
+        if cov > 0 { sw_blend_pixel(px, roff + x, ui_color_scale_alpha(color, cov)); }
+      }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return 0;
+}
+
+// SDF 원 + 테두리
+fn sw_draw_circle(
+  px: i64, stride: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  mx: i64, my: i64, r_x100: i64,
+  fill_c: i64, stroke_x100: i64, stroke_c: i64
+) -> i64 effects { mem } {
+  let fr = f64_mul(f64_from_i64(r_x100), 0.01);
+  let fsw = f64_mul(f64_from_i64(stroke_x100), 0.01);
+  let pad = f64_to_i64(f64_add(fr, fsw)) + 2;
+  let x0 = ui_max_i64(mx - pad, cx0);
+  let y0 = ui_max_i64(my - pad, cy0);
+  let x1 = ui_min_i64(mx + pad + 1, cx1);
+  let y1 = ui_min_i64(my + pad + 1, cy1);
+  if x0 >= x1 || y0 >= y1 { return 0; }
+  let fcx = f64_add(f64_from_i64(mx), 0.5);
+  let fcy = f64_add(f64_from_i64(my), 0.5);
+  let has_fill = ui_color_a(fill_c) > 0;
+  let has_stroke = stroke_x100 > 0 && ui_color_a(stroke_c) > 0;
+  let mut y = y0;
+  while y < y1 {
+    let roff = y * stride;
+    let fy = f64_add(f64_from_i64(y), 0.5);
+    let mut x = x0;
+    while x < x1 {
+      let d = ui_sdf_circle(f64_add(f64_from_i64(x), 0.5), fy, fcx, fcy, fr);
+      if f64_lt(d, 0.5) != 0 {
+        let cov = ui_clamp_i64(f64_to_i64(f64_mul(f64_sub(0.5, d), 255.0)), 0, 255);
+        if has_stroke && f64_lt(f64_sub(0.0, fsw), d) != 0 {
+          sw_blend_pixel(px, roff + x, ui_color_scale_alpha(stroke_c, cov));
+        } else if has_fill {
+          sw_blend_pixel(px, roff + x, ui_color_scale_alpha(fill_c, cov));
+        }
+      }
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return 0;
+}
+
+// SDF 아크 (노브·링 게이지용: start_deg_x100..end_deg_x100 을 폴리라인 세그먼트로 매끄럽게 전개)
+fn sw_draw_arc(
+  px: i64, stride: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  mx: i64, my: i64, r_x100: i64,
+  start_d: i64, end_d: i64, thick_x100: i64, color: i64
+) -> i64 effects { mem } {
+  let span = end_d - start_d;
+  if span == 0 || r_x100 <= 0 { return 0; }
+  let mut segs = abs(span) / 1000; // 10도당 1세그먼트
+  if segs < 8 { segs = 8; }
+  if segs > 48 { segs = 48; }
+  let fr = f64_mul(f64_from_i64(r_x100), 0.01);
+  let deg2rad = 0.017453292519943295;
+  let fcx = f64_from_i64(mx);
+  let fcy = f64_from_i64(my);
+  let mut prev_x = 0;
+  let mut prev_y = 0;
+  let mut i = 0;
+  while i <= segs {
+    let ang = f64_mul(f64_mul(f64_from_i64(start_d + (span * i) / segs), 0.01), deg2rad);
+    let nx = ui_f64_round_i64(f64_add(fcx, f64_mul(f64_cos(ang), fr)));
+    let ny = ui_f64_round_i64(f64_add(fcy, f64_mul(f64_sin(ang), fr)));
+    if i > 0 {
+      sw_draw_line(px, stride, cx0, cy0, cx1, cy1, prev_x, prev_y, nx, ny, thick_x100, color);
+    }
+    prev_x = nx;
+    prev_y = ny;
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 글리프 아틀라스 기반 한글/UTF-8 텍스트 블릿
+fn sw_draw_text(
+  px: i64, stride: i64, fa: i64,
+  cx0: i64, cy0: i64, cx1: i64, cy1: i64,
+  tx: i64, ty: i64, str_ptr: i64, str_len: i64,
+  font_size: i64, color: i64, flags: i64, max_w: i64
+) -> i64 effects { ffi, mem } {
+  if fa == 0 || str_ptr == 0 || str_len <= 0 || ui_color_a(color) == 0 { return 0; }
+  let fsz = ui_clamp_i64(font_size, 8, 96);
+  let tabular = bit_and(flags, 1);
+  let bold = bit_and(shr(flags, 1), 1);
+  let center_x = bit_and(shr(flags, 2), 1);
+  let right_x = bit_and(shr(flags, 3), 1);
+
+  let mut start_x = tx;
+  if (center_x != 0 || right_x != 0) && max_w > 0 {
+    let wh = mem_alloc(16);
+    if wh != 0 {
+      ui_text_measure(fa, str_ptr, str_len, fsz, flags, wh);
+      let tw = mem_get_i64(wh, 0);
+      mem_free(wh);
+      if center_x != 0 { start_x = tx + (max_w - tw) / 2; }
+      else if right_x != 0 { start_x = tx + max_w - tw; }
+    }
+  }
+
+  let cp_box = mem_alloc(8);
+  let g_box = mem_alloc(64);
+  if cp_box == 0 || g_box == 0 {
+    if cp_box != 0 { mem_free(cp_box); }
+    if g_box != 0 { mem_free(g_box); }
+    return 0;
+  }
+  let mut tab_adv = 0;
+  if tabular != 0 {
+    ui_font_get_glyph(fa, '0', fsz, bold, g_box);
+    tab_adv = mem_get_i64(g_box, 6);
+  }
+
+  let apx = mem_get_i64(fa, 0);
+  let aw = mem_get_i64(fa, 1);
+  let asc = (fsz * 85) / 100;
+  let line_h = (fsz * 13) / 10;
+  let mut pen_x = start_x;
+  let mut pen_y = ty;
+  let mut pos = 0;
+  while pos < str_len {
+    let adv_b = ui_utf8_next(str_ptr, pos, str_len, cp_box);
+    if adv_b <= 0 { break; }
+    let cp = mem_get_i64(cp_box, 0);
+    if cp == 10 {
+      pen_x = start_x;
+      pen_y = pen_y + line_h;
+    } else {
+      ui_font_get_glyph(fa, cp, fsz, bold, g_box);
+      let ax = mem_get_i64(g_box, 0);
+      let ay = mem_get_i64(g_box, 1);
+      let gw = mem_get_i64(g_box, 2);
+      let gh = mem_get_i64(g_box, 3);
+      let bx = mem_get_i64(g_box, 4);
+      let by = mem_get_i64(g_box, 5);
+      let mut adv = mem_get_i64(g_box, 6);
+      if tabular != 0 && cp >= '0' && cp <= '9' && tab_adv > 0 { adv = tab_adv; }
+
+      if max_w > 0 && pen_x + adv > tx + max_w && pen_x > start_x {
+        pen_x = start_x;
+        pen_y = pen_y + line_h;
+      }
+
+      if gw > 0 && gh > 0 {
+        let gx0 = pen_x + bx;
+        let gy0 = pen_y + asc - by;
+        let dx0 = ui_max_i64(gx0, cx0);
+        let dy0 = ui_max_i64(gy0, cy0);
+        let dx1 = ui_min_i64(gx0 + gw, cx1);
+        let dy1 = ui_min_i64(gy0 + gh, cy1);
+        let mut dy = dy0;
+        while dy < dy1 {
+          let sy = ay + (dy - gy0);
+          let roff = dy * stride;
+          let aoff = sy * aw + ax;
+          let mut dx = dx0;
+          while dx < dx1 {
+            let cov = mem_get_u8(apx, aoff + (dx - gx0));
+            if cov > 0 {
+              sw_blend_pixel(px, roff + dx, ui_color_scale_alpha(color, cov));
+            }
+            dx = dx + 1;
+          }
+          dy = dy + 1;
+        }
+      }
+      pen_x = pen_x + adv;
+    }
+    pos = pos + adv_b;
+  }
+  mem_free(cp_box);
+  mem_free(g_box);
+  return 0;
+}
+
+// ===================== DisplayList 전체 실행 진입점 =====================
+
+pub fn ui_render_sw(fb: i64, scene: i64, font_atlas: i64) -> i64 effects { ffi, mem } {
+  if fb == 0 || scene == 0 { return -1; }
+  let px = mem_get_i64(fb, 0);
+  let fw = mem_get_i64(fb, 1);
+  let fh = mem_get_i64(fb, 2);
+  let stride = mem_get_i64(fb, 3);
+  let cstk = mem_get_i64(fb, 5);
+  let mut cdepth = 0;
+  let mut cx0 = 0; let mut cy0 = 0;
+  let mut cx1 = fw; let mut cy1 = fh;
+
+  let cnt = ui_scene_count(scene);
+  let cmds = ui_scene_cmds_ptr(scene);
+  let mut i = 0;
+  while i < cnt {
+    let c = cmds + i * 128;
+    let op = mem_get_i64(c, 0);
+    if op == 1 {
+      // CMD_CLEAR
+      let col = mem_get_i64(c, 1);
+      if stride == fw {
+        sw_span_fill_or_blend(px, 0, 0, fw * fh, col);
+      } else {
+        let mut y = 0;
+        while y < fh { sw_span_fill_or_blend(px, y * stride, 0, fw, col); y = y + 1; }
+      }
+    } else if op == 2 {
+      sw_draw_rect(
+        px, stride, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3), mem_get_i64(c, 4),
+        mem_get_i64(c, 5), mem_get_i64(c, 6), mem_get_i64(c, 7), mem_get_i64(c, 8)
+      );
+    } else if op == 3 {
+      sw_draw_gradient(
+        px, stride, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3), mem_get_i64(c, 4),
+        mem_get_i64(c, 5), mem_get_i64(c, 6), mem_get_i64(c, 7), mem_get_i64(c, 8)
+      );
+    } else if op == 4 {
+      sw_draw_shadow(
+        px, stride, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3), mem_get_i64(c, 4),
+        mem_get_i64(c, 5), mem_get_i64(c, 6), mem_get_i64(c, 7), mem_get_i64(c, 8), mem_get_i64(c, 9)
+      );
+    } else if op == 5 {
+      sw_draw_line(
+        px, stride, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3), mem_get_i64(c, 4),
+        mem_get_i64(c, 5), mem_get_i64(c, 6)
+      );
+    } else if op == 6 {
+      sw_draw_circle(
+        px, stride, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3),
+        mem_get_i64(c, 4), mem_get_i64(c, 5), mem_get_i64(c, 6)
+      );
+    } else if op == 7 {
+      sw_draw_arc(
+        px, stride, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3),
+        mem_get_i64(c, 4), mem_get_i64(c, 5), mem_get_i64(c, 6), mem_get_i64(c, 7)
+      );
+    } else if op == 8 {
+      sw_draw_text(
+        px, stride, font_atlas, cx0, cy0, cx1, cy1,
+        mem_get_i64(c, 1), mem_get_i64(c, 2), mem_get_i64(c, 3), mem_get_i64(c, 4),
+        mem_get_i64(c, 5), mem_get_i64(c, 6), mem_get_i64(c, 7), mem_get_i64(c, 8)
+      );
+    } else if op == 9 {
+      // CMD_PUSH_CLIP
+      if cdepth < 32 {
+        mem_set_i64(cstk, cdepth * 4 + 0, cx0);
+        mem_set_i64(cstk, cdepth * 4 + 1, cy0);
+        mem_set_i64(cstk, cdepth * 4 + 2, cx1);
+        mem_set_i64(cstk, cdepth * 4 + 3, cy1);
+        cdepth = cdepth + 1;
+      }
+      let nx0 = mem_get_i64(c, 1);
+      let ny0 = mem_get_i64(c, 2);
+      let nx1 = nx0 + mem_get_i64(c, 3);
+      let ny1 = ny0 + mem_get_i64(c, 4);
+      cx0 = ui_max_i64(cx0, nx0);
+      cy0 = ui_max_i64(cy0, ny0);
+      cx1 = ui_min_i64(cx1, nx1);
+      cy1 = ui_min_i64(cy1, ny1);
+    } else if op == 10 {
+      // CMD_POP_CLIP
+      if cdepth > 0 {
+        cdepth = cdepth - 1;
+        cx0 = mem_get_i64(cstk, cdepth * 4 + 0);
+        cy0 = mem_get_i64(cstk, cdepth * 4 + 1);
+        cx1 = mem_get_i64(cstk, cdepth * 4 + 2);
+        cy1 = mem_get_i64(cstk, cdepth * 4 + 3);
+      }
+    } else if op == 11 {
+      // CMD_BLIT_RGBA (최근접 스케일 + 알파 합성)
+      let src = mem_get_i64(c, 1);
+      let sw = mem_get_i64(c, 2); let sh = mem_get_i64(c, 3);
+      let dx = mem_get_i64(c, 4); let dy = mem_get_i64(c, 5);
+      let dw = mem_get_i64(c, 6); let dh = mem_get_i64(c, 7);
+      let op_a = mem_get_i64(c, 8);
+      let bx0 = ui_max_i64(dx, cx0); let by0 = ui_max_i64(dy, cy0);
+      let bx1 = ui_min_i64(dx + dw, cx1); let by1 = ui_min_i64(dy + dh, cy1);
+      let mut y = by0;
+      while y < by1 {
+        let sy = ((y - dy) * sh) / dh;
+        let mut x = bx0;
+        while x < bx1 {
+          let sx = ((x - dx) * sw) / dw;
+          let scol = mem_get_u32(src, sy * sw + sx);
+          sw_blend_pixel(px, y * stride + x, ui_color_scale_alpha(scol, op_a));
+          x = x + 1;
+        }
+        y = y + 1;
+      }
+    } else if op == 12 {
+      // CMD_POLYLINE (옵션 하단 채우기 + 안티앨리어싱 선분 스트립)
+      let pts = mem_get_i64(c, 1);
+      let pcnt = mem_get_i64(c, 2);
+      let thk = mem_get_i64(c, 3);
+      let col = mem_get_i64(c, 4);
+      let fby = mem_get_i64(c, 5);
+      let fcol = mem_get_i64(c, 6);
+      let mut k = 0;
+      while k + 1 < pcnt {
+        let x1 = mem_get_i64(pts, k * 2);
+        let y1 = mem_get_i64(pts, k * 2 + 1);
+        let x2 = mem_get_i64(pts, (k + 1) * 2);
+        let y2 = mem_get_i64(pts, (k + 1) * 2 + 1);
+        if ui_color_a(fcol) > 0 && x2 > x1 {
+          let fx0 = ui_max_i64(x1, cx0);
+          let fx1 = ui_min_i64(x2, cx1);
+          let mut fx = fx0;
+          while fx < fx1 {
+            let iy = y1 + ((y2 - y1) * (fx - x1)) / (x2 - x1);
+            let fy0 = ui_max_i64(ui_min_i64(iy, fby), cy0);
+            let fy1 = ui_min_i64(ui_max_i64(iy, fby), cy1);
+            let mut fy = fy0;
+            while fy < fy1 {
+              sw_blend_pixel(px, fy * stride + fx, fcol);
+              fy = fy + 1;
+            }
+            fx = fx + 1;
+          }
+        }
+        sw_draw_line(px, stride, cx0, cy0, cx1, cy1, x1, y1, x2, y2, thk, col);
+        k = k + 1;
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ===================== 헤드리스 CI 시각 회귀 검증 도구 =====================
+
+pub fn ui_fb_hash_fnv64(fb: i64) -> i64 effects { mem } {
+  if fb == 0 { return 0; }
+  let px = mem_get_i64(fb, 0);
+  let w = mem_get_i64(fb, 1);
+  let h = mem_get_i64(fb, 2);
+  let stride = mem_get_i64(fb, 3);
+  let mut hash = 1469598103934665603;
+  let mut y = 0;
+  while y < h {
+    let mut x = 0;
+    while x < w {
+      hash = bit_xor(hash, mem_get_u32(px, y * stride + x));
+      hash = hash * 1099511628211;
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  return hash;
+}
+
+fn append_u64_dec(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  let tmp = mem_alloc(32);
+  let mut n = v;
+  let mut d = 0;
+  if n == 0 { mem_set_u8(tmp, 0, '0'); d = 1; }
+  while n > 0 {
+    mem_set_u8(tmp, d, '0' + (n % 10));
+    n = n / 10;
+    d = d + 1;
+  }
+  let mut p = pos;
+  while d > 0 {
+    d = d - 1;
+    mem_set_u8(buf, p, mem_get_u8(tmp, d));
+    p = p + 1;
+  }
+  mem_free(tmp);
+  return p;
+}
+
+// 0-Dep 바이너리 P6 PPM 이미지 덤프 (시각 검수 및 회귀 비교용)
+pub fn ui_fb_save_ppm(fb: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if fb == 0 || path == 0 { return -1; }
+  let px = mem_get_i64(fb, 0);
+  let w = mem_get_i64(fb, 1);
+  let h = mem_get_i64(fb, 2);
+  let stride = mem_get_i64(fb, 3);
+  let out = mem_alloc(64 + w * h * 3);
+  if out == 0 { return -1; }
+  mem_set_u8(out, 0, 'P'); mem_set_u8(out, 1, '6'); mem_set_u8(out, 2, 10);
+  let mut p = append_u64_dec(out, 3, w);
+  mem_set_u8(out, p, ' '); p = p + 1;
+  p = append_u64_dec(out, p, h);
+  mem_set_u8(out, p, 10); p = p + 1;
+  mem_set_u8(out, p, '2'); mem_set_u8(out, p + 1, '5'); mem_set_u8(out, p + 2, '5'); mem_set_u8(out, p + 3, 10);
+  p = p + 4;
+  let mut y = 0;
+  while y < h {
+    let mut x = 0;
+    while x < w {
+      let c = mem_get_u32(px, y * stride + x);
+      mem_set_u8(out, p, ui_color_r(c));
+      mem_set_u8(out, p + 1, ui_color_g(c));
+      mem_set_u8(out, p + 2, ui_color_b(c));
+      p = p + 3;
+      x = x + 1;
+    }
+    y = y + 1;
+  }
+  let wr = fs_write_bytes(path, out, p);
+  mem_free(out);
+  if wr != p { return -1; }
+  return 0;
+}

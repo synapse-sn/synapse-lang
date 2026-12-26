@@ -1,0 +1,182 @@
+// Synapse Lang SNN v4.0 Phase 4 실시간 48kHz 오디오 DSP 뉴로모픽 검증 테스트
+// 1) 48kHz / 128-샘플 4-클래스 오디오 분류 (무음노이즈 / 킥저역 / 중역하모닉 / 하이햇고역) 100% 달성
+// 2) 실시간 RSNN 스마트 노이즈 게이트(snn_dsp_process_gate_inplace) 노이즈 감쇠 & 신호 보존 검증
+// 3) 10,000블록(= 48kHz 오디오 26.7초 분량) 무할당 처리 속도 실측 (목표: 블록당 < 50us, 총 < 500ms)
+// 4) dsp_ui 위젯(dsp_meter_pack + ring_try_push) 실시간 텔레메트리 바인딩 검증
+
+use std.snn_dsp;
+use std.ring;
+use std.ui_theme;
+use std.ui_dom;
+use dsp_ui;
+
+// 결정론적 삼각파 근사 (Q16: period 샘플당 1주기, amp Q16)
+fn synth_tri(idx: i64, phase: i64, period: i64, amp: i64) -> i64 effects { pure } {
+  let mut p = period;
+  if p < 2 { p = 2; } else { }
+  let pos = (idx + phase) % p;
+  let half = sar(p, 1);
+  if half < 1 { return 0; }
+  if pos < half {
+    return (0 - amp) + (pos * amp * 2) / half;
+  }
+  return amp - ((pos - half) * amp * 2) / half;
+}
+
+// 4종 오디오 블록(128샘플, 48kHz) 합성:
+// cls=0: 저레벨 배경 노이즈 플로어
+// cls=1: 킥 드럼 / 서브베이스 펄스 (~100Hz + 어택 감쇠)
+// cls=2: 중역 하모닉 톤 (~750Hz 지속음)
+// cls=3: 고역 하이햇 트랜지언트 (고주파 교번 버스트 + 높은 Crest)
+fn synth_audio_block(buf: i64, n: i64, cls: i64, phase: i64) -> i64 effects { mem } {
+  let mut st = 13579246 + phase * 997 + cls * 31;
+  let mut i = 0;
+  while i < n {
+    let mut v = 0;
+    if cls == 0 {
+      // 미세 바닥 노이즈 (±1200 Q16 ≈ -35dBFS)
+      st = st * 6364136223846793005 + 1442695040888963407;
+      v = sar((bit_and(shr(st, 32), 4095) - 2048) * 16384, 16);
+    } else if cls == 1 {
+      // 저역 킥 펄스 (period=480 -> 100Hz, 초반 48샘플 강한 펀치)
+      let mut env = 56000 - i * 280;
+      if env < 12000 { env = 12000; }
+      v = synth_tri(i, phase, 480, env);
+    } else if cls == 2 {
+      // 중역 하모닉 톤 (period=64 -> 750Hz + 2차 배음, 일정 진폭)
+      v = synth_tri(i, phase, 64, 32768) + synth_tri(i, phase, 32, 12288);
+    } else {
+      // 고역 하이햇 트랜지언트 (초반 40샘플 날카로운 고주파 교번 + 감쇠)
+      st = st * 6364136223846793005 + 1442695040888963407;
+      let mut env = 62000 - i * 900;
+      if env < 2000 { env = 2000; }
+      let sgn = 1 - bit_and(i, 1) * 2; // 나이퀴스트 근접 초고주파 ZCR!
+      let jitter = bit_and(shr(st, 32), 16383) + 49152;
+      v = sar(sgn * env * jitter, 16);
+    }
+    mem_set_i64(buf, i, v);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn calc_block_mav(buf: i64, n: i64) -> i64 effects { mem } {
+  if n <= 0 { return 0; }
+  let mut s = 0;
+  let mut i = 0;
+  while i < n {
+    let mut v = mem_get_i64(buf, i);
+    if v < 0 { v = 0 - v; }
+    s = s + v;
+    i = i + 1;
+  }
+  return s / n;
+}
+
+fn test_dsp_audio_rsnn() -> i64 effects { io, mem } {
+  let det = snn_dsp_detector_new(48000, 4, 202604);
+  if det == 0 { return 101; }
+  let pcm = mem_alloc(128 * 8);
+  if pcm == 0 { snn_dsp_detector_free(det); return 102; }
+
+  // 1) 온라인 오디오 블록 학습 (서로 다른 위상 변화 포함!)
+  let mut ep = 0;
+  let mut streak = 0;
+  while ep < 100 && streak < 6 {
+    let mut ok = 0;
+    let mut cls = 0;
+    while cls < 4 {
+      snn_dsp_fe_reset(mem_get_i64(det, 0));
+      synth_audio_block(pcm, 128, cls, ep * 7);
+      ok = ok + snn_dsp_detector_train_block(det, pcm, 128, cls, 8192);
+      cls = cls + 1;
+    }
+    if ok == 4 { streak = streak + 1; } else { streak = 0; }
+    ep = ep + 1;
+  }
+
+  // 2) 미학습 위상(phase=137) 테스트 블록 4-클래스 정확도 검증
+  let mut test_ok = 0;
+  let mut cls = 0;
+  while cls < 4 {
+    snn_dsp_fe_reset(mem_get_i64(det, 0));
+    synth_audio_block(pcm, 128, cls, 137);
+    let pred = snn_dsp_detector_step(det, pcm, 128);
+    if pred == cls { test_ok = test_ok + 1; }
+    cls = cls + 1;
+  }
+  if test_ok != 4 {
+    mem_free(pcm);
+    snn_dsp_detector_free(det);
+    return 110 + test_ok;
+  }
+
+  // 3) 스마트 RSNN 노이즈 게이트 검증: 노이즈(cls=0) 연속 16블록 감쇠 vs 톤(cls=2) 복원
+  snn_dsp_detector_reset(det);
+  let mut b = 0;
+  let mut gated_noise_mav = 0;
+  while b < 16 {
+    synth_audio_block(pcm, 128, 0, b * 11);
+    let raw_mav = calc_block_mav(pcm, 128);
+    snn_dsp_process_gate_inplace(det, pcm, 128, 0);
+    gated_noise_mav = calc_block_mav(pcm, 128);
+    if b == 15 && gated_noise_mav * 3 >= raw_mav * 2 {
+      mem_free(pcm); snn_dsp_detector_free(det); return 120;
+    }
+    b = b + 1;
+  }
+  let g_closed = snn_dsp_get_gate_gain_q16(det);
+  b = 0;
+  while b < 8 {
+    snn_dsp_fe_reset(mem_get_i64(det, 0));
+    synth_audio_block(pcm, 128, 2, b * 13);
+    snn_dsp_process_gate_inplace(det, pcm, 128, 0);
+    b = b + 1;
+  }
+  let g_open = snn_dsp_get_gate_gain_q16(det);
+  if g_open <= g_closed + 20000 {
+    mem_free(pcm); snn_dsp_detector_free(det); return 125;
+  }
+
+  // 4) DSP UI 텔레메트리 바인딩 검증 (락프리 링 + dsp_meter_pack)
+  let mring = ring_new(64);
+  let pop_box = mem_alloc(8);
+  mem_set_i64(pop_box, 0, 0);
+  let env_milli = (snn_dsp_get_env_q16(det) * 1000) / 65536;
+  let gate_milli = (snn_dsp_get_gate_gain_q16(det) * 1000) / 65536;
+  ring_try_push(mring, dsp_meter_pack(env_milli, gate_milli));
+  let pop_ok = ring_try_pop(mring, pop_box);
+  let packed = mem_get_i64(pop_box, 0);
+  mem_free(pop_box);
+  ring_free(mring);
+  if pop_ok == 0 || packed <= 0 { mem_free(pcm); snn_dsp_detector_free(det); return 130; }
+
+  // 5) 실시간 레이턴시 벤치마크: 10,000블록 (48kHz 128-샘플 = 26.7초 오디오) 무할당 처리
+  synth_audio_block(pcm, 128, 1, 0);
+  let t0 = sys_time_ms();
+  let mut it = 0;
+  let mut chk = 0;
+  while it < 10000 {
+    chk = chk + snn_dsp_detector_step(det, pcm, 128);
+    it = it + 1;
+  }
+  let dt_ms = sys_time_ms() - t0;
+  let sparsity = snn_dsp_get_sparsity_q16(det);
+
+  mem_free(pcm);
+  snn_dsp_detector_free(det);
+
+  // 목표: 블록당 < 50us (10,000블록 < 500ms)
+  print_i64(4400);
+  print_i64(dt_ms);
+  print_i64(chk);
+  print_i64(sparsity);
+  if dt_ms >= 500 { return 140; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  let r = test_dsp_audio_rsnn();
+  if r != 0 { print_i64(r); return 1; }
+  return 0;
+}

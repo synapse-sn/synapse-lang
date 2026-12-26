@@ -1,0 +1,121 @@
+// Phase 0 GUI/FFI/SIMD ABI 검증 테스트 (tests/p0_gui_abi_test.sn)
+// - mem_get_u32 / mem_set_u32 (부호 없는 32비트 픽셀 R/W)
+// - simd_u32_fill (AVX2 8픽셀 + 스칼라 테일 + SSE2 폴백)
+// - simd_u32_blend (SSE2 2픽셀 동시 Porter-Duff SrcOver, a=0/128/255)
+// - fn_addr + dll_call0/4/12 (12인자 스택 전달 및 f64 레지스터 보존)
+// - std/ffi.sn C 구조체 패킹 헬퍼
+
+use std.ffi;
+
+fn cb_zero() -> i64 effects { pure } {
+  return 777;
+}
+
+fn cb_sum12(
+  a0: i64, a1: i64, a2: i64, a3: i64,
+  a4: i64, a5: i64, a6: i64, a7: i64,
+  a8: i64, a9: i64, a10: i64, a11: i64
+) -> i64 effects { pure } {
+  return a0 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6
+       + a6 * 7 + a7 * 8 + a8 * 9 + a9 * 10 + a10 * 11 + a11 * 12;
+}
+
+fn test_u32_and_simd() -> i64 effects { mem } {
+  let n = 19;
+  let buf = mem_alloc(n * 4);
+  if buf == 0 { return 1; }
+
+  // 1) mem_set_u32 / mem_get_u32 (최상위 비트 1인 0xFF112233 양수 Zero-Extend 확인)
+  mem_set_u32(buf, 0, 0xFF112233);
+  let v0 = mem_get_u32(buf, 0);
+  if v0 != 0xFF112233 { mem_free(buf); return 2; }
+
+  // 2) simd_u32_fill (AVX2 16픽셀 + 테일 3픽셀 = 19픽셀)
+  simd_u32_fill(buf, n, 0xFF0000FF); // 순수 파랑 (BGRA: B=FF, G=00, R=00, A=FF)
+  let mut i = 0;
+  while i < n {
+    if mem_get_u32(buf, i) != 0xFF0000FF { mem_free(buf); return 3; }
+    i = i + 1;
+  }
+
+  // 3) simd_u32_blend (alpha=0 -> 변화 없음)
+  simd_u32_blend(buf, n, 0x00FF0000);
+  if mem_get_u32(buf, 0) != 0xFF0000FF || mem_get_u32(buf, n - 1) != 0xFF0000FF {
+    mem_free(buf); return 4;
+  }
+
+  // 4) simd_u32_blend (alpha=128 빨강 0x80FF0000 위에 파랑 0xFF0000FF 합성)
+  // a256 = 128 + 1 = 129, inv_a = 127
+  // R = (255*129 + 0*127) >> 8 = 128 (0x80), G = 0, B = (0*129 + 255*127) >> 8 = 126 (0x7E), A = 255 (0xFF)
+  simd_u32_blend(buf, 17, 0x80FF0000);
+  i = 0;
+  while i < 17 {
+    let px = mem_get_u32(buf, i);
+    if px != 0xFF80007E { mem_free(buf); return 5; }
+    i = i + 1;
+  }
+  // 17 이후(17, 18)는 미변경 확인
+  if mem_get_u32(buf, 17) != 0xFF0000FF || mem_get_u32(buf, 18) != 0xFF0000FF {
+    mem_free(buf); return 6;
+  }
+
+  // 5) simd_u32_blend (alpha=255 -> 완전 덮어쓰기)
+  simd_u32_blend(buf, n, 0xFF123456);
+  if mem_get_u32(buf, 0) != 0xFF123456 || mem_get_u32(buf, n - 1) != 0xFF123456 {
+    mem_free(buf); return 7;
+  }
+
+  // 6) SSE2 폴백 경로 검증 (AVX2 비활성화 후 simd_u32_fill)
+  let saved_feat = cpu_features();
+  cpu_set_features(1);
+  simd_u32_fill(buf, n, 0xFFABCDEF);
+  cpu_set_features(saved_feat);
+  if mem_get_u32(buf, 0) != 0xFFABCDEF || mem_get_u32(buf, n - 1) != 0xFFABCDEF {
+    mem_free(buf); return 8;
+  }
+
+  mem_free(buf);
+  return 0;
+}
+
+fn test_callback_12args() -> i64 effects { ffi, mem } {
+  let x1 = 123.5;
+  let x2 = 456.25;
+  let z = ffi_call0_or(fn_addr(cb_zero), -1);
+  if z != 777 { return 11; }
+
+  // 1*1 + 2*2 + ... + 12*12 = 12*13*25/6 = 650
+  let s = ffi_call12_or(fn_addr(cb_sum12), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -1);
+  if s != 650 { return 12; }
+
+  // 호출 전후 f64 값 보존 확인
+  let chk = f64_to_i64(f64_mul(f64_add(x1, x2), 4.0));
+  if chk != 2319 { return 13; }
+
+  // ffi 구조체 패킹 검증
+  let st = mem_alloc(32);
+  ffi_zero(st, 32);
+  ffi_put_u16(st, 0, 0xBEEF);
+  ffi_put_u32(st, 4, 0xFFFFFF9C); // -100 as i32
+  ffi_put_i64(st, 8, 9876543210);
+  if ffi_get_u16(st, 0) != 0xBEEF { mem_free(st); return 14; }
+  if ffi_get_i32(st, 4) != -100 { mem_free(st); return 15; }
+  if ffi_get_i64(st, 8) != 9876543210 { mem_free(st); return 16; }
+  mem_free(st);
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, ffi, mem } {
+  let r1 = test_u32_and_simd();
+  if r1 != 0 {
+    print_i64(r1);
+    return r1;
+  }
+  let r2 = test_callback_12args();
+  if r2 != 0 {
+    print_i64(r2);
+    return r2;
+  }
+  print_i64(1000);
+  return 0;
+}

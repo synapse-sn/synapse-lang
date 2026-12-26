@@ -1,0 +1,117 @@
+// Synapse DSP UI 독립 라이브러리 — <dsp-scope> 실시간 오실로스코프 커스텀 태그 (packages/synapse-dsp-ui/src/tag_scope.sn)
+// - HTML 사용 예: <dsp-scope label="WAVEFORM" source="scope_ring" class="flex-1 rounded-xl" />
+// - std/ring.sn 락프리 링버퍼에서 PCM 샘플(milli -1000..1000) 소비 -> 상승 에지 제로크로싱 트리거 동기화 -> 안티앨리어싱 파형 렌더링
+
+use std.ring;
+use std.ui_math;
+use std.ui_scene;
+use std.ui_html;
+use std.ui_dom;
+use dsp_ui.dsp_tokens;
+
+// 노드별 파형 링 히스토리 (512샘플 + 커서): 헤더 16B ([0]=samples_buf(512*8), [1]=write_idx)
+fn scope_get_state(dom: i64, idx: i64) -> i64 effects { mem } {
+  let mut st = ui_dom_get_node_state(dom, idx);
+  if st == 0 {
+    st = mem_alloc(16);
+    let sb = mem_alloc(512 * 8);
+    if st != 0 && sb != 0 {
+      let mut i = 0;
+      while i < 512 { mem_set_i64(sb, i, 0); i = i + 1; }
+      mem_set_i64(st, 0, sb);
+      mem_set_i64(st, 1, 0);
+      ui_dom_set_node_state(dom, idx, st);
+    }
+  }
+  return st;
+}
+
+pub fn dsp_scope_drop(dom: i64, idx: i64, st: i64) -> i64 effects { mem } {
+  if st != 0 {
+    let sb = mem_get_i64(st, 0);
+    if sb != 0 { mem_free(sb); }
+    mem_free(st);
+  }
+  return 0;
+}
+
+pub fn dsp_scope_measure(dom: i64, idx: i64, avail_w: i64, out_wh: i64) -> i64 effects { mem } {
+  mem_set_i64(out_wh, 0, 260);
+  mem_set_i64(out_wh, 1, 140);
+  return 0;
+}
+
+pub fn dsp_scope_paint(dom: i64, idx: i64, scene: i64, rect: i64) -> i64 effects { mem } {
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+  if rw < 24 || rh < 24 { return 0; }
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let st = scope_get_state(dom, idx);
+  if st == 0 { return 0; }
+  let sb = mem_get_i64(st, 0);
+  let mut widx = mem_get_i64(st, 1);
+
+  // 락프리 링에서 샘플 드레인
+  let pl = mem_alloc(16);
+  if ui_html_get_attr(doc, idx, "source", pl) != 0 {
+    let rptr = ui_dom_get_resource_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+    if rptr != 0 {
+      let out_v = mem_alloc(8);
+      let mut drained = 0;
+      while drained < 256 && ring_try_pop(rptr, out_v) != 0 {
+        mem_set_i64(sb, bit_and(widx, 511), ui_clamp_i64(mem_get_i64(out_v, 0), -1000, 1000));
+        widx = widx + 1;
+        drained = drained + 1;
+      }
+      mem_free(out_v);
+    }
+  }
+  mem_set_i64(st, 1, widx);
+
+  // 배경 그리드 및 0dB 중심선
+  ui_draw_rect(scene, rx, ry, rw, rh, dsp_col_bg(), 10, 1, dsp_col_border());
+  let mid_y = ry + rh / 2;
+  ui_draw_rect(scene, rx + 8, mid_y, rw - 16, 1, dsp_col_border(), 0, 0, 0);
+  ui_draw_rect(scene, rx + 8, ry + rh / 4, rw - 16, 1, dsp_col_border_sub(), 0, 0, 0);
+  ui_draw_rect(scene, rx + 8, ry + (rh * 3) / 4, rw - 16, 1, dsp_col_border_sub(), 0, 0, 0);
+
+  if ui_html_get_attr(doc, idx, "label", pl) != 0 {
+    ui_draw_text(scene, rx + 12, ry + 8, src + mem_get_i64(pl, 0), mem_get_i64(pl, 1), 10, dsp_col_muted(), ui_text_flag_bold(), rw - 24);
+  }
+  mem_free(pl);
+
+  // 상승 에지 제로크로싱 트리거 탐색 (최근 256샘플 중)
+  let base = widx - 256;
+  let mut trig = 0;
+  let mut ti = 1;
+  while ti < 128 {
+    let s0 = mem_get_i64(sb, bit_and(base + ti - 1, 511));
+    let s1 = mem_get_i64(sb, bit_and(base + ti, 511));
+    if s0 <= 0 && s1 > 0 { trig = ti; break; }
+    ti = ti + 1;
+  }
+
+  // 96포인트 파형 폴리라인 빌드
+  let npts = 96;
+  let pts = mem_alloc(npts * 16);
+  if pts != 0 {
+    let pad_x = 10;
+    let plot_w = ui_max_i64(rw - pad_x * 2, 16);
+    let amp_h = ui_max_i64((rh - 28) / 2, 8);
+    let mut k = 0;
+    while k < npts {
+      let smp = mem_get_i64(sb, bit_and(base + trig + k, 511));
+      let px = rx + pad_x + (plot_w * k) / (npts - 1);
+      let py = mid_y - (smp * amp_h) / 1000;
+      mem_set_i64(pts, k * 2, px);
+      mem_set_i64(pts, k * 2 + 1, py);
+      k = k + 1;
+    }
+    ui_draw_push_clip(scene, rx + 2, ry + 2, rw - 4, rh - 4);
+    ui_draw_polyline(scene, pts, npts, 200, dsp_col_accent(), mid_y, ui_color_with_alpha(dsp_col_accent(), 32));
+    ui_draw_pop_clip(scene);
+    mem_free(pts);
+  }
+  return 0;
+}

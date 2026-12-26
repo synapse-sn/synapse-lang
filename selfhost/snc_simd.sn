@@ -698,8 +698,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 92, 0);
     return 0;
   }
-  // 86: f64_fma(a, b, c) -> FMA3 + 자동 Dekker/Veltkamp 무오차 SSE2 폴백
-  if bid == 86 {
+  // 86/103: f64_fma(a, b, c) / f64_fnma(a, b, c) -> FMA3 + 자동 Dekker/Veltkamp 무오차 SSE2 폴백
+  if bid == 86 || bid == 103 {
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
     parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
     parse_expr(c); expect_sym(c, ')');
@@ -707,14 +707,20 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 1, d1); // rcx = b
     e_mov_rm_rbp(c, 0, d0); // rax = a
     cset(c, 28, cget(c, 28) - 2);
+    if bid == 103 {
+      e_mov_imm(c, 10, shl(1, 63));
+      e_xor_rr(c, 0, 10);   // rax = -a -> (-a)*b + c == c - a*b
+    }
     let lfb = new_lbl(c);
     let ldn = new_lbl(c);
-    emit_check_feat_keep_rax(c, 4, lfb); // bit2 = FMA3
-    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax (a)
-    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9); // movq xmm1, rcx (b)
-    e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD2); // movq xmm2, rdx (c)
-    e4(c, 0xC4, 0xE2, 0xF1, 0xA9); e1(c, 0xC2); // vfmadd213sd xmm0, xmm1, xmm2
-    e_jmp(c, ldn);
+    if cget(c, 214) != 1 {
+      emit_check_feat_keep_rax(c, 4, lfb); // bit2 = FMA3 (--cpu sse2 시 VEX/FMA3 자체 생략!)
+      e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax (a)
+      e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC9); // movq xmm1, rcx (b)
+      e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD2); // movq xmm2, rdx (c)
+      e4(c, 0xC4, 0xE2, 0xF1, 0xA9); e1(c, 0xC2); // vfmadd213sd xmm0, xmm1, xmm2
+      e_jmp(c, ldn);
+    }
     // 순수 SSE2 Dekker TwoProd + Knuth TwoSum 무오차 폴백
     bind_lbl(c, lfb);
     e4(c, 0x48, 0x83, 0xEC, 32);
@@ -901,6 +907,396 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 92, 0);
     return 0;
   }
+  // 96: simd_u32_fill(dst, count, color_u32) -> AVX2 8픽셀 동시 채우기 + 스칼라 폴백
+  if bid == 96 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 2, 0);      // rdx = color_u32
+    e_mov_rm_rbp(c, 8, d1); // r8  = count
+    e_mov_rm_rbp(c, 0, d0); // rax = dst
+    cset(c, 28, cget(c, 28) - 2);
+    let lfb = new_lbl(c);
+    let lloop8 = new_lbl(c);
+    let ltail = new_lbl(c);
+    let ldone = new_lbl(c);
+    let lret = new_lbl(c);
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lret);                 // jle lret
+    emit_check_feat_keep_rax(c, 10, lfb); // AVX(2)+AVX2(8)
+    e4(c, 0xC5, 0xF9, 0x6E, 0xC2);       // vmovd xmm0, edx
+    e4(c, 0xC4, 0xE2, 0x7D, 0x18); e1(c, 0xC0); // vbroadcastss ymm0, xmm0
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    bind_lbl(c, lloop8);
+    e4(c, 0x4D, 0x8D, 0x51, 8);          // lea r10, [r9 + 8]
+    e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
+    e_jcc(c, 0xF, ltail);                // jg ltail
+    e4(c, 0xC4, 0xA1, 0x7C, 0x11); e2(c, 0x04, 0x88); // vmovups [rax + r9*4], ymm0
+    e4(c, 0x49, 0x83, 0xC1, 8);          // add r9, 8
+    e_jmp(c, lloop8);
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);             // cmp r9, r8
+    e_jcc(c, 0xD, ldone);                // jge ldone
+    e4(c, 0x42, 0x89, 0x14, 0x88);       // mov [rax + r9*4], edx
+    e4(c, 0x49, 0x83, 0xC1, 1);          // add r9, 1
+    e_jmp(c, ltail);
+    bind_lbl(c, ldone);
+    e3(c, 0xC5, 0xF8, 0x77);             // vzeroupper
+    e_jmp(c, lret);
+    bind_lbl(c, lfb);
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    let lfb_lp = new_lbl(c);
+    bind_lbl(c, lfb_lp);
+    e3(c, 0x4D, 0x39, 0xC1);             // cmp r9, r8
+    e_jcc(c, 0xD, lret);                 // jge lret
+    e4(c, 0x42, 0x89, 0x14, 0x88);       // mov [rax + r9*4], edx
+    e4(c, 0x49, 0x83, 0xC1, 1);          // add r9, 1
+    e_jmp(c, lfb_lp);
+    bind_lbl(c, lret);
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 97: simd_u32_blend(dst, count, color_u32) -> SSE2 2픽셀 동시 Porter-Duff SrcOver
+  if bid == 97 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 2, 0);      // rdx = color_u32 (0xAARRGGBB)
+    e_mov_rm_rbp(c, 8, d1); // r8  = count
+    e_mov_rm_rbp(c, 0, d0); // rax = dst
+    cset(c, 28, cget(c, 28) - 2);
+    let lsolid = new_lbl(c);
+    let lloop2 = new_lbl(c);
+    let ltail1 = new_lbl(c);
+    let lret = new_lbl(c);
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lret);                 // jle lret
+    e3(c, 0x41, 0x89, 0xD2);             // mov r10d, edx
+    e4(c, 0x41, 0xC1, 0xEA, 24);         // shr r10d, 24 (r10d = alpha)
+    e3(c, 0x45, 0x85, 0xD2);             // test r10d, r10d
+    e_jcc(c, 0x4, lret);                 // jz lret
+    e3(c, 0x41, 0x81, 0xFA); e_u32(c, 255); // cmp r10d, 255
+    e_jcc(c, 0x4, lsolid);               // je lsolid
+    e3(c, 0x45, 0x89, 0xD3);             // mov r11d, r10d
+    e4(c, 0x41, 0xC1, 0xEB, 7);          // shr r11d, 7
+    e3(c, 0x45, 0x01, 0xDA);             // add r10d, r11d (a256)
+    e2(c, 0x41, 0xBB); e_u32(c, 256);    // mov r11d, 256
+    e3(c, 0x45, 0x29, 0xD3);             // sub r11d, r10d (inv_a)
+    e4(c, 0x66, 0x0F, 0xEF, 0xED);       // pxor xmm5, xmm5
+    e4(c, 0x66, 0x41, 0x0F, 0x6E); e1(c, 0xDB); // movd xmm3, r11d
+    e4(c, 0xF2, 0x0F, 0x70, 0xDB); e1(c, 0x00); // pshuflw xmm3, xmm3, 0
+    e4(c, 0x66, 0x0F, 0x70, 0xDB); e1(c, 0x00); // pshufd xmm3, xmm3, 0
+    e4(c, 0x66, 0x41, 0x0F, 0x6E); e1(c, 0xE2); // movd xmm4, r10d
+    e4(c, 0xF2, 0x0F, 0x70, 0xE4); e1(c, 0x00); // pshuflw xmm4, xmm4, 0
+    e4(c, 0x66, 0x0F, 0x70, 0xE4); e1(c, 0x00); // pshufd xmm4, xmm4, 0
+    e2(c, 0x81, 0xCA); e_u32(c, 0xFF000000);    // or edx, 0xFF000000
+    e4(c, 0x66, 0x0F, 0x6E, 0xD2);       // movd xmm2, edx
+    e4(c, 0x66, 0x0F, 0x70, 0xD2); e1(c, 0x00); // pshufd xmm2, xmm2, 0
+    e4(c, 0x66, 0x0F, 0x60, 0xD5);       // punpcklbw xmm2, xmm5
+    e4(c, 0x66, 0x0F, 0xD5, 0xD4);       // pmullw xmm2, xmm4
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    bind_lbl(c, lloop2);
+    e4(c, 0x4D, 0x8D, 0x51, 2);          // lea r10, [r9 + 2]
+    e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
+    e_jcc(c, 0xF, ltail1);               // jg ltail1
+    e4(c, 0xF3, 0x42, 0x0F, 0x7E); e2(c, 0x04, 0x88); // movq xmm0, [rax + r9*4]
+    e4(c, 0x66, 0x0F, 0x60, 0xC5);       // punpcklbw xmm0, xmm5
+    e4(c, 0x66, 0x0F, 0xD5, 0xC3);       // pmullw xmm0, xmm3
+    e4(c, 0x66, 0x0F, 0xFD, 0xC2);       // paddw xmm0, xmm2
+    e4(c, 0x66, 0x0F, 0x71, 0xD0); e1(c, 8); // psrlw xmm0, 8
+    e4(c, 0x66, 0x0F, 0x67, 0xC5);       // packuswb xmm0, xmm5
+    e4(c, 0x66, 0x42, 0x0F, 0xD6); e2(c, 0x04, 0x88); // movq [rax + r9*4], xmm0
+    e4(c, 0x49, 0x83, 0xC1, 2);          // add r9, 2
+    e_jmp(c, lloop2);
+    bind_lbl(c, ltail1);
+    e3(c, 0x4D, 0x39, 0xC1);             // cmp r9, r8
+    e_jcc(c, 0xD, lret);                 // jge lret
+    e4(c, 0x66, 0x42, 0x0F, 0x6E); e2(c, 0x04, 0x88); // movd xmm0, [rax + r9*4]
+    e4(c, 0x66, 0x0F, 0x60, 0xC5);       // punpcklbw xmm0, xmm5
+    e4(c, 0x66, 0x0F, 0xD5, 0xC3);       // pmullw xmm0, xmm3
+    e4(c, 0x66, 0x0F, 0xFD, 0xC2);       // paddw xmm0, xmm2
+    e4(c, 0x66, 0x0F, 0x71, 0xD0); e1(c, 8); // psrlw xmm0, 8
+    e4(c, 0x66, 0x0F, 0x67, 0xC5);       // packuswb xmm0, xmm5
+    e4(c, 0x66, 0x42, 0x0F, 0x7E); e2(c, 0x04, 0x88); // movd [rax + r9*4], xmm0
+    e_jmp(c, lret);
+    bind_lbl(c, lsolid);
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    let ls_lp = new_lbl(c);
+    bind_lbl(c, ls_lp);
+    e3(c, 0x4D, 0x39, 0xC1);             // cmp r9, r8
+    e_jcc(c, 0xD, lret);                 // jge lret
+    e4(c, 0x42, 0x89, 0x14, 0x88);       // mov [rax + r9*4], edx
+    e4(c, 0x49, 0x83, 0xC1, 1);          // add r9, 1
+    e_jmp(c, ls_lp);
+    bind_lbl(c, lret);
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 99: simd_i64_q16_dot(a_ptr, b_ptr, n) -> AVX2 4-lane vpmuldq + i32 가드 + 최종 sar 16 (비트 100% 결정론)
+  if bid == 99 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8  = n
+    e_mov_rm_rbp(c, 2, d1); // rdx = b_ptr
+    e_mov_rm_rbp(c, 1, d0); // rcx = a_ptr
+    cset(c, 28, cget(c, 28) - 2);
+    let lfb = new_lbl(c);
+    let lloop4 = new_lbl(c);
+    let lsc1 = new_lbl(c);
+    let lvu = new_lbl(c);
+    let ltail = new_lbl(c);
+    let ldone = new_lbl(c);
+    let lzero = new_lbl(c);
+    let lend = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xDB);             // xor r11, r11 (scalar acc)
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9   (i = 0)
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lzero);                // jle lzero
+    emit_check_feat_keep_rax(c, 10, lfb); // AVX(2)+AVX2(8)
+    e4(c, 0xC5, 0xFD, 0xEF, 0xC0);       // vpxor ymm0, ymm0, ymm0
+    bind_lbl(c, lloop4);
+    e4(c, 0x4D, 0x8D, 0x51, 4);          // lea r10, [r9 + 4]
+    e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
+    e_jcc(c, 0xF, lvu);                  // jg lvu
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x0C, 0xC9); // vmovdqu ymm1, [rcx + r9*8]
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x14, 0xCA); // vmovdqu ymm2, [rdx + r9*8]
+    // signed i32 범위 가드: (hi32 ^ (lo32 >>s 31)) == 0
+    e4(c, 0xC5, 0xE5, 0x72, 0xE1); e1(c, 31);         // vpsrad ymm3, ymm1, 31
+    e4(c, 0xC5, 0xFD, 0x70, 0xDB); e1(c, 0xA0);       // vpshufd ymm3, ymm3, 0xA0
+    e4(c, 0xC5, 0xE5, 0xEF, 0xD9);                    // vpxor ymm3, ymm3, ymm1
+    e4(c, 0xC5, 0xDD, 0x72, 0xE2); e1(c, 31);         // vpsrad ymm4, ymm2, 31
+    e4(c, 0xC5, 0xFD, 0x70, 0xE4); e1(c, 0xA0);       // vpshufd ymm4, ymm4, 0xA0
+    e4(c, 0xC5, 0xDD, 0xEF, 0xE2);                    // vpxor ymm4, ymm4, ymm2
+    e4(c, 0xC5, 0xE5, 0xEB, 0xDC);                    // vpor ymm3, ymm3, ymm4
+    e4(c, 0xC5, 0xFD, 0x70, 0xDB); e1(c, 0xF5);       // vpshufd ymm3, ymm3, 0xF5
+    e4(c, 0xC4, 0xE2, 0x7D, 0x17); e1(c, 0xDB);       // vptest ymm3, ymm3
+    e_jcc(c, 0x5, lsc1);                              // jnz lsc1 (i32 초과 원소 안전 폴백)
+    e4(c, 0xC4, 0xE2, 0x75, 0x28); e1(c, 0xCA);       // vpmuldq ymm1, ymm1, ymm2
+    e4(c, 0xC5, 0xFD, 0xD4, 0xC1);                    // vpaddq ymm0, ymm0, ymm1
+    e4(c, 0x49, 0x83, 0xC1, 4);                       // add r9, 4
+    e_jmp(c, lloop4);
+    bind_lbl(c, lsc1);
+    e4(c, 0x4E, 0x8B, 0x14, 0xC9);                    // mov r10, [rcx + r9*8]
+    e4(c, 0x4E, 0x0F, 0xAF, 0x14); e1(c, 0xCA);       // imul r10, [rdx + r9*8]
+    e3(c, 0x4D, 0x01, 0xD3);                          // add r11, r10
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, lloop4);
+    bind_lbl(c, lvu);
+    // 수평 합산 ymm0 -> rax
+    e4(c, 0xC4, 0xE3, 0x7D, 0x39); e2(c, 0xC1, 1);    // vextracti128 xmm1, ymm0, 1
+    e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
+    e4(c, 0xC5, 0xF1, 0x73, 0xD8); e1(c, 8);          // vpsrldq xmm1, xmm0, 8
+    e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
+    e4(c, 0xC4, 0xE1, 0xF9, 0x7E); e1(c, 0xC0);       // vmovq rax, xmm0
+    e3(c, 0x49, 0x01, 0xC3);                          // add r11, rax
+    e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
+    bind_lbl(c, lfb);
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);                          // cmp r9, r8
+    e_jcc(c, 0xD, ldone);                             // jge ldone
+    e4(c, 0x4E, 0x8B, 0x14, 0xC9);                    // mov r10, [rcx + r9*8]
+    e4(c, 0x4E, 0x0F, 0xAF, 0x14); e1(c, 0xCA);       // imul r10, [rdx + r9*8]
+    e3(c, 0x4D, 0x01, 0xD3);                          // add r11, r10
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, ltail);
+    bind_lbl(c, ldone);
+    e3(c, 0x4C, 0x89, 0xD8);                          // mov rax, r11
+    e4(c, 0x48, 0xC1, 0xF8, 16);                      // sar rax, 16
+    e_jmp(c, lend);
+    bind_lbl(c, lzero);
+    e_xor_rr(c, 0, 0);
+    bind_lbl(c, lend);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 100: simd_i64_q16_axpy(dst, src, scale_q16, n) -> dst[i] += sar(src[i]*scale_q16, 16)
+  if bid == 100 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);       // r8  = n
+    e_mov_rm_rbp(c, 11, d2); // r11 = scale_q16
+    e_mov_rm_rbp(c, 2, d1);  // rdx = src
+    e_mov_rm_rbp(c, 0, d0);  // rax = dst
+    cset(c, 28, cget(c, 28) - 3);
+    let lfb = new_lbl(c);
+    let lloop4 = new_lbl(c);
+    let lsc1 = new_lbl(c);
+    let lvu = new_lbl(c);
+    let ltail = new_lbl(c);
+    let lret = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lret);                 // jle lret
+    emit_check_feat_keep_rax(c, 10, lfb); // AVX(2)+AVX2(8)
+    // scale_q16가 signed i32 범위인지 1회 검증
+    e3(c, 0x4D, 0x63, 0xD3);             // movsxd r10, r11d
+    e3(c, 0x4D, 0x39, 0xDA);             // cmp r10, r11
+    e_jcc(c, 0x5, lfb);                  // jne lfb
+    e4(c, 0xC4, 0xC1, 0xF9, 0x6E); e1(c, 0xEB); // vmovq xmm5, r11
+    e4(c, 0xC4, 0xE2, 0x7D, 0x59); e1(c, 0xED); // vpbroadcastq ymm5, xmm5
+    bind_lbl(c, lloop4);
+    e4(c, 0x4D, 0x8D, 0x51, 4);          // lea r10, [r9 + 4]
+    e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
+    e_jcc(c, 0xF, lvu);                  // jg lvu
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x14, 0xCA); // vmovdqu ymm2, [rdx + r9*8]
+    e4(c, 0xC5, 0xE5, 0x72, 0xE2); e1(c, 31);         // vpsrad ymm3, ymm2, 31
+    e4(c, 0xC5, 0xFD, 0x70, 0xDB); e1(c, 0xA0);       // vpshufd ymm3, ymm3, 0xA0
+    e4(c, 0xC5, 0xE5, 0xEF, 0xDA);                    // vpxor ymm3, ymm3, ymm2
+    e4(c, 0xC5, 0xFD, 0x70, 0xDB); e1(c, 0xF5);       // vpshufd ymm3, ymm3, 0xF5
+    e4(c, 0xC4, 0xE2, 0x7D, 0x17); e1(c, 0xDB);       // vptest ymm3, ymm3
+    e_jcc(c, 0x5, lsc1);                              // jnz lsc1
+    e4(c, 0xC4, 0xE2, 0x6D, 0x28); e1(c, 0xCD);       // vpmuldq ymm1, ymm2, ymm5
+    // 64비트 부호 산술 우시프트 16: (p >>u 16) | (sign_mask << 48)
+    e4(c, 0xC5, 0xE5, 0x72, 0xE1); e1(c, 31);         // vpsrad ymm3, ymm1, 31
+    e4(c, 0xC5, 0xFD, 0x70, 0xDB); e1(c, 0xF5);       // vpshufd ymm3, ymm3, 0xF5
+    e4(c, 0xC5, 0xE5, 0x73, 0xF3); e1(c, 48);         // vpsllq ymm3, ymm3, 48
+    e4(c, 0xC5, 0xF5, 0x73, 0xD1); e1(c, 16);         // vpsrlq ymm1, ymm1, 16
+    e4(c, 0xC5, 0xF5, 0xEB, 0xCB);                    // vpor ymm1, ymm1, ymm3
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x14, 0xC8); // vmovdqu ymm2, [rax + r9*8]
+    e4(c, 0xC5, 0xED, 0xD4, 0xD1);                    // vpaddq ymm2, ymm2, ymm1
+    e4(c, 0xC4, 0xA1, 0x7E, 0x7F); e2(c, 0x14, 0xC8); // vmovdqu [rax + r9*8], ymm2
+    e4(c, 0x49, 0x83, 0xC1, 4);                       // add r9, 4
+    e_jmp(c, lloop4);
+    bind_lbl(c, lsc1);
+    e4(c, 0x4A, 0x8B, 0x0C, 0xCA);                    // mov rcx, [rdx + r9*8]
+    e4(c, 0x49, 0x0F, 0xAF, 0xCB);                    // imul rcx, r11
+    e4(c, 0x48, 0xC1, 0xF9, 16);                      // sar rcx, 16
+    e4(c, 0x4A, 0x01, 0x0C, 0xC8);                    // add [rax + r9*8], rcx
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, lloop4);
+    bind_lbl(c, lvu);
+    e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
+    bind_lbl(c, lfb);
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);                          // cmp r9, r8
+    e_jcc(c, 0xD, lret);                              // jge lret
+    e4(c, 0x4A, 0x8B, 0x0C, 0xCA);                    // mov rcx, [rdx + r9*8]
+    e4(c, 0x49, 0x0F, 0xAF, 0xCB);                    // imul rcx, r11
+    e4(c, 0x48, 0xC1, 0xF9, 16);                      // sar rcx, 16
+    e4(c, 0x4A, 0x01, 0x0C, 0xC8);                    // add [rax + r9*8], rcx
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, ltail);
+    bind_lbl(c, lret);
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 101: simd_i64_add_vec(dst, src, n) -> AVX2 4-lane vpaddq (희소 스파이크 이벤트 누적 핵심)
+  if bid == 101 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8  = n
+    e_mov_rm_rbp(c, 2, d1); // rdx = src
+    e_mov_rm_rbp(c, 0, d0); // rax = dst
+    cset(c, 28, cget(c, 28) - 2);
+    let lfb = new_lbl(c);
+    let lloop4 = new_lbl(c);
+    let lvu = new_lbl(c);
+    let ltail = new_lbl(c);
+    let lret = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lret);                 // jle lret
+    emit_check_feat_keep_rax(c, 10, lfb); // AVX(2)+AVX2(8)
+    bind_lbl(c, lloop4);
+    e4(c, 0x4D, 0x8D, 0x51, 4);          // lea r10, [r9 + 4]
+    e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
+    e_jcc(c, 0xF, lvu);                  // jg lvu
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x0C, 0xC8); // vmovdqu ymm1, [rax + r9*8]
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x14, 0xCA); // vmovdqu ymm2, [rdx + r9*8]
+    e4(c, 0xC5, 0xF5, 0xD4, 0xCA);                    // vpaddq ymm1, ymm1, ymm2
+    e4(c, 0xC4, 0xA1, 0x7E, 0x7F); e2(c, 0x0C, 0xC8); // vmovdqu [rax + r9*8], ymm1
+    e4(c, 0x49, 0x83, 0xC1, 4);                       // add r9, 4
+    e_jmp(c, lloop4);
+    bind_lbl(c, lvu);
+    e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
+    bind_lbl(c, lfb);
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);                          // cmp r9, r8
+    e_jcc(c, 0xD, lret);                              // jge lret
+    e4(c, 0x4A, 0x8B, 0x0C, 0xCA);                    // mov rcx, [rdx + r9*8]
+    e4(c, 0x4A, 0x01, 0x0C, 0xC8);                    // add [rax + r9*8], rcx
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, ltail);
+    bind_lbl(c, lret);
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
+  // 102: simd_bm_andnot(dst_dead, alive_bm, mark_bm, n_words) -> AVX2 256객체/명령 vpandn/vpand 스위핑! (any_dead 0|1 반환)
+  if bid == 102 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8  = n_words
+    e_mov_rm_rbp(c, 2, d2); // rdx = mark_bm
+    e_mov_rm_rbp(c, 1, d1); // rcx = alive_bm
+    e_mov_rm_rbp(c, 0, d0); // rax = dst_dead
+    cset(c, 28, cget(c, 28) - 3);
+    let lfb = new_lbl(c);
+    let lloop4 = new_lbl(c);
+    let lvu = new_lbl(c);
+    let lvu_zero = new_lbl(c);
+    let ltail = new_lbl(c);
+    let lret = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9   (i = 0)
+    e3(c, 0x4D, 0x31, 0xD2);             // xor r10, r10 (any_dead = 0)
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lret);                 // jle lret
+    emit_check_feat_keep_rax(c, 10, lfb); // AVX(2)+AVX2(8)
+    e4(c, 0xC5, 0xFD, 0xEF, 0xC0);       // vpxor ymm0, ymm0, ymm0 (dead OR acc)
+    bind_lbl(c, lloop4);
+    e4(c, 0x4D, 0x8D, 0x59, 4);          // lea r11, [r9 + 4]
+    e3(c, 0x4D, 0x39, 0xC3);             // cmp r11, r8
+    e_jcc(c, 0xF, lvu);                  // jg lvu
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x0C, 0xC9); // vmovdqu ymm1, [rcx + r9*8] (alive)
+    e4(c, 0xC4, 0xA1, 0x7E, 0x6F); e2(c, 0x14, 0xCA); // vmovdqu ymm2, [rdx + r9*8] (mark)
+    e4(c, 0xC5, 0xED, 0xDF, 0xD9);                    // vpandn ymm3, ymm2, ymm1 (dead = ~mark & alive)
+    e4(c, 0xC5, 0xF5, 0xDB, 0xCA);                    // vpand ymm1, ymm1, ymm2  (alive &= mark)
+    e4(c, 0xC4, 0xA1, 0x7E, 0x7F); e2(c, 0x1C, 0xC8); // vmovdqu [rax + r9*8], ymm3
+    e4(c, 0xC4, 0xA1, 0x7E, 0x7F); e2(c, 0x0C, 0xC9); // vmovdqu [rcx + r9*8], ymm1
+    e4(c, 0xC5, 0xFD, 0xEB, 0xC3);                    // vpor ymm0, ymm0, ymm3
+    e4(c, 0x49, 0x83, 0xC1, 4);                       // add r9, 4
+    e_jmp(c, lloop4);
+    bind_lbl(c, lvu);
+    e4(c, 0xC4, 0xE2, 0x7D, 0x17); e1(c, 0xC0);       // vptest ymm0, ymm0
+    e_jcc(c, 0x4, lvu_zero);                          // jz lvu_zero
+    e4(c, 0x49, 0x83, 0xCA, 1);                       // or r10, 1
+    bind_lbl(c, lvu_zero);
+    e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
+    bind_lbl(c, lfb);
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);                          // cmp r9, r8
+    e_jcc(c, 0xD, lret);                              // jge lret
+    e4(c, 0x4E, 0x8B, 0x1C, 0xCA);                    // mov r11, [rdx + r9*8] (mark)
+    e3(c, 0x49, 0xF7, 0xD3);                          // not r11               (~mark)
+    e4(c, 0x4E, 0x23, 0x1C, 0xC9);                    // and r11, [rcx + r9*8] (dead = ~mark & alive)
+    e4(c, 0x4E, 0x89, 0x1C, 0xC8);                    // mov [rax + r9*8], r11
+    e3(c, 0x4D, 0x0B, 0xD3);                          // or r10, r11
+    e4(c, 0x4E, 0x8B, 0x1C, 0xCA);                    // mov r11, [rdx + r9*8] (mark)
+    e4(c, 0x4E, 0x21, 0x1C, 0xC9);                    // and [rcx + r9*8], r11 (alive &= mark)
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, ltail);
+    bind_lbl(c, lret);
+    e2(c, 0x31, 0xC0);                                // xor eax, eax
+    e3(c, 0x4D, 0x85, 0xD2);                          // test r10, r10
+    e3(c, 0x0F, 0x95, 0xC0);                          // setnz al
+    cset(c, 92, 0);
+    return 0;
+  }
   return 0;
 }
 
@@ -908,6 +1304,10 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
 pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
   if l == 7 {
     if eq7(s, p, l, 'f', '6', '4', '_', 'f', 'm', 'a') { return 86; }
+    return 0;
+  }
+  if l == 8 {
+    if eq4(s, p, 4, 'f', '6', '4', '_') && eq4(s, p + 4, 4, 'f', 'n', 'm', 'a') { return 103; }
     return 0;
   }
   if l == 10 {
@@ -921,6 +1321,8 @@ pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } 
     if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' && eq4(s, p + 7, 4, 'l', 'o', 'a', 'd') { return 70; }
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '3', '2') { return 75; }
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '3', '2') { return 76; }
+    if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'u', '3', '2') { return 75; }
+    if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'u', '3', '2') { return 76; }
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '6', '4') { return 90; }
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '6', '4') { return 91; }
     return 0;
@@ -936,9 +1338,11 @@ pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } 
   }
   if l == 13 {
     if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq4(s, p + 9, 4, 'g', 'a', 'i', 'n') { return 83; }
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'u', '3', '2') && ch_at(s, p + 8) == '_' && eq4(s, p + 9, 4, 'f', 'i', 'l', 'l') { return 96; }
     return 0;
   }
   if l == 14 {
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'u', '3', '2') && ch_at(s, p + 8) == '_' && eq5(s, p + 9, 5, 'b', 'l', 'e', 'n', 'd') { return 97; }
     if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq5(s, p + 5, 5, 'f', '3', '2', 'x', '4') && ch_at(s, p + 10) == '_' {
       if eq3(s, p + 11, 3, 'a', 'd', 'd') { return 77; }
       if eq3(s, p + 11, 3, 'm', 'u', 'l') { return 78; }
@@ -948,11 +1352,23 @@ pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } 
       if eq3(s, p + 11, 3, 'm', 'u', 'l') { return 80; }
       if eq3(s, p + 11, 3, 'f', 'm', 'a') { return 81; }
     }
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq2(s, p + 5, 2, 'b', 'm') && ch_at(s, p + 7) == '_' && eq6(s, p + 8, 6, 'a', 'n', 'd', 'n', 'o', 't') {
+      return 102;
+    }
     return 0;
   }
   if l == 16 {
     if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq7(s, p + 9, 7, 'm', 'a', 'c', '_', 'b', 'u', 'f') { return 84; }
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'i', '6', '4') && ch_at(s, p + 8) == '_' {
+      if eq3(s, p + 9, 3, 'q', '1', '6') && ch_at(s, p + 12) == '_' && eq3(s, p + 13, 3, 'd', 'o', 't') { return 99; }
+      if eq3(s, p + 9, 3, 'a', 'd', 'd') && ch_at(s, p + 12) == '_' && eq3(s, p + 13, 3, 'v', 'e', 'c') { return 101; }
+    }
     if eq4(s, p, 4, 'c', 'p', 'u', '_') && eq4(s, p + 4, 4, 's', 'e', 't', '_') && eq4(s, p + 8, 4, 'f', 'e', 'a', 't') && eq4(s, p + 12, 4, 'u', 'r', 'e', 's') { return 89; }
+    return 0;
+  }
+  if l == 17 {
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'i', '6', '4') && ch_at(s, p + 8) == '_'
+      && eq3(s, p + 9, 3, 'q', '1', '6') && ch_at(s, p + 12) == '_' && eq4(s, p + 13, 4, 'a', 'x', 'p', 'y') { return 100; }
     return 0;
   }
   if l == 22 {

@@ -1,0 +1,105 @@
+// Phase 3 DisplayList + AVX2 SDF 소프트웨어 래스터라이저 + 한글 글리프 아틀라스 검증 (tests/ui_render_golden_test.sn)
+
+use std.ui_theme;
+use std.ui_scene;
+use std.ui_text;
+use std.ui_render_sw;
+
+pub fn main() -> i64 effects { io, fs_write, ffi, mem } {
+  let th = ui_theme_dark();
+  let sc = ui_scene_new(1024);
+  let fb = ui_fb_new(640, 360);
+  // 1) 결정적 0-Dep 모드(use_os_font=0) 헤드리스 골든 해시 일관성 검증
+  let fa_det = ui_font_atlas_new(0);
+  if th == 0 || sc == 0 || fb == 0 || fa_det == 0 { return 1; }
+
+  ui_scene_begin(sc, 640, 360);
+  ui_draw_clear(sc, ui_theme_get(th, ui_tok_bg()));
+  ui_draw_shadow(sc, 40, 40, 260, 140, 12, 12, 0, 4, ui_rgba(0, 0, 0, 110));
+  ui_draw_rect(sc, 40, 40, 260, 140, ui_theme_get(th, ui_tok_surface()), 12, 1, ui_theme_get(th, ui_tok_border()));
+  ui_draw_gradient(sc, 60, 60, 220, 36, ui_rgb(59, 130, 246), ui_rgb(255, 90, 0), 8, 1);
+  ui_draw_text_cstr(sc, 60, 70, "SYNAPSE UI 12.5 dB", 16, ui_rgb(255, 255, 255), ui_text_flag_tabular() + ui_text_flag_center_x(), 220);
+  ui_draw_arc(sc, 450, 130, 4200, 13500, 34000, 500, ui_rgb(255, 90, 0));
+  ui_draw_circle(sc, 450, 130, 3000, ui_rgb(30, 30, 36), 200, ui_rgba(255, 255, 255, 80));
+
+  // 폴리라인 파형 테스트
+  let pts = mem_alloc(16 * 16);
+  let mut k = 0;
+  while k < 16 {
+    mem_set_i64(pts, k * 2, 40 + k * 36);
+    let mut py = 280;
+    if (k % 2) == 0 { py = 250; } else { py = 310; }
+    mem_set_i64(pts, k * 2 + 1, py);
+    k = k + 1;
+  }
+  ui_draw_polyline(sc, pts, 16, 200, ui_rgb(52, 199, 89), 330, ui_rgba(52, 199, 89, 40));
+  mem_free(pts);
+
+  // 클리핑 테스트 (클립 영역 밖의 빨간 사각형이 누수되지 않아야 함)
+  ui_draw_push_clip(sc, 350, 220, 40, 40);
+  ui_draw_rect(sc, 330, 200, 100, 100, ui_rgb(255, 0, 0), 0, 0, 0);
+  ui_draw_pop_clip(sc);
+
+  ui_render_sw(fb, sc, fa_det);
+  let h1 = ui_fb_hash_fnv64(fb);
+
+  // 동일 씬 2회 렌더링 -> 해시 100% 일치 확인 (결정성)
+  ui_render_sw(fb, sc, fa_det);
+  let h2 = ui_fb_hash_fnv64(fb);
+  if h1 != h2 || h1 == 0 { print_i64(2); return 2; }
+
+  // 클리핑 경계 검증: (355, 225) 는 빨강, (340, 210) 은 빨강이 아니어야 함
+  let px = ui_fb_pixels(fb);
+  if mem_get_u32(px, 225 * 640 + 355) != ui_rgb(255, 0, 0) { print_i64(3); return 3; }
+  if mem_get_u32(px, 210 * 640 + 340) == ui_rgb(255, 0, 0) { print_i64(4); return 4; }
+
+  // 2) Windows OS GDI 한글 글리프 아틀라스 검증 (use_os_font=1)
+  let fa_os = ui_font_atlas_new(1);
+  let wh = mem_alloc(16);
+  ui_text_measure(fa_os, "시냅스 한글 테스트 123", 28, 18, ui_text_flag_tabular(), wh);
+  let kw = mem_get_i64(wh, 0);
+  let kh = mem_get_i64(wh, 1);
+  mem_free(wh);
+  if kw <= 0 || kh <= 0 { print_i64(5); return 5; }
+
+  ui_scene_begin(sc, 640, 360);
+  ui_draw_clear(sc, ui_theme_get(th, ui_tok_bg()));
+  ui_draw_text_cstr(sc, 32, 32, "시냅스 UI 한글 렌더링 OK -6.0 dB", 20, ui_rgb(255, 255, 255), ui_text_flag_tabular(), 560);
+  ui_render_sw(fb, sc, fa_os);
+  let h_kr = ui_fb_hash_fnv64(fb);
+  if h_kr == h1 { print_i64(6); return 6; }
+
+  // PPM 저장 검증
+  if ui_fb_save_ppm(fb, "out/p3_golden.ppm") != 0 { print_i64(7); return 7; }
+
+  // 3) 1280x720 50카드 + 텍스트 소프트웨어 프레임 성능 벤치마크 (10프레임 합산)
+  let fb_hd = ui_fb_new(1280, 720);
+  ui_scene_begin(sc, 1280, 720);
+  ui_draw_clear(sc, ui_theme_get(th, ui_tok_bg()));
+  let mut ci = 0;
+  while ci < 50 {
+    let cx = 20 + (ci % 10) * 124;
+    let cy = 20 + (ci / 10) * 136;
+    ui_draw_rect(sc, cx, cy, 114, 124, ui_theme_get(th, ui_tok_surface()), 10, 1, ui_theme_get(th, ui_tok_border()));
+    ui_draw_text_cstr(sc, cx + 10, cy + 12, "CH 01", 14, ui_theme_get(th, ui_tok_text_primary()), 1, 96);
+    ci = ci + 1;
+  }
+  let t0 = sys_time_ms();
+  let mut fi = 0;
+  while fi < 10 {
+    ui_render_sw(fb_hd, sc, fa_os);
+    fi = fi + 1;
+  }
+  let dt10 = sys_time_ms() - t0;
+  print_i64(dt10); // 10프레임 합산 ms
+
+  ui_fb_free(fb_hd);
+  ui_font_atlas_free(fa_os);
+  ui_font_atlas_free(fa_det);
+  ui_fb_free(fb);
+  ui_scene_free(sc);
+  ui_theme_free(th);
+
+  print_i64(1003);
+  return 0;
+}

@@ -18,9 +18,7 @@
 // 18: x_hid (16*8)  19: x_post_h (16*8) 20: x_post_o (4*8) 21: in16_buf (16*8)
 
 pub fn ss_q16_mul(a: i64, b: i64) -> i64 effects { pure } {
-  let p = a * b;
-  if p < 0 { return -1 - shr(-1 - p, 16); }
-  return shr(p, 16);
+  return sar(a * b, 16);
 }
 
 pub fn ss_clamp(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
@@ -30,7 +28,7 @@ pub fn ss_clamp(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
 }
 
 pub fn ss_new_default() -> i64 effects { mem } {
-  let ss = mem_alloc(176);
+  let ss = mem_alloc(184); // 23 * 8B (slot 22 = cached_baseline)
   let w1 = mem_alloc(2048);
   let w2 = mem_alloc(512);
   let sh = mem_alloc(8192);
@@ -72,6 +70,7 @@ pub fn ss_new_default() -> i64 effects { mem } {
   mem_set_i64(ss, 19, x_post_h);
   mem_set_i64(ss, 20, x_post_o);
   mem_set_i64(ss, 21, in16_buf);
+  mem_set_i64(ss, 22, 0); // 22: cached_baseline (1회 지연 로드 캐시 -> O(N) 디스크 읽기 제거!)
 
   let mut z = 0;
   while z < 1024 {
@@ -451,10 +450,48 @@ pub fn ss_fill_features(in16: i64, rc: i64, fc: i64, est: i64, emem: i64, eleak:
   return 0;
 }
 
-// 특정 함수(테스트)의 Failure-Risk & Hot-Tier 점수 예측 (Q16)
-pub fn ss_score_fn(ss: i64, fn_name: i64, fn_len: i64, out4: i64) -> i64 effects { fs_read, mem } {
+// 정적 AST 특징 포함 16입력 채우기 (루프·분기·본문크기·이펙트 위험도 실제 반영)
+pub fn ss_fill_features_static(
+  in16: i64, rc: i64, fc: i64, est: i64, emem: i64, eleak: i64, syn_w: i64,
+  fhash: i64, fn_len: i64, loop_cnt: i64, branch_cnt: i64, body_len: i64, eff_mask: i64
+) -> i64 effects { mem } {
+  ss_fill_features(in16, rc, fc, est, emem, eleak, syn_w, fhash, fn_len);
+  if loop_cnt > 0 || branch_cnt > 0 || body_len > 0 || eff_mask > 1 {
+    // k=2(핫스팟/루프), k=6(복합 핫스팟), k=15(밀도) -> O1(Hot-Tier) 직결!
+    let loop_q = ss_clamp(loop_cnt * 24576, 0, 65536);
+    if loop_q > mem_get_i64(in16, 2) { mem_set_i64(in16, 2, loop_q); }
+    let body_q = ss_clamp(body_len * 256, 0, 65536);
+    if body_q > mem_get_i64(in16, 6) { mem_set_i64(in16, 6, body_q); }
+    if loop_cnt >= 2 || body_len >= 120 { mem_set_i64(in16, 15, 57344); }
+    else if loop_cnt == 1 { mem_set_i64(in16, 15, 40960); }
+    // 분기 복잡도 + FFI(32)/MEM(64) 위험도 -> O0(Failure-Risk) 정적 특징 공급
+    mem_set_i64(in16, 8, ss_clamp(branch_cnt * 8192, 0, 65536));
+    let mut eff_q = 0;
+    if bit_and(eff_mask, 32) != 0 { eff_q = eff_q + 32768; }
+    if bit_and(eff_mask, 64) != 0 { eff_q = eff_q + 16384; }
+    mem_set_i64(in16, 9, ss_clamp(eff_q, 0, 65536));
+  }
+  return 0;
+}
+
+fn ss_ensure_baseline(ss: i64) -> i64 effects { fs_read, mem } {
+  let mut st = mem_get_i64(ss, 22);
+  if st == 0 {
+    st = ts_load_baseline();
+    mem_set_i64(ss, 22, st);
+  }
+  return st;
+}
+
+// 특정 함수(테스트)의 Failure-Risk & Hot-Tier 점수 예측 (Q16, 캐시된 기준선 사용 -> 디스크 I/O 0회)
+pub fn ss_score_fn_static(
+  ss: i64, fn_name: i64, fn_len: i64,
+  loop_cnt: i64, branch_cnt: i64, body_len: i64, eff_mask: i64,
+  out4: i64
+) -> i64 effects { fs_read, mem } {
+  let st = ss_ensure_baseline(ss);
   let stats = mem_alloc(48);
-  ts_query_fn_stats(fn_name, fn_len, stats);
+  ts_query_fn_stats_cached(st, fn_name, fn_len, stats);
   let rc = mem_get_i64(stats, 0);
   let fc = mem_get_i64(stats, 1);
   let est = mem_get_i64(stats, 2);
@@ -467,21 +504,112 @@ pub fn ss_score_fn(ss: i64, fn_name: i64, fn_len: i64, out4: i64) -> i64 effects
   let syn_w = mem_get_i64(mem_get_i64(ss, 7), sidx);
 
   let in16 = mem_get_i64(ss, 21);
-  ss_fill_features(in16, rc, fc, est, emem, eleak, syn_w, fhash, fn_len);
+  ss_fill_features_static(in16, rc, fc, est, emem, eleak, syn_w, fhash, fn_len, loop_cnt, branch_cnt, body_len, eff_mask);
   ss_infer(ss, in16, out4);
   let boosted = ss_clamp(mem_get_i64(out4, 0) + shr(syn_w, 1), 0, 131072);
   mem_set_i64(out4, 0, boosted);
   return boosted;
 }
 
-// PGO 브리지: SNN O1(Hot-Tier) 점수가 40960(0.625) 이상이면 핫 함수(1)로 판정
-pub fn ss_is_hot_fn(ss: i64, fn_name: i64, fn_len: i64) -> i64 effects { fs_read, mem } {
+pub fn ss_score_fn(ss: i64, fn_name: i64, fn_len: i64, out4: i64) -> i64 effects { fs_read, mem } {
+  return ss_score_fn_static(ss, fn_name, fn_len, 0, 0, 0, 1, out4);
+}
+
+// 4-Head PGO 브리지 v4.0:
+// - 반환: 2500=Super-Hot(인라인 192+자동벡터화), 1500=Hot(인라인 128+자동벡터화),
+//         -1=Cold-Size Split(인라인 16+벡터화 스킵), 0=일반(인라인 44)
+pub fn ss_classify_fn_hints(
+  ss: i64, fn_name: i64, fn_len: i64,
+  loop_cnt: i64, branch_cnt: i64, body_len: i64, eff_mask: i64
+) -> i64 effects { fs_read, mem } {
   let out4 = mem_alloc(32);
-  ss_score_fn(ss, fn_name, fn_len, out4);
+  ss_score_fn_static(ss, fn_name, fn_len, loop_cnt, branch_cnt, body_len, eff_mask, out4);
   let hot_q16 = mem_get_i64(out4, 1);
+  let vec_q16 = mem_get_i64(out4, 2);
+  let cold_q16 = mem_get_i64(out4, 3);
   mem_free(out4);
-  if hot_q16 >= 40960 { return 1; }
+  if hot_q16 >= 52428 || (loop_cnt > 0 && hot_q16 >= 45056 && vec_q16 >= 28672) { return 2500; }
+  if hot_q16 >= 40960 { return 1500; }
+  if loop_cnt == 0 && body_len > 20 && hot_q16 < 16384 && cold_q16 >= 36864 { return -1; }
   return 0;
+}
+
+// PGO 브리지 (정적 AST 특징 포함): SNN O1(Hot-Tier) 점수가 40960(0.625) 이상이면 핫 함수(1)
+pub fn ss_is_hot_fn_static(
+  ss: i64, fn_name: i64, fn_len: i64,
+  loop_cnt: i64, branch_cnt: i64, body_len: i64, eff_mask: i64
+) -> i64 effects { fs_read, mem } {
+  return ss_classify_fn_hints(ss, fn_name, fn_len, loop_cnt, branch_cnt, body_len, eff_mask) >= 1000;
+}
+
+// v4.0 지도 e-prop 단일 샘플 갱신 (4개 출력 헤드 개별 부호 오차 + 은닉층 역전파)
+pub fn ss_train_eprop_sample(
+  ss: i64, in16: i64, out4: i64,
+  tgt0: i64, tgt1: i64, tgt2: i64, tgt3: i64, lr_q16: i64
+) -> i64 effects { mem } {
+  let w1 = mem_get_i64(ss, 3);
+  let w2 = mem_get_i64(ss, 4);
+  let xh = mem_get_i64(ss, 18);
+  let vh = mem_get_i64(ss, 10);
+  let err4 = mem_alloc(32);
+  mem_set_i64(err4, 0, tgt0 - mem_get_i64(out4, 0));
+  mem_set_i64(err4, 1, tgt1 - mem_get_i64(out4, 1));
+  mem_set_i64(err4, 2, tgt2 - mem_get_i64(out4, 2));
+  mem_set_i64(err4, 3, tgt3 - mem_get_i64(out4, 3));
+
+  let bp_h = mem_alloc(128);
+  let mut h = 0;
+  while h < 16 {
+    let mut acc = 0;
+    let r2 = shl(h, 2);
+    let mut o = 0;
+    while o < 4 {
+      acc = acc + ss_q16_mul(mem_get_i64(err4, o), mem_get_i64(w2, r2 + o));
+      o = o + 1;
+    }
+    mem_set_i64(bp_h, h, ss_clamp(acc, -131072, 131072));
+    h = h + 1;
+  }
+
+  let lr_w2 = sar(lr_q16, 1);
+  h = 0;
+  while h < 16 {
+    let act_h = mem_get_i64(xh, h);
+    if act_h > 0 {
+      let r2 = shl(h, 2);
+      let mut o = 0;
+      while o < 4 {
+        let dw = ss_q16_mul(lr_w2, ss_q16_mul(mem_get_i64(err4, o), act_h));
+        mem_set_i64(w2, r2 + o, ss_clamp(mem_get_i64(w2, r2 + o) + dw, -131072, 131072));
+        o = o + 1;
+      }
+    }
+    let mut dist = mem_get_i64(vh, h) - 65536;
+    if dist < 0 { dist = 0 - dist; }
+    let mut sg = 65536 - shr(dist, 1);
+    if sg < 4096 { sg = 4096; }
+    let dh = ss_q16_mul(mem_get_i64(bp_h, h), sg);
+    if dh != 0 {
+      let r1 = shl(h, 4);
+      let mut k = 0;
+      while k < 16 {
+        let iv = mem_get_i64(in16, k);
+        if iv != 0 {
+          let dw1 = ss_q16_mul(lr_q16, ss_q16_mul(dh, iv));
+          mem_set_i64(w1, r1 + k, ss_clamp(mem_get_i64(w1, r1 + k) + dw1, -131072, 131072));
+        }
+        k = k + 1;
+      }
+    }
+    h = h + 1;
+  }
+  mem_free(bp_h);
+  mem_free(err4);
+  return 0;
+}
+
+pub fn ss_is_hot_fn(ss: i64, fn_name: i64, fn_len: i64) -> i64 effects { fs_read, mem } {
+  return ss_is_hot_fn_static(ss, fn_name, fn_len, 0, 0, 0, 1);
 }
 
 // W1, W2 Reward-STDP 가중치 업데이트 공통 헬퍼
@@ -514,8 +642,14 @@ pub fn ss_apply_stdp(ss: i64, reward: i64, lr_q16: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// Reward-Modulated STDP 온라인 학습 (테스트 1건 실행 직후 호출)
-pub fn ss_learn_outcome(ss: i64, fn_name: i64, fn_len: i64, rank_idx: i64, failed: i64, reg_flags: i64) -> i64 effects { mem } {
+// Reward-Modulated STDP 온라인 학습 v3.0:
+// - 버그 수정: 대상 함수에 대해 반드시 ss_score_fn 재추론 후 자기 자신의 e1/e2 흔적에만 차등 보상 적용!
+pub fn ss_learn_outcome(ss: i64, fn_name: i64, fn_len: i64, rank_idx: i64, failed: i64, reg_flags: i64) -> i64 effects { fs_read, mem } {
+  let out4 = mem_alloc(32);
+  ss_score_fn(ss, fn_name, fn_len, out4); // 대상 함수 자신의 최신 e1/e2 적격성 흔적 생성!
+  let pred_risk = mem_get_i64(out4, 0);
+  mem_free(out4);
+
   let fhash = ts_hash_str(fn_name, 0, fn_len);
   let sidx = ss_find_or_add_syn(ss, fhash);
   let sw = mem_get_i64(ss, 7);
@@ -525,17 +659,19 @@ pub fn ss_learn_outcome(ss: i64, fn_name: i64, fn_len: i64, rank_idx: i64, faile
   if failed != 0 || reg_flags != 0 {
     mem_set_i64(sw, sidx, ss_clamp(cur_w + 24576, 4096, 131072));
     if rank_idx < 3 {
-      reward = 131072; // +2.0 (Top-3 예측 적중!)
+      reward = 98304; // +1.5 (Top-3 예측 적중 강화)
       mem_set_i64(ss, 1, mem_get_i64(ss, 1) + 1);
     } else {
-      reward = -65536; // -1.0 (상위 예측 누락 -> 네트워크 조정)
+      reward = 65536; // +1.0 (실패 특징 활성화 강화 — 뉴런 사멸 방지)
     }
     mem_set_i64(ss, 2, mem_get_i64(ss, 2) + 1);
   } else {
     mem_set_i64(sw, sidx, ss_clamp(ss_q16_mul(cur_w, 61440), 4096, 131072));
-    reward = 32768; // +0.5 안정 보상
+    // 정상 통과인데 과도한 위험도(>0.75)를 예측한 경우에만 약한 오경보 억제(-0.25)
+    if pred_risk > 49152 { reward = -16384; }
+    else { reward = 0; }
   }
-  ss_apply_stdp(ss, reward, 4096);
+  if reward != 0 { ss_apply_stdp(ss, reward, 4096); }
   mem_set_i64(ss, 0, mem_get_i64(ss, 0) + 1);
   return 0;
 }
@@ -591,6 +727,8 @@ pub fn ss_free(ss: i64) -> i64 effects { mem } {
     mem_free(mem_get_i64(ss, slot));
     slot = slot + 1;
   }
+  let bst = mem_get_i64(ss, 22);
+  if bst != 0 { mem_free(bst); }
   mem_free(ss);
   return 0;
 }
@@ -608,9 +746,147 @@ pub fn cmd_snn() -> i64 effects { io, fs_read, fs_write, mem } {
     b_append_cstr(p, 0, ".synapse/snn_state.bin"); fs_remove(p);
     b_append_cstr(p, 0, ".synapse/snn_state.bin.bak"); fs_remove(p);
     mem_free(p);
-    let m = "[snc snn] Q16.16 SNN v2.0 weights reset to deterministic seed\n";
+    let m = "[snc snn] Q16.16 SNN v4.0 weights reset to deterministic seed\n";
     say_buf(m, cstr_len(m));
     mem_free(sub);
+    return 0;
+  }
+
+  // snc snn inspect <model_path>: SNS2 / SNS3 / SNS4 / SNQ4 모델 무결성·토폴로지 검사
+  if eq7(sub, 0, sub_len, 'i', 'n', 's', 'p', 'e', 'c', 't') {
+    let mpath = mem_alloc(1024);
+    if cli_arg_copy(3, mpath, 1020) <= 0 {
+      b_append_cstr(mpath, 0, ".synapse/snn_state.bin");
+    }
+    let buf = mem_alloc(8388608);
+    let n = fs_read_bytes(mpath, buf, 8388608);
+    let msg = mem_alloc(2048);
+    let mut mp = 0;
+    if n < 32 {
+      mp = b_append_cstr(msg, mp, "[snc snn inspect] ERR: cannot read model file (");
+      mp = b_append_cstr(msg, mp, mpath);
+      mp = b_append_cstr(msg, mp, ")\n");
+      say_buf(msg, mp);
+      mem_free(msg); mem_free(buf); mem_free(mpath); mem_free(sub);
+      return 1;
+    }
+    let m0 = mem_get_u8(buf, 0); let m1 = mem_get_u8(buf, 1);
+    let m2 = mem_get_u8(buf, 2); let m3 = mem_get_u8(buf, 3);
+    // 64비트 FNV-1a 체크섬 검증
+    let mut h64 = 1469598103934665603;
+    let mut ci = 0;
+    while ci < n - 8 {
+      h64 = bit_xor(h64, mem_get_u8(buf, ci)) * 1099511628211;
+      ci = ci + 1;
+    }
+    let saved_cs = snb_get_i64(buf, n - 8);
+    let mut cs_ok = 0;
+    if h64 == saved_cs { cs_ok = 1; }
+    mp = b_append_cstr(msg, mp, "[snc snn inspect] file=");
+    mp = b_append_cstr(msg, mp, mpath);
+    mp = b_append_cstr(msg, mp, " | magic=");
+    mp = b_ch(msg, mp, m0); mp = b_ch(msg, mp, m1); mp = b_ch(msg, mp, m2); mp = b_ch(msg, mp, m3);
+    mp = b_append_cstr(msg, mp, " | bytes=");
+    mp = b_append_u64(msg, mp, n);
+    if m0 == 'S' && m1 == 'N' && (m2 == 'S' || m2 == 'Q') && m3 == '4' {
+      let nl = snb_get_i64(buf, 8);
+      let ns = snb_get_i64(buf, 16);
+      let mut dim_off = 32;
+      if m2 == 'Q' { dim_off = 24; }
+      mp = b_append_cstr(msg, mp, " | layers=");
+      mp = b_append_u64(msg, mp, nl);
+      mp = b_append_cstr(msg, mp, " | topo=");
+      let mut li = 0;
+      let mut params = 0;
+      let mut prev_d = 0;
+      while li < nl && li < 8 {
+        let d = snb_get_i64(buf, dim_off + li * 8);
+        if li > 0 { mp = b_append_cstr(msg, mp, "->"); params = params + prev_d * d + d; }
+        mp = b_append_u64(msg, mp, d);
+        prev_d = d;
+        li = li + 1;
+      }
+      mp = b_append_cstr(msg, mp, " | skips=");
+      mp = b_append_u64(msg, mp, ns);
+      mp = b_append_cstr(msg, mp, " | params=");
+      mp = b_append_u64(msg, mp, params);
+      if m2 == 'Q' { mp = b_append_cstr(msg, mp, " | quant=INT8"); }
+      else { mp = b_append_cstr(msg, mp, " | quant=Q16.16"); }
+    } else if m0 == 'S' && m1 == 'N' && m2 == 'S' && (m3 == '3' || m3 == '2') {
+      mp = b_append_cstr(msg, mp, " | format=v2/v3");
+    }
+    mp = b_append_cstr(msg, mp, " | fnv64=");
+    if cs_ok != 0 { mp = b_append_cstr(msg, mp, "OK\n"); }
+    else { mp = b_append_cstr(msg, mp, "LEGACY_OR_MISMATCH\n"); }
+    say_buf(msg, mp);
+    mem_free(msg); mem_free(buf); mem_free(mpath); mem_free(sub);
+    return 0;
+  }
+
+  // snc snn bench: AVX2 Q16 내적/희소 누적 vs 스칼라 비트 동일성 + 컴파일러 SNN 10,000회 추론 벤치마크
+  if eq5(sub, 0, sub_len, 'b', 'e', 'n', 'c', 'h') {
+    let a = mem_alloc(512);
+    let b = mem_alloc(512);
+    let dst = mem_alloc(512);
+    let mut i = 0;
+    while i < 64 {
+      mem_set_i64(a, i, (i - 32) * 2048);
+      mem_set_i64(b, i, (20 - i) * 1536);
+      mem_set_i64(dst, i, 0);
+      i = i + 1;
+    }
+    cpu_set_features(0);
+    let t_avx0 = sys_time_ms();
+    let mut sum_avx = 0;
+    i = 0;
+    while i < 100000 {
+      sum_avx = sum_avx + simd_i64_q16_dot(a, b, 64);
+      simd_i64_add_vec(dst, a, 64);
+      i = i + 1;
+    }
+    let dt_avx = sys_time_ms() - t_avx0;
+
+    cpu_set_features(1);
+    let t_sc0 = sys_time_ms();
+    let mut sum_sc = 0;
+    i = 0;
+    while i < 100000 {
+      sum_sc = sum_sc + simd_i64_q16_dot(a, b, 64);
+      i = i + 1;
+    }
+    let dt_sc = sys_time_ms() - t_sc0;
+    cpu_set_features(0);
+
+    let ss_b = ss_new_default();
+    let in16 = mem_get_i64(ss_b, 21);
+    let out4 = mem_alloc(32);
+    i = 0;
+    while i < 16 { mem_set_i64(in16, i, (i + 1) * 4096); i = i + 1; }
+    let t_snn0 = sys_time_ms();
+    let mut sp_tot = 0;
+    i = 0;
+    while i < 10000 {
+      ss_infer(ss_b, in16, out4);
+      sp_tot = sp_tot + mem_get_i64(out4, 0);
+      i = i + 1;
+    }
+    let dt_snn = sys_time_ms() - t_snn0;
+
+    let msg = mem_alloc(512);
+    let mut mp = 0;
+    mp = b_append_cstr(msg, mp, "[snc snn bench] v4.0 | avx2_dot+add(100k x 64)=");
+    mp = b_append_u64(msg, mp, dt_avx);
+    mp = b_append_cstr(msg, mp, "ms | scalar_dot(100k x 64)=");
+    mp = b_append_u64(msg, mp, dt_sc);
+    mp = b_append_cstr(msg, mp, "ms | bit_exact=");
+    if sum_avx == sum_sc { mp = b_append_cstr(msg, mp, "OK"); }
+    else { mp = b_append_cstr(msg, mp, "DIFF"); }
+    mp = b_append_cstr(msg, mp, " | compiler_snn(10k x 16->16->4)=");
+    mp = b_append_u64(msg, mp, dt_snn);
+    mp = b_append_cstr(msg, mp, "ms\n");
+    say_buf(msg, mp);
+    mem_free(msg); mem_free(out4); ss_free(ss_b);
+    mem_free(a); mem_free(b); mem_free(dst); mem_free(sub);
     return 0;
   }
 
@@ -668,15 +944,19 @@ pub fn cmd_snn() -> i64 effects { io, fs_read, fs_write, mem } {
   }
 
   if eq5(sub, 0, sub_len, 't', 'r', 'a', 'i', 'n') {
-    // 기준선 시계열 데이터 기반 3-에포크 오프라인 W1/W2 STDP 리플레이 학습
+    // v4.0: 기준선 시계열 데이터 기반 6-에포크 지도 e-prop + STDP 하이브리드 학습
     let st = ts_load_baseline();
     let fcnt = mem_get_i64(st, 0);
     let in16 = mem_get_i64(ss, 21);
     let out4 = mem_alloc(32);
     let sw = mem_get_i64(ss, 7);
     let mut updates = 0;
+    let mut risk_ok = 0;
+    let mut hot_ok = 0;
     let mut ep = 0;
-    while ep < 3 {
+    while ep < 6 {
+      risk_ok = 0;
+      hot_ok = 0;
       let mut i = 0;
       while i < fcnt {
         let b = 1 + i * 8;
@@ -694,13 +974,25 @@ pub fn cmd_snn() -> i64 effects { io, fs_read, fs_write, mem } {
         }
         ss_fill_features(in16, rc, fc, est, emem, eleak, mem_get_i64(sw, sidx), fh, 16);
         ss_infer(ss, in16, out4);
-        let mut reward = 32768;
-        if fc > 0 || eleak > 0 {
-          if mem_get_i64(out4, 0) >= 32768 { reward = 98304; } else { reward = 65536; }
-        } else if mem_get_i64(out4, 0) > 49152 {
-          reward = -32768;
-        }
-        ss_apply_stdp(ss, reward, 4096);
+
+        // 정답 레이블 생성 (4-Head: Risk / Hot-Inline / Vec-Anomaly / Cold-Split)
+        let mut t0 = 8192;
+        if fc > 0 || eleak > 0 { t0 = 57344; }
+        let mut t1 = 12288;
+        if est >= 300 || rc >= 4 { t1 = 57344; }
+        let mut t2 = 12288;
+        if emem >= 200 || est >= 500 { t2 = 49152; }
+        let mut t3 = 12288;
+        if est < 100 && rc <= 1 && fc == 0 { t3 = 49152; }
+
+        let pred_r = mem_get_i64(out4, 0) >= 32768;
+        let true_r = t0 >= 32768;
+        if pred_r == true_r { risk_ok = risk_ok + 1; }
+        let pred_h = mem_get_i64(out4, 1) >= 32768;
+        let true_h = t1 >= 32768;
+        if pred_h == true_h { hot_ok = hot_ok + 1; }
+
+        ss_train_eprop_sample(ss, in16, out4, t0, t1, t2, t3, 4096);
         updates = updates + 1;
         i = i + 1;
       }
@@ -710,10 +1002,18 @@ pub fn cmd_snn() -> i64 effects { io, fs_read, fs_write, mem } {
     mem_free(out4);
     ss_save(ss);
     let msg = mem_alloc(256);
-    let mut mp = b_append_cstr(msg, 0, "[snc snn train] replayed=");
+    let mut mp = b_append_cstr(msg, 0, "[snc snn train] v4.0 e-prop | replayed=");
     mp = b_append_u64(msg, mp, fcnt);
-    mp = b_append_cstr(msg, mp, " | stdp_updates=");
+    mp = b_append_cstr(msg, mp, " | updates=");
     mp = b_append_u64(msg, mp, updates);
+    mp = b_append_cstr(msg, mp, " | risk_acc=");
+    mp = b_append_u64(msg, mp, risk_ok);
+    mp = b_ch(msg, mp, '/');
+    mp = b_append_u64(msg, mp, fcnt);
+    mp = b_append_cstr(msg, mp, " | hot_acc=");
+    mp = b_append_u64(msg, mp, hot_ok);
+    mp = b_ch(msg, mp, '/');
+    mp = b_append_u64(msg, mp, fcnt);
     mp = b_append_cstr(msg, mp, " | epoch=");
     mp = b_append_u64(msg, mp, mem_get_i64(ss, 0));
     mp = b_ch(msg, mp, '\n');
@@ -725,7 +1025,7 @@ pub fn cmd_snn() -> i64 effects { io, fs_read, fs_write, mem } {
   // 기본: status
   let msg = mem_alloc(512);
   let mut mp = 0;
-  mp = b_append_cstr(msg, mp, "[snc snn] v2.0 topology=16->16->4 Q16.16 LIF+STDP(LTP/LTD+Refract+Adapt, 1024-htab) | epoch=");
+  mp = b_append_cstr(msg, mp, "[snc snn] v4.0 4-Head PGO(Hot-Inline/AutoVec/Test-Risk/Cold-Split) 16->16->4 Q16.16 sar+e-prop | epoch=");
   mp = b_append_u64(msg, mp, mem_get_i64(ss, 0));
   mp = b_append_cstr(msg, mp, " | tracked_synapses=");
   mp = b_append_u64(msg, mp, mem_get_i64(ss, 5));

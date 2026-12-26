@@ -1,0 +1,104 @@
+// Synapse DSP UI 독립 라이브러리 — <dsp-fader> 수직 믹서 페이더 커스텀 태그 (packages/synapse-dsp-ui/src/tag_fader.sn)
+// - HTML 사용 예: <dsp-fader label="MASTER" bind:value="master_db" min="-60" max="6" default="0" unit="dB" />
+
+use std.ui_math;
+use std.ui_scene;
+use std.ui_input;
+use std.ui_html;
+use std.ui_dom;
+use dsp_ui.dsp_tokens;
+
+pub fn dsp_fader_measure(dom: i64, idx: i64, avail_w: i64, out_wh: i64) -> i64 effects { mem } {
+  mem_set_i64(out_wh, 0, 56);
+  mem_set_i64(out_wh, 1, 180);
+  return 0;
+}
+
+fn fader_read_val(dom: i64, idx: i64, vmin: i64, vmax: i64) -> i64 effects { mem } {
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let def_v = ui_html_get_attr_milli(doc, idx, "default", 0);
+  let pl = mem_alloc(16);
+  let mut cur = def_v;
+  if ui_html_get_attr(doc, idx, "bind:value", pl) != 0 {
+    cur = ui_dom_get_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), def_v);
+  }
+  mem_free(pl);
+  return ui_clamp_i64(cur, vmin, vmax);
+}
+
+pub fn dsp_fader_paint(dom: i64, idx: i64, scene: i64, rect: i64) -> i64 effects { mem } {
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let vmin = ui_html_get_attr_milli(doc, idx, "min", -60000);
+  let vmax = ui_html_get_attr_milli(doc, idx, "max", 6000);
+  let val = fader_read_val(dom, idx, vmin, vmax);
+  let span = ui_max_i64(vmax - vmin, 1);
+  let norm = ui_clamp_i64(((val - vmin) * 1000) / span, 0, 1000);
+
+  let pl = mem_alloc(16);
+  if ui_html_get_attr(doc, idx, "label", pl) != 0 {
+    ui_draw_text(scene, rx, ry + 4, src + mem_get_i64(pl, 0), mem_get_i64(pl, 1), 10, dsp_col_muted(), ui_text_flag_bold() + ui_text_flag_center_x(), rw);
+  }
+  mem_free(pl);
+
+  let track_top = ry + 24;
+  let track_h = ui_max_i64(rh - 52, 40);
+  let cx = rx + rw / 2;
+
+  // 눈금선 5개
+  let mut ti = 0;
+  while ti <= 4 {
+    let ty = track_top + (track_h * ti) / 4;
+    ui_draw_rect(scene, cx - 16, ty, 8, 1, dsp_col_border(), 0, 0, 0);
+    ui_draw_rect(scene, cx + 8, ty, 8, 1, dsp_col_border(), 0, 0, 0);
+    ti = ti + 1;
+  }
+
+  // 트랙 슬롯 + 활성 채우기
+  ui_draw_rect(scene, cx - 3, track_top, 6, track_h, dsp_col_track(), 3, 0, 0);
+  let fill_h = (track_h * norm) / 1000;
+  let thumb_y = track_top + track_h - fill_h;
+  if fill_h > 0 {
+    ui_draw_rect(scene, cx - 3, thumb_y, 6, fill_h, dsp_col_accent(), 3, 0, 0);
+  }
+  // 페이더 캡 (thumb)
+  ui_draw_rect(scene, cx - 14, thumb_y - 7, 28, 14, ui_rgb(235, 235, 240), 4, 1, dsp_col_accent());
+  ui_draw_rect(scene, cx - 8, thumb_y, 16, 2, dsp_col_accent(), 0, 0, 0);
+
+  // 하단 tabular-nums 수치
+  let vbuf = mem_alloc(32);
+  let vl = ui_fmt_milli(val, 1, vbuf, 32);
+  ui_draw_text(scene, rx, ry + rh - 20, vbuf, vl, 11, dsp_col_text(), ui_text_flag_tabular() + ui_text_flag_center_x(), rw);
+  mem_free(vbuf);
+  return 0;
+}
+
+pub fn dsp_fader_event(dom: i64, idx: i64, ev: i64, rect: i64) -> i64 effects { ffi, mem } {
+  let kind = mem_get_i64(ev, 0);
+  if kind != ui_ev_mouse_down() && !(kind == ui_ev_mouse_move() && ui_dom_is_active(dom, idx) != 0) {
+    return 0;
+  }
+  let ry = mem_get_i64(rect, 1);
+  let rh = mem_get_i64(rect, 3);
+  let track_top = ry + 24;
+  let track_h = ui_max_i64(rh - 52, 40);
+  let my = mem_get_i64(ev, 2);
+  let norm = ui_clamp_i64(((track_top + track_h - my) * 1000) / track_h, 0, 1000);
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let vmin = ui_html_get_attr_milli(doc, idx, "min", -60000);
+  let vmax = ui_html_get_attr_milli(doc, idx, "max", 6000);
+  let nv = vmin + ((vmax - vmin) * norm) / 1000;
+  let pl = mem_alloc(16);
+  if ui_html_get_attr(doc, idx, "bind:value", pl) != 0 {
+    ui_dom_set_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), nv);
+  }
+  if ui_html_get_attr(doc, idx, "on:change", pl) != 0 {
+    ui_dom_trigger_action_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), idx);
+  }
+  mem_free(pl);
+  return 1;
+}

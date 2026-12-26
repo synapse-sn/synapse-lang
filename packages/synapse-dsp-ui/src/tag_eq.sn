@@ -1,0 +1,157 @@
+// Synapse DSP UI 독립 라이브러리 — <dsp-eq> 파라메트릭 EQ 주파수 응답 커브 태그 (packages/synapse-dsp-ui/src/tag_eq.sn)
+// - HTML 사용 예: <dsp-eq label="PARAMETRIC EQ" bind:freq="eq_freq" bind:gain="eq_gain" bind:q="eq_q" />
+// - 20Hz..20kHz 로그 주파수 축 + 실시간 벨(Peaking) 응답 곡선 + 드래그 가능한 컨트롤 밴드 핸들
+
+use std.math;
+use std.ui_math;
+use std.ui_scene;
+use std.ui_input;
+use std.ui_html;
+use std.ui_dom;
+use dsp_ui.dsp_tokens;
+
+pub fn dsp_eq_measure(dom: i64, idx: i64, avail_w: i64, out_wh: i64) -> i64 effects { mem } {
+  mem_set_i64(out_wh, 0, 320);
+  mem_set_i64(out_wh, 1, 150);
+  return 0;
+}
+
+// 로그 스케일 근사: x_norm(0..1000) <-> freq_hz(20..20000) (20 * 1000^t)
+fn eq_norm_to_freq(t_milli: i64) -> f64 effects { pure } {
+  // 1000^t = exp(t * ln(1000)), ln(1000) = 6.907755278982137
+  let t = f64_mul(f64_from_i64(ui_clamp_i64(t_milli, 0, 1000)), 0.001);
+  return f64_mul(20.0, f64_exp(f64_mul(t, 6.907755278982137)));
+}
+
+// 근사 log10 비율 (이진 탐색 12회 -> 0-Dep 고정밀 0..1000)
+fn eq_freq_to_norm(freq_hz: f64) -> i64 effects { pure } {
+  let mut lo = 0;
+  let mut hi = 1000;
+  let mut it = 0;
+  while it < 12 {
+    let mid = (lo + hi) / 2;
+    if f64_lt(eq_norm_to_freq(mid), freq_hz) != 0 { lo = mid; }
+    else { hi = mid; }
+    it = it + 1;
+  }
+  return (lo + hi) / 2;
+}
+
+// 벨 필터 가우시안 로그-주파수 응답 근사 (dB): gain * exp(-((norm - center_norm) * q_scale)^2)
+fn eq_bell_db(norm_milli: i64, center_norm: i64, gain_db: f64, q_val: f64) -> f64 effects { pure } {
+  let dist = f64_mul(f64_from_i64(norm_milli - center_norm), 0.006);
+  let w = f64_mul(dist, ui_f64_clamp(q_val, 0.3, 12.0));
+  return f64_mul(gain_db, f64_exp(f64_sub(0.0, f64_mul(w, w))));
+}
+
+fn eq_read_attr_state(dom: i64, idx: i64, attr: i64, fallback: i64) -> i64 effects { mem } {
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let pl = mem_alloc(16);
+  let mut v = fallback;
+  if ui_html_get_attr(doc, idx, attr, pl) != 0 {
+    v = ui_dom_get_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), fallback);
+  }
+  mem_free(pl);
+  return v;
+}
+
+pub fn dsp_eq_paint(dom: i64, idx: i64, scene: i64, rect: i64) -> i64 effects { mem } {
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+  if rw < 40 || rh < 40 { return 0; }
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+
+  let freq_m = ui_clamp_i64(eq_read_attr_state(dom, idx, "bind:freq", 1000000), 20000, 20000000); // Hz * 1000
+  let gain_m = ui_clamp_i64(eq_read_attr_state(dom, idx, "bind:gain", 3000), -18000, 18000);       // dB * 1000
+  let q_m = ui_clamp_i64(eq_read_attr_state(dom, idx, "bind:q", 1400), 300, 10000);                 // Q * 1000
+
+  let freq_hz = f64_mul(f64_from_i64(freq_m), 0.001);
+  let gain_db = f64_mul(f64_from_i64(gain_m), 0.001);
+  let q_val = f64_mul(f64_from_i64(q_m), 0.001);
+  let c_norm = eq_freq_to_norm(freq_hz);
+
+  // 배경 + 0dB/+/-9dB 수평선 + 100Hz/1kHz/10kHz 수직선
+  ui_draw_rect(scene, rx, ry, rw, rh, dsp_col_bg(), 10, 1, dsp_col_border());
+  let pad_x = 12;
+  let plot_w = ui_max_i64(rw - pad_x * 2, 16);
+  let mid_y = ry + rh / 2;
+  let db_span_h = ui_max_i64((rh - 32) / 2, 12);
+
+  ui_draw_rect(scene, rx + pad_x, mid_y, plot_w, 1, dsp_col_border(), 0, 0, 0);
+  ui_draw_rect(scene, rx + pad_x, mid_y - db_span_h / 2, plot_w, 1, dsp_col_border_sub(), 0, 0, 0);
+  ui_draw_rect(scene, rx + pad_x, mid_y + db_span_h / 2, plot_w, 1, dsp_col_border_sub(), 0, 0, 0);
+
+  let x100 = rx + pad_x + (plot_w * 233) / 1000;
+  let x1k = rx + pad_x + (plot_w * 566) / 1000;
+  let x10k = rx + pad_x + (plot_w * 900) / 1000;
+  ui_draw_rect(scene, x100, ry + 18, 1, rh - 28, dsp_col_border_sub(), 0, 0, 0);
+  ui_draw_rect(scene, x1k, ry + 18, 1, rh - 28, dsp_col_border_sub(), 0, 0, 0);
+  ui_draw_rect(scene, x10k, ry + 18, 1, rh - 28, dsp_col_border_sub(), 0, 0, 0);
+
+  let pl = mem_alloc(16);
+  if ui_html_get_attr(doc, idx, "label", pl) != 0 {
+    ui_draw_text(scene, rx + 12, ry + 6, src + mem_get_i64(pl, 0), mem_get_i64(pl, 1), 10, dsp_col_muted(), ui_text_flag_bold(), rw - 24);
+  }
+  mem_free(pl);
+
+  // 64포인트 응답 곡선 생성
+  let npts = 64;
+  let pts = mem_alloc(npts * 16);
+  if pts != 0 {
+    let mut k = 0;
+    while k < npts {
+      let nm = (k * 1000) / (npts - 1);
+      let db = eq_bell_db(nm, c_norm, gain_db, q_val);
+      let px = rx + pad_x + (plot_w * k) / (npts - 1);
+      let py = mid_y - ui_f64_round_i64(f64_div(f64_mul(db, f64_from_i64(db_span_h)), 18.0));
+      mem_set_i64(pts, k * 2, px);
+      mem_set_i64(pts, k * 2 + 1, ui_clamp_i64(py, ry + 8, ry + rh - 8));
+      k = k + 1;
+    }
+    ui_draw_push_clip(scene, rx + 2, ry + 2, rw - 4, rh - 4);
+    ui_draw_polyline(scene, pts, npts, 220, dsp_col_accent(), mid_y, ui_color_with_alpha(dsp_col_accent(), 42));
+    // 드래그 가능한 밴드 핸들 원
+    let hx = rx + pad_x + (plot_w * c_norm) / 1000;
+    let hy = ui_clamp_i64(mid_y - ui_f64_round_i64(f64_div(f64_mul(gain_db, f64_from_i64(db_span_h)), 18.0)), ry + 12, ry + rh - 12);
+    ui_draw_circle(scene, hx, hy, 600, dsp_col_accent(), 200, ui_rgb(255, 255, 255));
+    ui_draw_pop_clip(scene);
+    mem_free(pts);
+  }
+  return 0;
+}
+
+pub fn dsp_eq_event(dom: i64, idx: i64, ev: i64, rect: i64) -> i64 effects { ffi, mem } {
+  let kind = mem_get_i64(ev, 0);
+  if kind != ui_ev_mouse_down() && !(kind == ui_ev_mouse_move() && ui_dom_is_active(dom, idx) != 0) {
+    return 0;
+  }
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+  let pad_x = 12;
+  let plot_w = ui_max_i64(rw - pad_x * 2, 16);
+  let mid_y = ry + rh / 2;
+  let db_span_h = ui_max_i64((rh - 32) / 2, 12);
+
+  let mx = mem_get_i64(ev, 1);
+  let my = mem_get_i64(ev, 2);
+  let nm = ui_clamp_i64(((mx - (rx + pad_x)) * 1000) / plot_w, 0, 1000);
+  let nfreq_m = ui_f64_round_i64(f64_mul(eq_norm_to_freq(nm), 1000.0));
+  let ngain_m = ui_clamp_i64(((mid_y - my) * 18000) / db_span_h, -18000, 18000);
+
+  let doc = ui_dom_doc(dom);
+  let src = ui_html_src(doc);
+  let pl = mem_alloc(16);
+  if ui_html_get_attr(doc, idx, "bind:freq", pl) != 0 {
+    ui_dom_set_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), nfreq_m);
+  }
+  if ui_html_get_attr(doc, idx, "bind:gain", pl) != 0 {
+    ui_dom_set_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), ngain_m);
+  }
+  if ui_html_get_attr(doc, idx, "on:change", pl) != 0 {
+    ui_dom_trigger_action_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), idx);
+  }
+  mem_free(pl);
+  return 1;
+}

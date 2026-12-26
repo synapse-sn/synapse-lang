@@ -48,10 +48,10 @@ pub fn ssa_canonicalize_uses(sc: i64) -> i64 effects { mem } {
       } else if op == 5 || op == 15 || (op >= 25 && op <= 29) || op == 33 || (op >= 36 && op <= 38) || op == 46 || op == 61 || op == 62 {
         let oa = mem_get_i64(a_arr, id);
         if oa >= 0 { mem_set_i64(a_arr, id, ssa_resolve(sc, oa)); }
-      } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
+      } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 39 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
         mem_set_i64(a_arr, id, ssa_resolve(sc, mem_get_i64(a_arr, id)));
         mem_set_i64(b_arr, id, ssa_resolve(sc, mem_get_i64(b_arr, id)));
-      } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 {
+      } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 || op == 52 || op == 53 {
         mem_set_i64(a_arr, id, ssa_resolve(sc, mem_get_i64(a_arr, id)));
         mem_set_i64(b_arr, id, ssa_resolve(sc, mem_get_i64(b_arr, id)));
         mem_set_i64(cop_arr, id, ssa_resolve(sc, mem_get_i64(cop_arr, id)));
@@ -131,7 +131,7 @@ pub fn ssa_pass_fold_sr(sc: i64) -> i64 effects { mem } {
         changed = ssa_make_const_i(sc, id, abs(ssa_const_i_val(sc, oa)));
       }
       // 이항 정수 상수 폴딩
-      else if ((op >= 10 && op <= 20) || op == 30 || op == 34 || op == 35) && ssa_is_const_i(sc, oa) != 0 && ssa_is_const_i(sc, ob) != 0 {
+      else if ((op >= 10 && op <= 20) || op == 30 || op == 34 || op == 35 || op == 39) && ssa_is_const_i(sc, oa) != 0 && ssa_is_const_i(sc, ob) != 0 {
         let va = ssa_const_i_val(sc, oa);
         let vb = ssa_const_i_val(sc, ob);
         if op == 10 { changed = ssa_make_const_i(sc, id, va + vb); }
@@ -154,6 +154,12 @@ pub fn ssa_pass_fold_sr(sc: i64) -> i64 effects { mem } {
         else if op == 18 { changed = ssa_make_const_i(sc, id, bit_xor(va, vb)); }
         else if op == 19 { changed = ssa_make_const_i(sc, id, shl(va, bit_and(vb, 63))); }
         else if op == 20 { changed = ssa_make_const_i(sc, id, shr(va, bit_and(vb, 63))); }
+        else if op == 39 {
+          let sh_s = bit_and(vb, 63);
+          let mut sv = shr(va, sh_s);
+          if va < 0 { sv = -1 - shr(-1 - va, sh_s); }
+          changed = ssa_make_const_i(sc, id, sv);
+        }
         else if op == 34 { changed = ssa_make_const_i(sc, id, min(va, vb)); }
         else if op == 35 { changed = ssa_make_const_i(sc, id, max(va, vb)); }
         else if op == 30 {
@@ -219,7 +225,7 @@ pub fn ssa_pass_fold_sr(sc: i64) -> i64 effects { mem } {
       } else if op == 18 { // XOR
         if ssa_is_const_i(sc, ob) != 0 && ssa_const_i_val(sc, ob) == 0 { changed = ssa_make_copy(sc, id, oa); }
         else if oa == ob { changed = ssa_make_const_i(sc, id, 0); }
-      } else if op == 19 || op == 20 { // SHL/SHR
+      } else if op == 19 || op == 20 || op == 39 { // SHL/SHR/SAR
         if ssa_is_const_i(sc, ob) != 0 && ssa_const_i_val(sc, ob) == 0 { changed = ssa_make_copy(sc, id, oa); }
       } else if op == 32 { // SELECT(a=tv, b=fv, cop=cond)
         let cond = mem_get_i64(cop_arr, id);
@@ -355,7 +361,7 @@ pub fn ssa_dom(sc: i64, a: i64, b: i64) -> i64 effects { mem } {
   let idom = mem_get_i64(sc, 51);
   let mut cur = b;
   let mut guard = 0;
-  while cur >= 0 && guard < 512 {
+  while cur >= 0 && guard < 1024 {
     if cur == a { return 1; }
     let nxt = mem_get_i64(idom, cur);
     if nxt == cur || nxt < 0 { return 0; }
@@ -374,7 +380,7 @@ pub fn ssa_is_gvn_pure(op: i64, flg: i64) -> i64 effects { pure } {
     if op == 13 || op == 14 { return 0; }
     return 1;
   }
-  if op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 || op == 37 || op == 38 { return 1; }
+  if op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 || op == 37 || op == 38 || op == 39 || op == 52 || op == 53 { return 1; }
   if op == 50 && bit_and(flg, 8) != 0 { return 1; } // PURE 사용자 함수 호출 CSE
   return 0;
 }
@@ -487,7 +493,7 @@ pub fn ssa_pass_gvn(sc: i64) -> i64 effects { mem } {
 pub fn ssa_is_licm_safe(op: i64) -> i64 effects { pure } {
   if op == 1 || op == 2 || op == 6 { return 1; }
   if op >= 10 && op <= 29 && op != 13 && op != 14 && op != 24 { return 1; }
-  if op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 || op == 37 || op == 38 { return 1; }
+  if op == 30 || op == 31 || op == 32 || op == 33 || op == 34 || op == 35 || op == 36 || op == 37 || op == 38 || op == 39 || op == 52 || op == 53 { return 1; }
   return 0;
 }
 
@@ -535,7 +541,7 @@ pub fn ssa_pass_licm(sc: i64) -> i64 effects { mem } {
                   inv = 1;
                 } else if op == 15 || (op >= 25 && op <= 29) || op == 33 || (op >= 36 && op <= 38) {
                   inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr);
-                } else if op == 32 {
+                } else if op == 32 || op == 52 || op == 53 {
                   inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr)
                     && ssa_opnd_invariant(sc, mem_get_i64(b_arr, id), hdr, prehdr)
                     && ssa_opnd_invariant(sc, mem_get_i64(cop_arr, id), hdr, prehdr);
@@ -735,10 +741,10 @@ pub fn ssa_pass_dce(sc: i64) -> i64 effects { mem } {
           }
         } else if op == 5 || op == 15 || (op >= 25 && op <= 29) || op == 33 || (op >= 36 && op <= 38) || op == 46 || op == 61 || op == 62 {
           if ssa_mark_live(sc, live, mem_get_i64(a_arr, i)) != 0 { changed = 1; }
-        } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
+        } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 39 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
           if ssa_mark_live(sc, live, mem_get_i64(a_arr, i)) != 0 { changed = 1; }
           if ssa_mark_live(sc, live, mem_get_i64(b_arr, i)) != 0 { changed = 1; }
-        } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 {
+        } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 || op == 52 || op == 53 {
           if ssa_mark_live(sc, live, mem_get_i64(a_arr, i)) != 0 { changed = 1; }
           if ssa_mark_live(sc, live, mem_get_i64(b_arr, i)) != 0 { changed = 1; }
           if ssa_mark_live(sc, live, mem_get_i64(cop_arr, i)) != 0 { changed = 1; }
@@ -881,6 +887,94 @@ pub fn ssa_pass_cgo_nonneg(sc: i64) -> i64 effects { mem } {
   return changed;
 }
 
+// ===================== Pass 5.5: Static Zero-Branch FBIP 자동 제자리 재사용 =====================
+// 동일 블록 내 `mem_free(p); ...; q = mem_alloc(new_sz)` 패턴에서:
+//  1) p가 상수 크기 old_sz의 mem_alloc 결과이고, 함수 내 mem_free(p)가 유일하며,
+//  2) free 직전 p가 역참조되어 비-NULL임이 증명되고, 0 < new_sz <= old_sz <= 4096이며,
+//  3) free와 alloc 사이에 다른 호출/분기/p 재사용이 없으면:
+//  -> mem_free(p)와 mem_alloc(new_sz)를 완전히 소거하고 q = copy(p)로 0-분기 제자리 재사용!
+
+pub fn ssa_pass_fbip_reuse(sc: i64) -> i64 effects { mem } {
+  let ninst = mem_get_i64(sc, 1);
+  let nbb = mem_get_i64(sc, 10);
+  let ops = mem_get_i64(sc, 2);
+  let a_arr = mem_get_i64(sc, 4);
+  let b_arr = mem_get_i64(sc, 5);
+  let cop_arr = mem_get_i64(sc, 6);
+  let flags = mem_get_i64(sc, 9);
+  let cargs = mem_get_i64(sc, 31);
+  let heads = mem_get_i64(sc, 45);
+  let inext = mem_get_i64(sc, 47);
+  let mut changed = 0;
+
+  let mut bb = 0;
+  while bb < nbb {
+    let mut id = mem_get_i64(heads, bb);
+    while id >= 0 {
+      if bit_and(mem_get_i64(flags, id), 1) == 0 && mem_get_i64(ops, id) == 51 && mem_get_i64(a_arr, id) == 70 && mem_get_i64(cop_arr, id) == 1 {
+        let p = ssa_resolve(sc, mem_get_i64(cargs, mem_get_i64(b_arr, id)));
+        if p >= 0 && bit_and(mem_get_i64(flags, p), 1) == 0 && mem_get_i64(ops, p) == 51 && mem_get_i64(a_arr, p) == 32 && mem_get_i64(cop_arr, p) == 1 {
+          let old_sz_id = ssa_resolve(sc, mem_get_i64(cargs, mem_get_i64(b_arr, p)));
+          if ssa_is_const_i(sc, old_sz_id) != 0 {
+            let old_sz = ssa_const_i_val(sc, old_sz_id);
+            if old_sz > 0 && old_sz <= 4096 {
+              // 1) 함수 내 mem_free(p)가 정확히 1회인지 확인 (이중 해제·루프 오적용 방지)
+              let mut fcnt = 0;
+              let mut fi = 0;
+              while fi < ninst && fcnt <= 1 {
+                if bit_and(mem_get_i64(flags, fi), 1) == 0 && mem_get_i64(ops, fi) == 51 && mem_get_i64(a_arr, fi) == 70 && mem_get_i64(cop_arr, fi) == 1 {
+                  if ssa_resolve(sc, mem_get_i64(cargs, mem_get_i64(b_arr, fi))) == p { fcnt = fcnt + 1; }
+                }
+                fi = fi + 1;
+              }
+              // 2) 현재 블록에서 free 직전 p가 메모리 로드/스토어로 역참조되었는지 확인 (p != 0 정적 증명)
+              let mut derefed = 0;
+              let mut prev = mem_get_i64(heads, bb);
+              while prev >= 0 && prev != id {
+                if bit_and(mem_get_i64(flags, prev), 1) == 0 {
+                  let pop = mem_get_i64(ops, prev);
+                  if pop >= 40 && pop <= 49 && ssa_resolve(sc, mem_get_i64(a_arr, prev)) == p {
+                    derefed = 1;
+                    break;
+                  }
+                }
+                prev = mem_get_i64(inext, prev);
+              }
+              // 3) 같은 블록 내 직후 mem_alloc(new_sz <= old_sz) 탐색 및 무분기 제자리 융합!
+              if fcnt == 1 && derefed != 0 {
+                let mut nxt = mem_get_i64(inext, id);
+                while nxt >= 0 {
+                  if bit_and(mem_get_i64(flags, nxt), 1) == 0 {
+                    let nop = mem_get_i64(ops, nxt);
+                    if nop == 51 && mem_get_i64(a_arr, nxt) == 32 && mem_get_i64(cop_arr, nxt) == 1 {
+                      let new_sz_id = ssa_resolve(sc, mem_get_i64(cargs, mem_get_i64(b_arr, nxt)));
+                      if ssa_is_const_i(sc, new_sz_id) != 0 {
+                        let new_sz = ssa_const_i_val(sc, new_sz_id);
+                        if new_sz > 0 && new_sz <= old_sz {
+                          ssa_make_const_i(sc, id, 0);
+                          ssa_make_copy(sc, nxt, p);
+                          changed = 1;
+                        }
+                      }
+                      break;
+                    }
+                    if nop == 50 || nop == 51 || nop >= 60 { break; }
+                    if mem_get_i64(a_arr, nxt) == p || mem_get_i64(b_arr, nxt) == p || mem_get_i64(cop_arr, nxt) == p { break; }
+                  }
+                  nxt = mem_get_i64(inext, nxt);
+                }
+              }
+            }
+          }
+        }
+      }
+      id = mem_get_i64(inext, id);
+    }
+    bb = bb + 1;
+  }
+  return changed;
+}
+
 // ===================== 전체 SSA 최적화 파이프라인 드라이버 =====================
 
 pub fn ssa_optimize(sc: i64) -> i64 effects { mem } {
@@ -896,8 +990,9 @@ pub fn ssa_optimize(sc: i64) -> i64 effects { mem } {
     ssa_canonicalize_uses(sc);
     let c3 = ssa_pass_licm(sc);
     let c4 = ssa_pass_if_convert(sc);
+    let c6 = ssa_pass_fbip_reuse(sc);
     ssa_canonicalize_uses(sc);
-    if c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 { round = 3; }
+    if c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 { round = 3; }
     else { round = round + 1; }
   }
   ssa_pass_dce(sc);

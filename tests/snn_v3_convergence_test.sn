@@ -1,0 +1,211 @@
+// Synapse Lang SNN v3.0 실전 수렴률·분류 정확도·인코더·성능 종합 검증 테스트 (tests/snn_v3_convergence_test.sn)
+// 검증 항목:
+//  1) 2-클래스 선형 분리: 100% 정확도 (2/2, Dead-Neuron 0건 — v2 50% 붕괴 완전 해결!)
+//  2) 4-클래스 다중 분류: 100% 정확도 (4/4)
+//  3) 비선형 XOR 문제([0,0]->0, [0,1]->1, [1,0]->1, [1,1]->0): 100% 정확도 (4/4) + Soft-Reset & Bias 활용
+//  4) 차등 보상 3-요인 R-STDP(snn_reward_stdp_target) 2-클래스 100% 분리
+//  5) DSP/센서용 스파이크 인코더 (Rate / Delta ON-OFF / Population Coding)
+//  6) SNS3 직렬화(Bias·Soft-Reset·WTA 포함) + 복원 후 XOR 100% 재현
+//  7) 10,000회 추론(16->16->4, T=8) 속도 벤치마크
+
+use std.snn;
+
+fn test_2class_eprop() -> i64 effects { mem } {
+  let net = snn_new(4, 16, 2, 2026);
+  snn_set_config(net, 57344, 65536, 1, 2048);
+  snn_set_dynamics(net, 1, 8192); // Soft-Reset + WTA
+
+  let mut ep = 0;
+  while ep < 80 {
+    snn_set_input(net, 0, 65536); snn_set_input(net, 1, 65536); snn_set_input(net, 2, 0); snn_set_input(net, 3, 0);
+    snn_train_supervised(net, 0, 8, 8192);
+    snn_set_input(net, 0, 0); snn_set_input(net, 1, 0); snn_set_input(net, 2, 65536); snn_set_input(net, 3, 65536);
+    snn_train_supervised(net, 1, 8, 8192);
+    ep = ep + 1;
+  }
+
+  let mut ok = 0;
+  snn_set_input(net, 0, 65536); snn_set_input(net, 1, 65536); snn_set_input(net, 2, 0); snn_set_input(net, 3, 0);
+  snn_step(net, 8);
+  let pa = snn_predict_class(net);
+  let sp_a = snn_get_out(net, 0);
+  if pa == 0 && sp_a > 0 { ok = ok + 1; }
+
+  snn_set_input(net, 0, 0); snn_set_input(net, 1, 0); snn_set_input(net, 2, 65536); snn_set_input(net, 3, 65536);
+  snn_step(net, 8);
+  let pb = snn_predict_class(net);
+  let sp_b = snn_get_out(net, 1);
+  if pb == 1 && sp_b > 0 { ok = ok + 1; }
+
+  snn_free(net);
+  if ok != 2 { return 1; }
+  return 0;
+}
+
+fn test_4class_eprop() -> i64 effects { mem } {
+  let net = snn_new(4, 16, 4, 31415);
+  snn_set_config(net, 57344, 65536, 1, 2048);
+  snn_set_dynamics(net, 1, 8192);
+
+  let mut ep = 0;
+  while ep < 120 {
+    let mut c = 0;
+    while c < 4 {
+      let mut i = 0;
+      while i < 4 {
+        let mut v = 0;
+        if i == c { v = 65536; }
+        snn_set_input(net, i, v);
+        i = i + 1;
+      }
+      snn_train_supervised(net, c, 8, 8192);
+      c = c + 1;
+    }
+    ep = ep + 1;
+  }
+
+  let mut ok = 0;
+  let mut c = 0;
+  while c < 4 {
+    let mut i = 0;
+    while i < 4 {
+      let mut v = 0;
+      if i == c { v = 65536; }
+      snn_set_input(net, i, v);
+      i = i + 1;
+    }
+    snn_step(net, 8);
+    if snn_predict_class(net) == c { ok = ok + 1; }
+    c = c + 1;
+  }
+  snn_free(net);
+  if ok != 4 { return 2; }
+  return 0;
+}
+
+fn eval_xor(net: i64) -> i64 effects { mem } {
+  let mut ok = 0;
+  // (0,0) -> 0
+  snn_set_input(net, 0, 0); snn_set_input(net, 1, 0);
+  snn_step(net, 8);
+  if snn_predict_class(net) == 0 { ok = ok + 1; }
+  // (0,1) -> 1
+  snn_set_input(net, 0, 0); snn_set_input(net, 1, 65536);
+  snn_step(net, 8);
+  if snn_predict_class(net) == 1 { ok = ok + 1; }
+  // (1,0) -> 1
+  snn_set_input(net, 0, 65536); snn_set_input(net, 1, 0);
+  snn_step(net, 8);
+  if snn_predict_class(net) == 1 { ok = ok + 1; }
+  // (1,1) -> 0
+  snn_set_input(net, 0, 65536); snn_set_input(net, 1, 65536);
+  snn_step(net, 8);
+  if snn_predict_class(net) == 0 { ok = ok + 1; }
+  return ok;
+}
+
+fn test_xor_and_sns3_roundtrip() -> i64 effects { fs_read, fs_write, mem } {
+  let net = snn_new(2, 16, 2, 77777);
+  snn_init_balanced(net, 77777);
+  snn_set_config(net, 57344, 65536, 0, 0);
+  snn_set_dynamics(net, 1, 4096); // Soft-Reset + 약한 WTA
+
+  let mut ep = 0;
+  while ep < 300 {
+    snn_set_input(net, 0, 0); snn_set_input(net, 1, 0);
+    snn_train_supervised(net, 0, 8, 12288);
+    snn_set_input(net, 0, 0); snn_set_input(net, 1, 65536);
+    snn_train_supervised(net, 1, 8, 12288);
+    snn_set_input(net, 0, 65536); snn_set_input(net, 1, 0);
+    snn_train_supervised(net, 1, 8, 12288);
+    snn_set_input(net, 0, 65536); snn_set_input(net, 1, 65536);
+    snn_train_supervised(net, 0, 8, 12288);
+    ep = ep + 1;
+  }
+
+  let acc_xor = eval_xor(net);
+  if acc_xor != 4 { snn_free(net); return 3; }
+
+  // SNS3 저장 및 복원 후 XOR 4/4 동일 재현 확인
+  let p = "out/test_xor_v3.sns3";
+  let sb = snn_save(net, p);
+  let loaded = snn_load(p);
+  fs_remove(p);
+  snn_free(net);
+  if sb <= 96 || loaded == 0 {
+    if loaded != 0 { snn_free(loaded); }
+    return 4;
+  }
+  let acc_loaded = eval_xor(loaded);
+  snn_free(loaded);
+  if acc_loaded != 4 { return 5; }
+  return 0;
+}
+
+fn test_encoders_and_target_stdp() -> i64 effects { mem } {
+  // 1) Rate / Delta / Population 인코더 검증
+  if snn_encode_rate(32768, 0, 65536) != 32768 { return 6; }
+  let on_off = mem_alloc(16);
+  let dir1 = snn_encode_delta(40000, 10000, 8192, on_off);
+  if dir1 != 1 || mem_get_i64(on_off, 0) <= 0 || mem_get_i64(on_off, 1) != 0 { mem_free(on_off); return 7; }
+  let dir2 = snn_encode_delta(10000, 40000, 8192, on_off);
+  if dir2 != -1 || mem_get_i64(on_off, 1) <= 0 || mem_get_i64(on_off, 0) != 0 { mem_free(on_off); return 8; }
+  mem_free(on_off);
+
+  let pop = mem_alloc(5 * 8);
+  snn_encode_population(32768, 5, pop); // 중앙 뉴런 [2] == 65536, 양옆 0
+  if mem_get_i64(pop, 2) != 65536 || mem_get_i64(pop, 0) != 0 || mem_get_i64(pop, 4) != 0 {
+    mem_free(pop); return 9;
+  }
+  mem_free(pop);
+
+  // 2) 차등 보상 3-요인 R-STDP 2-클래스 분리
+  let ns = snn_new(4, 12, 2, 5555);
+  snn_set_config(ns, 57344, 65536, 1, 2048);
+  let mut ep = 0;
+  while ep < 60 {
+    snn_set_input(ns, 0, 65536); snn_set_input(ns, 1, 65536); snn_set_input(ns, 2, 0); snn_set_input(ns, 3, 0);
+    snn_step(ns, 8);
+    snn_reward_stdp_target(ns, 0, 8192);
+    snn_set_input(ns, 0, 0); snn_set_input(ns, 1, 0); snn_set_input(ns, 2, 65536); snn_set_input(ns, 3, 65536);
+    snn_step(ns, 8);
+    snn_reward_stdp_target(ns, 1, 8192);
+    ep = ep + 1;
+  }
+  snn_set_input(ns, 0, 65536); snn_set_input(ns, 1, 65536); snn_set_input(ns, 2, 0); snn_set_input(ns, 3, 0);
+  snn_step(ns, 8);
+  let p0 = snn_predict_class(ns);
+  snn_set_input(ns, 0, 0); snn_set_input(ns, 1, 0); snn_set_input(ns, 2, 65536); snn_set_input(ns, 3, 65536);
+  snn_step(ns, 8);
+  let p1 = snn_predict_class(ns);
+  snn_free(ns);
+  if p0 != 0 || p1 != 1 { return 10; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, mem } {
+  let r1 = test_2class_eprop();
+  if r1 != 0 { print_i64(r1); return r1; }
+  let r2 = test_4class_eprop();
+  if r2 != 0 { print_i64(r2); return r2; }
+  let r3 = test_xor_and_sns3_roundtrip();
+  if r3 != 0 { print_i64(r3); return r3; }
+  let r4 = test_encoders_and_target_stdp();
+  if r4 != 0 { print_i64(r4); return r4; }
+
+  // 10,000회 추론 속도 벤치마크 (16->16->4, T=8)
+  let nb = snn_new(16, 16, 4, 1337);
+  let mut i = 0;
+  while i < 16 { snn_set_input(nb, i, 32768 + (i % 4) * 8192); i = i + 1; }
+  let t0 = sys_time_ms();
+  let mut acc = 0;
+  let mut k = 0;
+  while k < 10000 { acc = acc + snn_step(nb, 8); k = k + 1; }
+  let dt = sys_time_ms() - t0;
+  snn_free(nb);
+
+  print_i64(3000); // ALL SNN v3.0 CONVERGENCE TESTS PASS (2-class 100%, 4-class 100%, XOR 100%, R-STDP 100%)
+  print_i64(dt);
+  print_i64(acc);
+  return 0;
+}

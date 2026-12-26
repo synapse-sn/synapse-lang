@@ -1,0 +1,921 @@
+// Synapse UI Phase 2 — 2-Pass CSS Flexbox / Grid / Absolute 레이아웃 엔진 (std/ui_layout.sn)
+// - Zero-GC SoA + std/handle.sn GenHandle (UAF/ABA 100% 차단, No-OOM)
+// - 지원: Flex (Row/Col/Reverse, Wrap, Grow/Shrink, Justify, AlignItems/Self, Gap, Padding/Margin)
+//         Grid (고정 Px + 비율 Fr 트랙, col_span), Block, Display::None, Position::Absolute
+//         커스텀 측정 콜백 measure_fn (텍스트 줄바꿈 및 커스텀 태그 크기 계산용)
+//
+// UiLayoutTree 헤더 (48B = 6 * i64):
+//   [0] = cap         (최대 노드 수)
+//   [1] = pool        (std/handle.sn SlotPool, kind=10)
+//   [2] = props       (cap * 48 * 8B: 노드 스타일 및 트리 링크)
+//   [3] = outs        (cap * 8 * 8B: 계산된 절대 Rect 및 측정 크기)
+//   [4] = scratch     (임시 자식 배열 버퍼, cap * 8B)
+//   [5] = track_buf   (Grid 트랙 폭 임시 버퍼, 256 * 8B)
+
+use std.handle;
+use std.ui_math;
+
+// 상수 접근자 (하드코딩 제거)
+pub fn ui_display_flex() -> i64 effects { pure } { return 0; }
+pub fn ui_display_grid() -> i64 effects { pure } { return 1; }
+pub fn ui_display_block() -> i64 effects { pure } { return 2; }
+pub fn ui_display_none() -> i64 effects { pure } { return 3; }
+
+pub fn ui_dir_row() -> i64 effects { pure } { return 0; }
+pub fn ui_dir_col() -> i64 effects { pure } { return 1; }
+pub fn ui_dir_row_rev() -> i64 effects { pure } { return 2; }
+pub fn ui_dir_col_rev() -> i64 effects { pure } { return 3; }
+
+pub fn ui_justify_start() -> i64 effects { pure } { return 0; }
+pub fn ui_justify_center() -> i64 effects { pure } { return 1; }
+pub fn ui_justify_end() -> i64 effects { pure } { return 2; }
+pub fn ui_justify_between() -> i64 effects { pure } { return 3; }
+pub fn ui_justify_around() -> i64 effects { pure } { return 4; }
+pub fn ui_justify_evenly() -> i64 effects { pure } { return 5; }
+
+pub fn ui_align_stretch() -> i64 effects { pure } { return 0; }
+pub fn ui_align_start() -> i64 effects { pure } { return 1; }
+pub fn ui_align_center() -> i64 effects { pure } { return 2; }
+pub fn ui_align_end() -> i64 effects { pure } { return 3; }
+
+pub fn ui_pos_relative() -> i64 effects { pure } { return 0; }
+pub fn ui_pos_absolute() -> i64 effects { pure } { return 1; }
+
+pub fn ui_dim_auto() -> i64 effects { pure } { return 0; }
+pub fn ui_dim_px() -> i64 effects { pure } { return 1; }
+pub fn ui_dim_pct() -> i64 effects { pure } { return 2; } // x1000 (100% = 100000)
+
+pub fn ui_inset_unset() -> i64 effects { pure } { return -2147483648; }
+
+fn p_off(slot: i64, fld: i64) -> i64 effects { pure } { return slot * 48 + fld; }
+fn o_off(slot: i64, fld: i64) -> i64 effects { pure } { return slot * 8 + fld; }
+
+fn p_get(props: i64, slot: i64, fld: i64) -> i64 effects { mem } {
+  return mem_get_i64(props, p_off(slot, fld));
+}
+fn p_set(props: i64, slot: i64, fld: i64, val: i64) -> i64 effects { mem } {
+  mem_set_i64(props, p_off(slot, fld), val);
+  return 0;
+}
+fn o_get(outs: i64, slot: i64, fld: i64) -> i64 effects { mem } {
+  return mem_get_i64(outs, o_off(slot, fld));
+}
+fn o_set(outs: i64, slot: i64, fld: i64, val: i64) -> i64 effects { mem } {
+  mem_set_i64(outs, o_off(slot, fld), val);
+  return 0;
+}
+
+pub fn ui_layout_new(max_nodes: i64) -> i64 effects { mem } {
+  let mut cap = max_nodes;
+  if cap < 64 { cap = 64; }
+  if cap > 131072 { return 0; }
+  let tr = mem_alloc(48);
+  if tr == 0 { return 0; }
+  let pool = slot_pool_new(cap, 10);
+  let props = mem_alloc(cap * 48 * 8);
+  let outs = mem_alloc(cap * 8 * 8);
+  let scr = mem_alloc(cap * 8);
+  let tbuf = mem_alloc(256 * 8);
+  if pool == 0 || props == 0 || outs == 0 || scr == 0 || tbuf == 0 {
+    if pool != 0 { slot_pool_destroy(pool); }
+    if props != 0 { mem_free(props); }
+    if outs != 0 { mem_free(outs); }
+    if scr != 0 { mem_free(scr); }
+    if tbuf != 0 { mem_free(tbuf); }
+    mem_free(tr);
+    return 0;
+  }
+  mem_set_i64(tr, 0, cap);
+  mem_set_i64(tr, 1, pool);
+  mem_set_i64(tr, 2, props);
+  mem_set_i64(tr, 3, outs);
+  mem_set_i64(tr, 4, scr);
+  mem_set_i64(tr, 5, tbuf);
+  return tr;
+}
+
+pub fn ui_layout_free(tr: i64) -> i64 effects { mem } {
+  if tr == 0 { return 0; }
+  slot_pool_destroy(mem_get_i64(tr, 1));
+  mem_free(mem_get_i64(tr, 2));
+  mem_free(mem_get_i64(tr, 3));
+  mem_free(mem_get_i64(tr, 4));
+  mem_free(mem_get_i64(tr, 5));
+  mem_free(tr);
+  return 0;
+}
+
+fn ui_layout_resolve(tr: i64, h: i64) -> i64 effects { mem } {
+  if tr == 0 || h == 0 { return -1; }
+  let pool = mem_get_i64(tr, 1);
+  if slot_pool_get(pool, h, 0) == 0 { return -1; }
+  return gen_handle_slot(h);
+}
+
+pub fn ui_layout_node_new(tr: i64) -> i64 effects { mem } {
+  if tr == 0 { return 0; }
+  let pool = mem_get_i64(tr, 1);
+  let h = slot_pool_alloc(pool, 1);
+  if h == 0 { return 0; }
+  let slot = gen_handle_slot(h);
+  let pr = mem_get_i64(tr, 2);
+  let mut k = 0;
+  while k < 48 { p_set(pr, slot, k, 0); k = k + 1; }
+  p_set(pr, slot, 0, -1); // parent
+  p_set(pr, slot, 1, -1); // first_child
+  p_set(pr, slot, 2, -1); // last_child
+  p_set(pr, slot, 3, -1); // next_sib
+  p_set(pr, slot, 10, -1); // align_self = auto
+  p_set(pr, slot, 14, 1000); // flex_shrink = 1.0
+  p_set(pr, slot, 20, 1000000000); // max_w
+  p_set(pr, slot, 22, 1000000000); // max_h
+  p_set(pr, slot, 33, ui_inset_unset()); // inset_x
+  p_set(pr, slot, 34, ui_inset_unset()); // inset_y
+  p_set(pr, slot, 42, ui_inset_unset()); // inset_r
+  p_set(pr, slot, 43, ui_inset_unset()); // inset_b
+  p_set(pr, slot, 35, 1); // grid_cols = 1
+  p_set(pr, slot, 36, 1); // col_span = 1
+  p_set(pr, slot, 37, 1); // row_span = 1
+  p_set(pr, slot, 45, 1); // dirty = 1
+  let outs = mem_get_i64(tr, 3);
+  let mut j = 0;
+  while j < 8 { o_set(outs, slot, j, 0); j = j + 1; }
+  return h;
+}
+
+pub fn ui_layout_node_free(tr: i64, h: i64) -> i64 effects { mem } {
+  let slot = ui_layout_resolve(tr, h);
+  if slot < 0 { return 0; }
+  return slot_pool_free(mem_get_i64(tr, 1), h);
+}
+
+// 자식 추가 (순환 참조 탐지: 실패 시 -1, 성공 시 0)
+pub fn ui_layout_append_child(tr: i64, parent_h: i64, child_h: i64) -> i64 effects { mem } {
+  let ps = ui_layout_resolve(tr, parent_h);
+  let cs = ui_layout_resolve(tr, child_h);
+  if ps < 0 || cs < 0 || ps == cs { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  // 조상 순환 검사
+  let mut anc = ps;
+  let mut depth = 0;
+  while anc >= 0 && depth < 256 {
+    if anc == cs { return -1; }
+    anc = p_get(pr, anc, 0);
+    depth = depth + 1;
+  }
+  p_set(pr, cs, 0, ps);
+  p_set(pr, cs, 3, -1);
+  let last = p_get(pr, ps, 2);
+  if last < 0 {
+    p_set(pr, ps, 1, cs);
+    p_set(pr, ps, 2, cs);
+  } else {
+    p_set(pr, last, 3, cs);
+    p_set(pr, ps, 2, cs);
+  }
+  p_set(pr, ps, 4, p_get(pr, ps, 4) + 1);
+  p_set(pr, ps, 45, 1);
+  return 0;
+}
+
+// ===================== 스타일 설정 API =====================
+
+pub fn ui_layout_set_display(tr: i64, h: i64, d: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 5, d); return 0;
+}
+pub fn ui_layout_set_dir(tr: i64, h: i64, dir: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 6, dir); return 0;
+}
+pub fn ui_layout_set_wrap(tr: i64, h: i64, wrap: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 7, wrap); return 0;
+}
+pub fn ui_layout_set_justify(tr: i64, h: i64, j: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 8, j); return 0;
+}
+pub fn ui_layout_set_align_items(tr: i64, h: i64, a: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 9, a); return 0;
+}
+pub fn ui_layout_set_align_self(tr: i64, h: i64, a: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 10, a); return 0;
+}
+pub fn ui_layout_set_position(tr: i64, h: i64, pos: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 11, pos); return 0;
+}
+pub fn ui_layout_set_overflow(tr: i64, h: i64, ov: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 12, ov); return 0;
+}
+pub fn ui_layout_set_flex_grow(tr: i64, h: i64, grow_x1000: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 13, ui_max_i64(grow_x1000, 0)); return 0;
+}
+pub fn ui_layout_set_flex_shrink(tr: i64, h: i64, shrink_x1000: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  p_set(mem_get_i64(tr, 2), s, 14, ui_max_i64(shrink_x1000, 0)); return 0;
+}
+pub fn ui_layout_set_width(tr: i64, h: i64, mode: i64, val: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 15, mode); p_set(pr, s, 16, val); return 0;
+}
+pub fn ui_layout_set_height(tr: i64, h: i64, mode: i64, val: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 17, mode); p_set(pr, s, 18, val); return 0;
+}
+pub fn ui_layout_set_min_max(tr: i64, h: i64, min_w: i64, max_w: i64, min_h: i64, max_h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 19, min_w); p_set(pr, s, 20, max_w);
+  p_set(pr, s, 21, min_h); p_set(pr, s, 22, max_h);
+  return 0;
+}
+pub fn ui_layout_set_gap(tr: i64, h: i64, gx: i64, gy: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 23, ui_max_i64(gx, 0)); p_set(pr, s, 24, ui_max_i64(gy, 0)); return 0;
+}
+pub fn ui_layout_set_padding(tr: i64, h: i64, top: i64, right: i64, bottom: i64, left: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 25, top); p_set(pr, s, 26, right);
+  p_set(pr, s, 27, bottom); p_set(pr, s, 28, left);
+  return 0;
+}
+pub fn ui_layout_set_margin(tr: i64, h: i64, top: i64, right: i64, bottom: i64, left: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 29, top); p_set(pr, s, 30, right);
+  p_set(pr, s, 31, bottom); p_set(pr, s, 32, left);
+  return 0;
+}
+pub fn ui_layout_set_inset(tr: i64, h: i64, left: i64, top: i64, right: i64, bottom: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 33, left); p_set(pr, s, 34, top);
+  p_set(pr, s, 42, right); p_set(pr, s, 43, bottom);
+  return 0;
+}
+pub fn ui_layout_set_grid(tr: i64, h: i64, cols: i64, weights_ptr: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 5, ui_display_grid());
+  p_set(pr, s, 35, ui_max_i64(cols, 1));
+  p_set(pr, s, 44, weights_ptr);
+  return 0;
+}
+pub fn ui_layout_set_span(tr: i64, h: i64, col_span: i64, row_span: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 36, ui_max_i64(col_span, 1));
+  p_set(pr, s, 37, ui_max_i64(row_span, 1));
+  return 0;
+}
+pub fn ui_layout_set_intrinsic(tr: i64, h: i64, iw: i64, ih: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 38, ui_max_i64(iw, 0));
+  p_set(pr, s, 39, ui_max_i64(ih, 0));
+  return 0;
+}
+pub fn ui_layout_set_measure(tr: i64, h: i64, fn_ptr: i64, ctx: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 40, fn_ptr);
+  p_set(pr, s, 41, ctx);
+  return 0;
+}
+pub fn ui_layout_set_scroll(tr: i64, h: i64, sx: i64, sy: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return -1; }
+  let pr = mem_get_i64(tr, 2);
+  p_set(pr, s, 46, sx);
+  p_set(pr, s, 47, sy);
+  return 0;
+}
+
+// ===================== 2-Pass 레이아웃 솔버 =====================
+
+fn resolve_dim(mode: i64, val: i64, avail: i64, fallback: i64) -> i64 effects { pure } {
+  if mode == 1 { return val; } // Px
+  if mode == 2 { return (avail * val) / 100000; } // Percent (x1000)
+  return fallback;
+}
+
+// Grid 열 트랙 폭 계산: weights_ptr[i] < 0 -> 고정 px(-w), > 0 -> fr(x1000), ptr==0 -> 균등 1fr
+fn compute_grid_tracks(cols: i64, weights_ptr: i64, avail_w: i64, gap_x: i64, out_tracks: i64) -> i64 effects { mem } {
+  let mut c = cols;
+  if c < 1 { c = 1; }
+  if c > 256 { c = 256; }
+  let total_gap = gap_x * (c - 1);
+  let mut rem = avail_w - total_gap;
+  if rem < 0 { rem = 0; }
+  let mut total_fr = 0;
+  let mut i = 0;
+  while i < c {
+    let mut w = 1000;
+    if weights_ptr != 0 { w = mem_get_i64(weights_ptr, i); }
+    if w < 0 {
+      let px = 0 - w;
+      mem_set_i64(out_tracks, i, px);
+      rem = rem - px;
+    } else {
+      mem_set_i64(out_tracks, i, 0);
+      if w <= 0 { w = 1000; }
+      total_fr = total_fr + w;
+    }
+    i = i + 1;
+  }
+  if rem < 0 { rem = 0; }
+  if total_fr > 0 {
+    let mut used = 0;
+    let mut last_fr = -1;
+    i = 0;
+    while i < c {
+      let mut w = 1000;
+      if weights_ptr != 0 { w = mem_get_i64(weights_ptr, i); }
+      if w >= 0 {
+        if w == 0 { w = 1000; }
+        let tw = (rem * w) / total_fr;
+        mem_set_i64(out_tracks, i, tw);
+        used = used + tw;
+        last_fr = i;
+      }
+      i = i + 1;
+    }
+    // 정수 나눗셈 잔여 픽셀을 마지막 fr 트랙에 보정 (1px 틈새 방지)
+    if last_fr >= 0 && rem > used {
+      mem_set_i64(out_tracks, last_fr, mem_get_i64(out_tracks, last_fr) + (rem - used));
+    }
+  }
+  return c;
+}
+
+// Pass 1: 바텀업 고유 크기 측정
+fn layout_measure_slot(tr: i64, slot: i64, avail_w: i64, avail_h: i64) -> i64 effects { ffi, mem } {
+  let pr = mem_get_i64(tr, 2);
+  let outs = mem_get_i64(tr, 3);
+  let disp = p_get(pr, slot, 5);
+  if disp == 3 {
+    o_set(outs, slot, 4, 0);
+    o_set(outs, slot, 5, 0);
+    return 0;
+  }
+
+  let pad_h = p_get(pr, slot, 26) + p_get(pr, slot, 28);
+  let pad_v = p_get(pr, slot, 25) + p_get(pr, slot, 27);
+  let w_mode = p_get(pr, slot, 15);
+  let h_mode = p_get(pr, slot, 17);
+  let exp_w = resolve_dim(w_mode, p_get(pr, slot, 16), avail_w, -1);
+  let exp_h = resolve_dim(h_mode, p_get(pr, slot, 18), avail_h, -1);
+
+  let mut inner_aw = avail_w - pad_h;
+  if exp_w >= 0 { inner_aw = exp_w - pad_h; }
+  if inner_aw < 0 { inner_aw = 0; }
+  let mut inner_ah = avail_h - pad_v;
+  if exp_h >= 0 { inner_ah = exp_h - pad_v; }
+  if inner_ah < 0 { inner_ah = 0; }
+
+  let mut cw = p_get(pr, slot, 38); // intrinsic_w
+  let mut ch = p_get(pr, slot, 39); // intrinsic_h
+
+  let mfn = p_get(pr, slot, 40);
+  if mfn != 0 {
+    let wh = mem_alloc(16);
+    if wh != 0 {
+      mem_set_i64(wh, 0, cw);
+      mem_set_i64(wh, 1, ch);
+      dll_call3(mfn, p_get(pr, slot, 41), inner_aw, wh);
+      cw = ui_max_i64(mem_get_i64(wh, 0), 0);
+      ch = ui_max_i64(mem_get_i64(wh, 1), 0);
+      mem_free(wh);
+    }
+  }
+
+  let dir = p_get(pr, slot, 6);
+  let is_row = (disp == 0) && (dir == 0 || dir == 2);
+  let gx = p_get(pr, slot, 23);
+  let gy = p_get(pr, slot, 24);
+
+  let mut flow_cnt = 0;
+  let mut sum_w = 0;
+  let mut sum_h = 0;
+  let mut max_w = 0;
+  let mut max_h = 0;
+
+  let mut ch_slot = p_get(pr, slot, 1);
+  if disp == 1 {
+    // Grid Pass 1 측정
+    let cols = ui_max_i64(p_get(pr, slot, 35), 1);
+    let tbuf = mem_get_i64(tr, 5);
+    compute_grid_tracks(cols, p_get(pr, slot, 44), inner_aw, gx, tbuf);
+    let mut cur_col = 0;
+    let mut cur_row_h = 0;
+    let mut total_h = 0;
+    let mut rows_cnt = 0;
+    while ch_slot >= 0 {
+      if p_get(pr, ch_slot, 5) != 3 && p_get(pr, ch_slot, 11) == 0 {
+        let mut span = ui_clamp_i64(p_get(pr, ch_slot, 36), 1, cols);
+        if cur_col + span > cols && cur_col > 0 {
+          total_h = total_h + cur_row_h;
+          if rows_cnt > 0 { total_h = total_h + gy; }
+          rows_cnt = rows_cnt + 1;
+          cur_col = 0;
+          cur_row_h = 0;
+        }
+        let mut cell_w = 0;
+        let mut k = 0;
+        while k < span && cur_col + k < cols {
+          cell_w = cell_w + mem_get_i64(tbuf, cur_col + k);
+          if k > 0 { cell_w = cell_w + gx; }
+          k = k + 1;
+        }
+        layout_measure_slot(tr, ch_slot, cell_w, inner_ah);
+        let mh = o_get(outs, ch_slot, 5) + p_get(pr, ch_slot, 29) + p_get(pr, ch_slot, 31);
+        if mh > cur_row_h { cur_row_h = mh; }
+        cur_col = cur_col + span;
+        if cur_col >= cols {
+          total_h = total_h + cur_row_h;
+          if rows_cnt > 0 { total_h = total_h + gy; }
+          rows_cnt = rows_cnt + 1;
+          cur_col = 0;
+          cur_row_h = 0;
+        }
+        flow_cnt = flow_cnt + 1;
+      } else if p_get(pr, ch_slot, 5) != 3 {
+        layout_measure_slot(tr, ch_slot, inner_aw, inner_ah);
+      }
+      ch_slot = p_get(pr, ch_slot, 3);
+    }
+    if cur_col > 0 {
+      total_h = total_h + cur_row_h;
+      if rows_cnt > 0 { total_h = total_h + gy; }
+    }
+    if flow_cnt > 0 {
+      cw = ui_max_i64(cw, inner_aw);
+      ch = ui_max_i64(ch, total_h);
+    }
+  } else {
+    while ch_slot >= 0 {
+      if p_get(pr, ch_slot, 5) != 3 {
+        layout_measure_slot(tr, ch_slot, inner_aw, inner_ah);
+        if p_get(pr, ch_slot, 11) == 0 {
+          let cmw = o_get(outs, ch_slot, 4) + p_get(pr, ch_slot, 30) + p_get(pr, ch_slot, 32);
+          let cmh = o_get(outs, ch_slot, 5) + p_get(pr, ch_slot, 29) + p_get(pr, ch_slot, 31);
+          sum_w = sum_w + cmw;
+          sum_h = sum_h + cmh;
+          if cmw > max_w { max_w = cmw; }
+          if cmh > max_h { max_h = cmh; }
+          flow_cnt = flow_cnt + 1;
+        }
+      }
+      ch_slot = p_get(pr, ch_slot, 3);
+    }
+    if flow_cnt > 0 {
+      if is_row {
+        cw = ui_max_i64(cw, sum_w + gx * (flow_cnt - 1));
+        ch = ui_max_i64(ch, max_h);
+      } else {
+        cw = ui_max_i64(cw, max_w);
+        ch = ui_max_i64(ch, sum_h + gy * (flow_cnt - 1));
+      }
+    }
+  }
+
+  let mut final_w = cw + pad_h;
+  let mut final_h = ch + pad_v;
+  if exp_w >= 0 { final_w = exp_w; }
+  if exp_h >= 0 { final_h = exp_h; }
+  final_w = ui_clamp_i64(final_w, p_get(pr, slot, 19), p_get(pr, slot, 20));
+  final_h = ui_clamp_i64(final_h, p_get(pr, slot, 21), p_get(pr, slot, 22));
+  o_set(outs, slot, 4, final_w);
+  o_set(outs, slot, 5, final_h);
+  return 0;
+}
+
+// Flex 단일 라인 배치 헬퍼 (Row/Col/Reverse 및 Justify/Align/Grow/Shrink 처리)
+fn arrange_flex_line(
+  tr: i64, parent_slot: i64,
+  line_arr: i64, l_start: i64, l_cnt: i64,
+  ix: i64, iy: i64, iw: i64, ih: i64,
+  line_cross_pos: i64, line_cross_sz: i64,
+  is_row: i64, is_rev: i64
+) -> i64 effects { ffi, mem } {
+  if l_cnt <= 0 { return 0; }
+  let pr = mem_get_i64(tr, 2);
+  let outs = mem_get_i64(tr, 3);
+  let gx = p_get(pr, parent_slot, 23);
+  let gy = p_get(pr, parent_slot, 24);
+  let mut gap = gy;
+  let mut inner_main = ih;
+  if is_row != 0 { gap = gx; inner_main = iw; }
+  let justify = p_get(pr, parent_slot, 8);
+  let align_items = p_get(pr, parent_slot, 9);
+  let sx = p_get(pr, parent_slot, 46);
+  let sy = p_get(pr, parent_slot, 47);
+
+  // 라인 내 기본 주축 합계 · grow/shrink 합계 계산
+  let mut base_sum = 0;
+  let mut total_grow = 0;
+  let mut total_shrink = 0;
+  let mut i = 0;
+  while i < l_cnt {
+    let cs = mem_get_i64(line_arr, l_start + i);
+    let mut bsz = 0;
+    let mut mar_main = 0;
+    if is_row != 0 {
+      bsz = o_get(outs, cs, 4);
+      mar_main = p_get(pr, cs, 30) + p_get(pr, cs, 32);
+    } else {
+      bsz = o_get(outs, cs, 5);
+      mar_main = p_get(pr, cs, 29) + p_get(pr, cs, 31);
+    }
+    base_sum = base_sum + bsz + mar_main;
+    total_grow = total_grow + p_get(pr, cs, 13);
+    total_shrink = total_shrink + p_get(pr, cs, 14);
+    i = i + 1;
+  }
+  let gaps_total = gap * (l_cnt - 1);
+  let rem = inner_main - base_sum - gaps_total;
+
+  // 각 자식의 최종 주축 크기 계산 (grow / shrink 분배)
+  let sizes = mem_alloc(l_cnt * 8);
+  if sizes == 0 { return -1; }
+  let mut used_main = 0;
+  let mut last_grow_idx = -1;
+  i = 0;
+  while i < l_cnt {
+    let cs = mem_get_i64(line_arr, l_start + i);
+    let mut bsz = o_get(outs, cs, 5);
+    let mut min_m = p_get(pr, cs, 21);
+    let mut max_m = p_get(pr, cs, 22);
+    let mut mar_m = p_get(pr, cs, 29) + p_get(pr, cs, 31);
+    if is_row != 0 {
+      bsz = o_get(outs, cs, 4);
+      min_m = p_get(pr, cs, 19);
+      max_m = p_get(pr, cs, 20);
+      mar_m = p_get(pr, cs, 30) + p_get(pr, cs, 32);
+    }
+    let mut sz = bsz;
+    if rem > 0 && total_grow > 0 {
+      let g = p_get(pr, cs, 13);
+      if g > 0 {
+        sz = bsz + (rem * g) / total_grow;
+        last_grow_idx = i;
+      }
+    } else if rem < 0 && total_shrink > 0 {
+      let sh = p_get(pr, cs, 14);
+      if sh > 0 {
+        sz = bsz + (rem * sh) / total_shrink;
+      }
+    }
+    sz = ui_clamp_i64(sz, min_m, max_m);
+    mem_set_i64(sizes, i, sz);
+    used_main = used_main + sz + mar_m;
+    i = i + 1;
+  }
+  // 정수 나눗셈 잔여 픽셀을 마지막 flex_grow 자식에 보정
+  if rem > 0 && last_grow_idx >= 0 {
+    let extra = inner_main - used_main - gaps_total;
+    if extra > 0 && extra < l_cnt {
+      let cs_lg = mem_get_i64(line_arr, l_start + last_grow_idx);
+      let mut max_lg = p_get(pr, cs_lg, 22);
+      if is_row != 0 { max_lg = p_get(pr, cs_lg, 20); }
+      let nsz = ui_min_i64(mem_get_i64(sizes, last_grow_idx) + extra, max_lg);
+      used_main = used_main + (nsz - mem_get_i64(sizes, last_grow_idx));
+      mem_set_i64(sizes, last_grow_idx, nsz);
+    }
+  }
+
+  // justify-content 시작 오프셋 및 간격 계산
+  let free_sp = ui_max_i64(inner_main - used_main - gaps_total, 0);
+  let mut cursor = 0;
+  let mut step_gap = gap;
+  if justify == 1 { cursor = free_sp / 2; }
+  else if justify == 2 { cursor = free_sp; }
+  else if justify == 3 && l_cnt > 1 {
+    step_gap = gap + free_sp / (l_cnt - 1);
+  } else if justify == 4 && l_cnt > 0 {
+    let sp = free_sp / l_cnt;
+    cursor = sp / 2;
+    step_gap = gap + sp;
+  } else if justify == 5 && l_cnt > 0 {
+    let sp = free_sp / (l_cnt + 1);
+    cursor = sp;
+    step_gap = gap + sp;
+  }
+
+  // 자식별 최종 좌표 확정 및 재귀 배치
+  i = 0;
+  while i < l_cnt {
+    let mut ord = i;
+    if is_rev != 0 { ord = l_cnt - 1 - i; }
+    let cs = mem_get_i64(line_arr, l_start + ord);
+    let msz = mem_get_i64(sizes, ord);
+    let mut al = p_get(pr, cs, 10);
+    if al < 0 { al = align_items; }
+
+    let mt = p_get(pr, cs, 29);
+    let mr = p_get(pr, cs, 30);
+    let mb = p_get(pr, cs, 31);
+    let ml = p_get(pr, cs, 32);
+
+    let mut cx = 0;
+    let mut cy = 0;
+    let mut cw = 0;
+    let mut ch = 0;
+
+    if is_row != 0 {
+      cw = msz;
+      let h_mode = p_get(pr, cs, 17);
+      ch = o_get(outs, cs, 5);
+      if al == 0 && h_mode == 0 {
+        ch = ui_clamp_i64(line_cross_sz - mt - mb, p_get(pr, cs, 21), p_get(pr, cs, 22));
+      }
+      cx = ix + cursor + ml - sx;
+      let mut coff = mt;
+      if al == 2 { coff = mt + (line_cross_sz - ch - mt - mb) / 2; }
+      else if al == 3 { coff = line_cross_sz - ch - mb; }
+      cy = iy + line_cross_pos + coff - sy;
+      cursor = cursor + ml + cw + mr + step_gap;
+    } else {
+      ch = msz;
+      let w_mode = p_get(pr, cs, 15);
+      cw = o_get(outs, cs, 4);
+      if al == 0 && w_mode == 0 {
+        cw = ui_clamp_i64(line_cross_sz - ml - mr, p_get(pr, cs, 19), p_get(pr, cs, 20));
+      }
+      cy = iy + cursor + mt - sy;
+      let mut coff = ml;
+      if al == 2 { coff = ml + (line_cross_sz - cw - ml - mr) / 2; }
+      else if al == 3 { coff = line_cross_sz - cw - mr; }
+      cx = ix + line_cross_pos + coff - sx;
+      cursor = cursor + mt + ch + mb + step_gap;
+    }
+    layout_arrange_slot(tr, cs, cx, cy, cw, ch);
+    i = i + 1;
+  }
+  mem_free(sizes);
+  return 0;
+}
+
+// Pass 2: 탑다운 절대 좌표 및 최종 크기 확정
+fn layout_arrange_slot(tr: i64, slot: i64, abs_x: i64, abs_y: i64, final_w: i64, final_h: i64) -> i64 effects { ffi, mem } {
+  let pr = mem_get_i64(tr, 2);
+  let outs = mem_get_i64(tr, 3);
+  let disp = p_get(pr, slot, 5);
+  if disp == 3 {
+    o_set(outs, slot, 0, abs_x); o_set(outs, slot, 1, abs_y);
+    o_set(outs, slot, 2, 0);     o_set(outs, slot, 3, 0);
+    return 0;
+  }
+
+  o_set(outs, slot, 0, abs_x);
+  o_set(outs, slot, 1, abs_y);
+  o_set(outs, slot, 2, final_w);
+  o_set(outs, slot, 3, final_h);
+  p_set(pr, slot, 45, 0);
+
+  let pt = p_get(pr, slot, 25);
+  let pr_pad = p_get(pr, slot, 26);
+  let pb = p_get(pr, slot, 27);
+  let pl = p_get(pr, slot, 28);
+  let ix = abs_x + pl;
+  let iy = abs_y + pt;
+  let iw = ui_max_i64(final_w - pl - pr_pad, 0);
+  let ih = ui_max_i64(final_h - pt - pb, 0);
+  let gx = p_get(pr, slot, 23);
+  let gy = p_get(pr, slot, 24);
+  let sx = p_get(pr, slot, 46);
+  let sy = p_get(pr, slot, 47);
+
+  let ccnt = p_get(pr, slot, 4);
+  if ccnt <= 0 {
+    o_set(outs, slot, 6, iw);
+    o_set(outs, slot, 7, ih);
+    return 0;
+  }
+
+  // 상대(flow) 자식 목록 수집 (중첩 재귀 안전을 위해 로컬 버퍼 사용)
+  let flow = mem_alloc(ccnt * 8);
+  if flow == 0 { return -1; }
+  let mut fcnt = 0;
+  let mut ch_s = p_get(pr, slot, 1);
+  while ch_s >= 0 {
+    if p_get(pr, ch_s, 5) != 3 && p_get(pr, ch_s, 11) == 0 {
+      mem_set_i64(flow, fcnt, ch_s);
+      fcnt = fcnt + 1;
+    }
+    ch_s = p_get(pr, ch_s, 3);
+  }
+
+  if disp == 1 {
+    // Grid 배치
+    let cols = ui_max_i64(p_get(pr, slot, 35), 1);
+    let tracks = mem_alloc(cols * 8);
+    if tracks != 0 {
+      compute_grid_tracks(cols, p_get(pr, slot, 44), iw, gx, tracks);
+      let mut i = 0;
+      let mut cur_y = 0;
+      while i < fcnt {
+        // 1행의 자식 범위와 최대 높이 산출
+        let row_start = i;
+        let mut col_used = 0;
+        let mut row_h = 0;
+        while i < fcnt {
+          let cs = mem_get_i64(flow, i);
+          let sp = ui_clamp_i64(p_get(pr, cs, 36), 1, cols);
+          if col_used + sp > cols && col_used > 0 { break; }
+          let ch_h = o_get(outs, cs, 5) + p_get(pr, cs, 29) + p_get(pr, cs, 31);
+          if ch_h > row_h { row_h = ch_h; }
+          col_used = col_used + sp;
+          i = i + 1;
+          if col_used >= cols { break; }
+        }
+        // 해당 행 자식들 배치
+        let mut col_idx = 0;
+        let mut cur_x = 0;
+        let mut j = row_start;
+        while j < i {
+          let cs = mem_get_i64(flow, j);
+          let sp = ui_clamp_i64(p_get(pr, cs, 36), 1, cols);
+          let mut cell_w = 0;
+          let mut k = 0;
+          while k < sp && col_idx + k < cols {
+            cell_w = cell_w + mem_get_i64(tracks, col_idx + k);
+            if k > 0 { cell_w = cell_w + gx; }
+            k = k + 1;
+          }
+          let mt = p_get(pr, cs, 29);
+          let mr = p_get(pr, cs, 30);
+          let mb = p_get(pr, cs, 31);
+          let ml = p_get(pr, cs, 32);
+          let cw = ui_clamp_i64(cell_w - ml - mr, p_get(pr, cs, 19), p_get(pr, cs, 20));
+          let mut ch_h = o_get(outs, cs, 5);
+          if p_get(pr, cs, 17) == 0 && p_get(pr, slot, 9) == 0 {
+            ch_h = ui_clamp_i64(row_h - mt - mb, p_get(pr, cs, 21), p_get(pr, cs, 22));
+          }
+          layout_arrange_slot(tr, cs, ix + cur_x + ml - sx, iy + cur_y + mt - sy, cw, ch_h);
+          cur_x = cur_x + cell_w + gx;
+          col_idx = col_idx + sp;
+          j = j + 1;
+        }
+        cur_y = cur_y + row_h + gy;
+      }
+      o_set(outs, slot, 6, iw);
+      o_set(outs, slot, 7, ui_max_i64(cur_y - gy, 0));
+      mem_free(tracks);
+    }
+  } else if disp == 2 {
+    // Block 배치 (수직 스택, auto 폭은 부모 내부 폭에 맞춤)
+    let mut cur_y = 0;
+    let mut i = 0;
+    while i < fcnt {
+      let cs = mem_get_i64(flow, i);
+      let mt = p_get(pr, cs, 29); let mr = p_get(pr, cs, 30);
+      let mb = p_get(pr, cs, 31); let ml = p_get(pr, cs, 32);
+      let mut cw = o_get(outs, cs, 4);
+      if p_get(pr, cs, 15) == 0 {
+        cw = ui_clamp_i64(iw - ml - mr, p_get(pr, cs, 19), p_get(pr, cs, 20));
+      }
+      let ch_h = o_get(outs, cs, 5);
+      layout_arrange_slot(tr, cs, ix + ml - sx, iy + cur_y + mt - sy, cw, ch_h);
+      cur_y = cur_y + mt + ch_h + mb;
+      i = i + 1;
+    }
+    o_set(outs, slot, 6, iw);
+    o_set(outs, slot, 7, cur_y);
+  } else {
+    // Flex 배치 (NoWrap / Wrap)
+    let dir = p_get(pr, slot, 6);
+    let is_row = dir == 0 || dir == 2;
+    let is_rev = dir == 2 || dir == 3;
+    let wrap = p_get(pr, slot, 7);
+    if wrap == 0 {
+      let mut l_cross = iw;
+      if is_row != 0 { l_cross = ih; }
+      arrange_flex_line(tr, slot, flow, 0, fcnt, ix, iy, iw, ih, 0, l_cross, is_row, is_rev);
+      o_set(outs, slot, 6, iw);
+      o_set(outs, slot, 7, ih);
+    } else {
+      // 멀티라인 Flex Wrap
+      let mut main_cap = ih;
+      let mut main_gap = gy;
+      let mut cross_gap = gx;
+      if is_row != 0 { main_cap = iw; main_gap = gx; cross_gap = gy; }
+      let mut idx = 0;
+      let mut cross_pos = 0;
+      while idx < fcnt {
+        let l_start = idx;
+        let mut l_main = 0;
+        let mut l_cross = 0;
+        while idx < fcnt {
+          let cs = mem_get_i64(flow, idx);
+          let mut cm = o_get(outs, cs, 5) + p_get(pr, cs, 29) + p_get(pr, cs, 31);
+          let mut cc = o_get(outs, cs, 4) + p_get(pr, cs, 30) + p_get(pr, cs, 32);
+          if is_row != 0 {
+            cm = o_get(outs, cs, 4) + p_get(pr, cs, 30) + p_get(pr, cs, 32);
+            cc = o_get(outs, cs, 5) + p_get(pr, cs, 29) + p_get(pr, cs, 31);
+          }
+          let add_gap = if idx > l_start { main_gap } else { 0 };
+          if idx > l_start && l_main + add_gap + cm > main_cap { break; }
+          l_main = l_main + add_gap + cm;
+          if cc > l_cross { l_cross = cc; }
+          idx = idx + 1;
+        }
+        arrange_flex_line(tr, slot, flow, l_start, idx - l_start, ix, iy, iw, ih, cross_pos, l_cross, is_row, is_rev);
+        cross_pos = cross_pos + l_cross + cross_gap;
+      }
+      o_set(outs, slot, 6, iw);
+      o_set(outs, slot, 7, ui_max_i64(cross_pos - cross_gap, 0));
+    }
+  }
+  mem_free(flow);
+
+  // Absolute 자식 배치 (부모 보더 박스 기준 inset_x/y/r/b)
+  let unset = ui_inset_unset();
+  ch_s = p_get(pr, slot, 1);
+  while ch_s >= 0 {
+    if p_get(pr, ch_s, 5) != 3 && p_get(pr, ch_s, 11) == 1 {
+      let in_l = p_get(pr, ch_s, 33);
+      let in_t = p_get(pr, ch_s, 34);
+      let in_r = p_get(pr, ch_s, 42);
+      let in_b = p_get(pr, ch_s, 43);
+      let mut cw = o_get(outs, ch_s, 4);
+      let mut ch_h = o_get(outs, ch_s, 5);
+      let mut ax = abs_x;
+      let mut ay = abs_y;
+      if in_l != unset && in_r != unset && p_get(pr, ch_s, 15) == 0 {
+        ax = abs_x + in_l;
+        cw = ui_max_i64(final_w - in_l - in_r, 0);
+      } else if in_l != unset {
+        ax = abs_x + in_l;
+      } else if in_r != unset {
+        ax = abs_x + final_w - in_r - cw;
+      }
+      if in_t != unset && in_b != unset && p_get(pr, ch_s, 17) == 0 {
+        ay = abs_y + in_t;
+        ch_h = ui_max_i64(final_h - in_t - in_b, 0);
+      } else if in_t != unset {
+        ay = abs_y + in_t;
+      } else if in_b != unset {
+        ay = abs_y + final_h - in_b - ch_h;
+      }
+      cw = ui_clamp_i64(cw, p_get(pr, ch_s, 19), p_get(pr, ch_s, 20));
+      ch_h = ui_clamp_i64(ch_h, p_get(pr, ch_s, 21), p_get(pr, ch_s, 22));
+      layout_arrange_slot(tr, ch_s, ax, ay, cw, ch_h);
+    }
+    ch_s = p_get(pr, ch_s, 3);
+  }
+  return 0;
+}
+
+// 루트 노드 기준 전체 2-Pass 레이아웃 계산 진입점
+pub fn ui_layout_compute(tr: i64, root_h: i64, view_w: i64, view_h: i64) -> i64 effects { ffi, mem } {
+  let rs = ui_layout_resolve(tr, root_h);
+  if rs < 0 || view_w < 0 || view_h < 0 { return -1; }
+  layout_measure_slot(tr, rs, view_w, view_h);
+  let pr = mem_get_i64(tr, 2);
+  let outs = mem_get_i64(tr, 3);
+  let mut rw = o_get(outs, rs, 4);
+  let mut rh = o_get(outs, rs, 5);
+  if p_get(pr, rs, 15) == 0 { rw = view_w; }
+  if p_get(pr, rs, 17) == 0 { rh = view_h; }
+  layout_arrange_slot(tr, rs, 0, 0, rw, rh);
+  return 0;
+}
+
+// 결과 조회 API (out_rect[0..3] = [x, y, w, h], 무효 핸들이면 0 반환)
+pub fn ui_layout_get_rect(tr: i64, h: i64, out_rect: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h);
+  if s < 0 || out_rect == 0 { return 0; }
+  let outs = mem_get_i64(tr, 3);
+  mem_set_i64(out_rect, 0, o_get(outs, s, 0));
+  mem_set_i64(out_rect, 1, o_get(outs, s, 1));
+  mem_set_i64(out_rect, 2, o_get(outs, s, 2));
+  mem_set_i64(out_rect, 3, o_get(outs, s, 3));
+  return 1;
+}
+
+pub fn ui_layout_get_x(tr: i64, h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
+  return o_get(mem_get_i64(tr, 3), s, 0);
+}
+pub fn ui_layout_get_y(tr: i64, h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
+  return o_get(mem_get_i64(tr, 3), s, 1);
+}
+pub fn ui_layout_get_w(tr: i64, h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
+  return o_get(mem_get_i64(tr, 3), s, 2);
+}
+pub fn ui_layout_get_h(tr: i64, h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
+  return o_get(mem_get_i64(tr, 3), s, 3);
+}

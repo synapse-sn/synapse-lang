@@ -1,0 +1,123 @@
+// Phase 6 독립 DSP 커스텀 태그 라이브러리(packages/synapse-dsp-ui) + 락프리 링버퍼 + OpenGL 폴백 E2E 테스트 (tests/dsp_ui_lib_test.sn)
+
+use std.ring;
+use std.math;
+use std.ui_theme;
+use std.ui_scene;
+use std.ui_text;
+use std.ui_render_sw;
+use std.ui_render_gl;
+use std.ui_input;
+use std.ui_window;
+use std.ui_dom;
+use dsp_ui;
+
+fn on_bypass_click(dom: i64, node_idx: i64, user_ctx: i64) -> i64 effects { mem } {
+  let cur = mem_get_i64(user_ctx, 0);
+  let mut nxt = 1;
+  if cur != 0 { nxt = 0; }
+  mem_set_i64(user_ctx, 0, nxt);
+  if nxt != 0 { ui_dom_set_state_str(dom, "bypass_lbl", "BYPASS ON"); }
+  else { ui_dom_set_state_str(dom, "bypass_lbl", "ACTIVE"); }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, ffi, mem } {
+  let win = ui_window_new_headless(960, 540);
+  let ren = ui_renderer_new(win, 1); // Headless 환경 -> GPU 미지원 자동 SW AVX2 폴백 확인!
+  let th = ui_theme_dark();
+  let fa = ui_font_atlas_new(1);     // Windows GDI 한글 아틀라스 활성
+  let sc = ui_scene_new(4096);
+  let dom = ui_dom_new(th, fa);
+  if win == 0 || ren == 0 || th == 0 || fa == 0 || sc == 0 || dom == 0 { return 1; }
+  if ui_renderer_is_gpu(ren) != 0 { return 2; } // Headless 는 SW 폴백이어야 함
+
+  // 1) 독립 라이브러리 1줄 등록 (코어 std/ui_* 수정 0줄!)
+  dsp_ui_register_all(dom);
+
+  // 2) 오디오 스레드 락프리 링버퍼 생성 및 바인딩
+  let meter_ring = ring_new(64);
+  let scope_ring = ring_new(512);
+  dsp_ui_bind_ring(dom, "meter_ring", meter_ring);
+  dsp_ui_bind_ring(dom, "scope_ring", scope_ring);
+
+  // 오디오 DSP 신호 시뮬레이션 푸시 (사인파 128샘플 + 스테레오 미터 피크)
+  let mut si = 0;
+  while si < 128 {
+    let v = f64_to_i64(f64_mul(f64_sin(f64_mul(f64_from_i64(si), 0.19634954)), 820.0));
+    ring_try_push(scope_ring, v);
+    si = si + 1;
+  }
+  ring_try_push(meter_ring, dsp_meter_pack(840, 760));
+
+  let bypass_box = mem_alloc(8);
+  mem_set_i64(bypass_box, 0, 0);
+  ui_dom_on_action(dom, "toggle_bypass", fn_addr(on_bypass_click), bypass_box);
+  ui_dom_set_state_str(dom, "bypass_lbl", "ACTIVE");
+  ui_dom_set_state_milli(dom, "gain_db", 0);
+  ui_dom_set_state_milli(dom, "master_db", -3000);
+  ui_dom_set_state_milli(dom, "eq_freq", 1000000);
+  ui_dom_set_state_milli(dom, "eq_gain", 4500);
+  ui_dom_set_state_milli(dom, "eq_q", 1500);
+
+  let css = ":root { --dsp-bg: #0E0E10; --dsp-accent: #FF5A00; } .panel { background-color: #17171B; border: 1px solid #FFFFFF1A; border-radius: 12px; }";
+  let html = "<div class=\"flex flex-col gap-4 p-4 w-full h-full\"><header class=\"flex justify-between items-center p-3 panel\"><h2 class=\"text-lg font-bold\">시냅스 DSP 콘솔</h2><button class=\"bg-accent rounded-lg px-4 py-2\" on:click=\"toggle_bypass\">{{ bypass_lbl }}</button></header><main class=\"flex flex-row gap-4 flex-1\"><section class=\"flex flex-row gap-4 p-4 panel items-center\"><dsp-knob id=\"k1\" label=\"GAIN\" bind:value=\"gain_db\" min=\"-24\" max=\"12\" default=\"0\" unit=\"dB\" /><dsp-fader id=\"f1\" label=\"MASTER\" bind:value=\"master_db\" min=\"-60\" max=\"6\" default=\"0\" /><dsp-meter id=\"m1\" label=\"OUT\" source=\"meter_ring\" /></section><section class=\"flex flex-col gap-4 p-4 panel flex-1\"><dsp-eq id=\"eq1\" label=\"PARAMETRIC EQ\" bind:freq=\"eq_freq\" bind:gain=\"eq_gain\" bind:q=\"eq_q\" class=\"w-full flex-1\" /><dsp-scope id=\"sc1\" label=\"OSCILLOSCOPE\" source=\"scope_ring\" class=\"w-full flex-1\" /></section></main></div>";
+
+  if ui_dom_mount_str(dom, html, ui_cstr_len(html), css, ui_cstr_len(css)) != 0 { return 3; }
+
+  ui_dom_layout(dom, 960, 540);
+  ui_dom_paint(dom, sc);
+  ui_renderer_present(ren, sc, fa);
+  let h1 = ui_fb_hash_fnv64(ui_window_fb(win));
+
+  // 3) getBoundingClientRect(ui_dom_get_rect_by_id)로 정확한 좌표 취득 후 드래그/클릭 검증
+  let r = mem_alloc(32);
+  if ui_dom_get_rect_by_id(dom, "k1", r) == 0 { return 10; }
+  let kx = mem_get_i64(r, 0) + mem_get_i64(r, 2) / 2;
+  let ky = mem_get_i64(r, 1) + mem_get_i64(r, 3) / 2;
+  ui_window_inject_drag(win, kx, ky, kx, ky - 70, 0);
+
+  if ui_dom_get_rect_by_id(dom, "f1", r) == 0 { return 11; }
+  let fx = mem_get_i64(r, 0) + mem_get_i64(r, 2) / 2;
+  let fy = mem_get_i64(r, 1) + 40;
+  ui_window_inject_click(win, fx, fy);
+
+  if ui_dom_get_rect_by_id(dom, "eq1", r) == 0 { return 12; }
+  let ex = mem_get_i64(r, 0) + (mem_get_i64(r, 2) * 7) / 10;
+  let ey = mem_get_i64(r, 1) + mem_get_i64(r, 3) / 4;
+  ui_window_inject_click(win, ex, ey);
+  mem_free(r);
+
+  let ev = mem_alloc(48);
+  while ui_evq_pop(ui_window_evq(win), ev) != 0 {
+    ui_dom_handle_event(dom, ev);
+  }
+  mem_free(ev);
+
+  let new_gain = ui_dom_get_state_milli(dom, "gain_db", 0);
+  if new_gain <= 0 { print_i64(4); return 4; }
+  if ui_dom_get_state_milli(dom, "master_db", -3000) <= -3000 { print_i64(13); return 13; }
+  if ui_dom_get_state_milli(dom, "eq_freq", 1000000) <= 1000000 { print_i64(14); return 14; }
+
+  // 추가 오디오 샘플 푸시 후 2차 렌더 -> 픽셀 해시 변경 + 시각 검수 PPM 덤프
+  ring_try_push(meter_ring, dsp_meter_pack(990, 910));
+  ui_dom_layout(dom, 960, 540);
+  ui_dom_paint(dom, sc);
+  ui_renderer_present(ren, sc, fa);
+  let h2 = ui_fb_hash_fnv64(ui_window_fb(win));
+  if h2 == h1 { print_i64(5); return 5; }
+  ui_fb_save_ppm(ui_window_fb(win), "out/p6_dsp_studio.ppm");
+
+  mem_free(bypass_box);
+  ring_free(meter_ring);
+  ring_free(scope_ring);
+  ui_dom_free(dom);
+  ui_scene_free(sc);
+  ui_font_atlas_free(fa);
+  ui_theme_free(th);
+  ui_renderer_free(ren);
+  ui_window_destroy(win);
+
+  print_i64(1006);
+  return 0;
+}

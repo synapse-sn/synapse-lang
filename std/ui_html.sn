@@ -1,0 +1,313 @@
+// Synapse UI Phase 5B — 경량 HTML / 인라인 SVG / 선언적 바인딩 파서 (std/ui_html.sn)
+// - WebView 없이 순수 .sn 으로 HTML + SVG + 커스텀 태그(<dsp-knob> 등)를 평탄 노드 트리로 파싱
+// - 속성(id, class, style, on:click, bind:value 등)과 텍스트 보간({{ key }}) 1급 지원
+//
+// UiHtmlDoc 헤더 (64B = 8 * i64):
+//   [0] = src_buf    (복사된 HTML 원본 바이트)
+//   [1] = src_len
+//   [2] = nodes      (max_nodes * 16 * 8B: 노드당 128B)
+//         노드 필드: [0]=kind(1=Element, 2=Text), [1]=tag_pos, [2]=tag_len, [3]=tag_hash,
+//                    [4]=parent(-1), [5]=first_child(-1), [6]=last_child(-1), [7]=next_sib(-1),
+//                    [8]=attr_start, [9]=attr_cnt, [10]=text_pos, [11]=text_len,
+//                    [12]=is_custom(하이픈 포함 커스텀 태그 여부)
+//   [3] = node_cnt
+//   [4] = node_cap
+//   [5] = attrs      (max_attrs * 6 * 8B: 속성당 48B)
+//         속성 필드: [0]=key_pos, [1]=key_len, [2]=key_hash, [3]=val_pos, [4]=val_len
+//   [6] = attr_cnt
+//   [7] = attr_cap
+
+use std.ui_theme;
+
+fn h_ws(c: i64) -> i64 effects { pure } {
+  if c == ' ' || c == 9 || c == 10 || c == 13 { return 1; }
+  return 0;
+}
+
+fn h_is_name_ch(c: i64) -> i64 effects { pure } {
+  if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return 1; }
+  if c == '-' || c == '_' || c == ':' || c == '.' { return 1; }
+  return 0;
+}
+
+pub fn ui_html_new(max_nodes: i64, max_attrs: i64) -> i64 effects { mem } {
+  let mut nc = max_nodes;
+  let mut ac = max_attrs;
+  if nc < 128 { nc = 128; }
+  if ac < 512 { ac = 512; }
+  let doc = mem_alloc(64);
+  let nodes = mem_alloc(nc * 128);
+  let attrs = mem_alloc(ac * 48);
+  if doc == 0 || nodes == 0 || attrs == 0 {
+    if nodes != 0 { mem_free(nodes); }
+    if attrs != 0 { mem_free(attrs); }
+    if doc != 0 { mem_free(doc); }
+    return 0;
+  }
+  mem_set_i64(doc, 0, 0); mem_set_i64(doc, 1, 0);
+  mem_set_i64(doc, 2, nodes); mem_set_i64(doc, 3, 0); mem_set_i64(doc, 4, nc);
+  mem_set_i64(doc, 5, attrs); mem_set_i64(doc, 6, 0); mem_set_i64(doc, 7, ac);
+  return doc;
+}
+
+pub fn ui_html_free(doc: i64) -> i64 effects { mem } {
+  if doc == 0 { return 0; }
+  let sb = mem_get_i64(doc, 0);
+  if sb != 0 { mem_free(sb); }
+  mem_free(mem_get_i64(doc, 2));
+  mem_free(mem_get_i64(doc, 5));
+  mem_free(doc);
+  return 0;
+}
+
+fn html_add_node(doc: i64, kind: i64, parent: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(doc, 3);
+  if cnt >= mem_get_i64(doc, 4) { return -1; }
+  let nodes = mem_get_i64(doc, 2);
+  let nd = nodes + cnt * 128;
+  let mut i = 0;
+  while i < 16 { mem_set_i64(nd, i, 0); i = i + 1; }
+  mem_set_i64(nd, 0, kind);
+  mem_set_i64(nd, 4, parent);
+  mem_set_i64(nd, 5, -1);
+  mem_set_i64(nd, 6, -1);
+  mem_set_i64(nd, 7, -1);
+  if parent >= 0 {
+    let pn = nodes + parent * 128;
+    let last = mem_get_i64(pn, 6);
+    if last < 0 {
+      mem_set_i64(pn, 5, cnt);
+      mem_set_i64(pn, 6, cnt);
+    } else {
+      mem_set_i64(nodes + last * 128, 7, cnt);
+      mem_set_i64(pn, 6, cnt);
+    }
+  }
+  mem_set_i64(doc, 3, cnt + 1);
+  return cnt;
+}
+
+fn is_void_tag(buf: i64, p: i64, l: i64) -> i64 effects { mem } {
+  if l == 5 && mem_get_u8(buf, p) == 'i' && mem_get_u8(buf, p + 1) == 'n' && mem_get_u8(buf, p + 2) == 'p' && mem_get_u8(buf, p + 3) == 'u' && mem_get_u8(buf, p + 4) == 't' { return 1; }
+  if l == 2 && mem_get_u8(buf, p) == 'b' && mem_get_u8(buf, p + 1) == 'r' { return 1; }
+  if l == 2 && mem_get_u8(buf, p) == 'h' && mem_get_u8(buf, p + 1) == 'r' { return 1; }
+  if l == 3 && mem_get_u8(buf, p) == 'i' && mem_get_u8(buf, p + 1) == 'm' && mem_get_u8(buf, p + 2) == 'g' { return 1; }
+  return 0;
+}
+
+// HTML 문서 파싱 -> 루트 노드 인덱스(0) 반환 (오류 시 -1)
+pub fn ui_html_parse(doc: i64, html_buf: i64, html_len: i64) -> i64 effects { mem } {
+  if doc == 0 || html_buf == 0 || html_len <= 0 { return -1; }
+  let old = mem_get_i64(doc, 0);
+  if old != 0 { mem_free(old); }
+  let s = mem_alloc(html_len + 1);
+  if s == 0 { return -1; }
+  let mut k = 0;
+  while k < html_len { mem_set_u8(s, k, mem_get_u8(html_buf, k)); k = k + 1; }
+  mem_set_u8(s, html_len, 0);
+  mem_set_i64(doc, 0, s);
+  mem_set_i64(doc, 1, html_len);
+  mem_set_i64(doc, 3, 0);
+  mem_set_i64(doc, 6, 0);
+
+  // 가상 루트 컨테이너 노드 0 생성 (tag="root")
+  let root = html_add_node(doc, 1, -1);
+  let nodes = mem_get_i64(doc, 2);
+  let attrs = mem_get_i64(doc, 5);
+  mem_set_i64(nodes, 3, ui_hash_cstr("root"));
+
+  let stk = mem_alloc(256 * 8);
+  let mut top = 0;
+  mem_set_i64(stk, 0, root);
+
+  let mut i = 0;
+  while i < html_len {
+    if mem_get_u8(s, i) == '<' {
+      // HTML 주석 <!-- ... --> 스킵
+      if i + 3 < html_len && mem_get_u8(s, i + 1) == '!' && mem_get_u8(s, i + 2) == '-' && mem_get_u8(s, i + 3) == '-' {
+        i = i + 4;
+        while i + 2 < html_len && !(mem_get_u8(s, i) == '-' && mem_get_u8(s, i + 1) == '-' && mem_get_u8(s, i + 2) == '>') { i = i + 1; }
+        i = i + 3;
+        continue;
+      }
+      // 닫는 태그 </tag>
+      if i + 1 < html_len && mem_get_u8(s, i + 1) == '/' {
+        i = i + 2;
+        let cs = i;
+        while i < html_len && h_is_name_ch(mem_get_u8(s, i)) != 0 { i = i + 1; }
+        let ch = ui_hash_slice(s, cs, i - cs);
+        while i < html_len && mem_get_u8(s, i) != '>' { i = i + 1; }
+        if i < html_len { i = i + 1; }
+        // 매칭되는 조상까지 스택 팝
+        let mut sp = top;
+        while sp > 0 {
+          let nd_idx = mem_get_i64(stk, sp);
+          if mem_get_i64(nodes + nd_idx * 128, 3) == ch {
+            top = sp - 1;
+            break;
+          }
+          sp = sp - 1;
+        }
+        continue;
+      }
+      // 여는 태그 <tag attr="val" ...>
+      i = i + 1;
+      let ts = i;
+      let mut has_dash = 0;
+      while i < html_len && h_is_name_ch(mem_get_u8(s, i)) != 0 {
+        if mem_get_u8(s, i) == '-' { has_dash = 1; }
+        i = i + 1;
+      }
+      let tl = i - ts;
+      if tl <= 0 {
+        while i < html_len && mem_get_u8(s, i) != '>' { i = i + 1; }
+        if i < html_len { i = i + 1; }
+        continue;
+      }
+      let cur_parent = mem_get_i64(stk, top);
+      let idx = html_add_node(doc, 1, cur_parent);
+      if idx < 0 { break; }
+      let nd = nodes + idx * 128;
+      mem_set_i64(nd, 1, ts);
+      mem_set_i64(nd, 2, tl);
+      mem_set_i64(nd, 3, ui_hash_slice(s, ts, tl));
+      mem_set_i64(nd, 8, mem_get_i64(doc, 6));
+      mem_set_i64(nd, 12, has_dash);
+
+      let mut acnt_local = 0;
+      let mut self_close = 0;
+      while i < html_len {
+        while i < html_len && h_ws(mem_get_u8(s, i)) != 0 { i = i + 1; }
+        if i >= html_len { break; }
+        if mem_get_u8(s, i) == '>' { i = i + 1; break; }
+        if mem_get_u8(s, i) == '/' && i + 1 < html_len && mem_get_u8(s, i + 1) == '>' {
+          self_close = 1;
+          i = i + 2;
+          break;
+        }
+        let ks = i;
+        while i < html_len && h_is_name_ch(mem_get_u8(s, i)) != 0 { i = i + 1; }
+        let kl = i - ks;
+        if kl <= 0 { i = i + 1; continue; }
+        while i < html_len && h_ws(mem_get_u8(s, i)) != 0 { i = i + 1; }
+        let mut vs = ks; let mut vl = 0;
+        if i < html_len && mem_get_u8(s, i) == '=' {
+          i = i + 1;
+          while i < html_len && h_ws(mem_get_u8(s, i)) != 0 { i = i + 1; }
+          if i < html_len && (mem_get_u8(s, i) == '"' || mem_get_u8(s, i) == 39) {
+            let q = mem_get_u8(s, i);
+            i = i + 1;
+            vs = i;
+            while i < html_len && mem_get_u8(s, i) != q { i = i + 1; }
+            vl = i - vs;
+            if i < html_len { i = i + 1; }
+          } else {
+            vs = i;
+            while i < html_len && h_ws(mem_get_u8(s, i)) == 0 && mem_get_u8(s, i) != '>' && mem_get_u8(s, i) != '/' { i = i + 1; }
+            vl = i - vs;
+          }
+        }
+        let ga = mem_get_i64(doc, 6);
+        if ga < mem_get_i64(doc, 7) {
+          let at = attrs + ga * 48;
+          mem_set_i64(at, 0, ks); mem_set_i64(at, 1, kl);
+          mem_set_i64(at, 2, ui_hash_slice(s, ks, kl));
+          mem_set_i64(at, 3, vs); mem_set_i64(at, 4, vl);
+          mem_set_i64(doc, 6, ga + 1);
+          acnt_local = acnt_local + 1;
+        }
+      }
+      mem_set_i64(nd, 9, acnt_local);
+      if self_close == 0 && is_void_tag(s, ts, tl) == 0 && top < 255 {
+        top = top + 1;
+        mem_set_i64(stk, top, idx);
+      }
+    } else {
+      // 텍스트 노드 수집 (앞뒤 공백만 있는 빈 텍스트는 생략)
+      let ts = i;
+      while i < html_len && mem_get_u8(s, i) != '<' { i = i + 1; }
+      let mut a = ts;
+      let mut b = i;
+      while a < b && h_ws(mem_get_u8(s, a)) != 0 { a = a + 1; }
+      while b > a && h_ws(mem_get_u8(s, b - 1)) != 0 { b = b - 1; }
+      if b > a {
+        let cur_parent = mem_get_i64(stk, top);
+        let tidx = html_add_node(doc, 2, cur_parent);
+        if tidx >= 0 {
+          let tn = nodes + tidx * 128;
+          mem_set_i64(tn, 10, a);
+          mem_set_i64(tn, 11, b - a);
+        }
+      }
+    }
+  }
+  mem_free(stk);
+  return root;
+}
+
+// ===================== HTML 노드 · 속성 조회 API =====================
+
+pub fn ui_html_src(doc: i64) -> i64 effects { mem } { return mem_get_i64(doc, 0); }
+pub fn ui_html_node_count(doc: i64) -> i64 effects { mem } { return mem_get_i64(doc, 3); }
+pub fn ui_html_node_ptr(doc: i64, idx: i64) -> i64 effects { mem } { return mem_get_i64(doc, 2) + idx * 128; }
+
+// 속성 조회: 발견 시 out_pl[0]=pos, out_pl[1]=len 기록 후 1 반환, 미발견 시 0
+pub fn ui_html_get_attr(doc: i64, node_idx: i64, key_cstr: i64, out_pl: i64) -> i64 effects { mem } {
+  if doc == 0 || node_idx < 0 || node_idx >= mem_get_i64(doc, 3) { return 0; }
+  let nd = mem_get_i64(doc, 2) + node_idx * 128;
+  let astart = mem_get_i64(nd, 8);
+  let acnt = mem_get_i64(nd, 9);
+  if acnt <= 0 { return 0; }
+  let kh = ui_hash_cstr(key_cstr);
+  let attrs = mem_get_i64(doc, 5);
+  let mut i = 0;
+  while i < acnt {
+    let at = attrs + (astart + i) * 48;
+    if mem_get_i64(at, 2) == kh {
+      if out_pl != 0 {
+        mem_set_i64(out_pl, 0, mem_get_i64(at, 3));
+        mem_set_i64(out_pl, 1, mem_get_i64(at, 4));
+      }
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 속성 값을 정수(f64*1000 고정소수점)로 파싱 (예: "-24.5" -> -24500)
+pub fn ui_html_get_attr_milli(doc: i64, node_idx: i64, key_cstr: i64, fallback_milli: i64) -> i64 effects { mem } {
+  let pl = mem_alloc(16);
+  if pl == 0 { return fallback_milli; }
+  let ok = ui_html_get_attr(doc, node_idx, key_cstr, pl);
+  if ok == 0 { mem_free(pl); return fallback_milli; }
+  let s = mem_get_i64(doc, 0);
+  let pos = mem_get_i64(pl, 0);
+  let len = mem_get_i64(pl, 1);
+  mem_free(pl);
+  if len <= 0 { return fallback_milli; }
+  let mut i = 0;
+  let mut neg = 0;
+  if mem_get_u8(s, pos) == '-' { neg = 1; i = 1; }
+  let mut ip = 0;
+  let mut digits = 0;
+  while i < len {
+    let ch = mem_get_u8(s, pos + i);
+    if ch >= '0' && ch <= '9' { ip = ip * 10 + (ch - '0'); digits = digits + 1; i = i + 1; }
+    else { break; }
+  }
+  let mut frac = 0;
+  let mut scale = 100;
+  if i < len && mem_get_u8(s, pos + i) == '.' {
+    i = i + 1;
+    while i < len && scale >= 1 {
+      let ch = mem_get_u8(s, pos + i);
+      if ch >= '0' && ch <= '9' { frac = frac + (ch - '0') * scale; scale = scale / 10; digits = digits + 1; i = i + 1; }
+      else { break; }
+    }
+  }
+  if digits == 0 { return fallback_milli; }
+  let res = ip * 1000 + frac;
+  if neg != 0 { return 0 - res; }
+  return res;
+}

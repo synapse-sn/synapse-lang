@@ -103,7 +103,7 @@ pub fn opt_f64_expr_has_call(c: i64, start_ti: i64) -> i64 effects { mem } {
       }
     } else if k == 2 && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(' {
       let bid = match_builtin(s, tk_pos(c, ti), tk_len(c, ti));
-      if !(bid == 1 || bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 14 || bid == 15 || bid == 35 || bid == 36 || (bid >= 38 && bid <= 43) || bid == 54 || bid == 55 || bid == 75) {
+      if !(bid == 1 || bid == 4 || bid == 5 || bid == 7 || bid == 8 || bid == 9 || bid == 14 || bid == 15 || bid == 35 || bid == 36 || (bid >= 38 && bid <= 43) || bid == 54 || bid == 55 || bid == 75 || bid == 98) {
         return 1;
       }
     }
@@ -879,11 +879,11 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, p_ty: i64, pidx: i64, bt: i
 
   let total_cnt = wcnt + xcnt;
   if total_cnt == 0 { cset(c, 168, -2); } else { cset(c, 168, total_cnt); }
-  // 함수별 동적 스택 프레임 산출 (최대 1024 로컬 슬롯 + XMM6..11 보존 슬롯 필요 시 +144B 확보)
+  // 함수별 동적 스택 프레임 산출 (최대 1024 로컬 슬롯 + 16인자 FFI Outgoing Arg 격리 여유 +96슬롯 + XMM6..11 보존 +144B)
   let mut tbase = 8 + pidx + let_cnt_p + 48;
   if tbase < 64 { tbase = 64; }
   if tbase > 1032 { tbase = 1032; }
-  let mut fsz = shl(shr((tbase + 72) * 8 + 15, 4), 4);
+  let mut fsz = shl(shr((tbase + 96) * 8 + 15, 4), 4);
   if xcnt > 0 { fsz = fsz + 144; }
   cset(c, 173, tbase);
   cset(c, 174, fsz);
@@ -940,8 +940,7 @@ pub fn opt_check_inlineable(c: i64, fidx: i64) -> i64 effects { mem } {
   let dt = mem_get_i64(cget(c, 160), fidx);
   let bt = mem_get_i64(cget(c, 161), fidx);
   let blen = mem_get_i64(cget(c, 162), fidx);
-  let mut max_blen = 44;
-  if pgo_is_hot_fn(c, fidx) != 0 { max_blen = 128; }
+  let max_blen = pgo_inline_budget(c, fidx);
   if arity < 0 || arity > 4 || dt <= 0 || bt <= 0 || blen < 3 || blen > max_blen {
     mem_set_i64(cget(c, 163), fidx, -1);
     return 0;
@@ -1136,7 +1135,7 @@ pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { m
             let src_reg = mem_get_i64(cget(c, 61), src_lidx);
             let src_ty = mem_get_i64(cget(c, 90), src_lidx);
             let src_sec = mem_get_i64(cget(c, 133), src_lidx);
-            if src_reg >= 0 && (src_reg < 16 || mem_get_i64(pt_arr, argc) == 1) && types_compat(mem_get_i64(cget(c, 130), fidx * 8 + argc), src_ty) != 0 && !(src_sec == 1 && mem_get_i64(cget(c, 131), fidx * 8 + argc) != 1) {
+            if src_reg >= 0 && (src_reg < 16 || mem_get_i64(pt_arr, argc) == 1) && types_compat(mem_get_i64(cget(c, 130), fidx * 16 + argc), src_ty) != 0 && !(src_sec == 1 && mem_get_i64(cget(c, 131), fidx * 16 + argc) != 1) {
               adv(c);
               let al_idx = cget(c, 27);
               mem_set_i64(cget(c, 24), al_idx, 0);
@@ -1157,11 +1156,11 @@ pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { m
       if aliased == 0 {
         parse_expr(c);
         if argc < pcnt {
-          if types_compat(mem_get_i64(cget(c, 130), fidx * 8 + argc), cget(c, 92)) == 0 {
+          if types_compat(mem_get_i64(cget(c, 130), fidx * 16 + argc), cget(c, 92)) == 0 {
             fail_err(c, 49);
             break;
           }
-          if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 8 + argc) != 1 {
+          if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 16 + argc) != 1 {
             fail_err(c, 81);
             break;
           }

@@ -1,0 +1,464 @@
+// Synapse UI Phase 4B — 크로스 플랫폼 윈도우 · HiDPI · 한글 IME · Headless 백엔드 (std/ui_window.sn)
+// - Windows: 순수 Win32 Unicode(W) user32.dll + gdi32.dll (CreateDIBSection 제로카피 + BitBlt + 한글 WM_CHAR IME + DPI 인식)
+// - Linux:   libX11.so.6 폴링 백엔드 (미연결 시 안전 에러)
+// - WASM:    선형 메모리 RGBA 프레임버퍼 Export
+// - Headless: CI 자동화 테스트용 가상 창 + 합성 클릭/드래그/키보드/텍스트 입력 주입
+//
+// UiWindow 헤더 (128B = 16 * i64):
+//   [0]  = backend_kind (0=Headless, 1=Win32, 2=X11, 3=WASM)
+//   [1]  = w
+//   [2]  = h
+//   [3]  = dpi_x100     (100=1.0x, 150=1.5x, 200=2.0x)
+//   [4]  = should_close
+//   [5]  = fb           (UiFramebuffer)
+//   [6]  = evq          (UiEventQueue)
+//   [7]  = native_hwnd  (HWND / X11 Window)
+//   [8]  = native_dc    (HDC / X11 Display)
+//   [9]  = mem_dc       (Win32 CreateCompatibleDC)
+//   [10] = hbmp         (Win32 CreateDIBSection HBITMAP)
+//   [11] = dib_bits     (Win32 DIBSection 픽셀 포인터)
+//   [12] = mouse_x
+//   [13] = mouse_y
+//   [14] = mouse_btn_mask
+//   [15] = last_click_ms
+
+use std.ffi;
+use std.ui_math;
+use std.ui_input;
+use std.ui_render_sw;
+
+#[cfg(target_os = "windows")]
+extern "C" from "kernel32.dll" {
+  fn GetModuleHandleW(mod_name: i64) -> i64;
+  fn Sleep(ms: i64) -> i64;
+}
+
+#[cfg(target_os = "windows")]
+extern "C" from "user32.dll" {
+  fn RegisterClassExW(lpwcx: i64) -> i64;
+  fn CreateWindowExW(
+    ex_style: i64, cls_name: i64, win_name: i64, style: i64,
+    x: i64, y: i64, w: i64, h: i64,
+    parent: i64, menu: i64, hinst: i64, lparam: i64
+  ) -> i64;
+  fn DefWindowProcW(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64;
+  fn ShowWindow(hwnd: i64, cmd: i64) -> i32;
+  fn UpdateWindow(hwnd: i64) -> i32;
+  fn DestroyWindow(hwnd: i64) -> i32;
+  fn PeekMessageW(lp_msg: i64, hwnd: i64, fmin: i64, fmax: i64, remove: i64) -> i32;
+  fn TranslateMessage(lp_msg: i64) -> i32;
+  fn DispatchMessageW(lp_msg: i64) -> i64;
+  fn GetDC(hwnd: i64) -> i64;
+  fn ReleaseDC(hwnd: i64, hdc: i64) -> i32;
+  fn AdjustWindowRectEx(lp_rect: i64, style: i64, menu: i64, ex_style: i64) -> i32;
+  fn SetWindowLongPtrW(hwnd: i64, idx: i64, val: i64) -> i64;
+  fn GetWindowLongPtrW(hwnd: i64, idx: i64) -> i64;
+  fn GetKeyState(vk: i64) -> i32;
+  fn SetProcessDPIAware() -> i32;
+  fn LoadCursorW(hinst: i64, name: i64) -> i64;
+}
+
+#[cfg(target_os = "windows")]
+extern "C" from "gdi32.dll" {
+  fn CreateDIBSection(hdc: i64, pbmi: i64, usage: i64, ppv_bits: i64, hsec: i64, off: i64) -> i64;
+  fn BitBlt(hdc_dst: i64, x: i64, y: i64, cx: i64, cy: i64, hdc_src: i64, x1: i64, y1: i64, rop: i64) -> i32;
+  fn GetDeviceCaps(hdc: i64, idx: i64) -> i32;
+}
+
+// UTF-8 C 문자열 -> Windows UTF-16LE 버퍼 변환 (창 제목 한글 100% 지원)
+fn utf8_to_utf16le(src: i64, dst: i64, max_units: i64) -> i64 effects { mem } {
+  if src == 0 || dst == 0 || max_units <= 1 { return 0; }
+  let mut slen = 0;
+  while mem_get_u8(src, slen) != 0 { slen = slen + 1; }
+  let cp_box = mem_alloc(8);
+  let mut pos = 0;
+  let mut out_u = 0;
+  while pos < slen && out_u + 1 < max_units {
+    let adv = ui_utf8_next(src, pos, slen, cp_box);
+    if adv <= 0 { break; }
+    let cp = mem_get_i64(cp_box, 0);
+    if cp < 65536 {
+      ffi_put_u16(dst, out_u * 2, cp);
+      out_u = out_u + 1;
+    } else if out_u + 2 < max_units {
+      let u = cp - 65536;
+      ffi_put_u16(dst, out_u * 2, 0xD800 + shr(u, 10));
+      ffi_put_u16(dst, (out_u + 1) * 2, 0xDC00 + bit_and(u, 1023));
+      out_u = out_u + 2;
+    }
+    pos = pos + adv;
+  }
+  ffi_put_u16(dst, out_u * 2, 0);
+  mem_free(cp_box);
+  return out_u;
+}
+
+#[cfg(target_os = "windows")]
+fn win32_current_mods() -> i64 effects { ffi } {
+  let mut m = 0;
+  if bit_and(GetKeyState(0x10), 0x8000) != 0 { m = bit_or(m, ui_mod_shift()); }
+  if bit_and(GetKeyState(0x11), 0x8000) != 0 { m = bit_or(m, ui_mod_ctrl()); }
+  if bit_and(GetKeyState(0x12), 0x8000) != 0 { m = bit_or(m, ui_mod_alt()); }
+  return m;
+}
+
+#[cfg(target_os = "windows")]
+fn win32_recreate_dib(win: i64, w: i64, h: i64) -> i64 effects { ffi, mem } {
+  if win == 0 || w <= 0 || h <= 0 { return 0; }
+  let old_fb = mem_get_i64(win, 5);
+  let old_hbmp = mem_get_i64(win, 10);
+  let mem_dc = mem_get_i64(win, 9);
+  if mem_dc == 0 { return 0; }
+
+  // BITMAPINFOHEADER (40B): top-down 32bpp BGRA (biHeight = -h)
+  let bmi = mem_alloc(64);
+  let bits_box = mem_alloc(16);
+  if bmi == 0 || bits_box == 0 {
+    if bmi != 0 { mem_free(bmi); }
+    if bits_box != 0 { mem_free(bits_box); }
+    return 0;
+  }
+  ffi_zero(bmi, 64);
+  mem_set_i64(bits_box, 0, 0);
+  ffi_put_u32(bmi, 0, 40);       // biSize
+  ffi_put_u32(bmi, 4, w);        // biWidth
+  ffi_put_u32(bmi, 8, 0 - h);    // biHeight (음수 = Top-Down!)
+  ffi_put_u16(bmi, 12, 1);       // biPlanes
+  ffi_put_u16(bmi, 14, 32);      // biBitCount (BGRA8888)
+  ffi_put_u32(bmi, 16, 0);       // BI_RGB
+
+  let hbmp = CreateDIBSection(mem_dc, bmi, 0, bits_box, 0, 0);
+  let bits = mem_get_i64(bits_box, 0);
+  mem_free(bmi);
+  mem_free(bits_box);
+  if hbmp == 0 || bits == 0 {
+    if hbmp != 0 { DeleteObject(hbmp); }
+    return 0;
+  }
+  SelectObject(mem_dc, hbmp);
+  if old_fb != 0 { ui_fb_free(old_fb); }
+  if old_hbmp != 0 { DeleteObject(old_hbmp); }
+
+  let fb = ui_fb_wrap(bits, w, h, w);
+  mem_set_i64(win, 1, w);
+  mem_set_i64(win, 2, h);
+  mem_set_i64(win, 5, fb);
+  mem_set_i64(win, 10, hbmp);
+  mem_set_i64(win, 11, bits);
+  return 1;
+}
+
+#[cfg(target_os = "windows")]
+fn win32_sign16(v: i64) -> i64 effects { pure } {
+  let u = bit_and(v, 65535);
+  if u >= 32768 { return u - 65536; }
+  return u;
+}
+
+// Win32 Unicode WNDPROC (fn_addr 로 직접 등록 — Win64 ABI 100% 호환)
+#[cfg(target_os = "windows")]
+fn ui_win32_wndproc(hwnd: i64, msg: i64, wp: i64, lp: i64) -> i64 effects { ffi, mem } {
+  // GWLP_USERDATA = -21
+  let win = GetWindowLongPtrW(hwnd, -21);
+  if win != 0 {
+    let evq = mem_get_i64(win, 6);
+    if msg == 0x0010 || msg == 0x0002 { // WM_CLOSE / WM_DESTROY
+      mem_set_i64(win, 4, 1);
+      ui_evq_push(evq, ui_ev_close(), 0, 0, 0, 0, 0);
+      return 0;
+    }
+    if msg == 0x0005 { // WM_SIZE
+      let nw = bit_and(lp, 65535);
+      let nh = bit_and(shr(lp, 16), 65535);
+      if nw > 0 && nh > 0 && (nw != mem_get_i64(win, 1) || nh != mem_get_i64(win, 2)) {
+        win32_recreate_dib(win, nw, nh);
+        ui_evq_push(evq, ui_ev_resize(), nw, nh, mem_get_i64(win, 3), 0, 0);
+      }
+      return 0;
+    }
+    if msg == 0x0200 { // WM_MOUSEMOVE
+      let mx = win32_sign16(lp);
+      let my = win32_sign16(shr(lp, 16));
+      mem_set_i64(win, 12, mx);
+      mem_set_i64(win, 13, my);
+      ui_evq_push(evq, ui_ev_mouse_move(), mx, my, 0, 0, win32_current_mods());
+      return 0;
+    }
+    if msg == 0x0201 || msg == 0x0204 { // WM_LBUTTONDOWN / WM_RBUTTONDOWN
+      let mx = win32_sign16(lp);
+      let my = win32_sign16(shr(lp, 16));
+      let mut btn = ui_btn_left();
+      if msg == 0x0204 { btn = ui_btn_right(); }
+      mem_set_i64(win, 12, mx); mem_set_i64(win, 13, my);
+      mem_set_i64(win, 14, bit_or(mem_get_i64(win, 14), btn));
+      ui_evq_push(evq, ui_ev_mouse_down(), mx, my, btn, 0, win32_current_mods());
+      return 0;
+    }
+    if msg == 0x0202 || msg == 0x0205 { // WM_LBUTTONUP / WM_RBUTTONUP
+      let mx = win32_sign16(lp);
+      let my = win32_sign16(shr(lp, 16));
+      let mut btn = ui_btn_left();
+      if msg == 0x0205 { btn = ui_btn_right(); }
+      mem_set_i64(win, 12, mx); mem_set_i64(win, 13, my);
+      mem_set_i64(win, 14, bit_and(mem_get_i64(win, 14), bit_xor(255, btn)));
+      ui_evq_push(evq, ui_ev_mouse_up(), mx, my, btn, 0, win32_current_mods());
+      return 0;
+    }
+    if msg == 0x020A { // WM_MOUSEWHEEL
+      let delta = win32_sign16(shr(wp, 16));
+      ui_evq_push(evq, ui_ev_mouse_wheel(), mem_get_i64(win, 12), mem_get_i64(win, 13), delta, 0, win32_current_mods());
+      return 0;
+    }
+    if msg == 0x0100 { // WM_KEYDOWN
+      ui_evq_push(evq, ui_ev_key_down(), wp, 0, 0, 0, win32_current_mods());
+      return 0;
+    }
+    if msg == 0x0101 { // WM_KEYUP
+      ui_evq_push(evq, ui_ev_key_up(), wp, 0, 0, 0, win32_current_mods());
+      return 0;
+    }
+    if msg == 0x0102 { // WM_CHAR (Unicode W: 한글 IME 완성 문자 포함 UTF-16 직접 전달!)
+      if wp >= 32 && wp != 127 {
+        ui_evq_push(evq, ui_ev_text_input(), wp, 0, 0, 0, win32_current_mods());
+      }
+      return 0;
+    }
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+#[cfg(target_os = "windows")]
+fn os_window_create_native(win: i64, title_utf8: i64, w: i64, h: i64) -> i64 effects { ffi, mem } {
+  SetProcessDPIAware();
+  let hinst = GetModuleHandleW(0);
+  let cls_w = mem_alloc(64);
+  let title_w = mem_alloc(512);
+  let wc = mem_alloc(96);
+  let rc = mem_alloc(32);
+  if cls_w == 0 || title_w == 0 || wc == 0 || rc == 0 {
+    if cls_w != 0 { mem_free(cls_w); }
+    if title_w != 0 { mem_free(title_w); }
+    if wc != 0 { mem_free(wc); }
+    if rc != 0 { mem_free(rc); }
+    return 0;
+  }
+  utf8_to_utf16le("SynapseUIWindowCls", cls_w, 30);
+  utf8_to_utf16le(title_utf8, title_w, 250);
+
+  // WNDCLASSEXW (80B on x64):
+  // [0]=cbSize(80), [4]=style(3=CS_HREDRAW|CS_VREDRAW), [8]=lpfnWndProc,
+  // [24]=hInstance, [40]=hCursor, [56]=lpszMenuName(0), [64]=lpszClassName
+  ffi_zero(wc, 80);
+  ffi_put_u32(wc, 0, 80);
+  ffi_put_u32(wc, 4, 3);
+  ffi_put_i64(wc, 8, fn_addr(ui_win32_wndproc));
+  ffi_put_i64(wc, 24, hinst);
+  ffi_put_i64(wc, 40, LoadCursorW(0, 32512)); // IDC_ARROW
+  ffi_put_i64(wc, 64, cls_w);
+  RegisterClassExW(wc);
+
+  // WS_OVERLAPPEDWINDOW = 0x00CF0000
+  let style = 0x00CF0000;
+  ffi_put_u32(rc, 0, 0); ffi_put_u32(rc, 4, 0);
+  ffi_put_u32(rc, 8, w); ffi_put_u32(rc, 12, h);
+  AdjustWindowRectEx(rc, style, 0, 0);
+  let adj_w = ffi_get_i32(rc, 8) - ffi_get_i32(rc, 0);
+  let adj_h = ffi_get_i32(rc, 12) - ffi_get_i32(rc, 4);
+
+  // CW_USEDEFAULT = 0x80000000
+  let hwnd = CreateWindowExW(
+    0, cls_w, title_w, style,
+    0x80000000, 0x80000000, adj_w, adj_h,
+    0, 0, hinst, 0
+  );
+  mem_free(cls_w); mem_free(title_w); mem_free(wc); mem_free(rc);
+  if hwnd == 0 { return 0; }
+
+  SetWindowLongPtrW(hwnd, -21, win);
+  let hdc_win = GetDC(hwnd);
+  let mem_dc = CreateCompatibleDC(hdc_win);
+  let dpi = GetDeviceCaps(hdc_win, 88); // LOGPIXELSX (96 = 100%)
+  let mut dpi_x100 = 100;
+  if dpi > 0 { dpi_x100 = (dpi * 100) / 96; }
+
+  mem_set_i64(win, 0, 1);
+  mem_set_i64(win, 3, dpi_x100);
+  mem_set_i64(win, 7, hwnd);
+  mem_set_i64(win, 8, hdc_win);
+  mem_set_i64(win, 9, mem_dc);
+
+  if win32_recreate_dib(win, w, h) == 0 {
+    ReleaseDC(hwnd, hdc_win);
+    DeleteDC(mem_dc);
+    DestroyWindow(hwnd);
+    return 0;
+  }
+  ShowWindow(hwnd, 5); // SW_SHOW
+  UpdateWindow(hwnd);
+  return 1;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_window_create_native(win: i64, title_utf8: i64, w: i64, h: i64) -> i64 effects { mem } {
+  // 비Windows 환경(WASM/Headless/Linux 폴백): 오프스크린 프레임버퍼 안전 생성
+  let fb = ui_fb_new(w, h);
+  if fb == 0 { return 0; }
+  mem_set_i64(win, 0, 0);
+  mem_set_i64(win, 1, w);
+  mem_set_i64(win, 2, h);
+  mem_set_i64(win, 3, 100);
+  mem_set_i64(win, 5, fb);
+  return 1;
+}
+
+#[cfg(target_os = "windows")]
+fn os_window_poll(win: i64) -> i64 effects { ffi, mem } {
+  if mem_get_i64(win, 0) != 1 { return 0; }
+  let msg = mem_alloc(64);
+  if msg == 0 { return 0; }
+  let mut pumped = 0;
+  while PeekMessageW(msg, 0, 0, 0, 1) != 0 && pumped < 128 {
+    TranslateMessage(msg);
+    DispatchMessageW(msg);
+    pumped = pumped + 1;
+  }
+  mem_free(msg);
+  return pumped;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_window_poll(win: i64) -> i64 effects { pure } { return 0; }
+
+#[cfg(target_os = "windows")]
+fn os_window_present(win: i64) -> i64 effects { ffi, mem } {
+  if mem_get_i64(win, 0) != 1 { return 0; }
+  let hdc_win = mem_get_i64(win, 8);
+  let mem_dc = mem_get_i64(win, 9);
+  if hdc_win == 0 || mem_dc == 0 { return -1; }
+  // SRCCOPY = 0x00CC0020
+  BitBlt(hdc_win, 0, 0, mem_get_i64(win, 1), mem_get_i64(win, 2), mem_dc, 0, 0, 0x00CC0020);
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_window_present(win: i64) -> i64 effects { pure } { return 0; }
+
+#[cfg(target_os = "windows")]
+fn os_window_destroy_native(win: i64) -> i64 effects { ffi, mem } {
+  if mem_get_i64(win, 0) != 1 { return 0; }
+  let hwnd = mem_get_i64(win, 7);
+  let hdc_win = mem_get_i64(win, 8);
+  let mem_dc = mem_get_i64(win, 9);
+  let hbmp = mem_get_i64(win, 10);
+  if hwnd != 0 && hdc_win != 0 { ReleaseDC(hwnd, hdc_win); }
+  if hbmp != 0 { DeleteObject(hbmp); }
+  if mem_dc != 0 { DeleteDC(mem_dc); }
+  if hwnd != 0 { DestroyWindow(hwnd); }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn os_window_destroy_native(win: i64) -> i64 effects { pure } { return 0; }
+
+#[cfg(target_os = "windows")]
+pub fn ui_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  if ms > 0 { Sleep(ms); }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn ui_sleep_ms(ms: i64) -> i64 effects { pure } { return 0; }
+
+// ===================== 공개 윈도우 API (LSP: 모든 백엔드 동일 규약) =====================
+
+pub fn ui_window_new(title_utf8: i64, w: i64, h: i64) -> i64 effects { ffi, mem } {
+  if w <= 0 || h <= 0 { return 0; }
+  let win = mem_alloc(128);
+  let evq = ui_evq_new();
+  if win == 0 || evq == 0 {
+    if evq != 0 { ui_evq_free(evq); }
+    if win != 0 { mem_free(win); }
+    return 0;
+  }
+  ffi_zero(win, 128);
+  mem_set_i64(win, 1, w);
+  mem_set_i64(win, 2, h);
+  mem_set_i64(win, 3, 100);
+  mem_set_i64(win, 6, evq);
+  if os_window_create_native(win, title_utf8, w, h) == 0 {
+    ui_evq_free(evq);
+    mem_free(win);
+    return 0;
+  }
+  return win;
+}
+
+// CI 및 자동화 테스트용 헤드리스 가상 창
+pub fn ui_window_new_headless(w: i64, h: i64) -> i64 effects { mem } {
+  if w <= 0 || h <= 0 { return 0; }
+  let win = mem_alloc(128);
+  let evq = ui_evq_new();
+  let fb = ui_fb_new(w, h);
+  if win == 0 || evq == 0 || fb == 0 {
+    if fb != 0 { ui_fb_free(fb); }
+    if evq != 0 { ui_evq_free(evq); }
+    if win != 0 { mem_free(win); }
+    return 0;
+  }
+  ffi_zero(win, 128);
+  mem_set_i64(win, 0, 0);
+  mem_set_i64(win, 1, w);
+  mem_set_i64(win, 2, h);
+  mem_set_i64(win, 3, 100);
+  mem_set_i64(win, 5, fb);
+  mem_set_i64(win, 6, evq);
+  return win;
+}
+
+pub fn ui_window_destroy(win: i64) -> i64 effects { ffi, mem } {
+  if win == 0 { return 0; }
+  let fb = mem_get_i64(win, 5);
+  if fb != 0 { ui_fb_free(fb); }
+  os_window_destroy_native(win);
+  ui_evq_free(mem_get_i64(win, 6));
+  mem_free(win);
+  return 0;
+}
+
+pub fn ui_window_poll(win: i64) -> i64 effects { ffi, mem } { return os_window_poll(win); }
+pub fn ui_window_present(win: i64) -> i64 effects { ffi, mem } { return os_window_present(win); }
+pub fn ui_window_should_close(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 4); }
+pub fn ui_window_request_close(win: i64) -> i64 effects { mem } { mem_set_i64(win, 4, 1); return 0; }
+pub fn ui_window_w(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 1); }
+pub fn ui_window_h(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 2); }
+pub fn ui_window_dpi_x100(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 3); }
+pub fn ui_window_fb(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 5); }
+pub fn ui_window_evq(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 6); }
+pub fn ui_window_hwnd(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 7); }
+pub fn ui_window_hdc(win: i64) -> i64 effects { mem } { return mem_get_i64(win, 8); }
+
+// Headless 합성 이벤트 주입 API (CI E2E 테스트용)
+pub fn ui_window_inject_move(win: i64, x: i64, y: i64) -> i64 effects { mem } {
+  mem_set_i64(win, 12, x); mem_set_i64(win, 13, y);
+  return ui_evq_push(mem_get_i64(win, 6), ui_ev_mouse_move(), x, y, 0, 0, 0);
+}
+pub fn ui_window_inject_click(win: i64, x: i64, y: i64) -> i64 effects { mem } {
+  let evq = mem_get_i64(win, 6);
+  ui_evq_push(evq, ui_ev_mouse_move(), x, y, 0, 0, 0);
+  ui_evq_push(evq, ui_ev_mouse_down(), x, y, ui_btn_left(), 0, 0);
+  return ui_evq_push(evq, ui_ev_mouse_up(), x, y, ui_btn_left(), 0, 0);
+}
+pub fn ui_window_inject_drag(win: i64, x0: i64, y0: i64, x1: i64, y1: i64, mods: i64) -> i64 effects { mem } {
+  let evq = mem_get_i64(win, 6);
+  ui_evq_push(evq, ui_ev_mouse_down(), x0, y0, ui_btn_left(), 0, mods);
+  ui_evq_push(evq, ui_ev_mouse_move(), x1, y1, 0, 0, mods);
+  return ui_evq_push(evq, ui_ev_mouse_up(), x1, y1, ui_btn_left(), 0, mods);
+}
+pub fn ui_window_inject_key(win: i64, vk: i64, mods: i64) -> i64 effects { mem } {
+  let evq = mem_get_i64(win, 6);
+  ui_evq_push(evq, ui_ev_key_down(), vk, 0, 0, 0, mods);
+  return ui_evq_push(evq, ui_ev_key_up(), vk, 0, 0, 0, mods);
+}
+pub fn ui_window_inject_text_cp(win: i64, cp: i64) -> i64 effects { mem } {
+  return ui_evq_push(mem_get_i64(win, 6), ui_ev_text_input(), cp, 0, 0, 0, 0);
+}

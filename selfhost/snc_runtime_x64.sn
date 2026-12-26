@@ -597,6 +597,8 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_call_r(c, 0);
   e_add_rsp(c, 40);
   e1(c, 0xC3);
+  // 11.5) __sn_panic(loc=rcx, msg=rdx) -> 위치/메시지 + FP 백트레이스 출력 후 exit(101)
+  emit_rt_panic_x64(c, 0);
   return emit_rt_cpu_features(c, 0);
 }
 
@@ -1115,7 +1117,153 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   // 20~21) __sn_str_cat / __sn_str_from_i64 (OS 공용)
   emit_rt_str_helpers(c);
 
-  // 22) __sn_cpu_features() -> 캐시된 CPUID+XGETBV 비트마스크 반환
+  // 22) __sn_panic(loc=rcx, msg=rdx) -> 위치/메시지 + FP 백트레이스 출력 후 ExitProcess(101)
+  emit_rt_panic_x64(c, 1);
+
+  // 23) __sn_cpu_features() -> 캐시된 CPUID+XGETBV 비트마스크 반환
   return emit_rt_cpu_features(c, 1);
+}
+
+// OS 공용 런타임 패닉 + FP 체인 백트레이스 방출기 (Win64 / Linux ELF64 공용, exit code = 101)
+fn emit_rt_panic_x64(c: i64, is_win: i64) -> i64 effects { mem } {
+  bind_lbl(c, cget(c, 215));
+  e_push(c, 5);
+  e_mov_rr(c, 5, 4);
+  e_push(c, 7);
+  e_push(c, 6);
+  e_push(c, 3);
+  e_push(c, 12);
+  e_sub_rsp(c, 128);
+  e_mov_mr_rbp(c, -40, 1); // loc_cstr
+  e_mov_mr_rbp(c, -48, 2); // msg_cstr
+
+  // 1) loc_cstr 출력
+  let l_no_loc = new_lbl(c);
+  e_test_rr(c, 1, 1);
+  e_jcc(c, 0x4, l_no_loc);
+  e_mov_rr(c, 6, 1); // rsi = loc
+  e_xor_rr(c, 2, 2); // rdx = len
+  let l_llp = new_lbl(c); let l_ldn = new_lbl(c);
+  bind_lbl(c, l_llp);
+  e3(c, 0x0F, 0xB6, 0x06); // movzx eax, byte ptr [rsi]
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x4, l_ldn);
+  e3(c, 0x48, 0xFF, 0xC6); // inc rsi
+  e3(c, 0x48, 0xFF, 0xC2); // inc rdx
+  e_jmp(c, l_llp);
+  bind_lbl(c, l_ldn);
+  e_mov_rm_rbp(c, 1, -40);
+  e_call(c, cget(c, 36));  // rt_swrite(loc, len)
+  bind_lbl(c, l_no_loc);
+
+  // 2) msg_cstr != 0 이면 ": " + msg 출력
+  let l_no_msg = new_lbl(c);
+  e_mov_rm_rbp(c, 6, -48);
+  e_test_rr(c, 6, 6);
+  e_jcc(c, 0x4, l_no_msg);
+  e_lea_rbp(c, 7, -112);
+  e3(c, 0xC6, 0x07, 58);   // ':'
+  e4(c, 0xC6, 0x47, 1, 32);// ' '
+  e_mov_rr(c, 1, 7);
+  e_mov_ri32(c, 2, 2);
+  e_call(c, cget(c, 36));
+  e_mov_rm_rbp(c, 6, -48);
+  e_xor_rr(c, 2, 2);
+  let l_mlp = new_lbl(c); let l_mdn = new_lbl(c);
+  bind_lbl(c, l_mlp);
+  e3(c, 0x0F, 0xB6, 0x06);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x4, l_mdn);
+  e3(c, 0x48, 0xFF, 0xC6);
+  e3(c, 0x48, 0xFF, 0xC2);
+  e_jmp(c, l_mlp);
+  bind_lbl(c, l_mdn);
+  e_mov_rm_rbp(c, 1, -48);
+  e_call(c, cget(c, 36));
+  bind_lbl(c, l_no_msg);
+
+  // 3) "\nBacktrace:\n" 헤더 출력 (12B)
+  e_mov_imm(c, 0, 0x6172746B6361420A); // "\nBacktra"
+  e_mov_mr_rbp(c, -112, 0);
+  e_mov_ri32(c, 0, 0x0A3A6563);        // "ce:\n"
+  e_mov_mr_rbp(c, -104, 0);
+  e_lea_rbp(c, 1, -112);
+  e_mov_ri32(c, 2, 12);
+  e_call(c, cget(c, 36));
+
+  // 4) FP(rbp) 체인 워커: 최대 8프레임 "  #N 0x<hex16>\n" (24B) 출력
+  e_mov_rr(c, 3, 5);   // rbx = cur_fp = rbp
+  e_xor_rr(c, 12, 12); // r12 = frame_idx = 0
+  let l_bt_lp = new_lbl(c);
+  let l_bt_dn = new_lbl(c);
+  bind_lbl(c, l_bt_lp);
+  e_cmp_ri(c, 12, 8);
+  e_jcc(c, 0xD, l_bt_dn); // jge 8
+  e4(c, 0x48, 0x8B, 0x43, 0x08); // mov rax, [rbx + 8] (return RIP)
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x4, l_bt_dn);
+  e_mov_mr_rbp(c, -56, 0);       // save ret_ip
+  e_lea_rbp(c, 7, -112);         // rdi = line buf
+  e3(c, 0xC6, 0x07, 32);         // ' '
+  e4(c, 0xC6, 0x47, 1, 32);      // ' '
+  e4(c, 0xC6, 0x47, 2, 35);      // '#'
+  e_mov_rr(c, 2, 12);
+  e_add_ri32(c, 2, 48);          // '0' + idx
+  e3(c, 0x88, 0x57, 3);          // mov [rdi+3], dl
+  e4(c, 0xC6, 0x47, 4, 32);      // ' '
+  e4(c, 0xC6, 0x47, 5, 48);      // '0'
+  e4(c, 0xC6, 0x47, 6, 120);     // 'x'
+  e_add_ri32(c, 7, 7);
+  e_mov_ri32(c, 1, 60);          // rcx = shift (60, 56, ..., 0)
+  let l_hlp = new_lbl(c);
+  let l_hdig = new_lbl(c);
+  let l_hput = new_lbl(c);
+  bind_lbl(c, l_hlp);
+  e_mov_rm_rbp(c, 2, -56);
+  e3(c, 0x48, 0xD3, 0xEA);       // shr rdx, cl
+  e_and_ri32(c, 2, 15);
+  e_cmp_ri(c, 2, 10);
+  e_jcc(c, 0xC, l_hdig);         // jl 10
+  e_add_ri32(c, 2, 87);          // 'a' - 10
+  e_jmp(c, l_hput);
+  bind_lbl(c, l_hdig);
+  e_add_ri32(c, 2, 48);          // '0'
+  bind_lbl(c, l_hput);
+  e2(c, 0x88, 0x17);             // mov [rdi], dl
+  e3(c, 0x48, 0xFF, 0xC7);       // inc rdi
+  e_add_ri32(c, 1, -4);
+  e_cmp_ri(c, 1, 0);
+  e_jcc(c, 0xD, l_hlp);          // jge 0
+  e3(c, 0xC6, 0x07, 10);         // '\n'
+  e_lea_rbp(c, 1, -112);
+  e_mov_ri32(c, 2, 24);
+  e_call(c, cget(c, 36));        // rt_swrite(line, 24)
+  // 다음 FP 검증: next_fp > cur_fp && next_fp - cur_fp <= 1MB && (next_fp & 7) == 0
+  e3(c, 0x48, 0x8B, 0x13);       // mov rdx, [rbx]
+  e_cmp_rr(c, 2, 3);
+  e_jcc(c, 0x6, l_bt_dn);        // jbe l_bt_dn (unsigned <=)
+  e_mov_rr(c, 8, 2);
+  e_sub_rr(c, 8, 3);
+  e_cmp_ri(c, 8, 1048576);
+  e_jcc(c, 0x7, l_bt_dn);        // ja > 1MB
+  e_mov_rr(c, 8, 2);
+  e_and_ri32(c, 8, 7);
+  e_test_rr(c, 8, 8);
+  e_jcc(c, 0x5, l_bt_dn);        // jnz unaligned
+  e_mov_rr(c, 3, 2);
+  e_add_ri32(c, 12, 1);
+  e_jmp(c, l_bt_lp);
+  bind_lbl(c, l_bt_dn);
+
+  // 5) 종료 코드 101로 즉시 종료
+  if is_win != 0 {
+    e_mov_ri32(c, 1, 101);
+    e_call_iat(c, 0);            // ExitProcess(101)
+  } else {
+    e_mov_ri32(c, 7, 101);       // rdi = 101
+    e_mov_ri32(c, 0, 60);        // SYS_exit
+    e2(c, 0x0F, 0x05);
+  }
+  return e2(c, 0x0F, 0x0B);
 }
 

@@ -1,0 +1,702 @@
+// Synapse UI Phase 5A — 경량 CSS Cascade 파서 + 내장 Tailwind 유틸리티 해석기 (std/ui_css.sn)
+// - WebView/Node/PostCSS 없이 HTML class="..." 및 .css 파일을 직접 네이티브 스타일(UiStyle)로 컴파일
+// - 지원: :root { --var: ... }, tag / .class / #id 셀렉터, :hover / :active / :focus 의사 클래스,
+//         var(--token) 동적 해석, Tailwind 핵심 유틸리티 60+ 패턴 (flex, grid-cols-*, gap-*, p-*,
+//         rounded-*, border-*, bg-*, text-*, tabular-nums, hover:*, active:*, focus:*)
+//
+// UiStyle 레이아웃 (48 * i64 = 384B):
+//   [0]=display(0=Flex,1=Grid,2=Block,3=None), [1]=dir(0=Row,1=Col,2=RowRev,3=ColRev),
+//   [2]=wrap, [3]=justify, [4]=align_items, [5]=position(0=Rel,1=Abs),
+//   [6]=w_mode, [7]=w_val, [8]=h_mode, [9]=h_val,
+//   [10]=flex_grow(x1000), [11]=gap_x, [12]=gap_y,
+//   [13..16]=pad_t/r/b/l, [17..20]=mar_t/r/b/l,
+//   [21]=grid_cols, [22]=col_span, [23]=overflow,
+//   [24]=bg_color, [25]=bg_color_to(그라디언트 끝색), [26]=border_w, [27]=border_color,
+//   [28]=radius, [29]=text_color, [30]=font_size, [31]=text_flags,
+//   [32]=shadow_blur, [33]=shadow_color, [34]=opacity_255,
+//   [35]=inset_l, [36]=inset_t, [37]=inset_r, [38]=inset_b,
+//   [39]=min_w, [40]=min_h, [41]=max_w, [42]=max_h
+
+use std.ui_math;
+use std.ui_theme;
+use std.ui_layout;
+use std.ui_scene;
+
+pub fn ui_style_reset(st: i64, theme: i64) -> i64 effects { mem } {
+  if st == 0 { return 0; }
+  let mut i = 0;
+  while i < 48 { mem_set_i64(st, i, 0); i = i + 1; }
+  mem_set_i64(st, 0, ui_display_block()); // 기본 Block
+  mem_set_i64(st, 21, 1);                 // grid_cols = 1
+  mem_set_i64(st, 22, 1);                 // col_span = 1
+  mem_set_i64(st, 29, ui_theme_get(theme, ui_tok_text_primary()));
+  mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_sm()));
+  mem_set_i64(st, 34, 255);               // opacity = 255
+  let unset = ui_inset_unset();
+  mem_set_i64(st, 35, unset); mem_set_i64(st, 36, unset);
+  mem_set_i64(st, 37, unset); mem_set_i64(st, 38, unset);
+  mem_set_i64(st, 41, 1000000000);
+  mem_set_i64(st, 42, 1000000000);
+  return 0;
+}
+
+// ===================== 문자열 슬라이스 매칭 보조 =====================
+
+fn sl_eq_cstr(buf: i64, pos: i64, len: i64, lit: i64) -> i64 effects { mem } {
+  let mut n = 0;
+  while mem_get_u8(lit, n) != 0 { n = n + 1; }
+  if len != n { return 0; }
+  let mut i = 0;
+  while i < n {
+    if mem_get_u8(buf, pos + i) != mem_get_u8(lit, i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn sl_starts_cstr(buf: i64, pos: i64, len: i64, pref: i64) -> i64 effects { mem } {
+  let mut n = 0;
+  while mem_get_u8(pref, n) != 0 { n = n + 1; }
+  if len < n { return 0; }
+  let mut i = 0;
+  while i < n {
+    if mem_get_u8(buf, pos + i) != mem_get_u8(pref, i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn is_ws(c: i64) -> i64 effects { pure } {
+  if c == ' ' || c == 9 || c == 10 || c == 13 { return 1; }
+  return 0;
+}
+
+fn parse_int_slice(buf: i64, pos: i64, len: i64, out_ok: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  let mut neg = 0;
+  if i < len && mem_get_u8(buf, pos + i) == '-' { neg = 1; i = i + 1; }
+  let mut v = 0;
+  let mut digits = 0;
+  while i < len {
+    let ch = mem_get_u8(buf, pos + i);
+    if ch >= '0' && ch <= '9' {
+      v = v * 10 + (ch - '0');
+      digits = digits + 1;
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+  if out_ok != 0 {
+    let mut okv = 0;
+    if digits > 0 { okv = 1; }
+    mem_set_i64(out_ok, 0, okv);
+  }
+  if neg != 0 { return 0 - v; }
+  return v;
+}
+
+// CSS 색상 값 해석: #hex / var(--tok) / transparent / rgb(...) / 시맨틱 토큰명 / white/10 알파 단축
+pub fn ui_css_parse_color(theme: i64, buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  if buf == 0 || len <= 0 { return -1; }
+  // 1) #RGB / #RRGGBB / #RRGGBBAA
+  if mem_get_u8(buf, pos) == '#' {
+    return ui_parse_hex_color(buf, pos, len);
+  }
+  // 2) var(--name)
+  if sl_starts_cstr(buf, pos, len, "var(") != 0 && mem_get_u8(buf, pos + len - 1) == ')' {
+    let mut vp = pos + 4;
+    let mut ve = pos + len - 1;
+    while vp < ve && is_ws(mem_get_u8(buf, vp)) != 0 { vp = vp + 1; }
+    while ve > vp && is_ws(mem_get_u8(buf, ve - 1)) != 0 { ve = ve - 1; }
+    let vbox = mem_alloc(8);
+    let ok = ui_theme_get_var_slice(theme, buf, vp, ve - vp, vbox);
+    let mut res = -1;
+    if ok != 0 { res = mem_get_i64(vbox, 0); }
+    mem_free(vbox);
+    return res;
+  }
+  // 3) [arbitrary] 브래킷 벗기기
+  if len >= 3 && mem_get_u8(buf, pos) == '[' && mem_get_u8(buf, pos + len - 1) == ']' {
+    return ui_css_parse_color(theme, buf, pos + 1, len - 2);
+  }
+  // 4) 슬래시 투명도 (예: white/10, black/80, white/90)
+  let mut slash = -1;
+  let mut si = 0;
+  while si < len {
+    if mem_get_u8(buf, pos + si) == '/' { slash = si; break; }
+    si = si + 1;
+  }
+  if slash > 0 && slash + 1 < len {
+    let base_col = ui_css_parse_color(theme, buf, pos, slash);
+    if base_col >= 0 {
+      let pct = parse_int_slice(buf, pos + slash + 1, len - slash - 1, 0);
+      let a = ui_clamp_i64((pct * 255 + 50) / 100, 0, 255);
+      return ui_color_with_alpha(base_col, a);
+    }
+  }
+  // 5) 시맨틱 & 표준 색상 팔레트
+  if sl_eq_cstr(buf, pos, len, "transparent") != 0 { return 0; }
+  if sl_eq_cstr(buf, pos, len, "white") != 0 { return ui_rgb(255, 255, 255); }
+  if sl_eq_cstr(buf, pos, len, "black") != 0 { return ui_rgb(0, 0, 0); }
+  if sl_eq_cstr(buf, pos, len, "bg") != 0 { return ui_theme_get(theme, ui_tok_bg()); }
+  if sl_eq_cstr(buf, pos, len, "surface") != 0 { return ui_theme_get(theme, ui_tok_surface()); }
+  if sl_eq_cstr(buf, pos, len, "surface-hover") != 0 { return ui_theme_get(theme, ui_tok_surface_hover()); }
+  if sl_eq_cstr(buf, pos, len, "border") != 0 { return ui_theme_get(theme, ui_tok_border()); }
+  if sl_eq_cstr(buf, pos, len, "primary") != 0 { return ui_theme_get(theme, ui_tok_text_primary()); }
+  if sl_eq_cstr(buf, pos, len, "secondary") != 0 { return ui_theme_get(theme, ui_tok_text_secondary()); }
+  if sl_eq_cstr(buf, pos, len, "muted") != 0 { return ui_theme_get(theme, ui_tok_text_muted()); }
+  if sl_eq_cstr(buf, pos, len, "accent") != 0 { return ui_theme_get(theme, ui_tok_accent()); }
+  if sl_eq_cstr(buf, pos, len, "accent-hover") != 0 { return ui_theme_get(theme, ui_tok_accent_hover()); }
+  if sl_eq_cstr(buf, pos, len, "ok") != 0 || sl_eq_cstr(buf, pos, len, "emerald-500") != 0 { return ui_theme_get(theme, ui_tok_ok()); }
+  if sl_eq_cstr(buf, pos, len, "warn") != 0 || sl_eq_cstr(buf, pos, len, "amber-500") != 0 { return ui_theme_get(theme, ui_tok_warn()); }
+  if sl_eq_cstr(buf, pos, len, "danger") != 0 || sl_eq_cstr(buf, pos, len, "red-500") != 0 { return ui_theme_get(theme, ui_tok_danger()); }
+  if sl_eq_cstr(buf, pos, len, "zinc-950") != 0 { return ui_rgb(9, 9, 11); }
+  if sl_eq_cstr(buf, pos, len, "zinc-900") != 0 { return ui_rgb(24, 24, 27); }
+  if sl_eq_cstr(buf, pos, len, "zinc-800") != 0 { return ui_rgb(39, 39, 42); }
+  if sl_eq_cstr(buf, pos, len, "zinc-700") != 0 { return ui_rgb(63, 63, 70); }
+  if sl_eq_cstr(buf, pos, len, "zinc-400") != 0 { return ui_rgb(161, 161, 170); }
+  if sl_eq_cstr(buf, pos, len, "blue-500") != 0 { return ui_rgb(59, 130, 246); }
+  if sl_eq_cstr(buf, pos, len, "orange-500") != 0 { return ui_rgb(255, 90, 0); }
+  return -1;
+}
+
+// 길이 값 파싱: "120px" / "50%" / "[120px]" / "4" (Tailwind *4 스케일)
+fn parse_css_dim(buf: i64, pos: i64, len: i64, tw_scale: i64, out_mode: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut l = len;
+  if l >= 3 && mem_get_u8(buf, p) == '[' && mem_get_u8(buf, p + l - 1) == ']' {
+    p = p + 1; l = l - 2;
+    let n = parse_int_slice(buf, p, l, 0);
+    if l >= 1 && mem_get_u8(buf, p + l - 1) == '%' {
+      mem_set_i64(out_mode, 0, ui_dim_pct());
+      return n * 1000;
+    }
+    mem_set_i64(out_mode, 0, ui_dim_px());
+    return n;
+  }
+  if sl_eq_cstr(buf, p, l, "full") != 0 || sl_eq_cstr(buf, p, l, "100%") != 0 {
+    mem_set_i64(out_mode, 0, ui_dim_pct());
+    return 100000;
+  }
+  if sl_eq_cstr(buf, p, l, "auto") != 0 {
+    mem_set_i64(out_mode, 0, ui_dim_auto());
+    return 0;
+  }
+  let ok = mem_alloc(8);
+  let n = parse_int_slice(buf, p, l, ok);
+  let has = mem_get_i64(ok, 0);
+  mem_free(ok);
+  if has == 0 { mem_set_i64(out_mode, 0, ui_dim_auto()); return 0; }
+  if l >= 1 && mem_get_u8(buf, p + l - 1) == '%' {
+    mem_set_i64(out_mode, 0, ui_dim_pct());
+    return n * 1000;
+  }
+  mem_set_i64(out_mode, 0, ui_dim_px());
+  if l >= 2 && mem_get_u8(buf, p + l - 2) == 'p' && mem_get_u8(buf, p + l - 1) == 'x' {
+    return n;
+  }
+  return n * tw_scale;
+}
+
+// ===================== 단일 CSS 선언 (prop: val) 적용 =====================
+
+pub fn ui_css_apply_decl(
+  st: i64, theme: i64,
+  prop_buf: i64, pp: i64, pl: i64,
+  val_buf: i64, vp: i64, vl: i64
+) -> i64 effects { mem } {
+  if st == 0 || pl <= 0 || vl <= 0 { return 0; }
+  // CSS 커스텀 변수 정의 (--var: value)
+  if pl >= 3 && mem_get_u8(prop_buf, pp) == '-' && mem_get_u8(prop_buf, pp + 1) == '-' {
+    let col = ui_css_parse_color(theme, val_buf, vp, vl);
+    if col >= 0 {
+      ui_theme_set_var_slice(theme, prop_buf, pp, pl, col, 1);
+    } else {
+      let iv = parse_int_slice(val_buf, vp, vl, 0);
+      ui_theme_set_var_slice(theme, prop_buf, pp, pl, iv, 2);
+    }
+    return 1;
+  }
+
+  let mbox = mem_alloc(8);
+  if sl_eq_cstr(prop_buf, pp, pl, "display") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "flex") != 0 { mem_set_i64(st, 0, ui_display_flex()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "grid") != 0 { mem_set_i64(st, 0, ui_display_grid()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "block") != 0 { mem_set_i64(st, 0, ui_display_block()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "none") != 0 { mem_set_i64(st, 0, ui_display_none()); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "flex-direction") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "row") != 0 { mem_set_i64(st, 1, ui_dir_row()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "column") != 0 { mem_set_i64(st, 1, ui_dir_col()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "row-reverse") != 0 { mem_set_i64(st, 1, ui_dir_row_rev()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "column-reverse") != 0 { mem_set_i64(st, 1, ui_dir_col_rev()); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "flex-wrap") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "wrap") != 0 { mem_set_i64(st, 2, 1); }
+    else { mem_set_i64(st, 2, 0); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "justify-content") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "center") != 0 { mem_set_i64(st, 3, ui_justify_center()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "flex-end") != 0 || sl_eq_cstr(val_buf, vp, vl, "end") != 0 { mem_set_i64(st, 3, ui_justify_end()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "space-between") != 0 { mem_set_i64(st, 3, ui_justify_between()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "space-around") != 0 { mem_set_i64(st, 3, ui_justify_around()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "space-evenly") != 0 { mem_set_i64(st, 3, ui_justify_evenly()); }
+    else { mem_set_i64(st, 3, ui_justify_start()); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "align-items") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "center") != 0 { mem_set_i64(st, 4, ui_align_center()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "flex-start") != 0 || sl_eq_cstr(val_buf, vp, vl, "start") != 0 { mem_set_i64(st, 4, ui_align_start()); }
+    else if sl_eq_cstr(val_buf, vp, vl, "flex-end") != 0 || sl_eq_cstr(val_buf, vp, vl, "end") != 0 { mem_set_i64(st, 4, ui_align_end()); }
+    else { mem_set_i64(st, 4, ui_align_stretch()); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "position") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "absolute") != 0 || sl_eq_cstr(val_buf, vp, vl, "fixed") != 0 { mem_set_i64(st, 5, 1); }
+    else { mem_set_i64(st, 5, 0); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "width") != 0 {
+    let v = parse_css_dim(val_buf, vp, vl, 1, mbox);
+    mem_set_i64(st, 6, mem_get_i64(mbox, 0)); mem_set_i64(st, 7, v);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "height") != 0 {
+    let v = parse_css_dim(val_buf, vp, vl, 1, mbox);
+    mem_set_i64(st, 8, mem_get_i64(mbox, 0)); mem_set_i64(st, 9, v);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "min-width") != 0 {
+    mem_set_i64(st, 39, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "min-height") != 0 {
+    mem_set_i64(st, 40, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "flex") != 0 || sl_eq_cstr(prop_buf, pp, pl, "flex-grow") != 0 {
+    mem_set_i64(st, 10, parse_int_slice(val_buf, vp, vl, 0) * 1000);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "gap") != 0 {
+    let g = parse_int_slice(val_buf, vp, vl, 0);
+    mem_set_i64(st, 11, g); mem_set_i64(st, 12, g);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "padding") != 0 {
+    let pv = parse_int_slice(val_buf, vp, vl, 0);
+    mem_set_i64(st, 13, pv); mem_set_i64(st, 14, pv); mem_set_i64(st, 15, pv); mem_set_i64(st, 16, pv);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "margin") != 0 {
+    let mv = parse_int_slice(val_buf, vp, vl, 0);
+    mem_set_i64(st, 17, mv); mem_set_i64(st, 18, mv); mem_set_i64(st, 19, mv); mem_set_i64(st, 20, mv);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "background") != 0 || sl_eq_cstr(prop_buf, pp, pl, "background-color") != 0 {
+    let c = ui_css_parse_color(theme, val_buf, vp, vl);
+    if c >= 0 { mem_set_i64(st, 24, c); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "color") != 0 {
+    let c = ui_css_parse_color(theme, val_buf, vp, vl);
+    if c >= 0 { mem_set_i64(st, 29, c); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "border-color") != 0 {
+    let c = ui_css_parse_color(theme, val_buf, vp, vl);
+    if c >= 0 { mem_set_i64(st, 27, c); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "border-width") != 0 {
+    mem_set_i64(st, 26, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "border") != 0 {
+    // 간단 1px solid #hex 파싱
+    let bw = parse_int_slice(val_buf, vp, vl, 0);
+    if bw > 0 { mem_set_i64(st, 26, bw); } else { mem_set_i64(st, 26, 1); }
+    let mut k = vl - 1;
+    while k > 0 && is_ws(mem_get_u8(val_buf, vp + k - 1)) == 0 { k = k - 1; }
+    let bc = ui_css_parse_color(theme, val_buf, vp + k, vl - k);
+    if bc >= 0 { mem_set_i64(st, 27, bc); }
+    else { mem_set_i64(st, 27, ui_theme_get(theme, ui_tok_border())); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "border-radius") != 0 {
+    mem_set_i64(st, 28, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "font-size") != 0 {
+    let fs = parse_int_slice(val_buf, vp, vl, 0);
+    if fs > 0 { mem_set_i64(st, 30, fs); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "font-weight") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "bold") != 0 || parse_int_slice(val_buf, vp, vl, 0) >= 600 {
+      mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_bold()));
+    }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "text-align") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "center") != 0 {
+      mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_center_x()));
+    } else if sl_eq_cstr(val_buf, vp, vl, "right") != 0 {
+      mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_right_x()));
+    }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "font-variant-numeric") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "tabular-nums") != 0 {
+      mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_tabular()));
+    }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "overflow") != 0 {
+    if sl_eq_cstr(val_buf, vp, vl, "hidden") != 0 { mem_set_i64(st, 23, 1); }
+    else if sl_eq_cstr(val_buf, vp, vl, "scroll") != 0 || sl_eq_cstr(val_buf, vp, vl, "auto") != 0 { mem_set_i64(st, 23, 2); }
+    else { mem_set_i64(st, 23, 0); }
+  } else if sl_eq_cstr(prop_buf, pp, pl, "left") != 0 { mem_set_i64(st, 35, parse_int_slice(val_buf, vp, vl, 0)); }
+  else if sl_eq_cstr(prop_buf, pp, pl, "top") != 0 { mem_set_i64(st, 36, parse_int_slice(val_buf, vp, vl, 0)); }
+  else if sl_eq_cstr(prop_buf, pp, pl, "right") != 0 { mem_set_i64(st, 37, parse_int_slice(val_buf, vp, vl, 0)); }
+  else if sl_eq_cstr(prop_buf, pp, pl, "bottom") != 0 { mem_set_i64(st, 38, parse_int_slice(val_buf, vp, vl, 0)); }
+  mem_free(mbox);
+  return 1;
+}
+
+// ===================== 내장 Tailwind 유틸리티 클래스 해석기 =====================
+
+pub fn ui_css_apply_tw_token(
+  st: i64, theme: i64, buf: i64, pos: i64, len: i64,
+  is_hover: i64, is_active: i64, is_focus: i64
+) -> i64 effects { mem } {
+  if len <= 0 { return 0; }
+  let mut p = pos;
+  let mut l = len;
+  // 의사 클래스 프리픽스 필터링 (hover:, active:, focus:)
+  if sl_starts_cstr(buf, p, l, "hover:") != 0 {
+    if is_hover == 0 { return 0; }
+    p = p + 6; l = l - 6;
+  } else if sl_starts_cstr(buf, p, l, "active:") != 0 {
+    if is_active == 0 { return 0; }
+    p = p + 7; l = l - 7;
+  } else if sl_starts_cstr(buf, p, l, "focus:") != 0 {
+    if is_focus == 0 { return 0; }
+    p = p + 6; l = l - 6;
+  }
+
+  // Display / Flex / Grid
+  if sl_eq_cstr(buf, p, l, "flex") != 0 { mem_set_i64(st, 0, ui_display_flex()); return 1; }
+  if sl_eq_cstr(buf, p, l, "grid") != 0 { mem_set_i64(st, 0, ui_display_grid()); return 1; }
+  if sl_eq_cstr(buf, p, l, "block") != 0 { mem_set_i64(st, 0, ui_display_block()); return 1; }
+  if sl_eq_cstr(buf, p, l, "hidden") != 0 { mem_set_i64(st, 0, ui_display_none()); return 1; }
+  if sl_eq_cstr(buf, p, l, "flex-row") != 0 { mem_set_i64(st, 0, ui_display_flex()); mem_set_i64(st, 1, ui_dir_row()); return 1; }
+  if sl_eq_cstr(buf, p, l, "flex-col") != 0 { mem_set_i64(st, 0, ui_display_flex()); mem_set_i64(st, 1, ui_dir_col()); return 1; }
+  if sl_eq_cstr(buf, p, l, "flex-wrap") != 0 { mem_set_i64(st, 2, 1); return 1; }
+  if sl_eq_cstr(buf, p, l, "flex-1") != 0 || sl_eq_cstr(buf, p, l, "grow") != 0 { mem_set_i64(st, 10, 1000); return 1; }
+  if sl_eq_cstr(buf, p, l, "relative") != 0 { mem_set_i64(st, 5, 0); return 1; }
+  if sl_eq_cstr(buf, p, l, "absolute") != 0 { mem_set_i64(st, 5, 1); return 1; }
+
+  // Justify / Align
+  if sl_eq_cstr(buf, p, l, "justify-start") != 0 { mem_set_i64(st, 3, ui_justify_start()); return 1; }
+  if sl_eq_cstr(buf, p, l, "justify-center") != 0 { mem_set_i64(st, 3, ui_justify_center()); return 1; }
+  if sl_eq_cstr(buf, p, l, "justify-end") != 0 { mem_set_i64(st, 3, ui_justify_end()); return 1; }
+  if sl_eq_cstr(buf, p, l, "justify-between") != 0 { mem_set_i64(st, 3, ui_justify_between()); return 1; }
+  if sl_eq_cstr(buf, p, l, "justify-around") != 0 { mem_set_i64(st, 3, ui_justify_around()); return 1; }
+  if sl_eq_cstr(buf, p, l, "justify-evenly") != 0 { mem_set_i64(st, 3, ui_justify_evenly()); return 1; }
+  if sl_eq_cstr(buf, p, l, "items-stretch") != 0 { mem_set_i64(st, 4, ui_align_stretch()); return 1; }
+  if sl_eq_cstr(buf, p, l, "items-start") != 0 { mem_set_i64(st, 4, ui_align_start()); return 1; }
+  if sl_eq_cstr(buf, p, l, "items-center") != 0 { mem_set_i64(st, 4, ui_align_center()); return 1; }
+  if sl_eq_cstr(buf, p, l, "items-end") != 0 { mem_set_i64(st, 4, ui_align_end()); return 1; }
+
+  // Grid Columns / Span
+  if sl_starts_cstr(buf, p, l, "grid-cols-") != 0 {
+    mem_set_i64(st, 0, ui_display_grid());
+    mem_set_i64(st, 21, ui_max_i64(parse_int_slice(buf, p + 10, l - 10, 0), 1));
+    return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "col-span-") != 0 {
+    mem_set_i64(st, 22, ui_max_i64(parse_int_slice(buf, p + 9, l - 9, 0), 1));
+    return 1;
+  }
+
+  // Gap / Padding / Margin (4px 스케일)
+  let mbox = mem_alloc(8);
+  if sl_starts_cstr(buf, p, l, "gap-x-") != 0 {
+    mem_set_i64(st, 11, parse_css_dim(buf, p + 6, l - 6, 4, mbox)); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "gap-y-") != 0 {
+    mem_set_i64(st, 12, parse_css_dim(buf, p + 6, l - 6, 4, mbox)); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "gap-") != 0 {
+    let g = parse_css_dim(buf, p + 4, l - 4, 4, mbox);
+    mem_set_i64(st, 11, g); mem_set_i64(st, 12, g); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "p-") != 0 {
+    let v = parse_css_dim(buf, p + 2, l - 2, 4, mbox);
+    mem_set_i64(st, 13, v); mem_set_i64(st, 14, v); mem_set_i64(st, 15, v); mem_set_i64(st, 16, v);
+    mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "px-") != 0 {
+    let v = parse_css_dim(buf, p + 3, l - 3, 4, mbox);
+    mem_set_i64(st, 14, v); mem_set_i64(st, 16, v); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "py-") != 0 {
+    let v = parse_css_dim(buf, p + 3, l - 3, 4, mbox);
+    mem_set_i64(st, 13, v); mem_set_i64(st, 15, v); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "pt-") != 0 { mem_set_i64(st, 13, parse_css_dim(buf, p + 3, l - 3, 4, mbox)); mem_free(mbox); return 1; }
+  if sl_starts_cstr(buf, p, l, "pr-") != 0 { mem_set_i64(st, 14, parse_css_dim(buf, p + 3, l - 3, 4, mbox)); mem_free(mbox); return 1; }
+  if sl_starts_cstr(buf, p, l, "pb-") != 0 { mem_set_i64(st, 15, parse_css_dim(buf, p + 3, l - 3, 4, mbox)); mem_free(mbox); return 1; }
+  if sl_starts_cstr(buf, p, l, "pl-") != 0 { mem_set_i64(st, 16, parse_css_dim(buf, p + 3, l - 3, 4, mbox)); mem_free(mbox); return 1; }
+
+  if sl_starts_cstr(buf, p, l, "m-") != 0 {
+    let v = parse_css_dim(buf, p + 2, l - 2, 4, mbox);
+    mem_set_i64(st, 17, v); mem_set_i64(st, 18, v); mem_set_i64(st, 19, v); mem_set_i64(st, 20, v);
+    mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "mt-") != 0 { mem_set_i64(st, 17, parse_css_dim(buf, p + 3, l - 3, 4, mbox)); mem_free(mbox); return 1; }
+  if sl_starts_cstr(buf, p, l, "mb-") != 0 { mem_set_i64(st, 19, parse_css_dim(buf, p + 3, l - 3, 4, mbox)); mem_free(mbox); return 1; }
+
+  // Width / Height
+  if sl_starts_cstr(buf, p, l, "w-") != 0 {
+    let v = parse_css_dim(buf, p + 2, l - 2, 4, mbox);
+    mem_set_i64(st, 6, mem_get_i64(mbox, 0)); mem_set_i64(st, 7, v); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "h-") != 0 {
+    let v = parse_css_dim(buf, p + 2, l - 2, 4, mbox);
+    mem_set_i64(st, 8, mem_get_i64(mbox, 0)); mem_set_i64(st, 9, v); mem_free(mbox); return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "min-h-") != 0 {
+    mem_set_i64(st, 40, parse_css_dim(buf, p + 6, l - 6, 4, mbox)); mem_free(mbox); return 1;
+  }
+  mem_free(mbox);
+
+  // Border / Radius / Shadow
+  if sl_eq_cstr(buf, p, l, "border") != 0 {
+    mem_set_i64(st, 26, 1);
+    if mem_get_i64(st, 27) == 0 { mem_set_i64(st, 27, ui_theme_get(theme, ui_tok_border())); }
+    return 1;
+  }
+  if sl_eq_cstr(buf, p, l, "border-2") != 0 {
+    mem_set_i64(st, 26, 2);
+    if mem_get_i64(st, 27) == 0 { mem_set_i64(st, 27, ui_theme_get(theme, ui_tok_border())); }
+    return 1;
+  }
+  if sl_starts_cstr(buf, p, l, "border-") != 0 {
+    let bc = ui_css_parse_color(theme, buf, p + 7, l - 7);
+    if bc >= 0 {
+      mem_set_i64(st, 27, bc);
+      if mem_get_i64(st, 26) == 0 { mem_set_i64(st, 26, 1); }
+      return 1;
+    }
+  }
+  if sl_eq_cstr(buf, p, l, "rounded") != 0 || sl_eq_cstr(buf, p, l, "rounded-md") != 0 {
+    mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_md())); return 1;
+  }
+  if sl_eq_cstr(buf, p, l, "rounded-sm") != 0 { mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_sm())); return 1; }
+  if sl_eq_cstr(buf, p, l, "rounded-lg") != 0 { mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_lg())); return 1; }
+  if sl_eq_cstr(buf, p, l, "rounded-xl") != 0 { mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_xl())); return 1; }
+  if sl_eq_cstr(buf, p, l, "rounded-full") != 0 { mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_full())); return 1; }
+
+  if sl_eq_cstr(buf, p, l, "shadow-sm") != 0 { mem_set_i64(st, 32, 6); mem_set_i64(st, 33, ui_rgba(0, 0, 0, 70)); return 1; }
+  if sl_eq_cstr(buf, p, l, "shadow-md") != 0 { mem_set_i64(st, 32, 12); mem_set_i64(st, 33, ui_rgba(0, 0, 0, 100)); return 1; }
+  if sl_eq_cstr(buf, p, l, "shadow-lg") != 0 { mem_set_i64(st, 32, 20); mem_set_i64(st, 33, ui_rgba(0, 0, 0, 130)); return 1; }
+
+  // Background / Text
+  if sl_starts_cstr(buf, p, l, "bg-") != 0 {
+    let col = ui_css_parse_color(theme, buf, p + 3, l - 3);
+    if col >= 0 { mem_set_i64(st, 24, col); return 1; }
+  }
+  if sl_eq_cstr(buf, p, l, "text-xs") != 0 { mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_xs())); return 1; }
+  if sl_eq_cstr(buf, p, l, "text-sm") != 0 { mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_sm())); return 1; }
+  if sl_eq_cstr(buf, p, l, "text-base") != 0 { mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_md())); return 1; }
+  if sl_eq_cstr(buf, p, l, "text-lg") != 0 { mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_lg())); return 1; }
+  if sl_eq_cstr(buf, p, l, "text-xl") != 0 { mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_xl())); return 1; }
+  if sl_eq_cstr(buf, p, l, "text-center") != 0 { mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_center_x())); return 1; }
+  if sl_eq_cstr(buf, p, l, "text-right") != 0 { mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_right_x())); return 1; }
+  if sl_starts_cstr(buf, p, l, "text-[") != 0 && l > 8 && mem_get_u8(buf, p + l - 1) == ']' {
+    if mem_get_u8(buf, p + 6) == '#' {
+      let c = ui_parse_hex_color(buf, p + 6, l - 7);
+      if c >= 0 { mem_set_i64(st, 29, c); return 1; }
+    } else {
+      let fs = parse_int_slice(buf, p + 6, l - 7, 0);
+      if fs > 0 { mem_set_i64(st, 30, fs); return 1; }
+    }
+  }
+  if sl_starts_cstr(buf, p, l, "text-") != 0 {
+    let tc = ui_css_parse_color(theme, buf, p + 5, l - 5);
+    if tc >= 0 { mem_set_i64(st, 29, tc); return 1; }
+  }
+  if sl_eq_cstr(buf, p, l, "font-bold") != 0 || sl_eq_cstr(buf, p, l, "font-semibold") != 0 {
+    mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_bold())); return 1;
+  }
+  if sl_eq_cstr(buf, p, l, "tabular-nums") != 0 {
+    mem_set_i64(st, 31, bit_or(mem_get_i64(st, 31), ui_text_flag_tabular())); return 1;
+  }
+  if sl_eq_cstr(buf, p, l, "overflow-hidden") != 0 { mem_set_i64(st, 23, 1); return 1; }
+  if sl_eq_cstr(buf, p, l, "overflow-scroll") != 0 || sl_eq_cstr(buf, p, l, "overflow-auto") != 0 { mem_set_i64(st, 23, 2); return 1; }
+  return 0;
+}
+
+// 공백 구분된 class="..." 전체 적용
+pub fn ui_css_apply_class_list(
+  st: i64, theme: i64, buf: i64, pos: i64, len: i64,
+  is_hover: i64, is_active: i64, is_focus: i64
+) -> i64 effects { mem } {
+  if buf == 0 || len <= 0 { return 0; }
+  let mut i = 0;
+  while i < len {
+    while i < len && is_ws(mem_get_u8(buf, pos + i)) != 0 { i = i + 1; }
+    let start = i;
+    while i < len && is_ws(mem_get_u8(buf, pos + i)) == 0 { i = i + 1; }
+    if i > start {
+      ui_css_apply_tw_token(st, theme, buf, pos + start, i - start, is_hover, is_active, is_focus);
+    }
+  }
+  return 0;
+}
+
+// 인라인 style="prop: val; ..." 적용
+pub fn ui_css_apply_inline_style(st: i64, theme: i64, buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  if buf == 0 || len <= 0 { return 0; }
+  let mut i = 0;
+  while i < len {
+    while i < len && (is_ws(mem_get_u8(buf, pos + i)) != 0 || mem_get_u8(buf, pos + i) == ';') { i = i + 1; }
+    let ps = i;
+    while i < len && mem_get_u8(buf, pos + i) != ':' && mem_get_u8(buf, pos + i) != ';' { i = i + 1; }
+    let mut pe = i;
+    while pe > ps && is_ws(mem_get_u8(buf, pos + pe - 1)) != 0 { pe = pe - 1; }
+    if i < len && mem_get_u8(buf, pos + i) == ':' {
+      i = i + 1;
+      while i < len && is_ws(mem_get_u8(buf, pos + i)) != 0 { i = i + 1; }
+      let vs = i;
+      while i < len && mem_get_u8(buf, pos + i) != ';' { i = i + 1; }
+      let mut ve = i;
+      while ve > vs && is_ws(mem_get_u8(buf, pos + ve - 1)) != 0 { ve = ve - 1; }
+      if pe > ps && ve > vs {
+        ui_css_apply_decl(st, theme, buf, pos + ps, pe - ps, buf, pos + vs, ve - vs);
+      }
+    }
+  }
+  return 0;
+}
+
+// ===================== CSS 스타일시트 파서 & Cascade 적용 =====================
+// UiStyleSheet (32B): [0]=src_buf, [1]=src_len, [2]=rules(512 * 8 * 8B), [3]=rule_cnt
+// 규칙당 8*i64: [0]=sel_kind(0=root,1=tag,2=class,3=id), [1]=sel_hash, [2]=pseudo(0=none,1=hover,2=active,3=focus),
+//               [3]=body_pos, [4]=body_len, [5]=spec(1/10/100)
+
+pub fn ui_stylesheet_new() -> i64 effects { mem } {
+  let ss = mem_alloc(32);
+  let rules = mem_alloc(512 * 64);
+  if ss == 0 || rules == 0 {
+    if rules != 0 { mem_free(rules); }
+    if ss != 0 { mem_free(ss); }
+    return 0;
+  }
+  mem_set_i64(ss, 0, 0); mem_set_i64(ss, 1, 0);
+  mem_set_i64(ss, 2, rules); mem_set_i64(ss, 3, 0);
+  return ss;
+}
+
+pub fn ui_stylesheet_free(ss: i64) -> i64 effects { mem } {
+  if ss == 0 { return 0; }
+  let sb = mem_get_i64(ss, 0);
+  if sb != 0 { mem_free(sb); }
+  mem_free(mem_get_i64(ss, 2));
+  mem_free(ss);
+  return 0;
+}
+
+pub fn ui_stylesheet_parse(ss: i64, theme: i64, css_buf: i64, css_len: i64) -> i64 effects { mem } {
+  if ss == 0 || css_buf == 0 || css_len <= 0 { return 0; }
+  let old = mem_get_i64(ss, 0);
+  if old != 0 { mem_free(old); }
+  let cp = mem_alloc(css_len + 1);
+  if cp == 0 { return -1; }
+  let mut k = 0;
+  while k < css_len { mem_set_u8(cp, k, mem_get_u8(css_buf, k)); k = k + 1; }
+  mem_set_u8(cp, css_len, 0);
+  mem_set_i64(ss, 0, cp);
+  mem_set_i64(ss, 1, css_len);
+  mem_set_i64(ss, 3, 0);
+
+  let rules = mem_get_i64(ss, 2);
+  let mut rcnt = 0;
+  let mut i = 0;
+  while i < css_len && rcnt < 512 {
+    while i < css_len && is_ws(mem_get_u8(cp, i)) != 0 { i = i + 1; }
+    // /* 주석 스킵 */
+    if i + 1 < css_len && mem_get_u8(cp, i) == '/' && mem_get_u8(cp, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < css_len && !(mem_get_u8(cp, i) == '*' && mem_get_u8(cp, i + 1) == '/') { i = i + 1; }
+      i = i + 2;
+      continue;
+    }
+    let ss_pos = i;
+    while i < css_len && mem_get_u8(cp, i) != '{' { i = i + 1; }
+    if i >= css_len { break; }
+    let mut se_pos = i;
+    while se_pos > ss_pos && is_ws(mem_get_u8(cp, se_pos - 1)) != 0 { se_pos = se_pos - 1; }
+    i = i + 1; // skip '{'
+    let bs_pos = i;
+    while i < css_len && mem_get_u8(cp, i) != '}' { i = i + 1; }
+    let be_pos = i;
+    if i < css_len { i = i + 1; } // skip '}'
+
+    let slen = se_pos - ss_pos;
+    if slen <= 0 { continue; }
+    // :root { --var: ...; } 즉시 테마 변수에 반영!
+    if sl_eq_cstr(cp, ss_pos, slen, ":root") != 0 {
+      let dummy = mem_alloc(384);
+      if dummy != 0 {
+        ui_css_apply_inline_style(dummy, theme, cp, bs_pos, be_pos - bs_pos);
+        mem_free(dummy);
+      }
+      continue;
+    }
+
+    // 의사 클래스 분리 (:hover, :active, :focus)
+    let mut pseudo = 0;
+    let mut name_end = se_pos;
+    let mut ci = ss_pos;
+    while ci < se_pos {
+      if mem_get_u8(cp, ci) == ':' {
+        name_end = ci;
+        let plen = se_pos - ci - 1;
+        if sl_eq_cstr(cp, ci + 1, plen, "hover") != 0 { pseudo = 1; }
+        else if sl_eq_cstr(cp, ci + 1, plen, "active") != 0 { pseudo = 2; }
+        else if sl_eq_cstr(cp, ci + 1, plen, "focus") != 0 { pseudo = 3; }
+        break;
+      }
+      ci = ci + 1;
+    }
+
+    let mut skind = 1;
+    let mut nstart = ss_pos;
+    let mut spec = 1;
+    let ch0 = mem_get_u8(cp, ss_pos);
+    if ch0 == '.' { skind = 2; nstart = ss_pos + 1; spec = 10; }
+    else if ch0 == '#' { skind = 3; nstart = ss_pos + 1; spec = 100; }
+
+    let r = rules + rcnt * 64;
+    mem_set_i64(r, 0, skind);
+    mem_set_i64(r, 1, ui_hash_slice(cp, nstart, name_end - nstart));
+    mem_set_i64(r, 2, pseudo);
+    mem_set_i64(r, 3, bs_pos);
+    mem_set_i64(r, 4, be_pos - bs_pos);
+    mem_set_i64(r, 5, spec);
+    rcnt = rcnt + 1;
+  }
+  mem_set_i64(ss, 3, rcnt);
+  return rcnt;
+}
+
+// 클래스 목록 안에 특정 해시 클래스가 포함되는지 검사
+fn class_list_has_hash(buf: i64, pos: i64, len: i64, target_h: i64) -> i64 effects { mem } {
+  if buf == 0 || len <= 0 { return 0; }
+  let mut i = 0;
+  while i < len {
+    while i < len && is_ws(mem_get_u8(buf, pos + i)) != 0 { i = i + 1; }
+    let s = i;
+    while i < len && is_ws(mem_get_u8(buf, pos + i)) == 0 { i = i + 1; }
+    if i > s && ui_hash_slice(buf, pos + s, i - s) == target_h { return 1; }
+  }
+  return 0;
+}
+
+// Cascade 적용: tag(1) -> .class(10) -> #id(100) 순으로 스타일시트 규칙 적용
+pub fn ui_stylesheet_apply(
+  ss: i64, st: i64, theme: i64,
+  tag_h: i64, id_h: i64,
+  cls_buf: i64, cls_pos: i64, cls_len: i64,
+  is_hover: i64, is_active: i64, is_focus: i64
+) -> i64 effects { mem } {
+  if ss == 0 { return 0; }
+  let cp = mem_get_i64(ss, 0);
+  let rules = mem_get_i64(ss, 2);
+  let rcnt = mem_get_i64(ss, 3);
+  if cp == 0 || rcnt <= 0 { return 0; }
+  let mut pass = 1;
+  while pass <= 3 {
+    let mut i = 0;
+    while i < rcnt {
+      let r = rules + i * 64;
+      let sk = mem_get_i64(r, 0);
+      if sk == pass {
+        let ps = mem_get_i64(r, 2);
+        let ps_ok = (ps == 0) || (ps == 1 && is_hover != 0) || (ps == 2 && is_active != 0) || (ps == 3 && is_focus != 0);
+        if ps_ok {
+          let sh = mem_get_i64(r, 1);
+          let mut hit = 0;
+          if sk == 1 && sh == tag_h { hit = 1; }
+          else if sk == 2 && class_list_has_hash(cls_buf, cls_pos, cls_len, sh) != 0 { hit = 1; }
+          else if sk == 3 && id_h != 0 && sh == id_h { hit = 1; }
+          if hit != 0 {
+            ui_css_apply_inline_style(st, theme, cp, mem_get_i64(r, 3), mem_get_i64(r, 4));
+          }
+        }
+      }
+      i = i + 1;
+    }
+    pass = pass + 1;
+  }
+  return 0;
+}

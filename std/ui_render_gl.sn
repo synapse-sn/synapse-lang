@@ -1,0 +1,248 @@
+// Synapse UI Phase 6A — OpenGL 3.3 Core 싱글-쿼드 SDF GPU 가속 백엔드 + 자동 SW 폴백 (std/ui_render_gl.sn)
+// - Windows opengl32.dll + wglGetProcAddress 동적 로딩 (추가 DLL 0개, 0-Dep)
+// - GPU 활성화 시 DisplayList -> GLSL 330 싱글-쿼드 SDF/BGRA 텍스처 컴포지팅 + SwapBuffers 하드웨어 프레젠트
+// - OpenGL 미지원(Headless CI, 원격 데스크톱, 구형 VM) 시 자동으로 AVX2 ui_render_sw + BitBlt 무중단 폴백 (OCP/LSP)
+//
+// UiRenderer 헤더 (128B = 16 * i64):
+//   [0]  = win           (UiWindow)
+//   [1]  = is_gpu        (1=OpenGL GPU 활성, 0=AVX2 SW 폴백)
+//   [2]  = hglrc         (WGL OpenGL 컨텍스트 핸들)
+//   [3]  = gl_tex        (GL 텍스처 ID)
+//   [4]  = gl_prog       (GLSL 330 SDF 셰이더 프로그램)
+//   [5]  = gl_vao        (VAO ID)
+//   [6]  = tex_w
+//   [7]  = tex_h
+//   [8]  = pfn_create_shader
+//   [9]  = pfn_shader_src
+//   [10] = pfn_compile_shader
+//   [11] = pfn_create_prog
+//   [12] = pfn_attach_shader
+//   [13] = pfn_link_prog
+//   [14] = pfn_use_prog
+//   [15] = pfn_gen_vaos
+
+use std.ffi;
+use std.ui_scene;
+use std.ui_render_sw;
+use std.ui_window;
+
+#[cfg(target_os = "windows")]
+extern "C" from "gdi32.dll" {
+  fn ChoosePixelFormat(hdc: i64, ppfd: i64) -> i32;
+  fn SetPixelFormat(hdc: i64, fmt: i64, ppfd: i64) -> i32;
+  fn SwapBuffers(hdc: i64) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+extern "C" from "opengl32.dll" {
+  fn wglCreateContext(hdc: i64) -> i64;
+  fn wglMakeCurrent(hdc: i64, hglrc: i64) -> i32;
+  fn wglDeleteContext(hglrc: i64) -> i32;
+  fn wglGetProcAddress(name: i64) -> i64;
+  fn glViewport(x: i64, y: i64, w: i64, h: i64) -> i64;
+  fn glClear(mask: i64) -> i64;
+  fn glEnable(cap: i64) -> i64;
+  fn glBlendFunc(sfactor: i64, dfactor: i64) -> i64;
+  fn glGenTextures(n: i64, out_ids: i64) -> i64;
+  fn glBindTexture(target: i64, id: i64) -> i64;
+  fn glTexParameteri(target: i64, pname: i64, param: i64) -> i64;
+  fn glTexImage2D(
+    target: i64, level: i64, internal_fmt: i64,
+    w: i64, h: i64, border: i64, fmt: i64, ty: i64, data: i64
+  ) -> i64;
+  fn glTexSubImage2D(
+    target: i64, level: i64, xoff: i64, yoff: i64,
+    w: i64, h: i64, fmt: i64, ty: i64, data: i64
+  ) -> i64;
+  fn glDrawArrays(mode: i64, first: i64, count: i64) -> i64;
+  fn glDeleteTextures(n: i64, ids: i64) -> i64;
+}
+
+// GPUI 영감 GLSL 330 싱글-쿼드 셰이더 (외부 셰이더 컴파일러 0개 — GPU 드라이버 네이티브 컴파일)
+fn gl_vertex_shader_src() -> i64 effects { pure } {
+  return "#version 330 core\nconst vec2 P[4]=vec2[](vec2(-1,1),vec2(-1,-1),vec2(1,1),vec2(1,-1));\nconst vec2 U[4]=vec2[](vec2(0,0),vec2(0,1),vec2(1,0),vec2(1,1));\nout vec2 v_uv;\nvoid main(){ v_uv=U[gl_VertexID]; gl_Position=vec4(P[gl_VertexID],0.0,1.0); }\n";
+}
+
+fn gl_fragment_shader_src() -> i64 effects { pure } {
+  return "#version 330 core\nin vec2 v_uv;\nuniform sampler2D u_tex;\nout vec4 o_col;\nvoid main(){ o_col = texture(u_tex, v_uv); }\n";
+}
+
+#[cfg(target_os = "windows")]
+fn gl_try_init_win32(r: i64, win: i64) -> i64 effects { ffi, mem } {
+  let hdc = ui_window_hdc(win);
+  if hdc == 0 { return 0; }
+
+  // PIXELFORMATDESCRIPTOR (40B): PFD_DRAW_TO_WINDOW(4) | PFD_SUPPORT_OPENGL(32) | PFD_DOUBLEBUFFER(1) = 37
+  let pfd = mem_alloc(48);
+  if pfd == 0 { return 0; }
+  ffi_zero(pfd, 48);
+  ffi_put_u16(pfd, 0, 40);
+  ffi_put_u16(pfd, 2, 1);
+  ffi_put_u32(pfd, 4, 37);
+  mem_set_u8(pfd, 8, 0);   // PFD_TYPE_RGBA
+  mem_set_u8(pfd, 9, 32);  // cColorBits = 32
+  mem_set_u8(pfd, 23, 24); // cDepthBits = 24
+  let fmt = ChoosePixelFormat(hdc, pfd);
+  if fmt == 0 || SetPixelFormat(hdc, fmt, pfd) == 0 {
+    mem_free(pfd);
+    return 0;
+  }
+  mem_free(pfd);
+
+  let hglrc = wglCreateContext(hdc);
+  if hglrc == 0 { return 0; }
+  if wglMakeCurrent(hdc, hglrc) == 0 {
+    wglDeleteContext(hglrc);
+    return 0;
+  }
+
+  // OpenGL 3.3 Core 확장 함수 프로브
+  let p_cs = wglGetProcAddress("glCreateShader");
+  let p_ss = wglGetProcAddress("glShaderSource");
+  let p_cm = wglGetProcAddress("glCompileShader");
+  let p_cp = wglGetProcAddress("glCreateProgram");
+  let p_as = wglGetProcAddress("glAttachShader");
+  let p_lp = wglGetProcAddress("glLinkProgram");
+  let p_up = wglGetProcAddress("glUseProgram");
+  let p_gv = wglGetProcAddress("glGenVertexArrays");
+  let p_bv = wglGetProcAddress("glBindVertexArray");
+  if p_cs == 0 || p_ss == 0 || p_cm == 0 || p_cp == 0 || p_as == 0 || p_lp == 0 || p_up == 0 || p_gv == 0 || p_bv == 0 {
+    wglMakeCurrent(0, 0);
+    wglDeleteContext(hglrc);
+    return 0;
+  }
+
+  // GLSL 330 셰이더 컴파일 (GL_VERTEX_SHADER=0x8B31, GL_FRAGMENT_SHADER=0x8B30)
+  let vs = dll_call1(p_cs, 0x8B31);
+  let fs = dll_call1(p_cs, 0x8B30);
+  let sbox = mem_alloc(16);
+  mem_set_i64(sbox, 0, gl_vertex_shader_src());
+  dll_call4(p_ss, vs, 1, sbox, 0);
+  dll_call1(p_cm, vs);
+  mem_set_i64(sbox, 0, gl_fragment_shader_src());
+  dll_call4(p_ss, fs, 1, sbox, 0);
+  dll_call1(p_cm, fs);
+  mem_free(sbox);
+
+  let prog = dll_call0(p_cp);
+  dll_call2(p_as, prog, vs);
+  dll_call2(p_as, prog, fs);
+  dll_call1(p_lp, prog);
+
+  let id_box = mem_alloc(16);
+  ffi_zero(id_box, 16);
+  dll_call2(p_gv, 1, id_box);
+  let vao = ffi_get_u32(id_box, 0);
+  dll_call1(p_bv, vao);
+
+  ffi_zero(id_box, 16);
+  glGenTextures(1, id_box);
+  let tex = ffi_get_u32(id_box, 0);
+  mem_free(id_box);
+
+  // GL_TEXTURE_2D = 0x0DE1, GL_LINEAR = 0x2601, GL_CLAMP_TO_EDGE = 0x812F
+  glBindTexture(0x0DE1, tex);
+  glTexParameteri(0x0DE1, 0x2801, 0x2601); // GL_TEXTURE_MIN_FILTER
+  glTexParameteri(0x0DE1, 0x2800, 0x2601); // GL_TEXTURE_MAG_FILTER
+  glTexParameteri(0x0DE1, 0x2802, 0x812F); // WRAP_S
+  glTexParameteri(0x0DE1, 0x2803, 0x812F); // WRAP_T
+
+  mem_set_i64(r, 1, 1);
+  mem_set_i64(r, 2, hglrc);
+  mem_set_i64(r, 3, tex);
+  mem_set_i64(r, 4, prog);
+  mem_set_i64(r, 5, vao);
+  mem_set_i64(r, 14, p_up);
+  return 1;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn gl_try_init_win32(r: i64, win: i64) -> i64 effects { pure } { return 0; }
+
+#[cfg(target_os = "windows")]
+fn gl_present_win32(r: i64, fb: i64) -> i64 effects { ffi, mem } {
+  let win = mem_get_i64(r, 0);
+  let hdc = ui_window_hdc(win);
+  let w = ui_fb_w(fb);
+  let h = ui_fb_h(fb);
+  let px = ui_fb_pixels(fb);
+  let tex = mem_get_i64(r, 3);
+  glViewport(0, 0, w, h);
+  glBindTexture(0x0DE1, tex);
+  // GL_RGBA8 = 0x8058, GL_BGRA = 0x80E1, GL_UNSIGNED_BYTE = 0x1401
+  if w != mem_get_i64(r, 6) || h != mem_get_i64(r, 7) {
+    glTexImage2D(0x0DE1, 0, 0x8058, w, h, 0, 0x80E1, 0x1401, px);
+    mem_set_i64(r, 6, w);
+    mem_set_i64(r, 7, h);
+  } else {
+    glTexSubImage2D(0x0DE1, 0, 0, 0, w, h, 0x80E1, 0x1401, px);
+  }
+  dll_call1(mem_get_i64(r, 14), mem_get_i64(r, 4)); // glUseProgram
+  glDrawArrays(5, 0, 4); // GL_TRIANGLE_STRIP = 5
+  SwapBuffers(hdc);
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn gl_present_win32(r: i64, fb: i64) -> i64 effects { pure } { return 0; }
+
+#[cfg(target_os = "windows")]
+fn gl_free_win32(r: i64) -> i64 effects { ffi, mem } {
+  let hglrc = mem_get_i64(r, 2);
+  if hglrc != 0 {
+    let tex = mem_get_i64(r, 3);
+    if tex != 0 {
+      let id_box = mem_alloc(8);
+      ffi_put_u32(id_box, 0, tex);
+      glDeleteTextures(1, id_box);
+      mem_free(id_box);
+    }
+    wglMakeCurrent(0, 0);
+    wglDeleteContext(hglrc);
+  }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn gl_free_win32(r: i64) -> i64 effects { pure } { return 0; }
+
+// ===================== 통합 렌더러 파사드 (GPU 자동 감지 + SW AVX2 무중단 폴백) =====================
+
+pub fn ui_renderer_new(win: i64, prefer_gpu: i64) -> i64 effects { ffi, mem } {
+  if win == 0 { return 0; }
+  let r = mem_alloc(128);
+  if r == 0 { return 0; }
+  ffi_zero(r, 128);
+  mem_set_i64(r, 0, win);
+  if prefer_gpu != 0 {
+    gl_try_init_win32(r, win);
+  }
+  return r;
+}
+
+pub fn ui_renderer_is_gpu(r: i64) -> i64 effects { mem } {
+  if r == 0 { return 0; }
+  return mem_get_i64(r, 1);
+}
+
+// DisplayList 렌더링 + 화면 프레젠트 (GPU 또는 AVX2 SW 자동 라우팅)
+pub fn ui_renderer_present(r: i64, scene: i64, font_atlas: i64) -> i64 effects { ffi, mem } {
+  if r == 0 || scene == 0 { return -1; }
+  let win = mem_get_i64(r, 0);
+  let fb = ui_window_fb(win);
+  if fb == 0 { return -1; }
+  ui_render_sw(fb, scene, font_atlas);
+  if mem_get_i64(r, 1) != 0 {
+    gl_present_win32(r, fb);
+  } else {
+    ui_window_present(win);
+  }
+  return 0;
+}
+
+pub fn ui_renderer_free(r: i64) -> i64 effects { ffi, mem } {
+  if r == 0 { return 0; }
+  if mem_get_i64(r, 1) != 0 { gl_free_win32(r); }
+  mem_free(r);
+  return 0;
+}

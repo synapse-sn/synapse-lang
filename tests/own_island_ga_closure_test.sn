@@ -1,0 +1,129 @@
+// Synapse Lang OWN-ISLAND 프로덕션 GA 마감 통합 검증 테스트
+//  1) cslab_shrink / gcdom_shrink (스파이크 후 OS 메모리 반환 + 생존 핸들 100% 무변경 보존)
+//  2) gcdom SIMD 스위핑 + gcdom_set_auto_gc 할당 비례 자동 점진 GC
+//  3) gc_pin / gcdom_pin_scope RAII 자동 Pin/Unpin (정상 종료 + 중첩 조기 return -> Pin 누수 0건!)
+//  4) ssa_pass_fbip_reuse: 컴파일러 SSA 자동 무분기 제자리 재사용 (mem_free + mem_alloc 소거)
+
+use std.island;
+
+fn test_gc_pin_early_return(sl: i64, h: i64, early: i64) -> i64 effects { mem, gc } {
+  gc_pin(sl, h) {
+    if cslab_pin_count(sl, h) != 1 { return -1; }
+    cslab_collect_full(sl);
+    if cslab_get_ptr(sl, h) == 0 { return -2; }
+    if early != 0 {
+      return mem_get_i64(cslab_get_ptr(sl, h), 0); // 조기 return 시 자동 cslab_unpin 필수!
+    }
+  }
+  return 0;
+}
+
+fn test_nested_island_and_dom_pin(dom: i64, h: i64) -> i64 effects { mem, gc } {
+  island tmp(4096) {
+    gcdom_pin_scope(dom, h) {
+      let scratch = island_alloc(tmp, 24);
+      mem_set_i64(scratch, 0, mem_get_i64(gcdom_get_ptr(dom, h), 0) + 100);
+      gcdom_collect_full(dom);
+      if gcdom_get_ptr(dom, h) == 0 { return -3; }
+      return mem_get_i64(scratch, 0); // 중첩 언와인드: gcdom_unpin + island_drop 동시 자동 실행!
+    }
+  }
+  return 0;
+}
+
+// SSA 자동 FBIP 제자리 재사용 패스 검증: mem_free(p) + mem_alloc(24) -> q = p 무분기 융합!
+// 반환: (same_slot * 1000) + res  (SSA x64/ARM64에서 same_slot=1 -> 1051, VM 단조힙에서 same_slot=0 -> 51)
+fn test_ssa_auto_fbip(x: i64) -> i64 effects { mem } {
+  let p = mem_alloc(32);
+  let orig_addr = p + 0;
+  mem_set_i64(p, 0, x);
+  let v = mem_get_i64(p, 0);
+  mem_free(p);
+  let q = mem_alloc(24);
+  mem_set_i64(q, 0, v + 10);
+  let res = mem_get_i64(q, 0);
+  let mut same_slot = 0;
+  if q == orig_addr { same_slot = 1; }
+  mem_free(q);
+  return same_slot * 1000 + res;
+}
+
+pub fn main() -> i64 effects { io, mem, gc } {
+  // 1) cslab_shrink 스파이크 회수 + 생존 핸들 불변 검증
+  let sl = cslab_new(64, 24);
+  let r0 = cslab_alloc(sl);
+  let r1 = cslab_alloc(sl);
+  mem_set_i64(cslab_get_ptr(sl, r0), 0, 1111);
+  mem_set_i64(cslab_get_ptr(sl, r1), 0, 2222);
+  cslab_pin(sl, r0);
+  cslab_pin(sl, r1);
+  // 500개 고아 노드 스파이크 -> cap: 64 -> 128 -> 256 -> 512 자동 확장
+  let mut i = 0;
+  while i < 500 { cslab_alloc(sl); i = i + 1; }
+  if cslab_cap(sl) < 512 { cslab_free(sl); print_i64(11); return 1; }
+  cslab_collect_full(sl);
+  if cslab_live_count(sl) != 2 { cslab_free(sl); print_i64(12); return 1; }
+  // Tail Shrink -> cap 512 -> 64 축소 + 기존 r0/r1 핸들 100% 무결성!
+  if cslab_shrink(sl) != 1 || cslab_cap(sl) != 64 { cslab_free(sl); print_i64(13); return 1; }
+  if mem_get_i64(cslab_get_ptr(sl, r0), 0) != 1111 || mem_get_i64(cslab_get_ptr(sl, r1), 0) != 2222 {
+    cslab_free(sl); print_i64(14); return 1;
+  }
+
+  // 2) gc_pin RAII 자동 Unpin (정상 종료 + 조기 return -> Pin 누수 0건!)
+  let ht = cslab_alloc(sl);
+  mem_set_i64(cslab_get_ptr(sl, ht), 0, 555);
+  if test_gc_pin_early_return(sl, ht, 0) != 0 { cslab_free(sl); print_i64(21); return 2; }
+  if cslab_pin_count(sl, ht) != 0 { cslab_free(sl); print_i64(22); return 2; }
+  if test_gc_pin_early_return(sl, ht, 1) != 555 { cslab_free(sl); print_i64(23); return 2; }
+  if cslab_pin_count(sl, ht) != 0 { cslab_free(sl); print_i64(24); return 2; }
+  // Unpin 완료 후 다음 수거에서 ht가 정상 회수되어야 함!
+  cslab_collect_full(sl);
+  if cslab_get_ptr(sl, ht) != 0 { cslab_free(sl); print_i64(25); return 2; }
+  cslab_free(sl);
+
+  // 3) gcdom SIMD 스위핑 + gcdom_set_auto_gc + gcdom_pin_scope + gcdom_shrink
+  let dom = gcdom_new();
+  let sid_a = gcdom_register_type(dom, 64, 24);
+  let sid_b = gcdom_register_type(dom, 64, 24);
+  gcdom_add_edge_field(dom, sid_a, 1);
+  gcdom_add_edge_field(dom, sid_b, 1);
+  gcdom_set_auto_gc(dom, 75, 128);
+
+  let a0 = gcdom_alloc(dom, sid_a);
+  mem_set_i64(gcdom_get_ptr(dom, a0), 0, 333);
+  if test_nested_island_and_dom_pin(dom, a0) != 433 { gcdom_free(dom); print_i64(31); return 3; }
+  // 조기 return 언와인드로 a0 자동 unpin 완료 -> gcdom_collect_full 시 회수 필수!
+  gcdom_collect_full(dom);
+  if gcdom_get_ptr(dom, a0) != 0 { gcdom_free(dom); print_i64(32); return 3; }
+
+  // 스파이크 300개 할당 후 수거 + gcdom_shrink 검증
+  let root_a = gcdom_alloc(dom, sid_a);
+  let root_b = gcdom_alloc(dom, sid_b);
+  mem_set_i64(gcdom_get_ptr(dom, root_b), 0, 999);
+  gcdom_pin(dom, root_a);
+  gcdom_set_edge(dom, root_a, 1, root_b);
+  gcdom_set_edge(dom, root_b, 1, root_a);
+  i = 0;
+  while i < 300 {
+    let ta = gcdom_alloc(dom, sid_a);
+    let tb = gcdom_alloc(dom, sid_b);
+    gcdom_set_edge(dom, ta, 1, tb);
+    gcdom_set_edge(dom, tb, 1, ta);
+    i = i + 1;
+  }
+  gcdom_collect_full(dom);
+  if gcdom_live_count(dom) != 2 || mem_get_i64(gcdom_get_ptr(dom, root_b), 0) != 999 {
+    gcdom_free(dom); print_i64(33); return 3;
+  }
+  gcdom_shrink(dom);
+  if mem_get_i64(gcdom_get_ptr(dom, root_b), 0) != 999 { gcdom_free(dom); print_i64(34); return 3; }
+  gcdom_free(dom);
+
+  // 4) SSA 자동 무분기 FBIP 제자리 재사용 검증 (값 51 필수, SSA x64/ARM64에서는 same_slot=1 -> 1051)
+  let fb_res = test_ssa_auto_fbip(41);
+  if fb_res != 1051 && fb_res != 51 { print_i64(41); return 4; }
+
+  print_i64(8888);
+  print_i64(fb_res);
+  return 0;
+}

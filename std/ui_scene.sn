@@ -1,0 +1,342 @@
+// Synapse UI Phase 3A — 플랫폼 중립 DisplayList (Scene Graph IR) (std/ui_scene.sn)
+// - 모든 렌더링 백엔드(SW AVX2, OpenGL 3.3 SDF GPU, WASM Canvas2D)가 공유하는 단일 드로우 명령 버퍼 (OCP/LSP)
+// - Zero-GC 프레임 선형 버퍼: 명령당 고정 16 * i64 (128B) 슬롯 + 프레임 텍스트/폴리라인 스크래치 아레나
+// - 프레임 해시(ui_scene_hash) 기반 Idle 프레임 스킵(CPU 0%) 지원
+//
+// UiScene 헤더 (64B = 8 * i64):
+//   [0] = cmds_buf    (cap * 16 * 8B)
+//   [1] = cmd_cnt
+//   [2] = cmd_cap
+//   [3] = arena       (std/arena.sn 문자열/정점 프레임 아레나)
+//   [4] = prev_hash   (직전 프레임 FNV-64 해시)
+//   [5] = cur_hash    (현재 프레임 누적 해시)
+//   [6] = view_w
+//   [7] = view_h
+
+use std.arena;
+
+// 명령 오퍼코드 상수 접근자
+pub fn ui_cmd_clear() -> i64 effects { pure } { return 1; }
+pub fn ui_cmd_rect() -> i64 effects { pure } { return 2; }
+pub fn ui_cmd_gradient() -> i64 effects { pure } { return 3; }
+pub fn ui_cmd_shadow() -> i64 effects { pure } { return 4; }
+pub fn ui_cmd_line() -> i64 effects { pure } { return 5; }
+pub fn ui_cmd_circle() -> i64 effects { pure } { return 6; }
+pub fn ui_cmd_arc() -> i64 effects { pure } { return 7; }
+pub fn ui_cmd_text() -> i64 effects { pure } { return 8; }
+pub fn ui_cmd_push_clip() -> i64 effects { pure } { return 9; }
+pub fn ui_cmd_pop_clip() -> i64 effects { pure } { return 10; }
+pub fn ui_cmd_blit_rgba() -> i64 effects { pure } { return 11; }
+pub fn ui_cmd_polyline() -> i64 effects { pure } { return 12; }
+
+// 텍스트 플래그 비트마스크
+pub fn ui_text_flag_tabular() -> i64 effects { pure } { return 1; }
+pub fn ui_text_flag_bold() -> i64 effects { pure } { return 2; }
+pub fn ui_text_flag_center_x() -> i64 effects { pure } { return 4; }
+pub fn ui_text_flag_right_x() -> i64 effects { pure } { return 8; }
+
+pub fn ui_scene_new(max_cmds: i64) -> i64 effects { mem } {
+  let mut cap = max_cmds;
+  if cap < 256 { cap = 256; }
+  if cap > 262144 { return 0; }
+  let sc = mem_alloc(64);
+  if sc == 0 { return 0; }
+  let cmds = mem_alloc(cap * 16 * 8);
+  let ar = arena_new(1048576); // 1MB 프레임 스크래치 아레나
+  if cmds == 0 || ar == 0 {
+    if cmds != 0 { mem_free(cmds); }
+    if ar != 0 { arena_free(ar); }
+    mem_free(sc);
+    return 0;
+  }
+  mem_set_i64(sc, 0, cmds);
+  mem_set_i64(sc, 1, 0);
+  mem_set_i64(sc, 2, cap);
+  mem_set_i64(sc, 3, ar);
+  mem_set_i64(sc, 4, 0);
+  mem_set_i64(sc, 5, 1469598103934665603);
+  mem_set_i64(sc, 6, 0);
+  mem_set_i64(sc, 7, 0);
+  return sc;
+}
+
+pub fn ui_scene_free(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  mem_free(mem_get_i64(sc, 0));
+  arena_free(mem_get_i64(sc, 3));
+  mem_free(sc);
+  return 0;
+}
+
+pub fn ui_scene_begin(sc: i64, view_w: i64, view_h: i64) -> i64 effects { mem } {
+  if sc == 0 { return -1; }
+  mem_set_i64(sc, 1, 0);
+  arena_reset(mem_get_i64(sc, 3));
+  mem_set_i64(sc, 5, 1469598103934665603);
+  mem_set_i64(sc, 6, view_w);
+  mem_set_i64(sc, 7, view_h);
+  return 0;
+}
+
+pub fn ui_scene_count(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  return mem_get_i64(sc, 1);
+}
+
+pub fn ui_scene_cmds_ptr(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  return mem_get_i64(sc, 0);
+}
+
+pub fn ui_scene_arena(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  return mem_get_i64(sc, 3);
+}
+
+pub fn ui_scene_hash(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  return mem_get_i64(sc, 5);
+}
+
+// 현재 프레임이 이전 프레임과 변경되었는지 확인 후 해시 커밋 (1=변경됨/렌더 필요, 0=동일/스킵 가능)
+pub fn ui_scene_commit_dirty(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 1; }
+  let ch = mem_get_i64(sc, 5);
+  let ph = mem_get_i64(sc, 4);
+  mem_set_i64(sc, 4, ch);
+  if ch == ph { return 0; }
+  return 1;
+}
+
+fn scene_mix(sc: i64, v: i64) -> i64 effects { mem } {
+  let mut h = mem_get_i64(sc, 5);
+  h = bit_xor(h, v);
+  h = h * 1099511628211;
+  mem_set_i64(sc, 5, h);
+  return h;
+}
+
+fn scene_alloc_slot(sc: i64, op: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  let cnt = mem_get_i64(sc, 1);
+  let cap = mem_get_i64(sc, 2);
+  if cnt >= cap { return 0; }
+  let base = mem_get_i64(sc, 0) + cnt * 128;
+  let mut i = 0;
+  while i < 16 { mem_set_i64(base, i, 0); i = i + 1; }
+  mem_set_i64(base, 0, op);
+  mem_set_i64(sc, 1, cnt + 1);
+  scene_mix(sc, op);
+  return base;
+}
+
+// 프레임 아레나에 바이트 슬라이스 안전 복사 (임시 스택 문자열 수명 문제 0%)
+pub fn ui_scene_copy_bytes(sc: i64, src: i64, len: i64) -> i64 effects { mem } {
+  if sc == 0 || src == 0 || len <= 0 { return 0; }
+  let dst = arena_alloc(mem_get_i64(sc, 3), len + 1);
+  if dst == 0 { return 0; }
+  let mut i = 0;
+  while i < len {
+    mem_set_u8(dst, i, mem_get_u8(src, i));
+    i = i + 1;
+  }
+  mem_set_u8(dst, len, 0);
+  return dst;
+}
+
+// ===================== 드로우 명령 기록 API =====================
+
+pub fn ui_draw_clear(sc: i64, color: i64) -> i64 effects { mem } {
+  let c = scene_alloc_slot(sc, 1);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, color);
+  scene_mix(sc, color);
+  return 0;
+}
+
+pub fn ui_draw_rect(
+  sc: i64, x: i64, y: i64, w: i64, h: i64,
+  color: i64, radius: i64, border_w: i64, border_color: i64
+) -> i64 effects { mem } {
+  if w <= 0 || h <= 0 { return 0; }
+  let c = scene_alloc_slot(sc, 2);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, x); mem_set_i64(c, 2, y);
+  mem_set_i64(c, 3, w); mem_set_i64(c, 4, h);
+  mem_set_i64(c, 5, color);
+  mem_set_i64(c, 6, radius);
+  mem_set_i64(c, 7, border_w);
+  mem_set_i64(c, 8, border_color);
+  scene_mix(sc, bit_xor(x * 31 + y, w * 131 + h));
+  scene_mix(sc, bit_xor(color, border_color + radius * 17 + border_w * 7));
+  return 0;
+}
+
+pub fn ui_draw_gradient(
+  sc: i64, x: i64, y: i64, w: i64, h: i64,
+  c0: i64, c1: i64, radius: i64, horiz: i64
+) -> i64 effects { mem } {
+  if w <= 0 || h <= 0 { return 0; }
+  let c = scene_alloc_slot(sc, 3);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, x); mem_set_i64(c, 2, y);
+  mem_set_i64(c, 3, w); mem_set_i64(c, 4, h);
+  mem_set_i64(c, 5, c0); mem_set_i64(c, 6, c1);
+  mem_set_i64(c, 7, radius); mem_set_i64(c, 8, horiz);
+  scene_mix(sc, bit_xor(c0, c1 + x + y + w + h));
+  return 0;
+}
+
+pub fn ui_draw_shadow(
+  sc: i64, x: i64, y: i64, w: i64, h: i64,
+  radius: i64, blur: i64, off_x: i64, off_y: i64, color: i64
+) -> i64 effects { mem } {
+  if w <= 0 || h <= 0 || blur <= 0 { return 0; }
+  let c = scene_alloc_slot(sc, 4);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, x); mem_set_i64(c, 2, y);
+  mem_set_i64(c, 3, w); mem_set_i64(c, 4, h);
+  mem_set_i64(c, 5, radius); mem_set_i64(c, 6, blur);
+  mem_set_i64(c, 7, off_x); mem_set_i64(c, 8, off_y);
+  mem_set_i64(c, 9, color);
+  scene_mix(sc, bit_xor(color, x + y + blur));
+  return 0;
+}
+
+pub fn ui_draw_line(
+  sc: i64, x1: i64, y1: i64, x2: i64, y2: i64,
+  thick_x100: i64, color: i64
+) -> i64 effects { mem } {
+  let c = scene_alloc_slot(sc, 5);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, x1); mem_set_i64(c, 2, y1);
+  mem_set_i64(c, 3, x2); mem_set_i64(c, 4, y2);
+  mem_set_i64(c, 5, thick_x100);
+  mem_set_i64(c, 6, color);
+  scene_mix(sc, bit_xor(x1 * 17 + y1, x2 * 31 + y2 + color));
+  return 0;
+}
+
+pub fn ui_draw_circle(
+  sc: i64, cx: i64, cy: i64, r_x100: i64,
+  fill_color: i64, stroke_x100: i64, stroke_color: i64
+) -> i64 effects { mem } {
+  let c = scene_alloc_slot(sc, 6);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, cx); mem_set_i64(c, 2, cy);
+  mem_set_i64(c, 3, r_x100);
+  mem_set_i64(c, 4, fill_color);
+  mem_set_i64(c, 5, stroke_x100);
+  mem_set_i64(c, 6, stroke_color);
+  scene_mix(sc, bit_xor(cx + cy + r_x100, fill_color + stroke_color));
+  return 0;
+}
+
+// 각도 단위: 도(deg) * 100 (0=3시 방향 시계방향, 예: 13500..40500 = 270도 노브 아크)
+pub fn ui_draw_arc(
+  sc: i64, cx: i64, cy: i64, r_x100: i64,
+  start_deg_x100: i64, end_deg_x100: i64,
+  thick_x100: i64, color: i64
+) -> i64 effects { mem } {
+  let c = scene_alloc_slot(sc, 7);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, cx); mem_set_i64(c, 2, cy);
+  mem_set_i64(c, 3, r_x100);
+  mem_set_i64(c, 4, start_deg_x100);
+  mem_set_i64(c, 5, end_deg_x100);
+  mem_set_i64(c, 6, thick_x100);
+  mem_set_i64(c, 7, color);
+  scene_mix(sc, bit_xor(cx + cy + start_deg_x100 + end_deg_x100, color));
+  return 0;
+}
+
+pub fn ui_draw_text(
+  sc: i64, x: i64, y: i64, text_ptr: i64, text_len: i64,
+  font_size: i64, color: i64, flags: i64, max_w: i64
+) -> i64 effects { mem } {
+  if text_ptr == 0 || text_len <= 0 { return 0; }
+  let copied = ui_scene_copy_bytes(sc, text_ptr, text_len);
+  if copied == 0 { return -1; }
+  let c = scene_alloc_slot(sc, 8);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, x); mem_set_i64(c, 2, y);
+  mem_set_i64(c, 3, copied); mem_set_i64(c, 4, text_len);
+  mem_set_i64(c, 5, font_size);
+  mem_set_i64(c, 6, color);
+  mem_set_i64(c, 7, flags);
+  mem_set_i64(c, 8, max_w);
+  let mut hi = 0;
+  let mut th = x * 31 + y * 131 + font_size * 7 + color;
+  while hi < text_len && hi < 64 {
+    th = bit_xor(th * 33, mem_get_u8(copied, hi));
+    hi = hi + 1;
+  }
+  scene_mix(sc, th);
+  return 0;
+}
+
+pub fn ui_draw_text_cstr(
+  sc: i64, x: i64, y: i64, text: i64,
+  font_size: i64, color: i64, flags: i64, max_w: i64
+) -> i64 effects { mem } {
+  if text == 0 { return 0; }
+  let mut n = 0;
+  while mem_get_u8(text, n) != 0 { n = n + 1; }
+  return ui_draw_text(sc, x, y, text, n, font_size, color, flags, max_w);
+}
+
+pub fn ui_draw_push_clip(sc: i64, x: i64, y: i64, w: i64, h: i64) -> i64 effects { mem } {
+  let c = scene_alloc_slot(sc, 9);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, x); mem_set_i64(c, 2, y);
+  mem_set_i64(c, 3, w); mem_set_i64(c, 4, h);
+  scene_mix(sc, x + y * 17 + w * 31 + h * 131);
+  return 0;
+}
+
+pub fn ui_draw_pop_clip(sc: i64) -> i64 effects { mem } {
+  let c = scene_alloc_slot(sc, 10);
+  if c == 0 { return -1; }
+  return 0;
+}
+
+pub fn ui_draw_blit_rgba(
+  sc: i64, img_ptr: i64, img_w: i64, img_h: i64,
+  dst_x: i64, dst_y: i64, dst_w: i64, dst_h: i64, opacity: i64
+) -> i64 effects { mem } {
+  if img_ptr == 0 || img_w <= 0 || img_h <= 0 || dst_w <= 0 || dst_h <= 0 { return 0; }
+  let c = scene_alloc_slot(sc, 11);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, img_ptr); mem_set_i64(c, 2, img_w); mem_set_i64(c, 3, img_h);
+  mem_set_i64(c, 4, dst_x); mem_set_i64(c, 5, dst_y);
+  mem_set_i64(c, 6, dst_w); mem_set_i64(c, 7, dst_h);
+  mem_set_i64(c, 8, opacity);
+  scene_mix(sc, bit_xor(img_ptr, dst_x + dst_y + dst_w + dst_h + opacity));
+  return 0;
+}
+
+// 폴리라인 (pts_xy = [x0, y0, x1, y1, ...] i64 배열을 프레임 아레나에 복사)
+pub fn ui_draw_polyline(
+  sc: i64, pts_xy: i64, pt_cnt: i64,
+  thick_x100: i64, color: i64, fill_bottom_y: i64, fill_color: i64
+) -> i64 effects { mem } {
+  if pts_xy == 0 || pt_cnt < 2 { return 0; }
+  let bytes = pt_cnt * 16;
+  let dst = arena_alloc(mem_get_i64(sc, 3), bytes);
+  if dst == 0 { return -1; }
+  let mut i = 0;
+  let mut h = color;
+  while i < pt_cnt * 2 {
+    let v = mem_get_i64(pts_xy, i);
+    mem_set_i64(dst, i, v);
+    h = bit_xor(h * 31, v);
+    i = i + 1;
+  }
+  let c = scene_alloc_slot(sc, 12);
+  if c == 0 { return -1; }
+  mem_set_i64(c, 1, dst); mem_set_i64(c, 2, pt_cnt);
+  mem_set_i64(c, 3, thick_x100); mem_set_i64(c, 4, color);
+  mem_set_i64(c, 5, fill_bottom_y); mem_set_i64(c, 6, fill_color);
+  scene_mix(sc, h);
+  return 0;
+}

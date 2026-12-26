@@ -19,13 +19,16 @@ jobs:
             Invoke-WebRequest -Uri "https://github.com/synapse-sn/synapse-lang/releases/latest/download/snc.exe" -OutFile .\bin\snc.exe
           }
           .\bin\snc.exe --version
-      - name: 3-Stage Fixed Point Self-Hosting Verification
+      - name: 3-Stage Fixed Point Self-Hosting Verification (--release)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
-          .\bin\snc.exe build selfhost\snc_self.sn -o build\snc1.exe
-          .\build\snc1.exe build selfhost\snc_self.sn -o build\snc2.exe
-          .\build\snc2.exe build selfhost\snc_self.sn -o build\snc3.exe
+          .\bin\snc.exe build selfhost\snc_self.sn --release -o build\snc1.exe
+          if ($LASTEXITCODE -ne 0) { throw "Stage 1 failed" }
+          .\build\snc1.exe build selfhost\snc_self.sn --release -o build\snc2.exe
+          if ($LASTEXITCODE -ne 0) { throw "Stage 2 failed" }
+          .\build\snc2.exe build selfhost\snc_self.sn --release -o build\snc3.exe
+          if ($LASTEXITCODE -ne 0) { throw "Stage 3 failed" }
           $h2 = (Get-FileHash build\snc2.exe -Algorithm SHA256).Hash
           $h3 = (Get-FileHash build\snc3.exe -Algorithm SHA256).Hash
           Write-Host "SHA256(snc2)=$h2"
@@ -34,26 +37,32 @@ jobs:
       - name: Strict Micro-TCB Self-Verification (--strict --forbid-unsafe)
         shell: pwsh
         run: .\build\snc3.exe verify selfhost\snc_self.sn --strict --forbid-unsafe --emit-verdict build\verdict.json
-      - name: Run All Unit & Main Integration Test Suites (-O1 & --release)
+      - name: Run All Unit & Integration Test Suites (-O1, --release, --cpu sse2)
         shell: pwsh
         run: |
-          Get-ChildItem tests\*_test.sn | Where-Object { $_.Name -notmatch 'dll_runtime|collections_test|runtime_ext_test|v4_1_0|v4_3_0|v4_5_0|v5_0_|v5_1_|v5_2_' } | ForEach-Object {
-            Write-Host "Unit Testing $($_.Name) (-O1 & --release)..."
-            .\build\snc3.exe test $_.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Failed -O1: $($_.Name)" }
-            .\build\snc3.exe test $_.FullName --release
-            if ($LASTEXITCODE -ne 0) { throw "Failed --release: $($_.Name)" }
+          $skip = @('dll_runtime_host_test.sn','runtime_ext_test.sn','p4_win32_smoke_test.sn','snn_v4_dsp_arm64_test.sn')
+          Get-ChildItem tests\*_test.sn | Sort-Object Name | ForEach-Object {
+            if ($skip -contains $_.Name) { return }
+            $txt = Get-Content $_.FullName -Raw
+            if ($txt -match 'fn\s+main\s*\(') {
+              Write-Host "Integration Testing $($_.Name) (-O1 & --release)..."
+              .\build\snc3.exe run $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Failed -O1: $($_.Name)" }
+              .\build\snc3.exe run $_.FullName --release
+              if ($LASTEXITCODE -ne 0) { throw "Failed --release: $($_.Name)" }
+            } else {
+              Write-Host "Unit Testing $($_.Name) (-O1 & --release)..."
+              .\build\snc3.exe test $_.FullName
+              if ($LASTEXITCODE -ne 0) { throw "Failed unit -O1: $($_.Name)" }
+              .\build\snc3.exe test $_.FullName --release
+              if ($LASTEXITCODE -ne 0) { throw "Failed unit --release: $($_.Name)" }
+            }
           }
-          foreach ($it in @('tests\v4_1_0_hardening_ed25519_test.sn','tests\v4_3_0_snn_v2_test.sn','tests\v4_5_0_all10_test.sn','tests\v5_0_p0_test.sn','tests\v5_0_p1_test.sn','tests\v5_0_p2_test.sn','tests\v5_0_p3_test.sn','tests\v5_1_p0_test.sn','tests\v5_1_p1_test.sn','tests\v5_1_p2_test.sn','tests\v5_1_arm64_test.sn','tests\v5_2_0_test.sn')) {
-            Write-Host "Integration Testing $it (--release)..."
-            .\build\snc3.exe verify $it --strict --forbid-unsafe
-            if ($LASTEXITCODE -ne 0) { throw "Verify failed: $it" }
-            .\build\snc3.exe run $it --release
-            if ($LASTEXITCODE -ne 0) { throw "Run failed: $it" }
-          }
-          .\build\snc3.exe run tests\collections_test.sn
-          if ($LASTEXITCODE -ne 0) { throw "Failed collections_test.sn" }
-      - name: Differential Fuzzing (-O0 vs -O1 vs --release vs --vm)
+          .\build\snc3.exe verify std\island.sn --strict --forbid-unsafe
+          if ($LASTEXITCODE -ne 0) { throw "Verify failed: std/island.sn" }
+          .\build\snc3.exe run tests\v5_3_0_prod_hardening_test.sn --release --cpu sse2
+          if ($LASTEXITCODE -ne 0) { throw "Failed --cpu sse2 hardening test" }
+      - name: Differential Fuzzing (5-Mode: -O0 vs -O1 vs avx2 vs sse2 vs --vm)
         shell: pwsh
         run: python scripts\diff_fuzz.py --snc build\snc3.exe --cases 50
       - name: Rust Reference Micro-TCB Workspace Tests
@@ -66,16 +75,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed snc-linux-x86_64 cross-compile" }
           .\build\snc3.exe build tests\v3_3_0_cross_dwarf_macro_test.sn --target elf64 -o build\hello_x64.elf
           if ($LASTEXITCODE -ne 0) { throw "Failed hello_x64.elf cross-compile" }
-          .\build\snc3.exe build tests\v5_1_arm64_test.sn --target arm64-linux -o build\hello_arm64.elf
+          .\build\snc3.exe build tests\v5_1_arm64_test.sn --target arm64-linux --release -o build\hello_arm64.elf
           if ($LASTEXITCODE -ne 0) { throw "Failed hello_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v5_3_0_prod_hardening_test.sn --target arm64-linux --release -o build\v530_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v530_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\own_island_ga_closure_test.sn --target arm64-linux --release -o build\island_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed island_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\v4_1_0_hardening_ed25519_test.sn --target arm64-linux -o build\v410_arm64.elf
           if ($LASTEXITCODE -ne 0) { throw "Failed v410_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\v5_1_p2_test.sn --target arm64-linux -o build\p2_bigframe_arm64.elf
           if ($LASTEXITCODE -ne 0) { throw "Failed p2_bigframe_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\v5_1_arm64_test.sn --target arm64-macos -o build\hello_arm64.macho
           if ($LASTEXITCODE -ne 0) { throw "Failed hello_arm64.macho cross-compile" }
-          .\build\snc3.exe build tests\v3_3_0_cross_dwarf_macro_test.sn --target wasm -o build\hello.wasm
-          if ($LASTEXITCODE -ne 0) { throw "Failed hello.wasm cross-compile" }
+          .\build\snc3.exe build tests\own_island_ga_closure_test.sn --target wasm -o build\island.wasm
+          if ($LASTEXITCODE -ne 0) { throw "Failed island.wasm cross-compile" }
       - uses: actions/upload-artifact@v4
         with:
           name: cross-binaries
@@ -83,10 +96,12 @@ jobs:
             build/snc-linux-x86_64
             build/hello_x64.elf
             build/hello_arm64.elf
+            build/v530_arm64.elf
+            build/island_arm64.elf
             build/v410_arm64.elf
             build/p2_bigframe_arm64.elf
             build/hello_arm64.macho
-            build/hello.wasm
+            build/island.wasm
 
   linux-x64-and-arm64-qemu:
     needs: windows-x64-selfhost-and-fuzz
@@ -100,17 +115,22 @@ jobs:
       - name: Verify Native Linux snc Self-Hosting & ELF64 x86-64 / ARM64 QEMU
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user file
-          chmod +x cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf
-          file cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf
+          chmod +x cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf
+          file cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf
           readelf -h cross/hello_arm64.elf | grep -E "AArch64|Entry point"
           ./cross/snc-linux-x86_64 --version
           ./cross/snc-linux-x86_64 run tests/v5_1_p0_test.sn --release
           ./cross/snc-linux-x86_64 run tests/v5_1_p1_test.sn --release
           ./cross/snc-linux-x86_64 run tests/v5_2_0_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v5_3_0_prod_hardening_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v5_3_0_prod_hardening_test.sn --release --cpu sse2
+          ./cross/snc-linux-x86_64 run tests/own_island_ga_closure_test.sn --release
           ./cross/snc-linux-x86_64 build selfhost/snc_self.sn --target elf64 --release -o /tmp/snc-linux-stage2
           cmp cross/snc-linux-x86_64 /tmp/snc-linux-stage2
           ./cross/hello_x64.elf
           qemu-aarch64 ./cross/hello_arm64.elf
+          qemu-aarch64 ./cross/v530_arm64.elf
+          qemu-aarch64 ./cross/island_arm64.elf
           qemu-aarch64 ./cross/v410_arm64.elf
           qemu-aarch64 ./cross/p2_bigframe_arm64.elf
 

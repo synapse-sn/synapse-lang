@@ -1,0 +1,91 @@
+// Synapse Lang Tier 4 Frozen Island 8-스레드 실제 OS 멀티스레드 경합 스트레스 테스트
+// - 8개 OS 스레드(Win32 CreateThread)가 동시에 동일 Frozen Island에 대해
+//   총 4,000,000회 island_share_clone + 내부 순환 그래프 무결성 읽기 + island_share_release 경합 수행!
+// - 검증 기준: 읽기 오류 0건, 최종 refcount == 1 (원자 손실 0건), 최종 release == 0!
+
+use std.island;
+use std.thread;
+
+// 공유 컨텍스트 레이아웃 (8*8 = 64B):
+// [0]=frozen_island, [1]=node_head_ptr, [2]=iters_per_thread, [3]=err_cnt(atomic), [4]=done_ops(atomic)
+fn mt_worker(ctx: i64) -> i64 effects { mem } {
+  let fisl = mem_get_i64(ctx, 0);
+  let head = mem_get_i64(ctx, 1);
+  let iters = mem_get_i64(ctx, 2);
+  let mut i = 0;
+  let mut local_err = 0;
+  while i < iters {
+    let sh = island_share_clone(fisl);
+    if sh != fisl {
+      local_err = local_err + 1;
+    } else {
+      // 3-노드 순환 그래프 A -> B -> C -> A 읽기 무결성 검증
+      let b = mem_get_i64(head, 1);
+      let c = mem_get_i64(b, 1);
+      let sum = mem_get_i64(head, 0) + mem_get_i64(b, 0) + mem_get_i64(c, 0);
+      if sum != 600 || mem_get_i64(c, 1) != head { local_err = local_err + 1; }
+      let rc = island_share_release(sh);
+      if rc <= 0 { local_err = local_err + 1; }
+    }
+    i = i + 1;
+  }
+  if local_err != 0 { atomic_add(ctx + 24, local_err); }
+  atomic_add(ctx + 32, iters);
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, ffi, mem } {
+  let isl = island_new(8192);
+  let a = island_alloc(isl, 24);
+  let b = island_alloc(isl, 24);
+  let c = island_alloc(isl, 24);
+  mem_set_i64(a, 0, 100); mem_set_i64(a, 1, b);
+  mem_set_i64(b, 0, 200); mem_set_i64(b, 1, c);
+  mem_set_i64(c, 0, 300); mem_set_i64(c, 1, a);
+  freeze(isl);
+
+  let n_threads = 8;
+  let iters = 500000; // 8 * 500,000 = 4,000,000 동시 clone+read+release (= 8,000,000 lock xadd!)
+  let ctx = mem_alloc(64);
+  mem_set_i64(ctx, 0, isl);
+  mem_set_i64(ctx, 1, a);
+  mem_set_i64(ctx, 2, iters);
+  mem_set_i64(ctx, 3, 0);
+  mem_set_i64(ctx, 4, 0);
+
+  let handles = mem_alloc(n_threads * 8);
+  let t0 = sys_time_ms();
+  let mut t = 0;
+  while t < n_threads {
+    let h = thread_spawn(fn_addr(mt_worker), ctx);
+    if h == 0 { print_i64(901); return 1; }
+    mem_set_i64(handles, t, h);
+    t = t + 1;
+  }
+  t = 0;
+  while t < n_threads {
+    thread_join(mem_get_i64(handles, t));
+    t = t + 1;
+  }
+  let dt = sys_time_ms() - t0;
+
+  let errs = atomic_load(ctx + 24);
+  let done = atomic_load(ctx + 32);
+  let final_rc = atomic_load(isl + 56);
+  let rel_rc = island_share_release(isl);
+  mem_free(handles);
+  mem_free(ctx);
+
+  if errs != 0 || done != n_threads * iters || final_rc != 1 || rel_rc != 0 {
+    print_i64(999);
+    print_i64(errs);
+    print_i64(done);
+    print_i64(final_rc);
+    return 2;
+  }
+  // 출력: magic(9100), total_ops(4000000), elapsed_ms
+  print_i64(9100);
+  print_i64(done);
+  print_i64(dt);
+  return 0;
+}

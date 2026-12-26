@@ -1,0 +1,133 @@
+// Phase 4 + Phase 5 통합 검증 테스트 (tests/ui_web_engine_test.sn)
+// - Headless 창 생성 + 합성 클릭/드래그/키보드/한글 IME 이벤트 주입
+// - WebView 없는 HTML + CSS(:root 변수, Cascade, :hover) + Tailwind 유틸리티 클래스 해석
+// - {{state}} 반응형 보간 + on:click 네이티브 액션 + <input> 한글 IME 입력
+// - 범용 Custom Tag Plugin ABI (ui_dom_register_tag + ui_dom_set_resource)
+// - 하이브리드 파일 핫리로드(HTML 파일 변경 -> 상태 유지하며 자동 리마운트)
+
+use std.ui_theme;
+use std.ui_scene;
+use std.ui_text;
+use std.ui_render_sw;
+use std.ui_input;
+use std.ui_window;
+use std.ui_dom;
+
+fn on_btn_click(dom: i64, node_idx: i64, user_ctx: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(user_ctx, 0) + 1;
+  mem_set_i64(user_ctx, 0, cnt);
+  ui_dom_set_state_milli(dom, "clicks", cnt * 1000);
+  ui_dom_set_state_str(dom, "status", "활성됨");
+  return 0;
+}
+
+// 도메인 중립 Custom Tag 플러그인 테스트: <demo-badge>
+fn demo_badge_measure(dom: i64, node_idx: i64, avail_w: i64, out_wh: i64) -> i64 effects { mem } {
+  mem_set_i64(out_wh, 0, 120);
+  mem_set_i64(out_wh, 1, 44);
+  return 0;
+}
+
+fn demo_badge_paint(dom: i64, node_idx: i64, scene: i64, rect: i64) -> i64 effects { mem } {
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+  let res_box = ui_dom_get_resource(dom, "badge_color");
+  let mut col = ui_rgb(52, 199, 89);
+  if res_box != 0 { col = mem_get_i64(res_box, 0); }
+  ui_draw_rect(scene, rx, ry, rw, rh, col, 10, 0, 0);
+  return 0;
+}
+
+fn demo_badge_event(dom: i64, node_idx: i64, ev: i64, rect: i64) -> i64 effects { mem } {
+  if mem_get_i64(ev, 0) == ui_ev_mouse_down() {
+    let res_box = ui_dom_get_resource(dom, "badge_color");
+    if res_box != 0 { mem_set_i64(res_box, 0, ui_rgb(255, 90, 0)); }
+    return 1;
+  }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, ffi, mem } {
+  let win = ui_window_new_headless(640, 400);
+  let th = ui_theme_dark();
+  let fa = ui_font_atlas_new(0);
+  let sc = ui_scene_new(1024);
+  let dom = ui_dom_new(th, fa);
+  if win == 0 || th == 0 || fa == 0 || sc == 0 || dom == 0 { return 1; }
+
+  // 커스텀 태그 및 호스트 리소스 등록 (코어는 이 태그의 정체를 전혀 모름 - OCP!)
+  let badge_box = mem_alloc(8);
+  mem_set_i64(badge_box, 0, ui_rgb(52, 199, 89));
+  ui_dom_set_resource(dom, "badge_color", badge_box);
+  ui_dom_register_tag(dom, "demo-badge", fn_addr(demo_badge_measure), fn_addr(demo_badge_paint), fn_addr(demo_badge_event), 0);
+
+  let click_box = mem_alloc(8);
+  mem_set_i64(click_box, 0, 0);
+  ui_dom_on_action(dom, "inc_click", fn_addr(on_btn_click), click_box);
+  ui_dom_set_state_milli(dom, "clicks", 0);
+  ui_dom_set_state_str(dom, "status", "대기");
+  ui_dom_set_state_str(dom, "query", "");
+
+  let css = ":root { --brand: #FF5A00; } .hero-btn { background-color: var(--brand); }";
+  let html_v1 = "<div class=\"flex flex-col gap-4 p-4 w-full h-full\"><button id=\"b1\" class=\"hero-btn w-[160px] h-[44px] rounded-lg\" on:click=\"inc_click\">CNT {{ clicks }} {{ status }}</button><demo-badge id=\"bg1\"></demo-badge><input id=\"inp1\" type=\"text\" bind:value=\"query\" class=\"w-[220px] h-[36px]\" /></div>";
+
+  // 하이브리드 핫리로드용 임시 파일 기록
+  fs_write_bytes("out/p5_hot.html", html_v1, ui_cstr_len(html_v1));
+  fs_write_bytes("out/p5_hot.css", css, ui_cstr_len(css));
+  if ui_dom_mount_hybrid(dom, "out/p5_hot.html", "out/p5_hot.css", html_v1, css) != 0 { return 2; }
+
+  ui_dom_layout(dom, 640, 400);
+  ui_dom_paint(dom, sc);
+  ui_render_sw(ui_window_fb(win), sc, fa);
+  let h_init = ui_fb_hash_fnv64(ui_window_fb(win));
+
+  // 1) 버튼(16,16..176,60) 클릭 -> on_btn_click 실행 및 상태 변경 확인
+  ui_window_inject_click(win, 50, 36);
+  // 2) 커스텀 태그 <demo-badge>(16,76..136,120) 클릭 -> 플러그인 이벤트로 색상 #FF5A00 변경 확인
+  ui_window_inject_click(win, 50, 96);
+  // 3) 텍스트 인풋(16,136..236,172) 클릭 + 한글 유니코드('한'=0xD55C, '글'=0xAE00) IME 주입
+  ui_window_inject_click(win, 50, 154);
+  ui_window_inject_text_cp(win, 0xD55C); // '한'
+  ui_window_inject_text_cp(win, 0xAE00); // '글'
+
+  let ev = mem_alloc(48);
+  while ui_evq_pop(ui_window_evq(win), ev) != 0 {
+    ui_dom_handle_event(dom, ev);
+  }
+  mem_free(ev);
+
+  if mem_get_i64(click_box, 0) != 1 { print_i64(3); return 3; }
+  if mem_get_i64(badge_box, 0) != ui_rgb(255, 90, 0) { print_i64(4); return 4; }
+  let qptr = ui_dom_get_state_str_ptr(dom, "query");
+  if qptr == 0 || ui_cstr_len(qptr) != 6 { print_i64(5); return 5; } // UTF-8 한글 2글자 = 6바이트!
+
+  ui_dom_layout(dom, 640, 400);
+  ui_dom_paint(dom, sc);
+  ui_render_sw(ui_window_fb(win), sc, fa);
+  let h_after = ui_fb_hash_fnv64(ui_window_fb(win));
+  if h_after == h_init { print_i64(6); return 6; }
+
+  // 4) 핫리로드 검증: HTML 파일 수정 -> ui_dom_poll_hot_reload() 가 리로드하며 clicks/query 상태 유지!
+  let html_v2 = "<div class=\"flex flex-col gap-6 p-6 w-full h-full\"><button id=\"b1\" class=\"bg-ok w-[200px] h-[44px] rounded-xl\" on:click=\"inc_click\">HOT {{ clicks }}</button><demo-badge /></div>";
+  fs_write_bytes("out/p5_hot.html", html_v2, ui_cstr_len(html_v2));
+  let rel = ui_dom_poll_hot_reload(dom, 1000);
+  if rel != 1 { print_i64(7); return 7; }
+  if ui_dom_get_state_milli(dom, "clicks", -1) != 1000 { print_i64(8); return 8; }
+
+  ui_dom_layout(dom, 640, 400);
+  ui_dom_paint(dom, sc);
+  ui_render_sw(ui_window_fb(win), sc, fa);
+  let h_hot = ui_fb_hash_fnv64(ui_window_fb(win));
+  if h_hot == h_after { print_i64(9); return 9; }
+
+  mem_free(click_box);
+  mem_free(badge_box);
+  ui_dom_free(dom);
+  ui_scene_free(sc);
+  ui_font_atlas_free(fa);
+  ui_theme_free(th);
+  ui_window_destroy(win);
+
+  print_i64(1005);
+  return 0;
+}

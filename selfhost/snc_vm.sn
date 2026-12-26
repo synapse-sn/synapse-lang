@@ -452,7 +452,7 @@ pub fn vp_parse_primary(vp: i64) -> i64 effects { mem } {
       }
       expect_sym(c, ')');
       if bid > 0 {
-        if bid == 35 || bid == 37 || (bid >= 38 && bid <= 41) || bid == 55 || bid == 82 || bid == 86 { mem_set_i64(vp, 24, 1); }
+        if bid == 35 || bid == 37 || (bid >= 38 && bid <= 41) || bid == 55 || bid == 82 || bid == 86 || bid == 90 || bid == 103 { mem_set_i64(vp, 24, 1); }
         else if bid == 57 { mem_set_i64(vp, 24, 3); }
         else { mem_set_i64(vp, 24, 0); }
         return vp_emit(vp, 42, argc, bid);
@@ -1587,6 +1587,7 @@ pub fn vm_err_name(code: i64) -> i64 effects { mem } {
   if code == 110 { return "E_VM_OOM"; }
   if code == 111 { return "E_VM_LEAK"; }
   if code == 112 { return "E_VM_COMPILE"; }
+  if code == 113 { return "E_VM_PANIC"; }
   return "E_VM_UNKNOWN";
 }
 
@@ -1803,6 +1804,11 @@ pub fn vm_exec_intrinsic(vm: i64, bid: i64, argc: i64, args: i64, line: i64, fid
   if bid == 3 { if a0 > a1 { return a0; } return a1; }
   if bid == 4 { return shl(a0, a1); }
   if bid == 5 { return shr(a0, a1); }
+  if bid == 98 {
+    let sh_k = bit_and(a1, 63);
+    if a0 < 0 { return -1 - shr(-1 - a0, sh_k); }
+    return shr(a0, sh_k);
+  }
   if bid == 6 { if a0 < a1 { return a1; } if a0 > a2 { return a2; } return a0; }
   if bid == 7 { return bit_and(a0, a1); }
   if bid == 8 { return bit_xor(a0, a1); }
@@ -1834,13 +1840,13 @@ pub fn vm_exec_intrinsic(vm: i64, bid: i64, argc: i64, args: i64, line: i64, fid
     mem_set_u8(a0, a1, a2);
     return 0;
   }
-  if bid == 15 { // mem_get_i64
+  if bid == 15 || bid == 90 { // mem_get_i64 / mem_get_f64
     if vm_eff_check(vm, 64, line, fid) != 0 { return 0; }
     if a1 < 0 || a1 > 67108864 { vm_trap(vm, 109, line, 0, 0, fid); return 0; }
     if vm_heap_check(vm, a0, a1 * 8, 8, line, fid) != 0 { return 0; }
     return mem_get_i64(a0, a1);
   }
-  if bid == 16 { // mem_set_i64
+  if bid == 16 || bid == 91 { // mem_set_i64 / mem_set_f64
     if vm_eff_check(vm, 64, line, fid) != 0 { return 0; }
     if a1 < 0 || a1 > 67108864 { vm_trap(vm, 109, line, 0, 0, fid); return 0; }
     if vm_heap_check_rw(vm, a0, a1 * 8, 8, 1, line, fid) != 0 { return 0; }
@@ -2145,9 +2151,12 @@ pub fn vm_exec_intrinsic(vm: i64, bid: i64, argc: i64, args: i64, line: i64, fid
     mem_set_i64(a0, 9, rx1); mem_set_i64(a0, 10, rx2); mem_set_i64(a0, 11, ry1); mem_set_i64(a0, 12, ry2);
     return 0;
   }
-  // 86: f64_fma(a, b, c) -> VM 하드웨어 FMA3 직결
+  // 86/103: f64_fma(a, b, c) / f64_fnma(a, b, c) -> VM 하드웨어 FMA3 직결
   if bid == 86 {
     return f64_fma(a0, a1, a2);
+  }
+  if bid == 103 {
+    return f64_fma(bit_xor(a0, shl(1, 63)), a1, a2);
   }
   // 87: simd_biquad_stereo_dd128(slot_ptr, pcm_ptr, frames) -> VM 하드웨어 FMA3 128-bit 직결 (세대-태그 힙 가드 적용)
   if bid == 87 {
@@ -2164,6 +2173,95 @@ pub fn vm_exec_intrinsic(vm: i64, bid: i64, argc: i64, args: i64, line: i64, fid
   // 89: cpu_set_features(mask) -> VM 런타임 CPUID 캐시 덮어쓰기 (0=재탐지)
   if bid == 89 {
     return cpu_set_features(a0);
+  }
+  // 99: simd_i64_q16_dot(a, b, n) -> Q16.16 64비트 정확 내적 (sar(sum(a[i]*b[i]), 16))
+  if bid == 99 {
+    if vm_eff_check(vm, 64, line, fid) != 0 { return 0; }
+    if a2 <= 0 { return 0; }
+    if a2 > 134217728 { vm_trap(vm, 109, line, 0, 0, fid); return 0; }
+    if vm_heap_check(vm, a0, 0, a2 * 8, line, fid) != 0 { return 0; }
+    if vm_heap_check(vm, a1, 0, a2 * 8, line, fid) != 0 { return 0; }
+    let mut acc = 0;
+    let mut i = 0;
+    while i < a2 {
+      acc = acc + mem_get_i64(a0, i) * mem_get_i64(a1, i);
+      i = i + 1;
+    }
+    if acc < 0 { return -1 - shr(-1 - acc, 16); }
+    return shr(acc, 16);
+  }
+  // 100: simd_i64_q16_axpy(dst, src, scale_q16, n) -> dst[i] += sar(src[i]*scale_q16, 16)
+  if bid == 100 {
+    if vm_eff_check(vm, 64, line, fid) != 0 { return 0; }
+    if a3 <= 0 { return 0; }
+    if a3 > 134217728 { vm_trap(vm, 109, line, 0, 0, fid); return 0; }
+    if vm_heap_check(vm, a0, 0, a3 * 8, line, fid) != 0 { return 0; }
+    if vm_heap_check(vm, a1, 0, a3 * 8, line, fid) != 0 { return 0; }
+    let mut i = 0;
+    while i < a3 {
+      let p = mem_get_i64(a1, i) * a2;
+      let mut q = shr(p, 16);
+      if p < 0 { q = -1 - shr(-1 - p, 16); }
+      mem_set_i64(a0, i, mem_get_i64(a0, i) + q);
+      i = i + 1;
+    }
+    return 0;
+  }
+  // 101: simd_i64_add_vec(dst, src, n) -> dst[i] += src[i] (희소 스파이크 이벤트 누적)
+  if bid == 101 {
+    if vm_eff_check(vm, 64, line, fid) != 0 { return 0; }
+    if a2 <= 0 { return 0; }
+    if a2 > 134217728 { vm_trap(vm, 109, line, 0, 0, fid); return 0; }
+    if vm_heap_check(vm, a0, 0, a2 * 8, line, fid) != 0 { return 0; }
+    if vm_heap_check(vm, a1, 0, a2 * 8, line, fid) != 0 { return 0; }
+    let mut i = 0;
+    while i < a2 {
+      mem_set_i64(a0, i, mem_get_i64(a0, i) + mem_get_i64(a1, i));
+      i = i + 1;
+    }
+    return 0;
+  }
+  // 102: simd_bm_andnot(dst_dead, alive_bm, mark_bm, n_words) -> any_dead (0|1)
+  if bid == 102 {
+    if vm_eff_check(vm, 64, line, fid) != 0 { return 0; }
+    if a3 <= 0 { return 0; }
+    if a3 > 134217728 { vm_trap(vm, 109, line, 0, 0, fid); return 0; }
+    if vm_heap_check(vm, a0, 0, a3 * 8, line, fid) != 0 { return 0; }
+    if vm_heap_check(vm, a1, 0, a3 * 8, line, fid) != 0 { return 0; }
+    if vm_heap_check(vm, a2, 0, a3 * 8, line, fid) != 0 { return 0; }
+    let mut any_d = 0;
+    let mut i = 0;
+    while i < a3 {
+      let aw = mem_get_i64(a1, i);
+      let mw = mem_get_i64(a2, i);
+      let dw = bit_and(aw, bit_xor(mw, -1));
+      mem_set_i64(a0, i, dw);
+      mem_set_i64(a1, i, bit_and(aw, mw));
+      if dw != 0 { any_d = 1; }
+      i = i + 1;
+    }
+    return any_d;
+  }
+  // 104: panic(msg) / 105: assert(cond) -> VM 위치+메시지 패닉 트랩
+  if bid == 104 || bid == 105 {
+    if bid == 105 && a0 != 0 { return 0; }
+    let pb = mem_alloc(512);
+    let mut pp = 0;
+    if bid == 105 {
+      pp = b_append_cstr(pb, pp, "[PANIC] assertion failed at line ");
+    } else {
+      pp = b_append_cstr(pb, pp, "[PANIC] at line ");
+    }
+    pp = b_append_u64(pb, pp, line);
+    if bid == 104 && a0 != 0 {
+      pp = b_append_cstr(pb, pp, ": ");
+      pp = b_append_cstr(pb, pp, a0);
+    }
+    pp = b_ch(pb, pp, '\n');
+    sys_write_buf(pb, pp);
+    mem_free(pb);
+    vm_trap(vm, 113, line, 0, 0, fid);
+    return 0;
   }
   vm_trap(vm, 105, line, 0, 0, fid);
   return 0;

@@ -1,0 +1,1889 @@
+// Synapse Lang v4.0 심층·순환·희소 이벤트 드리븐 SNN 표준 라이브러리 (std/snn_deep.sn)
+// - 외부 의존성 0% · 순수 정수 Q16.16 결정론(x64/ARM64/WASM/VM 비트 100% 일치)
+// - 핵심 기능:
+//   1) 임의 깊이 심층 SNN (2~8층) + 잔차 Skip Connection + He-Q16 균형 초기화 + 항상성(Homeostasis) 규제
+//   2) 프리시냅스 행우선 레이아웃 + AVX2 4-lane 이벤트 드리븐 희소 스파이크 전파 (dsnn_vec_add / dsnn_q16_axpy)
+//   3) 미니배치 추론·기울기 누적·모멘텀+Weight Decay 옵티마이저
+//   4) 순환 RSNN (W_rec 대각 0) + 장기 기억 ALIF + O(1) 메모리 온라인 e-prop (Bellec et al. 2020)
+//   5) 직렬화 포맷 "SNS4" (다층·순환·Skip) + INT8 대칭 양자화 배포 포맷 "SNS4Q" (~8배 경량)
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn dsnn_q16_one() -> i64 effects { pure } { return 65536; }
+fn dsnn_max_layers() -> i64 effects { pure } { return 8; }
+fn dsnn_max_skips() -> i64 effects { pure } { return 16; }
+fn dsnn_max_dim() -> i64 effects { pure } { return 4096; }
+fn dsnn_w_clamp() -> i64 effects { pure } { return 196608; }
+fn dsnn_b_clamp() -> i64 effects { pure } { return 98304; }
+fn dsnn_surr_floor() -> i64 effects { pure } { return 2048; }
+
+// ===================== 기본 정수·SIMD 리프 커널 (외부 함수 SSA-O3 유지!) =====================
+
+pub fn dsnn_clamp(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
+  if v < lo { return lo; }
+  if v > hi { return hi; }
+  return v;
+}
+
+pub fn dsnn_q16_mul(a: i64, b: i64) -> i64 effects { pure } {
+  return sar(a * b, 16);
+}
+
+fn dsnn_vec_add(dst: i64, src: i64, n: i64) -> i64 effects { mem } {
+  return simd_i64_add_vec(dst, src, n);
+}
+
+fn dsnn_q16_axpy(dst: i64, src: i64, scale_q16: i64, n: i64) -> i64 effects { mem } {
+  return simd_i64_q16_axpy(dst, src, scale_q16, n);
+}
+
+fn dsnn_q16_dot(a: i64, b: i64, n: i64) -> i64 effects { mem } {
+  return simd_i64_q16_dot(a, b, n);
+}
+
+fn dsnn_zero_i64(buf: i64, n: i64) -> i64 effects { mem } {
+  if buf == 0 { return 0; }
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(buf, i, 0);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn dsnn_copy_i64(dst: i64, src: i64, n: i64) -> i64 effects { mem } {
+  if dst == 0 || src == 0 { return 0; }
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(dst, i, mem_get_i64(src, i));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn dsnn_lcg_next(st: i64) -> i64 effects { pure } {
+  return st * 6364136223846793005 + 1442695040888963407;
+}
+
+fn dsnn_put_i64(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  let mut x = v;
+  let mut i = 0;
+  while i < 8 {
+    mem_set_u8(buf, pos + i, bit_and(x, 255));
+    x = shr(x, 8);
+    i = i + 1;
+  }
+  return pos + 8;
+}
+
+fn dsnn_get_i64(buf: i64, pos: i64) -> i64 effects { mem } {
+  let mut r = 0;
+  let mut i = 7;
+  while i >= 0 {
+    r = bit_or(shl(r, 8), mem_get_u8(buf, pos + i));
+    i = i - 1;
+  }
+  return r;
+}
+
+pub fn dsnn_fnv64(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  let mut h = 1469598103934665603;
+  let mut i = 0;
+  while i < len {
+    h = bit_xor(h, mem_get_u8(buf, start + i)) * 1099511628211;
+    i = i + 1;
+  }
+  return h;
+}
+
+fn dsnn_isqrt(n: i64) -> i64 effects { pure } {
+  if n <= 1 { return 1; }
+  let mut x = 1;
+  while (x + 1) * (x + 1) <= n && x < 65536 {
+    x = x + 1;
+  }
+  return x;
+}
+
+// ===================== 레이어 디스크립터 레이아웃 (44 * 8 = 352B) =====================
+//  0: n_prev       1: n_cur        2: w (n_prev*n_cur)   3: b (n_cur)
+//  4: gw           5: gb           6: mw                 7: mb
+//  8: v            9: cur         10: spk               11: active_idx
+// 12: active_cnt  13: ref         14: adapt             15: spk_cnt
+// 16: v_sum       17: surr_sum    18: surr_now          19: bp
+// 20: cfg_leak    21: cfg_theta   22: cfg_refract       23: cfg_adapt_beta
+// 24: cfg_adapt_rho 25: cfg_soft_reset 26: cfg_wta_inhib 27: cfg_frozen
+// 28: has_rec     29: w_rec       30: gw_rec            31: z_prev
+// 32: z_rec       33: e_in        34: e_rec             35: eps_a_in
+// 36: eps_a_rec   37: q_w_i8      38: q_w_scale         39: q_wrec_i8
+// 40: q_r_scale   41: i_in_cache  42: prev_active_idx   43: prev_active_cnt
+
+fn dsnn_layer_free(lay: i64) -> i64 effects { mem } {
+  if lay == 0 { return 0; }
+  let mut k = 2;
+  while k <= 19 {
+    if k != 12 {
+      let p = mem_get_i64(lay, k);
+      if p != 0 { mem_free(p); }
+    }
+    k = k + 1;
+  }
+  let p29 = mem_get_i64(lay, 29); if p29 != 0 { mem_free(p29); }
+  let p30 = mem_get_i64(lay, 30); if p30 != 0 { mem_free(p30); }
+  let p31 = mem_get_i64(lay, 31); if p31 != 0 { mem_free(p31); }
+  let p32 = mem_get_i64(lay, 32); if p32 != 0 { mem_free(p32); }
+  let p33 = mem_get_i64(lay, 33); if p33 != 0 { mem_free(p33); }
+  let p34 = mem_get_i64(lay, 34); if p34 != 0 { mem_free(p34); }
+  let p35 = mem_get_i64(lay, 35); if p35 != 0 { mem_free(p35); }
+  let p36 = mem_get_i64(lay, 36); if p36 != 0 { mem_free(p36); }
+  let p37 = mem_get_i64(lay, 37); if p37 != 0 { mem_free(p37); }
+  let p39 = mem_get_i64(lay, 39); if p39 != 0 { mem_free(p39); }
+  let p41 = mem_get_i64(lay, 41); if p41 != 0 { mem_free(p41); }
+  let p42 = mem_get_i64(lay, 42); if p42 != 0 { mem_free(p42); }
+  mem_free(lay);
+  return 0;
+}
+
+fn dsnn_layer_new(n_prev: i64, n_cur: i64, is_first: i64) -> i64 effects { mem } {
+  let lay = mem_alloc(352);
+  if lay == 0 { return 0; }
+  dsnn_zero_i64(lay, 44);
+  let wn = n_prev * n_cur;
+  mem_set_i64(lay, 0, n_prev);
+  mem_set_i64(lay, 1, n_cur);
+  let w = mem_alloc(wn * 8);
+  let b = mem_alloc(n_cur * 8);
+  let gw = mem_alloc(wn * 8);
+  let gb = mem_alloc(n_cur * 8);
+  let mw = mem_alloc(wn * 8);
+  let mb = mem_alloc(n_cur * 8);
+  let v = mem_alloc(n_cur * 8);
+  let cur = mem_alloc(n_cur * 8);
+  let spk = mem_alloc(n_cur * 8);
+  let aidx = mem_alloc(n_cur * 8);
+  let rf = mem_alloc(n_cur * 8);
+  let ad = mem_alloc(n_cur * 8);
+  let sc = mem_alloc(n_cur * 8);
+  let vs = mem_alloc(n_cur * 8);
+  let ss = mem_alloc(n_cur * 8);
+  let sn = mem_alloc(n_cur * 8);
+  let bp = mem_alloc(n_cur * 8);
+  let zp = mem_alloc(n_prev * 8);
+  let zr = mem_alloc(n_cur * 8);
+  let pa = mem_alloc(n_cur * 8);
+  let mut ic = 0;
+  if is_first != 0 { ic = mem_alloc(n_cur * 8); }
+
+  mem_set_i64(lay, 2, w); mem_set_i64(lay, 3, b);
+  mem_set_i64(lay, 4, gw); mem_set_i64(lay, 5, gb);
+  mem_set_i64(lay, 6, mw); mem_set_i64(lay, 7, mb);
+  mem_set_i64(lay, 8, v); mem_set_i64(lay, 9, cur);
+  mem_set_i64(lay, 10, spk); mem_set_i64(lay, 11, aidx);
+  mem_set_i64(lay, 13, rf); mem_set_i64(lay, 14, ad);
+  mem_set_i64(lay, 15, sc); mem_set_i64(lay, 16, vs);
+  mem_set_i64(lay, 17, ss); mem_set_i64(lay, 18, sn);
+  mem_set_i64(lay, 19, bp);
+  mem_set_i64(lay, 20, 57344); // cfg_leak = 0.875
+  mem_set_i64(lay, 21, 65536); // cfg_theta = 1.0
+  mem_set_i64(lay, 22, 1);     // cfg_refract = 1
+  mem_set_i64(lay, 23, 4096);  // cfg_adapt_beta = 0.0625
+  mem_set_i64(lay, 24, 61440); // cfg_adapt_rho = 0.9375
+  mem_set_i64(lay, 25, 1);     // cfg_soft_reset = 1 (v4.0 기본 활성)
+  mem_set_i64(lay, 26, 0);     // cfg_wta_inhib = 0
+  mem_set_i64(lay, 27, 0);     // cfg_frozen = 0
+  mem_set_i64(lay, 31, zp);
+  mem_set_i64(lay, 32, zr);
+  mem_set_i64(lay, 41, ic);
+  mem_set_i64(lay, 42, pa);
+
+  if w == 0 || b == 0 || gw == 0 || gb == 0 || mw == 0 || mb == 0
+    || v == 0 || cur == 0 || spk == 0 || aidx == 0 || rf == 0 || ad == 0
+    || sc == 0 || vs == 0 || ss == 0 || sn == 0 || bp == 0 || zp == 0 || zr == 0 || pa == 0
+    || (is_first != 0 && ic == 0) {
+    dsnn_layer_free(lay);
+    return 0;
+  }
+  dsnn_zero_i64(w, wn); dsnn_zero_i64(b, n_cur);
+  dsnn_zero_i64(gw, wn); dsnn_zero_i64(gb, n_cur);
+  dsnn_zero_i64(mw, wn); dsnn_zero_i64(mb, n_cur);
+  dsnn_zero_i64(v, n_cur); dsnn_zero_i64(cur, n_cur);
+  dsnn_zero_i64(spk, n_cur); dsnn_zero_i64(aidx, n_cur);
+  dsnn_zero_i64(rf, n_cur); dsnn_zero_i64(ad, n_cur);
+  dsnn_zero_i64(sc, n_cur); dsnn_zero_i64(vs, n_cur);
+  dsnn_zero_i64(ss, n_cur); dsnn_zero_i64(sn, n_cur);
+  dsnn_zero_i64(bp, n_cur); dsnn_zero_i64(zp, n_prev);
+  dsnn_zero_i64(zr, n_cur); dsnn_zero_i64(pa, n_cur);
+  if ic != 0 { dsnn_zero_i64(ic, n_cur); }
+  return lay;
+}
+
+// ===================== 심층 네트워크 핸들 (20 * 8 = 160B) =====================
+//  0: n_layers      1: dims[L]         2: layers[L]       3: in_buf[dims[0]]
+//  4: n_skips       5: skip_from[16]   6: skip_to[16]     7: skip_w[16]
+//  8: skip_scale[16] 9: batch_count   10: total_spikes   11: total_events
+// 12: cfg_homeo_lo 13: cfg_homeo_hi   14: cfg_homeo_lr   15: opt_step_cnt
+// 16: quant_flag
+
+pub fn dsnn_free(net: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  if layers != 0 {
+    let mut l = 1;
+    while l < nl {
+      dsnn_layer_free(mem_get_i64(layers, l));
+      l = l + 1;
+    }
+    mem_free(layers);
+  }
+  let skip_w = mem_get_i64(net, 7);
+  let ns = mem_get_i64(net, 4);
+  if skip_w != 0 {
+    let mut k = 0;
+    while k < ns {
+      let sw = mem_get_i64(skip_w, k);
+      if sw != 0 { mem_free(sw); }
+      k = k + 1;
+    }
+    mem_free(skip_w);
+  }
+  let p1 = mem_get_i64(net, 1); if p1 != 0 { mem_free(p1); }
+  let p3 = mem_get_i64(net, 3); if p3 != 0 { mem_free(p3); }
+  let p5 = mem_get_i64(net, 5); if p5 != 0 { mem_free(p5); }
+  let p6 = mem_get_i64(net, 6); if p6 != 0 { mem_free(p6); }
+  let p8 = mem_get_i64(net, 8); if p8 != 0 { mem_free(p8); }
+  mem_free(net);
+  return 0;
+}
+
+// He-Q16 영평균 균형 초기화 (깊은 층에서도 15~30% 적정 발화율 확보)
+pub fn dsnn_init_he(net: i64, seed: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let mut st = seed;
+  if st == 0 { st = 9182736451; }
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let mut fan_rt = dsnn_isqrt(np);
+    if fan_rt < 1 { fan_rt = 1; } else { }
+    // 은닉층/출력층에 맞춘 Q16 영평균 범위: +- (98304 / sqrt(fan_in))
+    let mut span = 98304 / fan_rt;
+    if span < 12288 { span = 12288; }
+    if span > 49152 { span = 49152; }
+    let wn = np * nc;
+    let mut i = 0;
+    while i < wn {
+      st = dsnn_lcg_next(st);
+      let r16 = bit_and(shr(st, 32), 65535) - 32768; // [-32768, 32767]
+      mem_set_i64(w, i, sar(r16 * span, 15));
+      i = i + 1;
+    }
+    let mut j = 0;
+    while j < nc {
+      st = dsnn_lcg_next(st);
+      if l + 1 < nl {
+        // 은닉층: 약간의 양(+) 중심 분산으로 초기 발화 활성화
+        let rb = bit_and(shr(st, 32), 32767) - 10240;
+        mem_set_i64(b, j, rb);
+      } else {
+        mem_set_i64(b, j, 0);
+      }
+      j = j + 1;
+    }
+    l = l + 1;
+  }
+  return 1;
+}
+
+pub fn dsnn_new(dims_ptr: i64, n_layers: i64, seed: i64) -> i64 effects { mem } {
+  if dims_ptr == 0 || n_layers < 2 || n_layers > dsnn_max_layers() { return 0; }
+  let mut l = 0;
+  while l < n_layers {
+    let d = mem_get_i64(dims_ptr, l);
+    if d <= 0 || d > dsnn_max_dim() { return 0; }
+    l = l + 1;
+  }
+  let net = mem_alloc(160);
+  if net == 0 { return 0; }
+  dsnn_zero_i64(net, 20);
+  let dims = mem_alloc(n_layers * 8);
+  let layers = mem_alloc(n_layers * 8);
+  let in_b = mem_alloc(mem_get_i64(dims_ptr, 0) * 8);
+  let sf = mem_alloc(dsnn_max_skips() * 8);
+  let st_arr = mem_alloc(dsnn_max_skips() * 8);
+  let sw = mem_alloc(dsnn_max_skips() * 8);
+  let ss = mem_alloc(dsnn_max_skips() * 8);
+
+  mem_set_i64(net, 0, n_layers);
+  mem_set_i64(net, 1, dims);
+  mem_set_i64(net, 2, layers);
+  mem_set_i64(net, 3, in_b);
+  mem_set_i64(net, 5, sf);
+  mem_set_i64(net, 6, st_arr);
+  mem_set_i64(net, 7, sw);
+  mem_set_i64(net, 8, ss);
+  mem_set_i64(net, 12, 4096);  // homeo_lo = 6.25%
+  mem_set_i64(net, 13, 49152); // homeo_hi = 75%
+  mem_set_i64(net, 14, 512);   // homeo_lr
+
+  if dims == 0 || layers == 0 || in_b == 0 || sf == 0 || st_arr == 0 || sw == 0 || ss == 0 {
+    dsnn_free(net);
+    return 0;
+  }
+  dsnn_zero_i64(layers, n_layers);
+  dsnn_zero_i64(in_b, mem_get_i64(dims_ptr, 0));
+  dsnn_zero_i64(sf, dsnn_max_skips());
+  dsnn_zero_i64(st_arr, dsnn_max_skips());
+  dsnn_zero_i64(sw, dsnn_max_skips());
+  dsnn_zero_i64(ss, dsnn_max_skips());
+
+  l = 0;
+  while l < n_layers {
+    mem_set_i64(dims, l, mem_get_i64(dims_ptr, l));
+    l = l + 1;
+  }
+  l = 1;
+  while l < n_layers {
+    let mut is_f = 0;
+    if l == 1 { is_f = 1; }
+    let lay = dsnn_layer_new(mem_get_i64(dims, l - 1), mem_get_i64(dims, l), is_f);
+    if lay == 0 { dsnn_free(net); return 0; }
+    mem_set_i64(layers, l, lay);
+    l = l + 1;
+  }
+  dsnn_init_he(net, seed);
+  return net;
+}
+
+// ===================== 설정 · Skip Connection · RSNN/ALIF/e-prop 활성화 =====================
+
+pub fn dsnn_set_layer_cfg(net: i64, layer: i64, leak_q16: i64, theta_q16: i64, refract: i64, adapt_beta: i64, adapt_rho: i64, soft_reset: i64, wta_inhib: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  if layer < 1 || layer >= nl { return 0; }
+  let lay = mem_get_i64(mem_get_i64(net, 2), layer);
+  mem_set_i64(lay, 20, dsnn_clamp(leak_q16, 4096, 65536));
+  mem_set_i64(lay, 21, dsnn_clamp(theta_q16, 4096, 524288));
+  mem_set_i64(lay, 22, dsnn_clamp(refract, 0, 32));
+  mem_set_i64(lay, 23, dsnn_clamp(adapt_beta, 0, 65536));
+  mem_set_i64(lay, 24, dsnn_clamp(adapt_rho, 4096, 65400));
+  let mut sr = 0;
+  if soft_reset != 0 { sr = 1; }
+  mem_set_i64(lay, 25, sr);
+  mem_set_i64(lay, 26, dsnn_clamp(wta_inhib, 0, 131072));
+  return 1;
+}
+
+pub fn dsnn_set_layer_frozen(net: i64, layer: i64, frozen: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  if layer < 1 || layer >= nl { return 0; }
+  let lay = mem_get_i64(mem_get_i64(net, 2), layer);
+  let mut f = 0;
+  if frozen != 0 { f = 1; }
+  mem_set_i64(lay, 27, f);
+  return 1;
+}
+
+pub fn dsnn_set_homeostasis(net: i64, lo_q16: i64, hi_q16: i64, lr_q16: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  mem_set_i64(net, 12, dsnn_clamp(lo_q16, 0, 32768));
+  mem_set_i64(net, 13, dsnn_clamp(hi_q16, 16384, 65536));
+  mem_set_i64(net, 14, dsnn_clamp(lr_q16, 0, 8192));
+  return 1;
+}
+
+// 잔차 Skip Connection 추가: from_layer -> to_layer (동일 차원이면 무행렬 항등 스킵, 다르면 고정 Q16 투영)
+pub fn dsnn_add_skip(net: i64, from_layer: i64, to_layer: i64, scale_q16: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let ns = mem_get_i64(net, 4);
+  if ns >= dsnn_max_skips() { return 0; }
+  if from_layer < 0 || to_layer <= from_layer || to_layer >= nl { return 0; }
+  let dims = mem_get_i64(net, 1);
+  let df = mem_get_i64(dims, from_layer);
+  let dt = mem_get_i64(dims, to_layer);
+  let mut proj = 0;
+  if df != dt {
+    proj = mem_alloc(df * dt * 8);
+    if proj == 0 { return 0; }
+    let mut st = (from_layer + 1) * 1000003 + to_layer * 9176;
+    let mut fan_rt = dsnn_isqrt(df);
+    if fan_rt < 1 { fan_rt = 1; } else { }
+    let span = 65536 / fan_rt;
+    let mut i = 0;
+    let tot = df * dt;
+    while i < tot {
+      st = dsnn_lcg_next(st);
+      let r16 = bit_and(shr(st, 32), 65535) - 32768;
+      mem_set_i64(proj, i, sar(r16 * span, 15));
+      i = i + 1;
+    }
+  }
+  mem_set_i64(mem_get_i64(net, 5), ns, from_layer);
+  mem_set_i64(mem_get_i64(net, 6), ns, to_layer);
+  mem_set_i64(mem_get_i64(net, 7), ns, proj);
+  mem_set_i64(mem_get_i64(net, 8), ns, dsnn_clamp(scale_q16, 4096, 65536));
+  mem_set_i64(net, 4, ns + 1);
+  return 1;
+}
+
+// Phase 2: 은닉층에 순환 연결 W_rec 활성화 (대각 성분 0 고정 + 스펙트럼 반경 제어)
+pub fn dsnn_enable_recurrent(net: i64, layer: i64, seed: i64, rec_scale_q16: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  if layer < 1 || layer >= nl { return 0; }
+  let lay = mem_get_i64(mem_get_i64(net, 2), layer);
+  let nc = mem_get_i64(lay, 1);
+  let rn = nc * nc;
+  let mut wr = mem_get_i64(lay, 29);
+  if wr == 0 {
+    wr = mem_alloc(rn * 8);
+    if wr == 0 { return 0; }
+    mem_set_i64(lay, 29, wr);
+  }
+  let mut gwr = mem_get_i64(lay, 30);
+  if gwr == 0 {
+    gwr = mem_alloc(rn * 8);
+    if gwr == 0 { return 0; }
+    dsnn_zero_i64(gwr, rn);
+    mem_set_i64(lay, 30, gwr);
+  }
+  let mut st = seed;
+  if st == 0 { st = 77112233 + layer * 997; }
+  let mut rt = dsnn_isqrt(nc);
+  if rt < 1 { rt = 1; } else { }
+  let scale = dsnn_clamp(rec_scale_q16, 4096, 65536) / rt;
+  let mut i = 0;
+  while i < nc {
+    let mut j = 0;
+    while j < nc {
+      if i == j {
+        mem_set_i64(wr, i * nc + j, 0); // 자기 발진 차단!
+      } else {
+        st = dsnn_lcg_next(st);
+        let r16 = bit_and(shr(st, 32), 65535) - 32768;
+        mem_set_i64(wr, i * nc + j, sar(r16 * scale, 15));
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  mem_set_i64(lay, 28, 1);
+  return 1;
+}
+
+// Phase 2: O(1) 메모리 온라인 ALIF e-prop 적격성 흔적 버퍼 지연 할당
+pub fn dsnn_enable_online_eprop(net: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let wn = np * nc;
+    if mem_get_i64(lay, 33) == 0 {
+      let e_in = mem_alloc(wn * 8);
+      let eps_in = mem_alloc(wn * 8);
+      if e_in == 0 || eps_in == 0 {
+        if e_in != 0 { mem_free(e_in); }
+        if eps_in != 0 { mem_free(eps_in); }
+        return 0;
+      }
+      dsnn_zero_i64(e_in, wn);
+      dsnn_zero_i64(eps_in, wn);
+      mem_set_i64(lay, 33, e_in);
+      mem_set_i64(lay, 35, eps_in);
+    }
+    if mem_get_i64(lay, 28) != 0 && mem_get_i64(lay, 34) == 0 {
+      let rn = nc * nc;
+      let e_rc = mem_alloc(rn * 8);
+      let eps_rc = mem_alloc(rn * 8);
+      if e_rc == 0 || eps_rc == 0 {
+        if e_rc != 0 { mem_free(e_rc); }
+        if eps_rc != 0 { mem_free(eps_rc); }
+        return 0;
+      }
+      dsnn_zero_i64(e_rc, rn);
+      dsnn_zero_i64(eps_rc, rn);
+      mem_set_i64(lay, 34, e_rc);
+      mem_set_i64(lay, 36, eps_rc);
+    }
+    l = l + 1;
+  }
+  return 1;
+}
+
+// ===================== 상태 초기화 · 입출력 · 연속 점수 분류 =====================
+
+pub fn dsnn_reset_state(net: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    dsnn_zero_i64(mem_get_i64(lay, 8), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 9), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 10), nc);
+    mem_set_i64(lay, 12, 0);
+    mem_set_i64(lay, 43, 0);
+    dsnn_zero_i64(mem_get_i64(lay, 13), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 14), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 15), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 16), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 17), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 18), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 31), np);
+    dsnn_zero_i64(mem_get_i64(lay, 32), nc);
+    let e_in = mem_get_i64(lay, 33);
+    if e_in != 0 { dsnn_zero_i64(e_in, np * nc); }
+    let eps_in = mem_get_i64(lay, 35);
+    if eps_in != 0 { dsnn_zero_i64(eps_in, np * nc); }
+    let e_rc = mem_get_i64(lay, 34);
+    if e_rc != 0 { dsnn_zero_i64(e_rc, nc * nc); }
+    let eps_rc = mem_get_i64(lay, 36);
+    if eps_rc != 0 { dsnn_zero_i64(eps_rc, nc * nc); }
+    l = l + 1;
+  }
+  return 0;
+}
+
+pub fn dsnn_set_input(net: i64, idx: i64, q16_val: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let n_in = mem_get_i64(mem_get_i64(net, 1), 0);
+  if idx < 0 || idx >= n_in { return 0; }
+  mem_set_i64(mem_get_i64(net, 3), idx, q16_val);
+  return 1;
+}
+
+pub fn dsnn_set_input_buf(net: i64, src: i64) -> i64 effects { mem } {
+  if net == 0 || src == 0 { return 0; }
+  let n_in = mem_get_i64(mem_get_i64(net, 1), 0);
+  return dsnn_copy_i64(mem_get_i64(net, 3), src, n_in);
+}
+
+pub fn dsnn_get_out(net: i64, o: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let lay = mem_get_i64(mem_get_i64(net, 2), nl - 1);
+  let n_out = mem_get_i64(lay, 1);
+  if o < 0 || o >= n_out { return 0; }
+  return mem_get_i64(mem_get_i64(lay, 15), o);
+}
+
+pub fn dsnn_get_out_score(net: i64, o: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let lay = mem_get_i64(mem_get_i64(net, 2), nl - 1);
+  let n_out = mem_get_i64(lay, 1);
+  if o < 0 || o >= n_out { return 0; }
+  let sp = mem_get_i64(mem_get_i64(lay, 15), o);
+  let vo = mem_get_i64(mem_get_i64(lay, 8), o);
+  let vs = mem_get_i64(mem_get_i64(lay, 16), o);
+  return shl(sp, 16) + sar(dsnn_clamp(vo, -32768, 65535), 2) + sar(dsnn_clamp(vs, -524288, 524288), 6);
+}
+
+pub fn dsnn_predict_class(net: i64) -> i64 effects { mem } {
+  if net == 0 { return -1; }
+  let nl = mem_get_i64(net, 0);
+  let lay = mem_get_i64(mem_get_i64(net, 2), nl - 1);
+  let n_out = mem_get_i64(lay, 1);
+  if n_out <= 0 { return -1; }
+  let mut best_o = 0;
+  let mut best_sc = dsnn_get_out_score(net, 0);
+  let mut o = 1;
+  while o < n_out {
+    let sc = dsnn_get_out_score(net, o);
+    if sc > best_sc { best_sc = sc; best_o = o; }
+    o = o + 1;
+  }
+  return best_o;
+}
+
+// 직전 추론의 스파이크 희소도 (Q16: 65536 = 100% 희소/무발화, 0 = 100% 밀집 발화)
+pub fn dsnn_get_sparsity_q16(net: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let ev = mem_get_i64(net, 11);
+  if ev <= 0 { return 65536; }
+  let sp = mem_get_i64(net, 10);
+  let density = dsnn_clamp((sp * 65536) / ev, 0, 65536);
+  return 65536 - density;
+}
+
+// ===================== 핵심 시뮬레이션: 이벤트 드리븐 희소 AVX2 + Skip + ALIF + RSNN =====================
+
+// 단일 레이어 1틱 LIF/ALIF 적분 + 희소 active_idx 큐 구축 + 공정 WTA 측면 억제
+fn dsnn_layer_lif_tick(lay: i64, record_surr: i64) -> i64 effects { mem } {
+  let nc = mem_get_i64(lay, 1);
+  let v_arr = mem_get_i64(lay, 8);
+  let cur_arr = mem_get_i64(lay, 9);
+  let spk_arr = mem_get_i64(lay, 10);
+  let aidx = mem_get_i64(lay, 11);
+  let ref_arr = mem_get_i64(lay, 13);
+  let ad_arr = mem_get_i64(lay, 14);
+  let cnt_arr = mem_get_i64(lay, 15);
+  let vsum_arr = mem_get_i64(lay, 16);
+  let ssum_arr = mem_get_i64(lay, 17);
+  let snow_arr = mem_get_i64(lay, 18);
+  let leak = mem_get_i64(lay, 20);
+  let theta = mem_get_i64(lay, 21);
+  let refract = mem_get_i64(lay, 22);
+  let beta = mem_get_i64(lay, 23);
+  let rho = mem_get_i64(lay, 24);
+  let soft_rst = mem_get_i64(lay, 25);
+  let wta_inh = mem_get_i64(lay, 26);
+
+  let mut acnt = 0;
+  let mut wta_win = -1;
+  let mut wta_best = -2147483647;
+  let mut j = 0;
+  while j < nc {
+    let ad_dec = sar(mem_get_i64(ad_arr, j) * rho, 16);
+    let r = mem_get_i64(ref_arr, j);
+    if r > 0 {
+      mem_set_i64(ref_arr, j, r - 1);
+      mem_set_i64(spk_arr, j, 0);
+      mem_set_i64(ad_arr, j, ad_dec);
+      if record_surr != 0 {
+        mem_set_i64(snow_arr, j, 0);
+      }
+    } else {
+      let vn = sar(mem_get_i64(v_arr, j) * leak, 16) + mem_get_i64(cur_arr, j);
+      let th_eff = theta + sar(beta * ad_dec, 16);
+      mem_set_i64(vsum_arr, j, mem_get_i64(vsum_arr, j) + vn);
+      if record_surr != 0 {
+        let mut dist = vn - th_eff;
+        if dist < 0 { dist = 0 - dist; }
+        let mut sg = 65536 - shr(dist, 1);
+        if sg < dsnn_surr_floor() { sg = dsnn_surr_floor(); }
+        mem_set_i64(snow_arr, j, sg);
+        mem_set_i64(ssum_arr, j, mem_get_i64(ssum_arr, j) + sg);
+      }
+      if vn >= th_eff {
+        if soft_rst != 0 {
+          mem_set_i64(v_arr, j, dsnn_clamp(vn - th_eff, 0, theta));
+        } else {
+          mem_set_i64(v_arr, j, 0);
+        }
+        mem_set_i64(ref_arr, j, refract);
+        mem_set_i64(ad_arr, j, dsnn_clamp(ad_dec + 65536, 0, 262144));
+        mem_set_i64(spk_arr, j, 1);
+        mem_set_i64(aidx, acnt, j);
+        acnt = acnt + 1;
+        mem_set_i64(cnt_arr, j, mem_get_i64(cnt_arr, j) + 1);
+        if vn > wta_best { wta_best = vn; wta_win = j; }
+      } else {
+        let mut vc = vn;
+        if vc < -131072 { vc = -131072; }
+        mem_set_i64(v_arr, j, vc);
+        mem_set_i64(ad_arr, j, ad_dec);
+        mem_set_i64(spk_arr, j, 0);
+      }
+    }
+    j = j + 1;
+  }
+  mem_set_i64(lay, 12, acnt);
+  if wta_inh > 0 && wta_win >= 0 {
+    j = 0;
+    while j < nc {
+      if j != wta_win {
+        mem_set_i64(v_arr, j, dsnn_clamp(mem_get_i64(v_arr, j) - wta_inh, -131072, 131072));
+      }
+      j = j + 1;
+    }
+  }
+  return acnt;
+}
+
+// 1틱 다층 희소 이벤트 드리븐 전파 (record_surr: 0=고속추론, 1=학습/e-prop)
+fn dsnn_run_single_tick(net: i64, use_input_cache: i64, record_surr: i64) -> i64 effects { mem } {
+  let nl = mem_get_i64(net, 0);
+  let dims = mem_get_i64(net, 1);
+  let layers = mem_get_i64(net, 2);
+  let in_b = mem_get_i64(net, 3);
+  let n_skips = mem_get_i64(net, 4);
+  let sf = mem_get_i64(net, 5);
+  let st = mem_get_i64(net, 6);
+  let sw = mem_get_i64(net, 7);
+  let sc_arr = mem_get_i64(net, 8);
+  let quant_flag = mem_get_i64(net, 16);
+
+  let mut tick_spikes = 0;
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let cur = mem_get_i64(lay, 9);
+    let b = mem_get_i64(lay, 3);
+
+    // 1) 순방향 시냅스 전류 축적
+    if l == 1 {
+      if use_input_cache != 0 {
+        dsnn_copy_i64(cur, mem_get_i64(lay, 41), nc);
+      } else {
+        dsnn_copy_i64(cur, b, nc);
+        let w = mem_get_i64(lay, 2);
+        let mut i = 0;
+        while i < np {
+          let iv = mem_get_i64(in_b, i);
+          if iv != 0 {
+            if quant_flag != 0 {
+              let qw = mem_get_i64(lay, 37);
+              let qs = mem_get_i64(lay, 38);
+              let row_b = i * nc;
+              let mut j = 0;
+              while j < nc {
+                let mut qb = mem_get_u8(qw, row_b + j);
+                if qb >= 128 { qb = qb - 256; }
+                let wval = sar(qb * qs, 7);
+                mem_set_i64(cur, j, mem_get_i64(cur, j) + sar(iv * wval, 16));
+                j = j + 1;
+              }
+            } else if iv == 65536 {
+              dsnn_vec_add(cur, w + i * nc * 8, nc);
+            } else {
+              dsnn_q16_axpy(cur, w + i * nc * 8, iv, nc);
+            }
+          }
+          i = i + 1;
+        }
+      }
+    } else {
+      // 이벤트 드리븐 희소 전파: 직전 층에서 실제 스파이크가 발생한 뉴런 행만 AVX2 vpaddq 누적!
+      dsnn_copy_i64(cur, b, nc);
+      let prev_lay = mem_get_i64(layers, l - 1);
+      let pac = mem_get_i64(prev_lay, 12);
+      let pidx = mem_get_i64(prev_lay, 11);
+      let w = mem_get_i64(lay, 2);
+      let mut k = 0;
+      while k < pac {
+        let src_i = mem_get_i64(pidx, k);
+        if quant_flag != 0 {
+          let qw = mem_get_i64(lay, 37);
+          let qs = mem_get_i64(lay, 38);
+          let row_b = src_i * nc;
+          let mut j = 0;
+          while j < nc {
+            let mut qb = mem_get_u8(qw, row_b + j);
+            if qb >= 128 { qb = qb - 256; }
+            mem_set_i64(cur, j, mem_get_i64(cur, j) + sar(qb * qs, 7));
+            j = j + 1;
+          }
+        } else {
+          dsnn_vec_add(cur, w + src_i * nc * 8, nc);
+        }
+        k = k + 1;
+      }
+    }
+
+    // 2) 순환 연결 W_rec 희소 스파이크 누적 (직전 틱 자기 층 스파이크 사용!)
+    if mem_get_i64(lay, 28) != 0 {
+      let prev_rc = mem_get_i64(lay, 43);
+      let prev_ri = mem_get_i64(lay, 42);
+      let wrec = mem_get_i64(lay, 29);
+      let mut rk = 0;
+      while rk < prev_rc {
+        let rh = mem_get_i64(prev_ri, rk);
+        if quant_flag != 0 && mem_get_i64(lay, 39) != 0 {
+          let qwr = mem_get_i64(lay, 39);
+          let qrs = mem_get_i64(lay, 40);
+          let row_r = rh * nc;
+          let mut j = 0;
+          while j < nc {
+            let mut qb = mem_get_u8(qwr, row_r + j);
+            if qb >= 128 { qb = qb - 256; }
+            mem_set_i64(cur, j, mem_get_i64(cur, j) + sar(qb * qrs, 7));
+            j = j + 1;
+          }
+        } else {
+          dsnn_vec_add(cur, wrec + rh * nc * 8, nc);
+        }
+        rk = rk + 1;
+      }
+    }
+
+    // 3) 잔차 Skip Connection 누적 (from_l -> l)
+    let mut sk = 0;
+    while sk < n_skips {
+      if mem_get_i64(st, sk) == l {
+        let fl = mem_get_i64(sf, sk);
+        let sscale = mem_get_i64(sc_arr, sk);
+        let sproj = mem_get_i64(sw, sk);
+        if fl == 0 {
+          let df = mem_get_i64(dims, 0);
+          if sproj == 0 {
+            dsnn_q16_axpy(cur, in_b, sscale, nc);
+          } else {
+            let mut si = 0;
+            while si < df {
+              let sv = mem_get_i64(in_b, si);
+              if sv != 0 {
+                dsnn_q16_axpy(cur, sproj + si * nc * 8, sar(sv * sscale, 16), nc);
+              }
+              si = si + 1;
+            }
+          }
+        } else {
+          let flay = mem_get_i64(layers, fl);
+          let fac = mem_get_i64(flay, 12);
+          let fidx = mem_get_i64(flay, 11);
+          let mut fk = 0;
+          while fk < fac {
+            let fi = mem_get_i64(fidx, fk);
+            if sproj == 0 {
+              mem_set_i64(cur, fi, mem_get_i64(cur, fi) + sscale);
+            } else {
+              dsnn_q16_axpy(cur, sproj + fi * nc * 8, sscale, nc);
+            }
+            fk = fk + 1;
+          }
+        }
+      }
+      sk = sk + 1;
+    }
+
+    // 4) LIF/ALIF 적분 + 다음 틱 순환용 직전 active 스파이크 백업
+    let ac = dsnn_layer_lif_tick(lay, record_surr);
+    tick_spikes = tick_spikes + ac;
+    l = l + 1;
+  }
+
+  // 모든 층의 active_idx -> prev_active_idx 복사 (순환 연결용)
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    if mem_get_i64(lay, 28) != 0 {
+      let ac = mem_get_i64(lay, 12);
+      mem_set_i64(lay, 43, ac);
+      dsnn_copy_i64(mem_get_i64(lay, 42), mem_get_i64(lay, 11), ac);
+    }
+    l = l + 1;
+  }
+  return tick_spikes;
+}
+
+// 1층 상수 입력 전류 사전 계산 (다수 틱 재사용으로 입력 투영 T배 가속!)
+fn dsnn_precompute_l1(net: i64) -> i64 effects { mem } {
+  let lay = mem_get_i64(mem_get_i64(net, 2), 1);
+  let np = mem_get_i64(lay, 0);
+  let nc = mem_get_i64(lay, 1);
+  let in_b = mem_get_i64(net, 3);
+  let ic = mem_get_i64(lay, 41);
+  let b = mem_get_i64(lay, 3);
+  let w = mem_get_i64(lay, 2);
+  let qf = mem_get_i64(net, 16);
+  dsnn_copy_i64(ic, b, nc);
+  let mut i = 0;
+  while i < np {
+    let iv = mem_get_i64(in_b, i);
+    if iv != 0 {
+      if qf != 0 {
+        let qw = mem_get_i64(lay, 37);
+        let qs = mem_get_i64(lay, 38);
+        let row_b = i * nc;
+        let mut j = 0;
+        while j < nc {
+          let mut qb = mem_get_u8(qw, row_b + j);
+          if qb >= 128 { qb = qb - 256; }
+          mem_set_i64(ic, j, mem_get_i64(ic, j) + sar(iv * sar(qb * qs, 7), 16));
+          j = j + 1;
+        }
+      } else if iv == 65536 {
+        dsnn_vec_add(ic, w + i * nc * 8, nc);
+      } else {
+        dsnn_q16_axpy(ic, w + i * nc * 8, iv, nc);
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn dsnn_step_stream(net: i64, ticks: i64, record_surr: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  if ticks <= 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let mut tot_neurons = 0;
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let nc = mem_get_i64(lay, 1);
+    dsnn_zero_i64(mem_get_i64(lay, 15), nc);
+    dsnn_zero_i64(mem_get_i64(lay, 16), nc);
+    if record_surr != 0 { dsnn_zero_i64(mem_get_i64(lay, 17), nc); }
+    tot_neurons = tot_neurons + nc;
+    l = l + 1;
+  }
+  dsnn_precompute_l1(net);
+  let mut tot_sp = 0;
+  let mut t = 0;
+  while t < ticks {
+    tot_sp = tot_sp + dsnn_run_single_tick(net, 1, record_surr);
+    t = t + 1;
+  }
+  mem_set_i64(net, 10, tot_sp);
+  mem_set_i64(net, 11, tot_neurons * ticks);
+  return tot_sp;
+}
+
+// 고속 추론 API (상태 리셋 후 record_surr=0 실행)
+pub fn dsnn_step_infer(net: i64, ticks: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  if ticks <= 0 { return 0; }
+  dsnn_reset_state(net);
+  return dsnn_step_stream(net, ticks, 0);
+}
+
+// 미니배치 추론: in_batch[b * n_in ..] -> out_preds[b]
+pub fn dsnn_infer_batch(net: i64, in_batch: i64, out_preds: i64, batch_n: i64, ticks: i64) -> i64 effects { mem } {
+  if net == 0 || in_batch == 0 || out_preds == 0 || batch_n <= 0 || ticks <= 0 { return 0; }
+  let n_in = mem_get_i64(mem_get_i64(net, 1), 0);
+  let mut b = 0;
+  let mut tot = 0;
+  while b < batch_n {
+    dsnn_set_input_buf(net, in_batch + b * n_in * 8);
+    tot = tot + dsnn_step_infer(net, ticks);
+    mem_set_i64(out_preds, b, dsnn_predict_class(net));
+    b = b + 1;
+  }
+  return tot;
+}
+
+// ===================== Phase 1 학습 엔진: 심층 Surrogate Backprop + Homeostasis + 미니배치 =====================
+
+pub fn dsnn_zero_grad(net: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    dsnn_zero_i64(mem_get_i64(lay, 4), np * nc);
+    dsnn_zero_i64(mem_get_i64(lay, 5), nc);
+    if mem_get_i64(lay, 30) != 0 {
+      dsnn_zero_i64(mem_get_i64(lay, 30), nc * nc);
+    }
+    l = l + 1;
+  }
+  mem_set_i64(net, 9, 0);
+  return 1;
+}
+
+// 심층 기울기 누적(accum_mode=1) 또는 즉시 갱신(accum_mode=0) 공용 코어
+fn dsnn_backward_core(net: i64, target_class: i64, ticks: i64, lr_q16: i64, accum_mode: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  if ticks <= 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let out_lay = mem_get_i64(layers, nl - 1);
+  let n_out = mem_get_i64(out_lay, 1);
+  if target_class < 0 || target_class >= n_out { return 0; }
+
+  dsnn_reset_state(net);
+  dsnn_step_stream(net, ticks, 1);
+  let pred = dsnn_predict_class(net);
+
+  // 1) 출력층 균형 부호 오차 bp[nl-1] 계산 (불응기 도달 가능 tgt_pos + 1:(N-1) 균형화)
+  let refract_o = mem_get_i64(out_lay, 22);
+  let theta_o = mem_get_i64(out_lay, 21);
+  let mut ref_div = 1 + refract_o;
+  if ref_div < 1 { ref_div = 1; } else { }
+  let max_rate = 65536 / ref_div;
+  let tgt_pos = (max_rate * 3) / 4;
+  let mut neg_div = 1;
+  if n_out > 2 { neg_div = n_out - 1; } else { }
+  if neg_div < 1 { neg_div = 1; } else { }
+
+  let oc = mem_get_i64(out_lay, 15);
+  let vos = mem_get_i64(out_lay, 16);
+  let bpo = mem_get_i64(out_lay, 19);
+  let mut o = 0;
+  while o < n_out {
+    let sp_rate = (mem_get_i64(oc, o) * 65536) / ticks;
+    let avg_vo = dsnn_clamp(mem_get_i64(vos, o) / ticks, 0, theta_o);
+    let rate_o = dsnn_clamp(sp_rate + shr(avg_vo, 3), 0, max_rate);
+    if o == target_class {
+      mem_set_i64(bpo, o, tgt_pos - rate_o);
+    } else {
+      mem_set_i64(bpo, o, (0 - rate_o) / neg_div);
+    }
+    o = o + 1;
+  }
+
+  let in_b = mem_get_i64(net, 3);
+  let n_skips = mem_get_i64(net, 4);
+  let sf = mem_get_i64(net, 5);
+  let st = mem_get_i64(net, 6);
+  let sw = mem_get_i64(net, 7);
+  let sc_arr = mem_get_i64(net, 8);
+  let h_lo = mem_get_i64(net, 12);
+  let h_hi = mem_get_i64(net, 13);
+  let h_lr = mem_get_i64(net, 14);
+
+  // 2) 출력층 -> 1층 연쇄 역전파 (가중치 갱신 전에 이전 층 bp 선계산!)
+  let mut l = nl - 1;
+  while l >= 1 {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let gw = mem_get_i64(lay, 4);
+    let gb = mem_get_i64(lay, 5);
+    let bp_cur = mem_get_i64(lay, 19);
+    let frozen = mem_get_i64(lay, 27);
+
+    // 2a) 이전 은닉층(l - 1) 역전파 신호 선계산
+    if l > 1 {
+      let prev_lay = mem_get_i64(layers, l - 1);
+      let bp_prev = mem_get_i64(prev_lay, 19);
+      let surr_p = mem_get_i64(prev_lay, 17);
+      let mut i = 0;
+      while i < np {
+        let mut acc = dsnn_q16_dot(w + i * nc * 8, bp_cur, nc);
+        // Skip Connection (from_l == l - 1 -> to_l > l) 기울기 합산
+        let mut sk = 0;
+        while sk < n_skips {
+          if mem_get_i64(sf, sk) == l - 1 {
+            let tl = mem_get_i64(st, sk);
+            let tlay = mem_get_i64(layers, tl);
+            let tbp = mem_get_i64(tlay, 19);
+            let tnc = mem_get_i64(tlay, 1);
+            let sscale = mem_get_i64(sc_arr, sk);
+            let sproj = mem_get_i64(sw, sk);
+            if sproj == 0 {
+              acc = acc + sar(mem_get_i64(tbp, i) * sscale, 16);
+            } else {
+              let sd = dsnn_q16_dot(sproj + i * tnc * 8, tbp, tnc);
+              acc = acc + sar(sd * sscale, 16);
+            }
+          }
+          sk = sk + 1;
+        }
+        let avg_sg = mem_get_i64(surr_p, i) / ticks;
+        let clamped_acc = dsnn_clamp(acc, -131072, 131072);
+        mem_set_i64(bp_prev, i, sar(clamped_acc * avg_sg, 16));
+        i = i + 1;
+      }
+    }
+
+    // 2b) 현재 층 W, b 갱신 또는 기울기 누적
+    if frozen == 0 {
+      let mut lr_w = lr_q16;
+      if np > 4 { lr_w = (lr_q16 * 4) / np; } else { }
+      if lr_w < 256 { lr_w = 256; } else { }
+      let mut lr_b = sar(lr_w, 1);
+      if lr_b < 256 { lr_b = 256; } else { }
+
+      // 바이어스 갱신 + 은닉층 항상성(Homeostasis): 포화 억제 및 완전 음전위 고착(Dead)만 복구 (선택도 보존!)
+      let cnt_cur = mem_get_i64(lay, 15);
+      let vsum_cur = mem_get_i64(lay, 16);
+      let mut j = 0;
+      while j < nc {
+        let mut bj_delta = mem_get_i64(bp_cur, j);
+        if l + 1 < nl && h_lr > 0 {
+          let rate_j = (mem_get_i64(cnt_cur, j) * 65536) / ticks;
+          if rate_j == 0 && mem_get_i64(vsum_cur, j) <= 0 { bj_delta = bj_delta + h_lr; }
+          else if rate_j > h_hi { bj_delta = bj_delta - h_lr; }
+        }
+        if accum_mode != 0 {
+          mem_set_i64(gb, j, mem_get_i64(gb, j) + bj_delta);
+        } else {
+          mem_set_i64(b, j, dsnn_clamp(mem_get_i64(b, j) + sar(lr_b * bj_delta, 16), 0 - dsnn_b_clamp(), dsnn_b_clamp()));
+        }
+        j = j + 1;
+      }
+
+      // 가중치 W[i, j] 갱신 (AVX2 q16_axpy로 행 단위 고속 갱신!)
+      let mut i = 0;
+      while i < np {
+        let mut act_i = 0;
+        if l == 1 {
+          act_i = mem_get_i64(in_b, i);
+        } else {
+          let prev_lay = mem_get_i64(layers, l - 1);
+          let sp_i = (mem_get_i64(mem_get_i64(prev_lay, 15), i) * 65536) / ticks;
+          let th_p = mem_get_i64(prev_lay, 21);
+          let sub_i = shr(dsnn_clamp(mem_get_i64(mem_get_i64(prev_lay, 16), i) / ticks, 0, th_p), 3);
+          act_i = sp_i;
+          if sub_i > act_i { act_i = sub_i; }
+        }
+        if act_i != 0 {
+          let row_off = i * nc * 8;
+          if accum_mode != 0 {
+            dsnn_q16_axpy(gw + row_off, bp_cur, act_i, nc);
+          } else {
+            let eff_scale = sar(lr_w * act_i, 16);
+            if eff_scale != 0 {
+              dsnn_q16_axpy(w + row_off, bp_cur, eff_scale, nc);
+              j = 0;
+              let base_idx = i * nc;
+              while j < nc {
+                let wv = mem_get_i64(w, base_idx + j);
+                if wv > dsnn_w_clamp() { mem_set_i64(w, base_idx + j, dsnn_w_clamp()); }
+                else if wv < 0 - dsnn_w_clamp() { mem_set_i64(w, base_idx + j, 0 - dsnn_w_clamp()); }
+                j = j + 1;
+              }
+            }
+          }
+        }
+        i = i + 1;
+      }
+    }
+    l = l - 1;
+  }
+  if accum_mode != 0 {
+    mem_set_i64(net, 9, mem_get_i64(net, 9) + 1);
+  }
+  if pred == target_class { return 1; }
+  return 0;
+}
+
+pub fn dsnn_train_supervised(net: i64, target_class: i64, ticks: i64, lr_q16: i64) -> i64 effects { mem } {
+  return dsnn_backward_core(net, target_class, ticks, lr_q16, 0);
+}
+
+pub fn dsnn_accum_grad(net: i64, target_class: i64, ticks: i64) -> i64 effects { mem } {
+  return dsnn_backward_core(net, target_class, ticks, 0, 1);
+}
+
+// 미니배치 모멘텀 + L2 Weight Decay 옵티마이저 스텝
+pub fn dsnn_step_opt(net: i64, lr_q16: i64, momentum_q16: i64, wd_q16: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let bc = mem_get_i64(net, 9);
+  if bc <= 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let mom = dsnn_clamp(momentum_q16, 0, 61440);
+  let wd = dsnn_clamp(wd_q16, 0, 4096);
+
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    if mem_get_i64(lay, 27) == 0 {
+      let np = mem_get_i64(lay, 0);
+      let nc = mem_get_i64(lay, 1);
+      let w = mem_get_i64(lay, 2);
+      let b = mem_get_i64(lay, 3);
+      let gw = mem_get_i64(lay, 4);
+      let gb = mem_get_i64(lay, 5);
+      let mw = mem_get_i64(lay, 6);
+      let mb = mem_get_i64(lay, 7);
+      let mut lr_w = lr_q16;
+      if np > 4 { lr_w = (lr_q16 * 4) / np; } else { }
+      if lr_w < 256 { lr_w = 256; } else { }
+      let mut lr_b = sar(lr_w, 1);
+      if lr_b < 256 { lr_b = 256; } else { }
+
+      let wn = np * nc;
+      let mut i = 0;
+      while i < wn {
+        let avg_g = mem_get_i64(gw, i) / bc;
+        let vel = sar(mem_get_i64(mw, i) * mom, 16) + sar(lr_w * avg_g, 16);
+        mem_set_i64(mw, i, vel);
+        let mut wv = mem_get_i64(w, i);
+        if wd > 0 { wv = wv - sar(wv * wd, 16); }
+        mem_set_i64(w, i, dsnn_clamp(wv + vel, 0 - dsnn_w_clamp(), dsnn_w_clamp()));
+        mem_set_i64(gw, i, 0);
+        i = i + 1;
+      }
+      let mut j = 0;
+      while j < nc {
+        let avg_gb = mem_get_i64(gb, j) / bc;
+        let vb = sar(mem_get_i64(mb, j) * mom, 16) + sar(lr_b * avg_gb, 16);
+        mem_set_i64(mb, j, vb);
+        mem_set_i64(b, j, dsnn_clamp(mem_get_i64(b, j) + vb, 0 - dsnn_b_clamp(), dsnn_b_clamp()));
+        mem_set_i64(gb, j, 0);
+        j = j + 1;
+      }
+    }
+    l = l + 1;
+  }
+  mem_set_i64(net, 9, 0);
+  mem_set_i64(net, 15, mem_get_i64(net, 15) + 1);
+  return 1;
+}
+
+// ===================== Phase 2: O(1) 메모리 온라인 ALIF e-prop 시계열 학습 =====================
+// - 매 프레임(틱)마다 입력을 주입하고 RSNN+ALIF 상태를 1틱 전진시키며 적격성 흔적(e_in, eps_a_in, e_rec, eps_a_rec)을 O(1) 메모리로 갱신!
+// - target_class < 0 이면 추론/기억 유지 단계(가중치 불변), target_class >= 0 이면 즉시 시간축 지연 신용 할당 수행!
+// - 반환: 현재 틱의 출력층 argmax 예측 클래스
+pub fn dsnn_step_online(net: i64, in_ptr: i64, target_class: i64, lr_q16: i64) -> i64 effects { mem } {
+  if net == 0 || in_ptr == 0 { return -1; }
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let lay1 = mem_get_i64(layers, 1);
+  if mem_get_i64(lay1, 33) == 0 {
+    if dsnn_enable_online_eprop(net) == 0 { return -1; }
+  }
+
+  dsnn_set_input_buf(net, in_ptr);
+
+  // 1) 1틱 전진 전 직전 스파이크를 z_prev / z_rec 저역통과 필터에 반영 (인과성 보장!)
+  let n_in = mem_get_i64(mem_get_i64(net, 1), 0);
+  let z_in = mem_get_i64(lay1, 31);
+  let leak1 = mem_get_i64(lay1, 20);
+  let mut i = 0;
+  while i < n_in {
+    let zv = dsnn_clamp(sar(mem_get_i64(z_in, i) * leak1, 16) + mem_get_i64(in_ptr, i), -131072, 131072);
+    mem_set_i64(z_in, i, zv);
+    i = i + 1;
+  }
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let nc = mem_get_i64(lay, 1);
+    let lk = mem_get_i64(lay, 20);
+    if mem_get_i64(lay, 28) != 0 {
+      let zr = mem_get_i64(lay, 32);
+      let spk = mem_get_i64(lay, 10);
+      let mut h = 0;
+      while h < nc {
+        let mut add_s = 0;
+        if mem_get_i64(spk, h) != 0 { add_s = 65536; }
+        mem_set_i64(zr, h, dsnn_clamp(sar(mem_get_i64(zr, h) * lk, 16) + add_s, 0, 131072));
+        h = h + 1;
+      }
+    }
+    if l + 1 < nl {
+      let next_lay = mem_get_i64(layers, l + 1);
+      let zp_next = mem_get_i64(next_lay, 31);
+      let lk_next = mem_get_i64(next_lay, 20);
+      let spk_cur = mem_get_i64(lay, 10);
+      let mut h = 0;
+      while h < nc {
+        let mut add_s = 0;
+        if mem_get_i64(spk_cur, h) != 0 { add_s = 65536; }
+        mem_set_i64(zp_next, h, dsnn_clamp(sar(mem_get_i64(zp_next, h) * lk_next, 16) + add_s, 0, 131072));
+        h = h + 1;
+      }
+    }
+    l = l + 1;
+  }
+
+  // 2) 다층 RSNN+ALIF 1틱 순전파 (use_input_cache=0, record_surr=1)
+  dsnn_run_single_tick(net, 0, 1);
+
+  // 3) Bellec ALIF e-prop 적격성 흔적 O(1) 온라인 갱신
+  //    e_ji(t) = psi_j(t) * (z_bar_i(t) - beta * eps_a(t-1))
+  //    eps_a(t) = rho * eps_a(t-1) + e_ji(t)
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let zp = mem_get_i64(lay, 31);
+    let psi = mem_get_i64(lay, 18);
+    let e_in = mem_get_i64(lay, 33);
+    let eps_in = mem_get_i64(lay, 35);
+    let beta = mem_get_i64(lay, 23);
+    let rho = mem_get_i64(lay, 24);
+    let mut ii = 0;
+    while ii < np {
+      let zbi = mem_get_i64(zp, ii);
+      let row_b = ii * nc;
+      let mut j = 0;
+      while j < nc {
+        let pj = mem_get_i64(psi, j);
+        let ep_prev = mem_get_i64(eps_in, row_b + j);
+        let e_now = sar(pj * (zbi - sar(beta * ep_prev, 16)), 16);
+        let ep_new = dsnn_clamp(sar(ep_prev * rho, 16) + e_now, -131072, 131072);
+        mem_set_i64(e_in, row_b + j, dsnn_clamp(e_now, -131072, 131072));
+        mem_set_i64(eps_in, row_b + j, ep_new);
+        j = j + 1;
+      }
+      ii = ii + 1;
+    }
+    if mem_get_i64(lay, 28) != 0 {
+      let zr = mem_get_i64(lay, 32);
+      let e_rc = mem_get_i64(lay, 34);
+      let eps_rc = mem_get_i64(lay, 36);
+      let mut rh = 0;
+      while rh < nc {
+        let zbr = mem_get_i64(zr, rh);
+        let row_r = rh * nc;
+        let mut j = 0;
+        while j < nc {
+          if rh != j {
+            let pj = mem_get_i64(psi, j);
+            let ep_prev = mem_get_i64(eps_rc, row_r + j);
+            let e_now = sar(pj * (zbr - sar(beta * ep_prev, 16)), 16);
+            let ep_new = dsnn_clamp(sar(ep_prev * rho, 16) + e_now, -131072, 131072);
+            mem_set_i64(e_rc, row_r + j, dsnn_clamp(e_now, -131072, 131072));
+            mem_set_i64(eps_rc, row_r + j, ep_new);
+          }
+          j = j + 1;
+        }
+        rh = rh + 1;
+      }
+    }
+    l = l + 1;
+  }
+
+  // 현재 틱의 출력층 막전위+스파이크 즉시 예측
+  let out_lay = mem_get_i64(layers, nl - 1);
+  let n_out = mem_get_i64(out_lay, 1);
+  let vo = mem_get_i64(out_lay, 8);
+  let spko = mem_get_i64(out_lay, 10);
+  let mut best_o = 0;
+  let mut best_v = shl(mem_get_i64(spko, 0), 16) + mem_get_i64(vo, 0);
+  let mut o = 1;
+  while o < n_out {
+    let sc = shl(mem_get_i64(spko, o), 16) + mem_get_i64(vo, o);
+    if sc > best_v { best_v = sc; best_o = o; }
+    o = o + 1;
+  }
+
+  // 4) 교사 신호 도착 시 즉시 지연 신용 할당 (Readout + Hidden RSNN W_in / W_rec)
+  if target_class >= 0 && target_class < n_out && lr_q16 > 0 {
+    let bpo = mem_get_i64(out_lay, 19);
+    let th_o = mem_get_i64(out_lay, 21);
+    let mut neg_d = 1;
+    if n_out > 2 { neg_d = n_out - 1; } else { }
+    if neg_d < 1 { neg_d = 1; } else { }
+    o = 0;
+    while o < n_out {
+      let mut y_cur = dsnn_clamp(mem_get_i64(vo, o), 0, th_o);
+      if mem_get_i64(spko, o) != 0 { y_cur = 65536; }
+      if o == target_class {
+        mem_set_i64(bpo, o, 65536 - y_cur);
+      } else {
+        mem_set_i64(bpo, o, (0 - y_cur) / neg_d);
+      }
+      o = o + 1;
+    }
+
+    // Readout -> Hidden 국소 학습 신호 L_h 계산 및 e-prop 가중치 갱신
+    l = nl - 1;
+    while l >= 1 {
+      let lay = mem_get_i64(layers, l);
+      let np = mem_get_i64(lay, 0);
+      let nc = mem_get_i64(lay, 1);
+      let w = mem_get_i64(lay, 2);
+      let b = mem_get_i64(lay, 3);
+      let bp_cur = mem_get_i64(lay, 19);
+
+      if l > 1 {
+        let prev_lay = mem_get_i64(layers, l - 1);
+        let bp_prev = mem_get_i64(prev_lay, 19);
+        let mut ii = 0;
+        while ii < np {
+          let acc = dsnn_q16_dot(w + ii * nc * 8, bp_cur, nc);
+          mem_set_i64(bp_prev, ii, dsnn_clamp(acc, -131072, 131072));
+          ii = ii + 1;
+        }
+      }
+
+      if mem_get_i64(lay, 27) == 0 {
+        let mut lr_l = lr_q16;
+        if np > 4 { lr_l = (lr_q16 * 4) / np; } else { }
+        if lr_l < 256 { lr_l = 256; } else { }
+        // Readout 층은 z_prev(직전 은닉 활성 필터)로, 은닉 RSNN 층은 장기 ALIF 적격성(e_in + eps_a_in)으로 갱신!
+        let zp = mem_get_i64(lay, 31);
+        let e_in = mem_get_i64(lay, 33);
+        let eps_in = mem_get_i64(lay, 35);
+        let mut j = 0;
+        while j < nc {
+          let lj = mem_get_i64(bp_cur, j);
+          if lj != 0 {
+            mem_set_i64(b, j, dsnn_clamp(mem_get_i64(b, j) + sar(sar(lr_q16, 2) * lj, 16), 0 - dsnn_b_clamp(), dsnn_b_clamp()));
+          }
+          j = j + 1;
+        }
+        let mut ii = 0;
+        while ii < np {
+          let row_b = ii * nc;
+          let zbi = mem_get_i64(zp, ii);
+          j = 0;
+          while j < nc {
+            let lj = mem_get_i64(bp_cur, j);
+            if lj != 0 {
+              let mut elig = zbi;
+              if l + 1 < nl {
+                elig = mem_get_i64(e_in, row_b + j) + sar(mem_get_i64(eps_in, row_b + j), 2);
+              }
+              if elig != 0 {
+                let dw = sar(lr_l * sar(lj * elig, 16), 16);
+                mem_set_i64(w, row_b + j, dsnn_clamp(mem_get_i64(w, row_b + j) + dw, 0 - dsnn_w_clamp(), dsnn_w_clamp()));
+              }
+            }
+            j = j + 1;
+          }
+          ii = ii + 1;
+        }
+        if mem_get_i64(lay, 28) != 0 {
+          let wrec = mem_get_i64(lay, 29);
+          let e_rc = mem_get_i64(lay, 34);
+          let eps_rc = mem_get_i64(lay, 36);
+          let mut rh = 0;
+          while rh < nc {
+            let row_r = rh * nc;
+            j = 0;
+            while j < nc {
+              if rh != j {
+                let lj = mem_get_i64(bp_cur, j);
+                if lj != 0 {
+                  let elig_r = mem_get_i64(e_rc, row_r + j) + sar(mem_get_i64(eps_rc, row_r + j), 2);
+                  if elig_r != 0 {
+                    let dwr = sar(lr_l * sar(lj * elig_r, 16), 16);
+                    mem_set_i64(wrec, row_r + j, dsnn_clamp(mem_get_i64(wrec, row_r + j) + dwr, 0 - dsnn_w_clamp(), dsnn_w_clamp()));
+                  }
+                }
+              }
+              j = j + 1;
+            }
+            rh = rh + 1;
+          }
+        }
+      }
+      l = l - 1;
+    }
+  }
+  return best_o;
+}
+
+// ===================== Phase 3: "SNS4" 직렬화 & INT8 양자화("SNS4Q") 배포 =====================
+
+// 전체 Q16.16 심층·순환 모델 저장 ("SNS4")
+pub fn dsnn_save(net: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if net == 0 || path == 0 { return -1; }
+  let nl = mem_get_i64(net, 0);
+  let dims = mem_get_i64(net, 1);
+  let layers = mem_get_i64(net, 2);
+  let ns = mem_get_i64(net, 4);
+  let sf = mem_get_i64(net, 5);
+  let st = mem_get_i64(net, 6);
+  let sw = mem_get_i64(net, 7);
+  let ss = mem_get_i64(net, 8);
+
+  // 총 바이트 계산: 32B 헤더 + nl*8 dims + (nl-1)*64 layer_cfg + weights + skips + 8B checksum
+  let mut sz = 32 + nl * 8;
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    sz = sz + 72 + (np * nc + nc) * 8;
+    if mem_get_i64(lay, 28) != 0 { sz = sz + (nc * nc) * 8; }
+    l = l + 1;
+  }
+  let mut sk = 0;
+  while sk < ns {
+    sz = sz + 32;
+    if mem_get_i64(sw, sk) != 0 {
+      let df = mem_get_i64(dims, mem_get_i64(sf, sk));
+      let dt = mem_get_i64(dims, mem_get_i64(st, sk));
+      sz = sz + df * dt * 8;
+    }
+    sk = sk + 1;
+  }
+  sz = sz + 8;
+
+  let buf = mem_alloc(sz);
+  if buf == 0 { return -2; }
+  // 매직 "SNS4" + 버전 4 + nl + ns
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'S'); mem_set_u8(buf, 3, '4');
+  mem_set_u8(buf, 4, 4); mem_set_u8(buf, 5, 0); mem_set_u8(buf, 6, 0); mem_set_u8(buf, 7, 0);
+  let mut p = 8;
+  p = dsnn_put_i64(buf, p, nl);
+  p = dsnn_put_i64(buf, p, ns);
+  p = dsnn_put_i64(buf, p, mem_get_i64(net, 14)); // homeo_lr
+  l = 0;
+  while l < nl {
+    p = dsnn_put_i64(buf, p, mem_get_i64(dims, l));
+    l = l + 1;
+  }
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 20));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 21));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 22));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 23));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 24));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 25));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 26));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 27));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 28));
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let wn = np * nc;
+    let mut i = 0;
+    while i < wn { p = dsnn_put_i64(buf, p, mem_get_i64(w, i)); i = i + 1; }
+    i = 0;
+    while i < nc { p = dsnn_put_i64(buf, p, mem_get_i64(b, i)); i = i + 1; }
+    if mem_get_i64(lay, 28) != 0 {
+      let wr = mem_get_i64(lay, 29);
+      let rn = nc * nc;
+      i = 0;
+      while i < rn { p = dsnn_put_i64(buf, p, mem_get_i64(wr, i)); i = i + 1; }
+    }
+    l = l + 1;
+  }
+  sk = 0;
+  while sk < ns {
+    let fl = mem_get_i64(sf, sk);
+    let tl = mem_get_i64(st, sk);
+    let proj = mem_get_i64(sw, sk);
+    let mut has_p = 0;
+    if proj != 0 { has_p = 1; }
+    p = dsnn_put_i64(buf, p, fl);
+    p = dsnn_put_i64(buf, p, tl);
+    p = dsnn_put_i64(buf, p, mem_get_i64(ss, sk));
+    p = dsnn_put_i64(buf, p, has_p);
+    if has_p != 0 {
+      let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      let mut i = 0;
+      while i < tot { p = dsnn_put_i64(buf, p, mem_get_i64(proj, i)); i = i + 1; }
+    }
+    sk = sk + 1;
+  }
+  let csum = dsnn_fnv64(buf, 0, p);
+  p = dsnn_put_i64(buf, p, csum);
+  let wr_n = fs_write_bytes(path, buf, p);
+  mem_free(buf);
+  return wr_n;
+}
+
+pub fn dsnn_load(path: i64) -> i64 effects { fs_read, mem } {
+  if path == 0 { return 0; }
+  let cap = 16777216;
+  let buf = mem_alloc(cap);
+  if buf == 0 { return 0; }
+  let n = fs_read_bytes(path, buf, cap);
+  if n < 48 { mem_free(buf); return 0; }
+  if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'S' || mem_get_u8(buf, 3) != '4' {
+    mem_free(buf);
+    return 0;
+  }
+  let saved_sum = dsnn_get_i64(buf, n - 8);
+  if dsnn_fnv64(buf, 0, n - 8) != saved_sum { mem_free(buf); return 0; }
+
+  let nl = dsnn_get_i64(buf, 8);
+  let ns = dsnn_get_i64(buf, 16);
+  let hlr = dsnn_get_i64(buf, 24);
+  if nl < 2 || nl > dsnn_max_layers() || ns < 0 || ns > dsnn_max_skips() { mem_free(buf); return 0; }
+  let dims_tmp = mem_alloc(nl * 8);
+  if dims_tmp == 0 { mem_free(buf); return 0; }
+  let mut p = 32;
+  let mut l = 0;
+  while l < nl {
+    mem_set_i64(dims_tmp, l, dsnn_get_i64(buf, p));
+    p = p + 8;
+    l = l + 1;
+  }
+  let net = dsnn_new(dims_tmp, nl, 1);
+  mem_free(dims_tmp);
+  if net == 0 { mem_free(buf); return 0; }
+  mem_set_i64(net, 14, hlr);
+
+  let layers = mem_get_i64(net, 2);
+  let dims = mem_get_i64(net, 1);
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    mem_set_i64(lay, 20, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 21, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 22, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 23, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 24, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 25, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 26, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 27, dsnn_get_i64(buf, p)); p = p + 8;
+    let hrec = dsnn_get_i64(buf, p); p = p + 8;
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let wn = np * nc;
+    let mut i = 0;
+    while i < wn { mem_set_i64(w, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    i = 0;
+    while i < nc { mem_set_i64(b, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    if hrec != 0 {
+      if dsnn_enable_recurrent(net, l, 1, 16384) == 0 { dsnn_free(net); mem_free(buf); return 0; }
+      let wr = mem_get_i64(lay, 29);
+      let rn = nc * nc;
+      i = 0;
+      while i < rn { mem_set_i64(wr, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    }
+    l = l + 1;
+  }
+  let mut sk = 0;
+  while sk < ns {
+    let fl = dsnn_get_i64(buf, p); p = p + 8;
+    let tl = dsnn_get_i64(buf, p); p = p + 8;
+    let sscale = dsnn_get_i64(buf, p); p = p + 8;
+    let has_p = dsnn_get_i64(buf, p); p = p + 8;
+    dsnn_add_skip(net, fl, tl, sscale);
+    if has_p != 0 {
+      let proj = mem_get_i64(mem_get_i64(net, 7), sk);
+      let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      let mut i = 0;
+      while i < tot { mem_set_i64(proj, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    }
+    sk = sk + 1;
+  }
+  mem_free(buf);
+  return net;
+}
+
+// 초경량 INT8 대칭 양자화 배포 포맷 ("SNS4Q"): 가중치 8B -> 1B (~8배 파일 축소!)
+pub fn dsnn_save_quant_i8(net: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if net == 0 || path == 0 { return -1; }
+  let nl = mem_get_i64(net, 0);
+  let dims = mem_get_i64(net, 1);
+  let layers = mem_get_i64(net, 2);
+  let ns = mem_get_i64(net, 4);
+  let sf = mem_get_i64(net, 5);
+  let st = mem_get_i64(net, 6);
+  let sw = mem_get_i64(net, 7);
+  let ss = mem_get_i64(net, 8);
+
+  let mut sz = 24 + nl * 8;
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    sz = sz + 80 + np * nc + nc * 8; // 80B cfg+scale + i8[np*nc] + b[nc]
+    if mem_get_i64(lay, 28) != 0 { sz = sz + 8 + nc * nc; }
+    l = l + 1;
+  }
+  let mut sk = 0;
+  while sk < ns {
+    sz = sz + 32;
+    if mem_get_i64(sw, sk) != 0 {
+      sz = sz + mem_get_i64(dims, mem_get_i64(sf, sk)) * mem_get_i64(dims, mem_get_i64(st, sk)) * 8;
+    }
+    sk = sk + 1;
+  }
+  sz = sz + 8;
+
+  let buf = mem_alloc(sz);
+  if buf == 0 { return -2; }
+  // 매직 "SNQ4" (INT8 Quantized SNS4)
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'Q'); mem_set_u8(buf, 3, '4');
+  mem_set_u8(buf, 4, 4); mem_set_u8(buf, 5, 1); mem_set_u8(buf, 6, 0); mem_set_u8(buf, 7, 0);
+  let mut p = 8;
+  p = dsnn_put_i64(buf, p, nl);
+  p = dsnn_put_i64(buf, p, ns);
+  l = 0;
+  while l < nl { p = dsnn_put_i64(buf, p, mem_get_i64(dims, l)); l = l + 1; }
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let wn = np * nc;
+    let mut mx = 1;
+    let mut i = 0;
+    while i < wn {
+      let mut av = mem_get_i64(w, i);
+      if av < 0 { av = 0 - av; }
+      if av > mx { mx = av; }
+      i = i + 1;
+    }
+    if mx < 1 { mx = 1; } else { }
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 20));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 21));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 22));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 23));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 24));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 25));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 26));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 28));
+    p = dsnn_put_i64(buf, p, mx); // q_w_scale (max_abs -> 128 대응)
+    p = dsnn_put_i64(buf, p, 0);  // reserved
+    let half_mx = shr(mx, 1);
+    i = 0;
+    while i < wn {
+      let wv = mem_get_i64(w, i);
+      let mut qv = 0;
+      if wv >= 0 { qv = (wv * 127 + half_mx) / mx; }
+      else { qv = (wv * 127 - half_mx) / mx; }
+      qv = dsnn_clamp(qv, -127, 127);
+      mem_set_u8(buf, p, bit_and(qv, 255));
+      p = p + 1;
+      i = i + 1;
+    }
+    i = 0;
+    while i < nc { p = dsnn_put_i64(buf, p, mem_get_i64(b, i)); i = i + 1; }
+    if mem_get_i64(lay, 28) != 0 {
+      let wr = mem_get_i64(lay, 29);
+      let rn = nc * nc;
+      let mut rmx = 1;
+      i = 0;
+      while i < rn {
+        let mut av = mem_get_i64(wr, i);
+        if av < 0 { av = 0 - av; }
+        if av > rmx { rmx = av; }
+        i = i + 1;
+      }
+      if rmx < 1 { rmx = 1; } else { }
+      p = dsnn_put_i64(buf, p, rmx);
+      let half_rmx = shr(rmx, 1);
+      i = 0;
+      while i < rn {
+        let wv = mem_get_i64(wr, i);
+        let mut qv = 0;
+        if wv >= 0 { qv = (wv * 127 + half_rmx) / rmx; }
+        else { qv = (wv * 127 - half_rmx) / rmx; }
+        qv = dsnn_clamp(qv, -127, 127);
+        mem_set_u8(buf, p, bit_and(qv, 255));
+        p = p + 1;
+        i = i + 1;
+      }
+    }
+    l = l + 1;
+  }
+  sk = 0;
+  while sk < ns {
+    let fl = mem_get_i64(sf, sk);
+    let tl = mem_get_i64(st, sk);
+    let proj = mem_get_i64(sw, sk);
+    let mut has_p = 0;
+    if proj != 0 { has_p = 1; }
+    p = dsnn_put_i64(buf, p, fl);
+    p = dsnn_put_i64(buf, p, tl);
+    p = dsnn_put_i64(buf, p, mem_get_i64(ss, sk));
+    p = dsnn_put_i64(buf, p, has_p);
+    if has_p != 0 {
+      let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      let mut i = 0;
+      while i < tot { p = dsnn_put_i64(buf, p, mem_get_i64(proj, i)); i = i + 1; }
+    }
+    sk = sk + 1;
+  }
+  let csum = dsnn_fnv64(buf, 0, p);
+  p = dsnn_put_i64(buf, p, csum);
+  let wr_n = fs_write_bytes(path, buf, p);
+  mem_free(buf);
+  return wr_n;
+}
+
+// INT8 양자화 모델("SNQ4") 로드 -> 역양자화 가중치 + INT8 버퍼 동시 적재 (AVX2 초고속 추론 가능!)
+pub fn dsnn_load_quant_i8(path: i64) -> i64 effects { fs_read, mem } {
+  if path == 0 { return 0; }
+  let cap = 8388608;
+  let buf = mem_alloc(cap);
+  if buf == 0 { return 0; }
+  let n = fs_read_bytes(path, buf, cap);
+  if n < 40 { mem_free(buf); return 0; }
+  if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'Q' || mem_get_u8(buf, 3) != '4' {
+    mem_free(buf);
+    return 0;
+  }
+  let saved_sum = dsnn_get_i64(buf, n - 8);
+  if dsnn_fnv64(buf, 0, n - 8) != saved_sum { mem_free(buf); return 0; }
+
+  let nl = dsnn_get_i64(buf, 8);
+  let ns = dsnn_get_i64(buf, 16);
+  if nl < 2 || nl > dsnn_max_layers() || ns < 0 || ns > dsnn_max_skips() { mem_free(buf); return 0; }
+  let dims_tmp = mem_alloc(nl * 8);
+  if dims_tmp == 0 { mem_free(buf); return 0; }
+  let mut p = 24;
+  let mut l = 0;
+  while l < nl {
+    mem_set_i64(dims_tmp, l, dsnn_get_i64(buf, p));
+    p = p + 8;
+    l = l + 1;
+  }
+  let net = dsnn_new(dims_tmp, nl, 1);
+  mem_free(dims_tmp);
+  if net == 0 { mem_free(buf); return 0; }
+
+  let layers = mem_get_i64(net, 2);
+  let dims = mem_get_i64(net, 1);
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    mem_set_i64(lay, 20, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 21, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 22, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 23, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 24, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 25, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 26, dsnn_get_i64(buf, p)); p = p + 8;
+    let hrec = dsnn_get_i64(buf, p); p = p + 8;
+    let mx = dsnn_get_i64(buf, p); p = p + 8;
+    p = p + 8; // reserved
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let wn = np * nc;
+    let qw = mem_alloc(wn);
+    if qw == 0 { dsnn_free(net); mem_free(buf); return 0; }
+    mem_set_i64(lay, 37, qw);
+    mem_set_i64(lay, 38, mx);
+    let mut i = 0;
+    while i < wn {
+      let ub = mem_get_u8(buf, p);
+      mem_set_u8(qw, i, ub);
+      let mut qb = ub;
+      if qb >= 128 { qb = qb - 256; }
+      mem_set_i64(w, i, (qb * mx) / 127);
+      p = p + 1;
+      i = i + 1;
+    }
+    i = 0;
+    while i < nc { mem_set_i64(b, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    if hrec != 0 {
+      if dsnn_enable_recurrent(net, l, 1, 16384) == 0 { dsnn_free(net); mem_free(buf); return 0; }
+      let rmx = dsnn_get_i64(buf, p); p = p + 8;
+      let wr = mem_get_i64(lay, 29);
+      let rn = nc * nc;
+      let qwr = mem_alloc(rn);
+      if qwr == 0 { dsnn_free(net); mem_free(buf); return 0; }
+      mem_set_i64(lay, 39, qwr);
+      mem_set_i64(lay, 40, rmx);
+      i = 0;
+      while i < rn {
+        let ub = mem_get_u8(buf, p);
+        mem_set_u8(qwr, i, ub);
+        let mut qb = ub;
+        if qb >= 128 { qb = qb - 256; }
+        mem_set_i64(wr, i, (qb * rmx) / 127);
+        p = p + 1;
+        i = i + 1;
+      }
+    }
+    l = l + 1;
+  }
+  let mut sk = 0;
+  while sk < ns {
+    let fl = dsnn_get_i64(buf, p); p = p + 8;
+    let tl = dsnn_get_i64(buf, p); p = p + 8;
+    let sscale = dsnn_get_i64(buf, p); p = p + 8;
+    let has_p = dsnn_get_i64(buf, p); p = p + 8;
+    dsnn_add_skip(net, fl, tl, sscale);
+    if has_p != 0 {
+      let proj = mem_get_i64(mem_get_i64(net, 7), sk);
+      let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      let mut i = 0;
+      while i < tot { mem_set_i64(proj, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    }
+    sk = sk + 1;
+  }
+  mem_free(buf);
+  return net;
+}

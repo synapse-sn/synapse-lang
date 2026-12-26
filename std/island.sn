@@ -1,0 +1,1523 @@
+// Synapse Lang 차세대 4-Tier Island-Ownership + Headerless Side-Bitmap Micro-GC v2.0 (std/island.sn)
+// - Tier 1: Static Zero-Branch FBIP Pool (유일 소유 제자리 재사용, malloc/free 0회)
+// - Tier 2: Owned Island (청크 범프 아레나, OOM 상한 가드, 지연 소멸자 사이드 리스트, 순환 무제한, O(1) 벌크 증발)
+// - Tier 3A: Headerless Side-Bitmap Cyclic Slab (0B 객체 헤더, Multi-Pin 참조카운트, SATB+Dijkstra 점진 쓰기 가드,
+//            가변 자식배열 Vec<Gc<T>> 트레이서, 할당 비례 자동 점진 GC, 자동 확장, 세대 오버플로 영구 격리)
+// - Tier 3B: Heterogeneous GC Domain (256종 이종 구조체 상호 순환 A <-> B <-> C 통합 추적, 64-bit [gen:23|slab:8|idx:32])
+// - Tier 4: Frozen Island (불변 스냅샷 동결 -> 섬 헤더 1회 카운트로 제로-카피 공유)
+
+// ===================== 공통 설정 상수 (하드코딩 방지용 pure 설정 함수) =====================
+
+fn isl_min_chunk() -> i64 effects { pure } { return 4096; }
+fn isl_max_chunk() -> i64 effects { pure } { return 67108864; }
+fn isl_default_oom_limit() -> i64 effects { pure } { return 268435456; } // 256 MB 기본 OOM 안전 상한
+fn isl_max_edges() -> i64 effects { pure } { return 8; }
+fn isl_max_dyn_edges() -> i64 effects { pure } { return 4; }
+fn isl_max_slab_cap() -> i64 effects { pure } { return 4194304; }
+fn isl_max_dom_slabs() -> i64 effects { pure } { return 256; }
+fn isl_max_gen() -> i64 effects { pure } { return 8388606; } // 23-bit 양수 최대 세대 (도달 시 슬롯 영구 격리)
+fn isl_handle_none() -> i64 effects { pure } { return -1; }
+
+// 소멸자 자원 종류 상수 (Tier 2/4 비-메모리 자원 누수 방지)
+pub fn island_fin_kind_mem_free() -> i64 effects { pure } { return 1; }
+pub fn island_fin_kind_cslab() -> i64 effects { pure } { return 2; }
+pub fn island_fin_kind_island() -> i64 effects { pure } { return 3; }
+pub fn island_fin_kind_custom() -> i64 effects { pure } { return 4; }
+
+fn isl_align8(n: i64) -> i64 effects { pure } {
+  if n <= 8 { return 8; }
+  return shl(shr(n + 7, 3), 3);
+}
+
+fn isl_zero_i64(buf: i64, n: i64) -> i64 effects { mem } {
+  if buf == 0 { return 0; }
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(buf, i, 0);
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn isl_copy_i64(dst: i64, src: i64, n: i64) -> i64 effects { mem } {
+  if dst == 0 || src == 0 { return 0; }
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(dst, i, mem_get_i64(src, i));
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 통일 64-bit 양수 세대 핸들 인코딩: [0:1 | gen:23 | slab_id:8 | idx:32]
+// (비트 63은 항상 0이므로 유효 핸들은 항상 >= 0, NONE은 항상 -1)
+pub fn isl_make_handle(gen: i64, slab_id: i64, idx: i64) -> i64 effects { pure } {
+  let g_part = shl(bit_and(gen, 8388607), 40);
+  let s_part = shl(bit_and(slab_id, 255), 32);
+  let i_part = bit_and(idx, 4294967295);
+  return bit_or(bit_or(g_part, s_part), i_part);
+}
+
+pub fn cslab_handle_idx(h: i64) -> i64 effects { pure } {
+  return bit_and(h, 4294967295);
+}
+
+pub fn cslab_handle_slab(h: i64) -> i64 effects { pure } {
+  return bit_and(shr(h, 32), 255);
+}
+
+pub fn cslab_handle_gen(h: i64) -> i64 effects { pure } {
+  return bit_and(shr(h, 40), 8388607);
+}
+
+// ===================== Tier 1: Static Zero-Branch FBIP Reuse Pool =====================
+// 헤더 (6 * 8 = 48B): [0]=buf, [1]=stride, [2]=cap, [3]=free_stack, [4]=free_top, [5]=reuse_cnt
+
+pub fn fbip_pool_free(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let b = mem_get_i64(p, 0); if b != 0 { mem_free(b); }
+  let fs = mem_get_i64(p, 3); if fs != 0 { mem_free(fs); }
+  mem_free(p);
+  return 0;
+}
+
+pub fn fbip_pool_new(elem_bytes: i64, cap: i64) -> i64 effects { mem } {
+  if elem_bytes <= 0 || cap <= 0 || cap > isl_max_slab_cap() { return 0; }
+  let stride = isl_align8(elem_bytes);
+  let p = mem_alloc(48);
+  if p == 0 { return 0; }
+  let buf = mem_alloc(cap * stride);
+  let fstk = mem_alloc(cap * 8);
+  mem_set_i64(p, 0, buf);
+  mem_set_i64(p, 1, stride);
+  mem_set_i64(p, 2, cap);
+  mem_set_i64(p, 3, fstk);
+  mem_set_i64(p, 4, cap);
+  mem_set_i64(p, 5, 0);
+  if buf == 0 || fstk == 0 {
+    fbip_pool_free(p);
+    return 0;
+  }
+  let mut i = 0;
+  while i < cap {
+    mem_set_i64(fstk, i, cap - 1 - i);
+    i = i + 1;
+  }
+  return p;
+}
+
+pub fn fbip_acquire(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let top = mem_get_i64(p, 4);
+  if top <= 0 { return 0; }
+  let ntop = top - 1;
+  mem_set_i64(p, 4, ntop);
+  let idx = mem_get_i64(mem_get_i64(p, 3), ntop);
+  return mem_get_i64(p, 0) + idx * mem_get_i64(p, 1);
+}
+
+// 정적 유일소유(own)가 증명된 슬롯의 0-비용 제자리 재사용 (분기 0, malloc/free 0, RC 0)
+pub fn fbip_reuse_inplace(p: i64, ptr: i64) -> i64 effects { mem } {
+  if p != 0 { mem_set_i64(p, 5, mem_get_i64(p, 5) + 1); }
+  return ptr;
+}
+
+pub fn fbip_release(p: i64, ptr: i64) -> i64 effects { mem } {
+  if p == 0 || ptr == 0 { return 0; }
+  let base = mem_get_i64(p, 0);
+  let mut stride = mem_get_i64(p, 1);
+  if stride < 8 { stride = 8; } else { }
+  let cap = mem_get_i64(p, 2);
+  let top = mem_get_i64(p, 4);
+  if ptr < base || top >= cap { return 0; }
+  let idx = (ptr - base) / stride;
+  if idx < 0 || idx >= cap { return 0; }
+  mem_set_i64(mem_get_i64(p, 3), top, idx);
+  mem_set_i64(p, 4, top + 1);
+  return 1;
+}
+
+pub fn fbip_stats_reuses(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  return mem_get_i64(p, 5);
+}
+
+// ===================== Tier 2 & Tier 4: Owned Island + Frozen Island (v2.0) =====================
+// 청크 헤더 (32B = 4*i64): [0]=next_chunk, [1]=eff_cap(OOM 클램핑), [2]=used_bytes, [3]=raw_cap, [4..]=payload
+// 섬 헤더 (16*8 = 128B):
+//  0: head_chunk      1: cur_chunk        2: default_chunk_cap
+//  3: reserved        4: committed_prev   5: chunk_cnt
+//  6: frozen (0|1)    7: frozen_refcnt    8: max_total_bytes (OOM 상한)
+//  9: fin_arr (지연) 10: fin_cnt         11: fin_cap
+// 12: peak_bytes     13: reset_cnt       14: fin_ran_cnt        15: reserved
+
+fn isl_chunk_new(cap_bytes: i64) -> i64 effects { mem } {
+  let mut c = cap_bytes;
+  if c < isl_min_chunk() { c = isl_min_chunk(); }
+  if c > isl_max_chunk() { c = isl_max_chunk(); }
+  let ch = mem_alloc(32 + c);
+  if ch == 0 { return 0; }
+  mem_set_i64(ch, 0, 0);
+  mem_set_i64(ch, 1, c);
+  mem_set_i64(ch, 2, 0);
+  mem_set_i64(ch, 3, c);
+  return ch;
+}
+
+fn isl_clamp_cap(raw_cap: i64, committed: i64, limit: i64) -> i64 effects { pure } {
+  if limit <= 0 { return raw_cap; }
+  let rem = limit - committed;
+  if rem <= 0 { return 0; }
+  if rem < raw_cap { return rem; }
+  return raw_cap;
+}
+
+pub fn island_new(initial_chunk_bytes: i64) -> i64 effects { mem } {
+  let mut c = initial_chunk_bytes;
+  if c < isl_min_chunk() { c = isl_min_chunk(); }
+  if c > isl_max_chunk() { c = isl_max_chunk(); }
+  let isl = mem_alloc(128);
+  if isl == 0 { return 0; }
+  isl_zero_i64(isl, 16);
+  let ch = isl_chunk_new(c);
+  if ch == 0 { mem_free(isl); return 0; }
+  let lim = isl_default_oom_limit();
+  mem_set_i64(ch, 1, isl_clamp_cap(c, 0, lim));
+  mem_set_i64(isl, 0, ch);
+  mem_set_i64(isl, 1, ch);
+  mem_set_i64(isl, 2, c);
+  mem_set_i64(isl, 5, 1);
+  mem_set_i64(isl, 7, 1);
+  mem_set_i64(isl, 8, lim);
+  return isl;
+}
+
+// OOM 안전 상한 설정: 현재 청크의 eff_cap을 즉시 클램핑하여 핫 패스 추가 분기 0회 달성!
+pub fn island_set_limit(isl: i64, max_bytes: i64) -> i64 effects { mem } {
+  if isl == 0 || max_bytes <= 0 { return 0; }
+  mem_set_i64(isl, 8, max_bytes);
+  let cur = mem_get_i64(isl, 1);
+  if cur != 0 {
+    let mut ec = isl_clamp_cap(mem_get_i64(cur, 3), mem_get_i64(isl, 4), max_bytes);
+    let used = mem_get_i64(cur, 2);
+    if ec < used { ec = used; }
+    mem_set_i64(cur, 1, ec);
+  }
+  return 1;
+}
+
+// 비-메모리 자원 소멸자 등록 (지연 할당: 미사용 시 오버헤드 0B / 0사이클)
+pub fn island_register_finalizer(isl: i64, kind: i64, resource: i64) -> i64 effects { mem } {
+  if isl == 0 || resource == 0 { return 0; }
+  if mem_get_i64(isl, 6) != 0 { return 0; } // Frozen 섬에는 변경 불가
+  let mut arr = mem_get_i64(isl, 9);
+  let cnt = mem_get_i64(isl, 10);
+  let mut cap = mem_get_i64(isl, 11);
+  if cnt >= cap {
+    let mut ncap = cap * 2;
+    if ncap < 16 { ncap = 16; }
+    let narr = mem_alloc(ncap * 16);
+    if narr == 0 { return 0; }
+    if arr != 0 && cnt > 0 {
+      isl_copy_i64(narr, arr, cnt * 2);
+      mem_free(arr);
+    }
+    arr = narr;
+    cap = ncap;
+    mem_set_i64(isl, 9, arr);
+    mem_set_i64(isl, 11, cap);
+  }
+  mem_set_i64(arr, cnt * 2, kind);
+  mem_set_i64(arr, cnt * 2 + 1, resource);
+  mem_set_i64(isl, 10, cnt + 1);
+  return 1;
+}
+
+// 사용자 커스텀 자원 소멸자 1개 LIFO 팝 (out_pair2[0]=kind, out_pair2[1]=resource; 비면 0)
+pub fn island_pop_finalizer(isl: i64, out_pair2: i64) -> i64 effects { mem } {
+  if isl == 0 || out_pair2 == 0 { return 0; }
+  let cnt = mem_get_i64(isl, 10);
+  if cnt <= 0 { return 0; }
+  let arr = mem_get_i64(isl, 9);
+  let ncnt = cnt - 1;
+  mem_set_i64(out_pair2, 0, mem_get_i64(arr, ncnt * 2));
+  mem_set_i64(out_pair2, 1, mem_get_i64(arr, ncnt * 2 + 1));
+  mem_set_i64(isl, 10, ncnt);
+  return 1;
+}
+
+// O(1) 초고속 범프 할당 (핫 패스 3명령, OOM 상한은 eff_cap 클램핑으로 추가 분기 0회!)
+pub fn island_alloc(isl: i64, size: i64) -> i64 effects { mem } {
+  if isl == 0 || size <= 0 { return 0; }
+  if mem_get_i64(isl, 6) != 0 { return 0; } // Frozen 섬에는 가변 할당 차단
+  let mut sz = shl(shr(size + 7, 3), 3);
+  if size <= 8 { sz = 8; }
+  let cur = mem_get_i64(isl, 1);
+  let used = mem_get_i64(cur, 2);
+  if used + sz <= mem_get_i64(cur, 1) {
+    mem_set_i64(cur, 2, used + sz);
+    return cur + 32 + used;
+  }
+  // Slow path: OOM 예산 검증 + 다음 청크 재사용(island_reset 후) 또는 2배 확장 체이닝
+  let committed = mem_get_i64(isl, 4) + used;
+  let limit = mem_get_i64(isl, 8);
+  if limit > 0 && committed + sz > limit { return 0; }
+  if committed + sz > mem_get_i64(isl, 12) { mem_set_i64(isl, 12, committed + sz); }
+
+  let mut nxt = mem_get_i64(cur, 0);
+  if nxt != 0 && mem_get_i64(nxt, 3) >= sz {
+    let eff = isl_clamp_cap(mem_get_i64(nxt, 3), committed, limit);
+    if sz > eff { return 0; }
+    mem_set_i64(nxt, 1, eff);
+    mem_set_i64(nxt, 2, sz);
+    mem_set_i64(isl, 1, nxt);
+    mem_set_i64(isl, 4, committed);
+    return nxt + 32;
+  }
+  let mut ncap = mem_get_i64(cur, 3) * 2;
+  if ncap < sz { ncap = sz; }
+  if ncap > isl_max_chunk() { ncap = isl_max_chunk(); }
+  if sz > ncap { return 0; }
+  let nch = isl_chunk_new(ncap);
+  if nch == 0 { return 0; }
+  let neff = isl_clamp_cap(ncap, committed, limit);
+  mem_set_i64(nch, 0, nxt);
+  mem_set_i64(nch, 1, neff);
+  mem_set_i64(nch, 2, sz);
+  mem_set_i64(cur, 0, nch);
+  mem_set_i64(isl, 1, nch);
+  mem_set_i64(isl, 4, committed);
+  mem_set_i64(isl, 5, mem_get_i64(isl, 5) + 1);
+  return nch + 32;
+}
+
+pub fn island_stats_bytes(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  let cur = mem_get_i64(isl, 1);
+  if cur == 0 { return 0; }
+  return mem_get_i64(isl, 4) + mem_get_i64(cur, 2);
+}
+
+pub fn island_stats_chunks(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  return mem_get_i64(isl, 5);
+}
+
+pub fn island_stats_peak_bytes(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  let cur_b = island_stats_bytes(isl);
+  let pk = mem_get_i64(isl, 12);
+  if cur_b > pk { return cur_b; }
+  return pk;
+}
+
+pub fn island_stats_finalizers_ran(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  return mem_get_i64(isl, 14);
+}
+
+// ===================== Tier 3A: Headerless Side-Bitmap Cyclic Slab (v2.0) =====================
+// 슬랩 핸들 레이아웃 (32 * 8 = 256B):
+//  0: cap (64의 배수)      1: stride_bytes        2: n_words (cap / 64)
+//  3: data (cap*stride)    4: gen_arr (cap*8)     5: alive_bm (n_words*8)
+//  6: mark_bm (n_words*8)  7: pin_bm (n_words*8)  8: free_stack (cap*8)
+//  9: free_top            10: live_cnt           11: edge_cnt (<= 8)
+// 12: edge_offs (8*8)     13: work_q (cap*8)     14: work_head
+// 15: work_tail           16: gc_phase (0|1|2)   17: sweep_word_cursor
+// 18: total_swept         19: collect_cycles     20: pin_cnt_arr (cap*8)
+// 21: pinned_slots        22: dyn_edge_cnt (<=4) 23: dyn_ptr_offs (4*8)
+// 24: dyn_len_offs (4*8)  25: auto_gc_pct (0|%)  26: auto_gc_budget
+// 27: auto_gc_triggers    28: quarantined_cnt    29: slab_id (0..255)
+// 30: satb_marks          31: auto_grow (0|1)
+
+pub fn cslab_free(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let p3 = mem_get_i64(s, 3); if p3 != 0 { mem_free(p3); }
+  let p4 = mem_get_i64(s, 4); if p4 != 0 { mem_free(p4); }
+  let p5 = mem_get_i64(s, 5); if p5 != 0 { mem_free(p5); }
+  let p6 = mem_get_i64(s, 6); if p6 != 0 { mem_free(p6); }
+  let p7 = mem_get_i64(s, 7); if p7 != 0 { mem_free(p7); }
+  let p8 = mem_get_i64(s, 8); if p8 != 0 { mem_free(p8); }
+  let p12 = mem_get_i64(s, 12); if p12 != 0 { mem_free(p12); }
+  let p13 = mem_get_i64(s, 13); if p13 != 0 { mem_free(p13); }
+  let p20 = mem_get_i64(s, 20); if p20 != 0 { mem_free(p20); }
+  let p23 = mem_get_i64(s, 23); if p23 != 0 { mem_free(p23); }
+  let p24 = mem_get_i64(s, 24); if p24 != 0 { mem_free(p24); }
+  let p32 = mem_get_i64(s, 32); if p32 != 0 { mem_free(p32); }
+  mem_free(s);
+  return 0;
+}
+
+// Island 내부 등록된 소멸자 LIFO 실행기 (cslab_free 이후 정의)
+fn island_run_finalizers(isl: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(isl, 10);
+  if cnt <= 0 { return 0; }
+  let arr = mem_get_i64(isl, 9);
+  let mut i = cnt - 1;
+  let mut ran = 0;
+  while i >= 0 {
+    let kind = mem_get_i64(arr, i * 2);
+    let res = mem_get_i64(arr, i * 2 + 1);
+    if res != 0 {
+      if kind == island_fin_kind_mem_free() {
+        mem_free(res);
+        ran = ran + 1;
+      } else if kind == island_fin_kind_cslab() {
+        cslab_free(res);
+        ran = ran + 1;
+      } else if kind == island_fin_kind_island() {
+        // 중첩 자식 섬 해제 (재귀 방지를 위해 청크 직접 해제)
+        let mut cch = mem_get_i64(res, 0);
+        while cch != 0 {
+          let cnxt = mem_get_i64(cch, 0);
+          mem_free(cch);
+          cch = cnxt;
+        }
+        let cfarr = mem_get_i64(res, 9);
+        if cfarr != 0 { mem_free(cfarr); }
+        mem_free(res);
+        ran = ran + 1;
+      }
+    }
+    i = i - 1;
+  }
+  mem_set_i64(isl, 10, 0);
+  mem_set_i64(isl, 14, mem_get_i64(isl, 14) + ran);
+  return ran;
+}
+
+// 프레임/요청 단위 0-syscall 즉시 리셋 (피크 기록 + 소멸자 자동 실행 + 청크 통째 재사용)
+pub fn island_reset(isl: i64) -> i64 effects { mem } {
+  if isl == 0 || mem_get_i64(isl, 6) != 0 { return 0; }
+  let cur_b = island_stats_bytes(isl);
+  if cur_b > mem_get_i64(isl, 12) { mem_set_i64(isl, 12, cur_b); }
+  if mem_get_i64(isl, 10) > 0 { island_run_finalizers(isl); }
+  let head = mem_get_i64(isl, 0);
+  let mut ch = head;
+  while ch != 0 {
+    mem_set_i64(ch, 2, 0);
+    ch = mem_get_i64(ch, 0);
+  }
+  if head != 0 {
+    mem_set_i64(head, 1, isl_clamp_cap(mem_get_i64(head, 3), 0, mem_get_i64(isl, 8)));
+  }
+  mem_set_i64(isl, 1, head);
+  mem_set_i64(isl, 4, 0);
+  mem_set_i64(isl, 13, mem_get_i64(isl, 13) + 1);
+  return 1;
+}
+
+// O(chunks) 벌크 증발 (소멸자 LIFO 실행 + 전체 청크 즉시 회수)
+pub fn island_drop(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  if mem_get_i64(isl, 10) > 0 { island_run_finalizers(isl); }
+  let farr = mem_get_i64(isl, 9);
+  if farr != 0 { mem_free(farr); }
+  let mut ch = mem_get_i64(isl, 0);
+  while ch != 0 {
+    let nxt = mem_get_i64(ch, 0);
+    mem_free(ch);
+    ch = nxt;
+  }
+  mem_free(isl);
+  return 0;
+}
+
+// Tier 4: Frozen Island (동결 시 현재 청크 eff_cap=used로 클램핑하여 인라인 fast-path도 즉시 slow-path 차단!)
+pub fn island_freeze(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  let cur = mem_get_i64(isl, 1);
+  if cur != 0 { mem_set_i64(cur, 1, mem_get_i64(cur, 2)); }
+  atomic_store(isl + 56, 1);
+  atomic_store(isl + 48, 1);
+  return 1;
+}
+
+pub fn island_share_clone(isl: i64) -> i64 effects { mem } {
+  if isl == 0 || atomic_load(isl + 48) == 0 { return 0; }
+  atomic_add(isl + 56, 1);
+  return isl;
+}
+
+pub fn island_share_release(isl: i64) -> i64 effects { mem } {
+  if isl == 0 { return 0; }
+  if atomic_load(isl + 48) == 0 { return island_drop(isl); }
+  let prev = atomic_add(isl + 56, -1);
+  let rc = prev - 1;
+  if rc <= 0 {
+    atomic_fence();
+    return island_drop(isl);
+  }
+  return rc;
+}
+
+fn cslab_new_with_id(cap_req: i64, elem_bytes: i64, slab_id: i64) -> i64 effects { mem, gc } {
+  if cap_req <= 0 || cap_req > isl_max_slab_cap() || elem_bytes <= 0 { return 0; }
+  if slab_id < 0 || slab_id >= isl_max_dom_slabs() { return 0; }
+  let n_words = shr(cap_req + 63, 6);
+  let cap = shl(n_words, 6);
+  let stride = isl_align8(elem_bytes);
+
+  let s = mem_alloc(288);
+  if s == 0 { return 0; }
+  isl_zero_i64(s, 36);
+
+  let data = mem_alloc(cap * stride);
+  let gen_arr = mem_alloc(cap * 8);
+  let alive_bm = mem_alloc(n_words * 8);
+  let mark_bm = mem_alloc(n_words * 8);
+  let pin_bm = mem_alloc(n_words * 8);
+  let fstk = mem_alloc(cap * 8);
+  let eoffs = mem_alloc(isl_max_edges() * 8);
+  let work_q = mem_alloc(cap * 8);
+  let pin_cnt_arr = mem_alloc(cap * 8);
+  let dptr_offs = mem_alloc(isl_max_dyn_edges() * 8);
+  let dlen_offs = mem_alloc(isl_max_dyn_edges() * 8);
+  let dead_bm = mem_alloc(n_words * 8);
+
+  mem_set_i64(s, 0, cap);
+  mem_set_i64(s, 1, stride);
+  mem_set_i64(s, 2, n_words);
+  mem_set_i64(s, 3, data);
+  mem_set_i64(s, 4, gen_arr);
+  mem_set_i64(s, 5, alive_bm);
+  mem_set_i64(s, 6, mark_bm);
+  mem_set_i64(s, 7, pin_bm);
+  mem_set_i64(s, 8, fstk);
+  mem_set_i64(s, 9, cap);
+  mem_set_i64(s, 12, eoffs);
+  mem_set_i64(s, 13, work_q);
+  mem_set_i64(s, 20, pin_cnt_arr);
+  mem_set_i64(s, 23, dptr_offs);
+  mem_set_i64(s, 24, dlen_offs);
+  mem_set_i64(s, 29, slab_id);
+  mem_set_i64(s, 31, 1); // 기본 자동 확장 활성화
+  mem_set_i64(s, 32, dead_bm);
+
+  if data == 0 || gen_arr == 0 || alive_bm == 0 || mark_bm == 0 || pin_bm == 0 || fstk == 0
+     || eoffs == 0 || work_q == 0 || pin_cnt_arr == 0 || dptr_offs == 0 || dlen_offs == 0 || dead_bm == 0 {
+    cslab_free(s);
+    return 0;
+  }
+  isl_zero_i64(alive_bm, n_words);
+  isl_zero_i64(mark_bm, n_words);
+  isl_zero_i64(pin_bm, n_words);
+  isl_zero_i64(dead_bm, n_words);
+  isl_zero_i64(pin_cnt_arr, cap);
+  isl_zero_i64(eoffs, isl_max_edges());
+  isl_zero_i64(dptr_offs, isl_max_dyn_edges());
+  isl_zero_i64(dlen_offs, isl_max_dyn_edges());
+
+  let mut i = 0;
+  while i < cap {
+    mem_set_i64(gen_arr, i, 1);
+    mem_set_i64(fstk, i, cap - 1 - i);
+    i = i + 1;
+  }
+  return s;
+}
+
+pub fn cslab_new(cap_req: i64, elem_bytes: i64) -> i64 effects { mem, gc } {
+  return cslab_new_with_id(cap_req, elem_bytes, 0);
+}
+
+// 고정 엣지 필드 등록 (최대 8개)
+pub fn cslab_add_edge_field(s: i64, field_i64_idx: i64) -> i64 effects { mem } {
+  if s == 0 || field_i64_idx < 0 { return 0; }
+  let ec = mem_get_i64(s, 11);
+  if ec >= isl_max_edges() { return 0; }
+  mem_set_i64(mem_get_i64(s, 12), ec, field_i64_idx);
+  mem_set_i64(s, 11, ec + 1);
+  return 1;
+}
+
+// 가변 자식 배열 트레이서 등록: 객체의 (ptr_i64_idx, len_i64_idx) 슬롯에 저장된 Gc 핸들 배열 전체 자동 추적!
+pub fn cslab_add_dyn_edge_field(s: i64, ptr_i64_idx: i64, len_i64_idx: i64) -> i64 effects { mem } {
+  if s == 0 || ptr_i64_idx < 0 || len_i64_idx < 0 { return 0; }
+  let dc = mem_get_i64(s, 22);
+  if dc >= isl_max_dyn_edges() { return 0; }
+  mem_set_i64(mem_get_i64(s, 23), dc, ptr_i64_idx);
+  mem_set_i64(mem_get_i64(s, 24), dc, len_i64_idx);
+  mem_set_i64(s, 22, dc + 1);
+  return 1;
+}
+
+// 할당 비례 자동 점진 GC 설정 (예: pct=75, budget=128)
+pub fn cslab_set_auto_gc(s: i64, pct_threshold: i64, budget_steps: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  if pct_threshold <= 0 || budget_steps <= 0 {
+    mem_set_i64(s, 25, 0);
+    mem_set_i64(s, 26, 0);
+    return 1;
+  }
+  let mut pct = pct_threshold;
+  if pct > 99 { pct = 99; }
+  mem_set_i64(s, 25, pct);
+  mem_set_i64(s, 26, budget_steps);
+  return 1;
+}
+
+pub fn cslab_set_auto_grow(s: i64, enabled: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  if enabled != 0 { mem_set_i64(s, 31, 1); } else { mem_set_i64(s, 31, 0); }
+  return 1;
+}
+
+// O(1) 세대·슬랩ID·생존비트 검증 포함 페이로드 포인터 조회 (해제된 Dangling 핸들은 0 차단!)
+pub fn cslab_get_ptr(s: i64, h: i64) -> i64 effects { mem } {
+  if s == 0 || h < 0 { return 0; }
+  if cslab_handle_slab(h) != mem_get_i64(s, 29) { return 0; }
+  let idx = cslab_handle_idx(h);
+  let g = cslab_handle_gen(h);
+  if idx < 0 || idx >= mem_get_i64(s, 0) { return 0; }
+  if mem_get_i64(mem_get_i64(s, 4), idx) != g { return 0; }
+  let w = shr(idx, 6);
+  let bit = shl(1, bit_and(idx, 63));
+  if bit_and(mem_get_i64(mem_get_i64(s, 5), w), bit) == 0 { return 0; }
+  return mem_get_i64(s, 3) + idx * mem_get_i64(s, 1);
+}
+
+// Multi-Pin 참조 카운트 기반 루트 고정 (중첩 스코프에서 1회 unpin으로 생존 루트 조기 해제 원천 차단!)
+pub fn cslab_pin(s: i64, h: i64) -> i64 effects { mem } {
+  if cslab_get_ptr(s, h) == 0 { return 0; }
+  let idx = cslab_handle_idx(h);
+  let pc_arr = mem_get_i64(s, 20);
+  let prev = mem_get_i64(pc_arr, idx);
+  mem_set_i64(pc_arr, idx, prev + 1);
+  if prev == 0 {
+    let w = shr(idx, 6);
+    let bit = shl(1, bit_and(idx, 63));
+    let pbm = mem_get_i64(s, 7);
+    mem_set_i64(pbm, w, bit_or(mem_get_i64(pbm, w), bit));
+    mem_set_i64(s, 21, mem_get_i64(s, 21) + 1);
+  }
+  return prev + 1;
+}
+
+pub fn cslab_unpin(s: i64, h: i64) -> i64 effects { mem } {
+  if s == 0 || h < 0 { return 0; }
+  if cslab_handle_slab(h) != mem_get_i64(s, 29) { return 0; }
+  let idx = cslab_handle_idx(h);
+  if idx < 0 || idx >= mem_get_i64(s, 0) { return 0; }
+  let pc_arr = mem_get_i64(s, 20);
+  let prev = mem_get_i64(pc_arr, idx);
+  if prev <= 0 { return 0; }
+  let cur = prev - 1;
+  mem_set_i64(pc_arr, idx, cur);
+  if cur == 0 {
+    let w = shr(idx, 6);
+    let bit = shl(1, bit_and(idx, 63));
+    let pbm = mem_get_i64(s, 7);
+    mem_set_i64(pbm, w, bit_and(mem_get_i64(pbm, w), bit_xor(bit, -1)));
+    let ps = mem_get_i64(s, 21);
+    if ps > 0 { mem_set_i64(s, 21, ps - 1); }
+  }
+  return cur;
+}
+
+pub fn cslab_pin_count(s: i64, h: i64) -> i64 effects { mem } {
+  if cslab_get_ptr(s, h) == 0 { return 0; }
+  return mem_get_i64(mem_get_i64(s, 20), cslab_handle_idx(h));
+}
+
+// 내부 헬퍼: 단일 슬랩 마킹 1개 핸들 회색(Gray) 큐 투입 (SATB + BFS 공용)
+fn cslab_mark_handle(s: i64, h: i64) -> i64 effects { mem } {
+  if h < 0 { return 0; }
+  if cslab_handle_slab(h) != mem_get_i64(s, 29) { return 0; }
+  let cidx = cslab_handle_idx(h);
+  let cap = mem_get_i64(s, 0);
+  if cidx < 0 || cidx >= cap { return 0; }
+  if mem_get_i64(mem_get_i64(s, 4), cidx) != cslab_handle_gen(h) { return 0; }
+  let cw = shr(cidx, 6);
+  let cbit = shl(1, bit_and(cidx, 63));
+  let am = mem_get_i64(mem_get_i64(s, 5), cw);
+  let mbm = mem_get_i64(s, 6);
+  let mm = mem_get_i64(mbm, cw);
+  if bit_and(am, cbit) != 0 && bit_and(mm, cbit) == 0 {
+    mem_set_i64(mbm, cw, bit_or(mm, cbit));
+    let wt = mem_get_i64(s, 15);
+    if wt < cap {
+      mem_set_i64(mem_get_i64(s, 13), wt, cidx);
+      mem_set_i64(s, 15, wt + 1);
+    }
+    return 1;
+  }
+  return 0;
+}
+
+// 엣지 설정 + 하이브리드 SATB(Yuasa) / Dijkstra 점진 쓰기 가드 (Lost Object 100% 차단!)
+pub fn cslab_set_edge(s: i64, parent_h: i64, field_i64_idx: i64, child_h: i64) -> i64 effects { mem } {
+  let ptr = cslab_get_ptr(s, parent_h);
+  if ptr == 0 { return 0; }
+  if mem_get_i64(s, 16) == 1 {
+    let old_h = mem_get_i64(ptr, field_i64_idx);
+    if old_h >= 0 && cslab_mark_handle(s, old_h) != 0 {
+      mem_set_i64(s, 30, mem_get_i64(s, 30) + 1);
+    }
+    if child_h >= 0 && cslab_mark_handle(s, child_h) != 0 {
+      mem_set_i64(s, 30, mem_get_i64(s, 30) + 1);
+    }
+  }
+  mem_set_i64(ptr, field_i64_idx, child_h);
+  return 1;
+}
+
+// 가변 자식 배열(Vec<Gc<T>>) 원소 설정 + 점진 쓰기 가드
+pub fn cslab_set_dyn_edge(s: i64, arr_ptr: i64, elem_idx: i64, child_h: i64) -> i64 effects { mem } {
+  if s == 0 || arr_ptr == 0 || elem_idx < 0 { return 0; }
+  if mem_get_i64(s, 16) == 1 {
+    let old_h = mem_get_i64(arr_ptr, elem_idx);
+    if old_h >= 0 && cslab_mark_handle(s, old_h) != 0 {
+      mem_set_i64(s, 30, mem_get_i64(s, 30) + 1);
+    }
+    if child_h >= 0 && cslab_mark_handle(s, child_h) != 0 {
+      mem_set_i64(s, 30, mem_get_i64(s, 30) + 1);
+    }
+  }
+  mem_set_i64(arr_ptr, elem_idx, child_h);
+  return 1;
+}
+
+// 슬랩 2배 자동 확장 (기존 모든 64-bit 세대 핸들 100% 보존!)
+pub fn cslab_grow(s: i64) -> i64 effects { mem, gc } {
+  if s == 0 { return 0; }
+  let old_cap = mem_get_i64(s, 0);
+  let new_cap = old_cap * 2;
+  if new_cap > isl_max_slab_cap() { return 0; }
+  let old_nw = mem_get_i64(s, 2);
+  let new_nw = shr(new_cap, 6);
+  let stride = mem_get_i64(s, 1);
+
+  let ndata = mem_alloc(new_cap * stride);
+  let ngen = mem_alloc(new_cap * 8);
+  let nabm = mem_alloc(new_nw * 8);
+  let nmbm = mem_alloc(new_nw * 8);
+  let npbm = mem_alloc(new_nw * 8);
+  let ndbm = mem_alloc(new_nw * 8);
+  let nfstk = mem_alloc(new_cap * 8);
+  let nwq = mem_alloc(new_cap * 8);
+  let npcnt = mem_alloc(new_cap * 8);
+
+  if ndata == 0 || ngen == 0 || nabm == 0 || nmbm == 0 || npbm == 0 || ndbm == 0 || nfstk == 0 || nwq == 0 || npcnt == 0 {
+    if ndata != 0 { mem_free(ndata); }
+    if ngen != 0 { mem_free(ngen); }
+    if nabm != 0 { mem_free(nabm); }
+    if nmbm != 0 { mem_free(nmbm); }
+    if npbm != 0 { mem_free(npbm); }
+    if ndbm != 0 { mem_free(ndbm); }
+    if nfstk != 0 { mem_free(nfstk); }
+    if nwq != 0 { mem_free(nwq); }
+    if npcnt != 0 { mem_free(npcnt); }
+    return 0;
+  }
+
+  // 기존 페이로드/비트맵/세대/핀카운트/큐 무손실 복사
+  isl_copy_i64(ndata, mem_get_i64(s, 3), old_cap * shr(stride, 3));
+  isl_copy_i64(ngen, mem_get_i64(s, 4), old_cap);
+  isl_zero_i64(nabm, new_nw); isl_copy_i64(nabm, mem_get_i64(s, 5), old_nw);
+  isl_zero_i64(nmbm, new_nw); isl_copy_i64(nmbm, mem_get_i64(s, 6), old_nw);
+  isl_zero_i64(npbm, new_nw); isl_copy_i64(npbm, mem_get_i64(s, 7), old_nw);
+  isl_zero_i64(ndbm, new_nw);
+  isl_zero_i64(npcnt, new_cap); isl_copy_i64(npcnt, mem_get_i64(s, 20), old_cap);
+  let old_wt = mem_get_i64(s, 15);
+  if old_wt > 0 { isl_copy_i64(nwq, mem_get_i64(s, 13), old_wt); }
+  let old_top = mem_get_i64(s, 9);
+  if old_top > 0 { isl_copy_i64(nfstk, mem_get_i64(s, 8), old_top); }
+
+  // 새로 추가된 슬롯 [old_cap .. new_cap) 초기화 및 free_stack 적재
+  let mut top = old_top;
+  let mut i = new_cap - 1;
+  while i >= old_cap {
+    mem_set_i64(ngen, i, 1);
+    mem_set_i64(nfstk, top, i);
+    top = top + 1;
+    i = i - 1;
+  }
+
+  mem_free(mem_get_i64(s, 3));
+  mem_free(mem_get_i64(s, 4));
+  mem_free(mem_get_i64(s, 5));
+  mem_free(mem_get_i64(s, 6));
+  mem_free(mem_get_i64(s, 7));
+  mem_free(mem_get_i64(s, 8));
+  mem_free(mem_get_i64(s, 13));
+  mem_free(mem_get_i64(s, 20));
+  mem_free(mem_get_i64(s, 32));
+
+  mem_set_i64(s, 0, new_cap);
+  mem_set_i64(s, 2, new_nw);
+  mem_set_i64(s, 3, ndata);
+  mem_set_i64(s, 4, ngen);
+  mem_set_i64(s, 5, nabm);
+  mem_set_i64(s, 6, nmbm);
+  mem_set_i64(s, 7, npbm);
+  mem_set_i64(s, 8, nfstk);
+  mem_set_i64(s, 9, top);
+  mem_set_i64(s, 13, nwq);
+  mem_set_i64(s, 20, npcnt);
+  mem_set_i64(s, 32, ndbm);
+  return 1;
+}
+
+// 유휴 슬랩 메모리 OS 반환 (Handle-Stable Tail Shrink: 생존 핸들 100% 무변경 보존 + 피크 후 RAM 즉시 회수!)
+pub fn cslab_shrink(s: i64) -> i64 effects { mem, gc } {
+  if s == 0 || mem_get_i64(s, 16) != 0 { return 0; }
+  let old_cap = mem_get_i64(s, 0);
+  if old_cap <= 64 { return 0; }
+  let old_nw = mem_get_i64(s, 2);
+  let abm = mem_get_i64(s, 5);
+
+  // 최상위 생존 워드 역방향 탐색 -> 모든 생존 슬롯은 [0 .. (hi_w+1)*64) 안에 존재 보장!
+  let mut hi_w = old_nw - 1;
+  while hi_w >= 0 && mem_get_i64(abm, hi_w) == 0 {
+    hi_w = hi_w - 1;
+  }
+  let mut need_cap = 64;
+  let min_req = shl(hi_w + 1, 6);
+  while need_cap < min_req { need_cap = need_cap * 2; }
+  if need_cap > shr(old_cap, 1) { return 0; } // 최소 절반 이상 축소 가능할 때만 수행
+
+  let new_nw = shr(need_cap, 6);
+  let stride = mem_get_i64(s, 1);
+
+  let ndata = mem_alloc(need_cap * stride);
+  let ngen = mem_alloc(need_cap * 8);
+  let nabm = mem_alloc(new_nw * 8);
+  let nmbm = mem_alloc(new_nw * 8);
+  let npbm = mem_alloc(new_nw * 8);
+  let ndbm = mem_alloc(new_nw * 8);
+  let nfstk = mem_alloc(need_cap * 8);
+  let nwq = mem_alloc(need_cap * 8);
+  let npcnt = mem_alloc(need_cap * 8);
+
+  if ndata == 0 || ngen == 0 || nabm == 0 || nmbm == 0 || npbm == 0 || ndbm == 0 || nfstk == 0 || nwq == 0 || npcnt == 0 {
+    if ndata != 0 { mem_free(ndata); }
+    if ngen != 0 { mem_free(ngen); }
+    if nabm != 0 { mem_free(nabm); }
+    if nmbm != 0 { mem_free(nmbm); }
+    if npbm != 0 { mem_free(npbm); }
+    if ndbm != 0 { mem_free(ndbm); }
+    if nfstk != 0 { mem_free(nfstk); }
+    if nwq != 0 { mem_free(nwq); }
+    if npcnt != 0 { mem_free(npcnt); }
+    return 0;
+  }
+
+  isl_copy_i64(ndata, mem_get_i64(s, 3), need_cap * shr(stride, 3));
+  isl_copy_i64(ngen, mem_get_i64(s, 4), need_cap);
+  isl_copy_i64(nabm, abm, new_nw);
+  isl_copy_i64(nmbm, mem_get_i64(s, 6), new_nw);
+  isl_copy_i64(npbm, mem_get_i64(s, 7), new_nw);
+  isl_zero_i64(ndbm, new_nw);
+  isl_copy_i64(npcnt, mem_get_i64(s, 20), need_cap);
+
+  // free_stack 재구축: [0 .. need_cap) 범위 내 미사용 & 비격리 슬롯을 역순 적재 (낮은 인덱스 우선 할당 유지!)
+  let max_g = isl_max_gen();
+  let mut ntop = 0;
+  let mut idx = need_cap - 1;
+  while idx >= 0 {
+    let w = shr(idx, 6);
+    let bit = shl(1, bit_and(idx, 63));
+    if bit_and(mem_get_i64(nabm, w), bit) == 0 && mem_get_i64(ngen, idx) < max_g {
+      mem_set_i64(nfstk, ntop, idx);
+      ntop = ntop + 1;
+    }
+    idx = idx - 1;
+  }
+
+  mem_free(mem_get_i64(s, 3));
+  mem_free(mem_get_i64(s, 4));
+  mem_free(mem_get_i64(s, 5));
+  mem_free(mem_get_i64(s, 6));
+  mem_free(mem_get_i64(s, 7));
+  mem_free(mem_get_i64(s, 8));
+  mem_free(mem_get_i64(s, 13));
+  mem_free(mem_get_i64(s, 20));
+  mem_free(mem_get_i64(s, 32));
+
+  mem_set_i64(s, 0, need_cap);
+  mem_set_i64(s, 2, new_nw);
+  mem_set_i64(s, 3, ndata);
+  mem_set_i64(s, 4, ngen);
+  mem_set_i64(s, 5, nabm);
+  mem_set_i64(s, 6, nmbm);
+  mem_set_i64(s, 7, npbm);
+  mem_set_i64(s, 8, nfstk);
+  mem_set_i64(s, 9, ntop);
+  mem_set_i64(s, 13, nwq);
+  mem_set_i64(s, 14, 0);
+  mem_set_i64(s, 15, 0);
+  mem_set_i64(s, 20, npcnt);
+  mem_set_i64(s, 32, ndbm);
+  return 1;
+}
+
+// 점진적 예산제 사이드-비트맵 수거기 (AVX2 vpandn 256객체/명령 + ARM64 NEON BIC 128객체/명령 SIMD 스위핑!)
+pub fn cslab_collect_budget(s: i64, budget_steps: i64) -> i64 effects { mem, gc } {
+  if s == 0 || budget_steps <= 0 { return 0; }
+  let n_words = mem_get_i64(s, 2);
+  let data = mem_get_i64(s, 3);
+  let stride = mem_get_i64(s, 1);
+  let gen_arr = mem_get_i64(s, 4);
+  let abm = mem_get_i64(s, 5);
+  let mbm = mem_get_i64(s, 6);
+  let pbm = mem_get_i64(s, 7);
+  let fstk = mem_get_i64(s, 8);
+  let ec = mem_get_i64(s, 11);
+  let eoffs = mem_get_i64(s, 12);
+  let wq = mem_get_i64(s, 13);
+  let dc = mem_get_i64(s, 22);
+  let dptr_offs = mem_get_i64(s, 23);
+  let dlen_offs = mem_get_i64(s, 24);
+  let max_g = isl_max_gen();
+
+  let mut phase = mem_get_i64(s, 16);
+  let mut steps = 0;
+  let mut swept_now = 0;
+
+  // Phase 0: IDLE -> MARK 시작 (pin_bm 루트 시딩)
+  if phase == 0 {
+    let mut wtail = 0;
+    let mut w = 0;
+    while w < n_words {
+      let pw = bit_and(mem_get_i64(pbm, w), mem_get_i64(abm, w));
+      mem_set_i64(mbm, w, pw);
+      if pw != 0 {
+        let base_idx = shl(w, 6);
+        let mut b = 0;
+        let mut rem = pw;
+        while rem != 0 && b < 64 {
+          if bit_and(rem, 1) != 0 {
+            mem_set_i64(wq, wtail, base_idx + b);
+            wtail = wtail + 1;
+          }
+          rem = shr(rem, 1);
+          b = b + 1;
+        }
+      }
+      w = w + 1;
+    }
+    mem_set_i64(s, 14, 0);
+    mem_set_i64(s, 15, wtail);
+    mem_set_i64(s, 16, 1);
+    phase = 1;
+  }
+
+  // Phase 1: 점진 마킹 (고정 엣지 인라인 고속 경로 + 가변 Vec<Gc<T>> 자식 배열 추적)
+  if phase == 1 {
+    let cap = mem_get_i64(s, 0);
+    let my_sid = mem_get_i64(s, 29);
+    let mut wh = mem_get_i64(s, 14);
+    let mut wt = mem_get_i64(s, 15);
+    while wh < wt && steps < budget_steps {
+      let cur_idx = mem_get_i64(wq, wh);
+      wh = wh + 1;
+      steps = steps + 1;
+      let ptr = data + cur_idx * stride;
+      let mut k = 0;
+      while k < ec {
+        let ch = mem_get_i64(ptr, mem_get_i64(eoffs, k));
+        if ch >= 0 && bit_and(shr(ch, 32), 255) == my_sid {
+          let cidx = bit_and(ch, 4294967295);
+          if cidx >= 0 && cidx < cap && mem_get_i64(gen_arr, cidx) == bit_and(shr(ch, 40), 8388607) {
+            let cw = shr(cidx, 6);
+            let cbit = shl(1, bit_and(cidx, 63));
+            let am = mem_get_i64(abm, cw);
+            let mm = mem_get_i64(mbm, cw);
+            if bit_and(am, cbit) != 0 && bit_and(mm, cbit) == 0 {
+              mem_set_i64(mbm, cw, bit_or(mm, cbit));
+              mem_set_i64(wq, wt, cidx);
+              wt = wt + 1;
+            }
+          }
+        }
+        k = k + 1;
+      }
+      if dc > 0 {
+        let mut d = 0;
+        while d < dc {
+          let arr_p = mem_get_i64(ptr, mem_get_i64(dptr_offs, d));
+          let arr_n = mem_get_i64(ptr, mem_get_i64(dlen_offs, d));
+          if arr_p != 0 && arr_n > 0 {
+            let mut j = 0;
+            while j < arr_n {
+              let dh = mem_get_i64(arr_p, j);
+              if dh >= 0 && bit_and(shr(dh, 32), 255) == my_sid {
+                let cidx = bit_and(dh, 4294967295);
+                if cidx >= 0 && cidx < cap && mem_get_i64(gen_arr, cidx) == bit_and(shr(dh, 40), 8388607) {
+                  let cw = shr(cidx, 6);
+                  let cbit = shl(1, bit_and(cidx, 63));
+                  let am = mem_get_i64(abm, cw);
+                  let mm = mem_get_i64(mbm, cw);
+                  if bit_and(am, cbit) != 0 && bit_and(mm, cbit) == 0 {
+                    mem_set_i64(mbm, cw, bit_or(mm, cbit));
+                    mem_set_i64(wq, wt, cidx);
+                    wt = wt + 1;
+                  }
+                }
+              }
+              j = j + 1;
+            }
+          }
+          d = d + 1;
+        }
+      }
+    }
+    mem_set_i64(s, 14, wh);
+    mem_set_i64(s, 15, wt);
+    if wh >= wt {
+      mem_set_i64(s, 16, 2);
+      mem_set_i64(s, 17, 0);
+      phase = 2;
+    }
+  }
+
+  // Phase 2: SIMD 사이드-비트맵 배치 스위핑 (AVX2 256객체/명령, ARM64 NEON 128객체/명령) + 세대 영구 격리!
+  if phase == 2 {
+    let mut w = mem_get_i64(s, 17);
+    let mut top = mem_get_i64(s, 9);
+    let mut live = mem_get_i64(s, 10);
+    let mut quar = mem_get_i64(s, 28);
+    let dbm = mem_get_i64(s, 32);
+    let rem_w = n_words - w;
+    let rem_b = budget_steps - steps;
+    let mut batch_w = rem_w;
+    if rem_b < batch_w { batch_w = rem_b; }
+    if batch_w > 0 {
+      let boff = shl(w, 3);
+      let any_dead = simd_bm_andnot(dbm + boff, abm + boff, mbm + boff, batch_w);
+      let w_end = w + batch_w;
+      if any_dead != 0 {
+        let mut wi = w;
+        while wi < w_end {
+          let dead_w = mem_get_i64(dbm, wi);
+          if dead_w != 0 {
+            let base_idx = shl(wi, 6);
+            let mut b = 0;
+            let mut rem = dead_w;
+            while rem != 0 && b < 64 {
+              if bit_and(rem, 1) != 0 {
+                let didx = base_idx + b;
+                let ng = mem_get_i64(gen_arr, didx) + 1;
+                mem_set_i64(gen_arr, didx, ng);
+                if ng < max_g {
+                  mem_set_i64(fstk, top, didx);
+                  top = top + 1;
+                } else {
+                  quar = quar + 1;
+                }
+                live = live - 1;
+                swept_now = swept_now + 1;
+              }
+              rem = shr(rem, 1);
+              b = b + 1;
+            }
+          }
+          wi = wi + 1;
+        }
+      }
+      w = w_end;
+      steps = steps + batch_w;
+    }
+    mem_set_i64(s, 9, top);
+    mem_set_i64(s, 10, live);
+    mem_set_i64(s, 17, w);
+    mem_set_i64(s, 18, mem_get_i64(s, 18) + swept_now);
+    mem_set_i64(s, 28, quar);
+    if w >= n_words {
+      mem_set_i64(s, 16, 0);
+      mem_set_i64(s, 19, mem_get_i64(s, 19) + 1);
+    }
+  }
+  return swept_now;
+}
+
+pub fn cslab_collect_full(s: i64) -> i64 effects { mem, gc } {
+  if s == 0 { return 0; }
+  let cap = mem_get_i64(s, 0);
+  let mut total = cslab_collect_budget(s, cap + 1024);
+  while mem_get_i64(s, 16) != 0 {
+    total = total + cslab_collect_budget(s, cap + 1024);
+  }
+  return total;
+}
+
+// O(1) 무헤더 할당 + 할당 비례 자동 점진 GC + 공간 부족 시 자동 수거/2배 확장!
+pub fn cslab_alloc(s: i64) -> i64 effects { mem, gc } {
+  if s == 0 { return isl_handle_none(); }
+
+  // 할당 비례 자동 점진 GC (Allocation-Paced Incremental GC)
+  let apct = mem_get_i64(s, 25);
+  if apct > 0 {
+    let cap_now = mem_get_i64(s, 0);
+    let live_now = mem_get_i64(s, 10);
+    if mem_get_i64(s, 16) != 0 || live_now * 100 >= cap_now * apct {
+      cslab_collect_budget(s, mem_get_i64(s, 26));
+      mem_set_i64(s, 27, mem_get_i64(s, 27) + 1);
+    }
+  }
+
+  let mut top = mem_get_i64(s, 9);
+  if top <= 0 {
+    // 긴급 전체 수거 시도 (자동 GC 켜진 경우)
+    if apct > 0 { cslab_collect_full(s); }
+    top = mem_get_i64(s, 9);
+    // 그래도 빈 슬롯이 없고 자동 확장이 켜져 있으면 2배 확장 (기존 핸들 100% 보존)
+    if top <= 0 && mem_get_i64(s, 31) != 0 {
+      if cslab_grow(s) != 0 { top = mem_get_i64(s, 9); }
+    }
+    if top <= 0 { return isl_handle_none(); }
+  }
+
+  let ntop = top - 1;
+  mem_set_i64(s, 9, ntop);
+  let idx = mem_get_i64(mem_get_i64(s, 8), ntop);
+  let w = shr(idx, 6);
+  let bit = shl(1, bit_and(idx, 63));
+  let abm = mem_get_i64(s, 5);
+  mem_set_i64(abm, w, bit_or(mem_get_i64(abm, w), bit));
+  if mem_get_i64(s, 16) != 0 {
+    let mbm = mem_get_i64(s, 6);
+    mem_set_i64(mbm, w, bit_or(mem_get_i64(mbm, w), bit));
+  }
+  mem_set_i64(s, 10, mem_get_i64(s, 10) + 1);
+
+  let ptr = mem_get_i64(s, 3) + idx * mem_get_i64(s, 1);
+  isl_zero_i64(ptr, shr(mem_get_i64(s, 1), 3));
+  let ec = mem_get_i64(s, 11);
+  let eoffs = mem_get_i64(s, 12);
+  let mut k = 0;
+  while k < ec {
+    mem_set_i64(ptr, mem_get_i64(eoffs, k), isl_handle_none());
+    k = k + 1;
+  }
+  let g = mem_get_i64(mem_get_i64(s, 4), idx);
+  return isl_make_handle(g, mem_get_i64(s, 29), idx);
+}
+
+pub fn cslab_live_count(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  return mem_get_i64(s, 10);
+}
+
+pub fn cslab_cap(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  return mem_get_i64(s, 0);
+}
+
+pub fn cslab_phase(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  return mem_get_i64(s, 16);
+}
+
+// 관측성/진단 스냅샷: out6 = [live_cnt, pinned_slots, total_swept, collect_cycles, quarantined_cnt, satb_marks]
+pub fn cslab_stats(s: i64, out6: i64) -> i64 effects { mem } {
+  if s == 0 || out6 == 0 { return 0; }
+  mem_set_i64(out6, 0, mem_get_i64(s, 10));
+  mem_set_i64(out6, 1, mem_get_i64(s, 21));
+  mem_set_i64(out6, 2, mem_get_i64(s, 18));
+  mem_set_i64(out6, 3, mem_get_i64(s, 19));
+  mem_set_i64(out6, 4, mem_get_i64(s, 28));
+  mem_set_i64(out6, 5, mem_get_i64(s, 30));
+  return 1;
+}
+
+// ===================== Tier 3B: Heterogeneous Multi-Type GC Domain =====================
+// 서로 다른 최대 256종 구조체(NodeA <-> NodeB <-> NodeC)가 객체 헤더 0B 그대로 상호 순환 참조!
+// 도메인 헤더 (16 * 8 = 128B):
+//  0: slab_cnt          1: slabs_arr (256*8)   2: wq_slab (wq_cap*8)
+//  3: wq_idx (wq_cap*8) 4: wq_cap              5: wq_head
+//  6: wq_tail           7: gc_phase (0|1|2)    8: sweep_slab_cur
+//  9: sweep_word_cur   10: total_swept        11: collect_cycles
+// 12: satb_marks       13: auto_gc_pct        14: auto_gc_budget
+// 15: auto_gc_triggers
+
+pub fn gcdom_free(dom: i64) -> i64 effects { mem } {
+  if dom == 0 { return 0; }
+  let sc = mem_get_i64(dom, 0);
+  let slabs = mem_get_i64(dom, 1);
+  if slabs != 0 {
+    let mut i = 0;
+    while i < sc {
+      let sl = mem_get_i64(slabs, i);
+      if sl != 0 { cslab_free(sl); }
+      i = i + 1;
+    }
+    mem_free(slabs);
+  }
+  let ws = mem_get_i64(dom, 2); if ws != 0 { mem_free(ws); }
+  let wi = mem_get_i64(dom, 3); if wi != 0 { mem_free(wi); }
+  mem_free(dom);
+  return 0;
+}
+
+pub fn gcdom_new() -> i64 effects { mem, gc } {
+  let dom = mem_alloc(128);
+  if dom == 0 { return 0; }
+  isl_zero_i64(dom, 16);
+  let slabs = mem_alloc(isl_max_dom_slabs() * 8);
+  let init_wq = 4096;
+  let ws = mem_alloc(init_wq * 8);
+  let wi = mem_alloc(init_wq * 8);
+  mem_set_i64(dom, 1, slabs);
+  mem_set_i64(dom, 2, ws);
+  mem_set_i64(dom, 3, wi);
+  mem_set_i64(dom, 4, init_wq);
+  if slabs == 0 || ws == 0 || wi == 0 {
+    gcdom_free(dom);
+    return 0;
+  }
+  isl_zero_i64(slabs, isl_max_dom_slabs());
+  return dom;
+}
+
+fn gcdom_wq_push(dom: i64, sid: i64, idx: i64) -> i64 effects { mem } {
+  let wt = mem_get_i64(dom, 6);
+  let wcap = mem_get_i64(dom, 4);
+  if wt >= wcap {
+    let ncap = wcap * 2;
+    let nws = mem_alloc(ncap * 8);
+    let nwi = mem_alloc(ncap * 8);
+    if nws == 0 || nwi == 0 {
+      if nws != 0 { mem_free(nws); }
+      if nwi != 0 { mem_free(nwi); }
+      return 0;
+    }
+    isl_copy_i64(nws, mem_get_i64(dom, 2), wt);
+    isl_copy_i64(nwi, mem_get_i64(dom, 3), wt);
+    mem_free(mem_get_i64(dom, 2));
+    mem_free(mem_get_i64(dom, 3));
+    mem_set_i64(dom, 2, nws);
+    mem_set_i64(dom, 3, nwi);
+    mem_set_i64(dom, 4, ncap);
+  }
+  mem_set_i64(mem_get_i64(dom, 2), wt, sid);
+  mem_set_i64(mem_get_i64(dom, 3), wt, idx);
+  mem_set_i64(dom, 6, wt + 1);
+  return 1;
+}
+
+fn gcdom_get_slab(dom: i64, sid: i64) -> i64 effects { mem } {
+  if dom == 0 || sid < 0 || sid >= mem_get_i64(dom, 0) { return 0; }
+  return mem_get_i64(mem_get_i64(dom, 1), sid);
+}
+
+// 도메인에 새 구조체 타입 등록 -> slab_id 반환 (실패 시 -1)
+pub fn gcdom_register_type(dom: i64, init_cap: i64, elem_bytes: i64) -> i64 effects { mem, gc } {
+  if dom == 0 { return -1; }
+  let sid = mem_get_i64(dom, 0);
+  if sid >= isl_max_dom_slabs() { return -1; }
+  let sl = cslab_new_with_id(init_cap, elem_bytes, sid);
+  if sl == 0 { return -1; }
+  mem_set_i64(mem_get_i64(dom, 1), sid, sl);
+  mem_set_i64(dom, 0, sid + 1);
+  return sid;
+}
+
+pub fn gcdom_add_edge_field(dom: i64, sid: i64, field_i64_idx: i64) -> i64 effects { mem } {
+  return cslab_add_edge_field(gcdom_get_slab(dom, sid), field_i64_idx);
+}
+
+pub fn gcdom_add_dyn_edge_field(dom: i64, sid: i64, ptr_i64_idx: i64, len_i64_idx: i64) -> i64 effects { mem } {
+  return cslab_add_dyn_edge_field(gcdom_get_slab(dom, sid), ptr_i64_idx, len_i64_idx);
+}
+
+pub fn gcdom_set_auto_gc(dom: i64, pct_threshold: i64, budget_steps: i64) -> i64 effects { mem } {
+  if dom == 0 { return 0; }
+  if pct_threshold <= 0 || budget_steps <= 0 {
+    mem_set_i64(dom, 13, 0);
+    mem_set_i64(dom, 14, 0);
+    return 1;
+  }
+  let mut pct = pct_threshold;
+  if pct > 99 { pct = 99; }
+  mem_set_i64(dom, 13, pct);
+  mem_set_i64(dom, 14, budget_steps);
+  return 1;
+}
+
+pub fn gcdom_shrink(dom: i64) -> i64 effects { mem, gc } {
+  if dom == 0 || mem_get_i64(dom, 7) != 0 { return 0; }
+  let sc = mem_get_i64(dom, 0);
+  let slabs = mem_get_i64(dom, 1);
+  let mut shrunk = 0;
+  let mut i = 0;
+  while i < sc {
+    shrunk = shrunk + cslab_shrink(mem_get_i64(slabs, i));
+    i = i + 1;
+  }
+  return shrunk;
+}
+
+pub fn gcdom_alloc(dom: i64, sid: i64) -> i64 effects { mem, gc } {
+  let sl = gcdom_get_slab(dom, sid);
+  if sl == 0 { return isl_handle_none(); }
+  // 도메인 할당 비례 자동 점진 GC
+  let dpct = mem_get_i64(dom, 13);
+  if dpct > 0 {
+    let sl_cap = mem_get_i64(sl, 0);
+    let sl_live = mem_get_i64(sl, 10);
+    if mem_get_i64(dom, 7) != 0 || sl_live * 100 >= sl_cap * dpct {
+      gcdom_collect_budget(dom, mem_get_i64(dom, 14));
+      mem_set_i64(dom, 15, mem_get_i64(dom, 15) + 1);
+    }
+  }
+  let h = cslab_alloc(sl);
+  if h >= 0 && mem_get_i64(dom, 7) != 0 {
+    // 도메인 점진 GC 도중 신규 할당 객체 즉시 mark 보호
+    let idx = cslab_handle_idx(h);
+    let w = shr(idx, 6);
+    let bit = shl(1, bit_and(idx, 63));
+    let mbm = mem_get_i64(sl, 6);
+    mem_set_i64(mbm, w, bit_or(mem_get_i64(mbm, w), bit));
+  }
+  return h;
+}
+
+pub fn gcdom_get_ptr(dom: i64, h: i64) -> i64 effects { mem } {
+  if dom == 0 || h < 0 { return 0; }
+  return cslab_get_ptr(gcdom_get_slab(dom, cslab_handle_slab(h)), h);
+}
+
+pub fn gcdom_pin(dom: i64, h: i64) -> i64 effects { mem } {
+  if dom == 0 || h < 0 { return 0; }
+  return cslab_pin(gcdom_get_slab(dom, cslab_handle_slab(h)), h);
+}
+
+pub fn gcdom_unpin(dom: i64, h: i64) -> i64 effects { mem } {
+  if dom == 0 || h < 0 { return 0; }
+  return cslab_unpin(gcdom_get_slab(dom, cslab_handle_slab(h)), h);
+}
+
+fn gcdom_mark_handle(dom: i64, h: i64) -> i64 effects { mem } {
+  if h < 0 { return 0; }
+  let sid = cslab_handle_slab(h);
+  let sl = gcdom_get_slab(dom, sid);
+  if sl == 0 { return 0; }
+  let idx = cslab_handle_idx(h);
+  if idx < 0 || idx >= mem_get_i64(sl, 0) { return 0; }
+  if mem_get_i64(mem_get_i64(sl, 4), idx) != cslab_handle_gen(h) { return 0; }
+  let w = shr(idx, 6);
+  let bit = shl(1, bit_and(idx, 63));
+  let am = mem_get_i64(mem_get_i64(sl, 5), w);
+  let mbm = mem_get_i64(sl, 6);
+  let mm = mem_get_i64(mbm, w);
+  if bit_and(am, bit) != 0 && bit_and(mm, bit) == 0 {
+    mem_set_i64(mbm, w, bit_or(mm, bit));
+    gcdom_wq_push(dom, sid, idx);
+    return 1;
+  }
+  return 0;
+}
+
+// 이종 간 엣지 설정 (TypeA -> TypeB 순환 자유 연결 + 도메인 SATB/Dijkstra 점진 쓰기 가드!)
+pub fn gcdom_set_edge(dom: i64, parent_h: i64, field_i64_idx: i64, child_h: i64) -> i64 effects { mem } {
+  let ptr = gcdom_get_ptr(dom, parent_h);
+  if ptr == 0 { return 0; }
+  if mem_get_i64(dom, 7) == 1 {
+    let old_h = mem_get_i64(ptr, field_i64_idx);
+    if old_h >= 0 && gcdom_mark_handle(dom, old_h) != 0 {
+      mem_set_i64(dom, 12, mem_get_i64(dom, 12) + 1);
+    }
+    if child_h >= 0 && gcdom_mark_handle(dom, child_h) != 0 {
+      mem_set_i64(dom, 12, mem_get_i64(dom, 12) + 1);
+    }
+  }
+  mem_set_i64(ptr, field_i64_idx, child_h);
+  return 1;
+}
+
+// 이종 도메인 통합 점진 수거기 (모든 등록 타입의 상호 순환 그래프를 0B 헤더 + SIMD 스위핑으로 완전 추적!)
+pub fn gcdom_collect_budget(dom: i64, budget_steps: i64) -> i64 effects { mem, gc } {
+  if dom == 0 || budget_steps <= 0 { return 0; }
+  let sc = mem_get_i64(dom, 0);
+  if sc <= 0 { return 0; }
+  let slabs = mem_get_i64(dom, 1);
+  let max_g = isl_max_gen();
+
+  let mut phase = mem_get_i64(dom, 7);
+  let mut steps = 0;
+  let mut swept_now = 0;
+
+  // Phase 0: 모든 타입 슬랩의 pin_bm 루트를 도메인 work_q에 시딩
+  if phase == 0 {
+    mem_set_i64(dom, 5, 0);
+    mem_set_i64(dom, 6, 0);
+    let mut sid = 0;
+    while sid < sc {
+      let sl = mem_get_i64(slabs, sid);
+      let nw = mem_get_i64(sl, 2);
+      let abm = mem_get_i64(sl, 5);
+      let mbm = mem_get_i64(sl, 6);
+      let pbm = mem_get_i64(sl, 7);
+      let mut w = 0;
+      while w < nw {
+        let pw = bit_and(mem_get_i64(pbm, w), mem_get_i64(abm, w));
+        mem_set_i64(mbm, w, pw);
+        if pw != 0 {
+          let base_idx = shl(w, 6);
+          let mut b = 0;
+          let mut rem = pw;
+          while rem != 0 && b < 64 {
+            if bit_and(rem, 1) != 0 { gcdom_wq_push(dom, sid, base_idx + b); }
+            rem = shr(rem, 1);
+            b = b + 1;
+          }
+        }
+        w = w + 1;
+      }
+      sid = sid + 1;
+    }
+    mem_set_i64(dom, 7, 1);
+    phase = 1;
+  }
+
+  // Phase 1: 이종 교차 점진 마킹 (TypeA -> TypeB -> Vec<TypeC> -> TypeA 전부 추적!)
+  if phase == 1 {
+    let mut wh = mem_get_i64(dom, 5);
+    while wh < mem_get_i64(dom, 6) && steps < budget_steps {
+      let cur_sid = mem_get_i64(mem_get_i64(dom, 2), wh);
+      let cur_idx = mem_get_i64(mem_get_i64(dom, 3), wh);
+      wh = wh + 1;
+      steps = steps + 1;
+      let sl = mem_get_i64(slabs, cur_sid);
+      let ptr = mem_get_i64(sl, 3) + cur_idx * mem_get_i64(sl, 1);
+      let ec = mem_get_i64(sl, 11);
+      let eoffs = mem_get_i64(sl, 12);
+      let mut k = 0;
+      while k < ec {
+        let ch = mem_get_i64(ptr, mem_get_i64(eoffs, k));
+        if ch >= 0 { gcdom_mark_handle(dom, ch); }
+        k = k + 1;
+      }
+      let dc = mem_get_i64(sl, 22);
+      let dptr_offs = mem_get_i64(sl, 23);
+      let dlen_offs = mem_get_i64(sl, 24);
+      let mut d = 0;
+      while d < dc {
+        let arr_p = mem_get_i64(ptr, mem_get_i64(dptr_offs, d));
+        let arr_n = mem_get_i64(ptr, mem_get_i64(dlen_offs, d));
+        if arr_p != 0 && arr_n > 0 {
+          let mut j = 0;
+          while j < arr_n {
+            let dh = mem_get_i64(arr_p, j);
+            if dh >= 0 { gcdom_mark_handle(dom, dh); }
+            j = j + 1;
+          }
+        }
+        d = d + 1;
+      }
+    }
+    mem_set_i64(dom, 5, wh);
+    if wh >= mem_get_i64(dom, 6) {
+      mem_set_i64(dom, 7, 2);
+      mem_set_i64(dom, 8, 0);
+      mem_set_i64(dom, 9, 0);
+      phase = 2;
+    }
+  }
+
+  // Phase 2: 전 슬랩 SIMD 사이드-비트맵 배치 스위핑(AVX2 vpandn / ARM64 NEON BIC) + 세대 격리!
+  if phase == 2 {
+    let mut sid = mem_get_i64(dom, 8);
+    let mut w = mem_get_i64(dom, 9);
+    while sid < sc && steps < budget_steps {
+      let sl = mem_get_i64(slabs, sid);
+      let nw = mem_get_i64(sl, 2);
+      let gen_arr = mem_get_i64(sl, 4);
+      let abm = mem_get_i64(sl, 5);
+      let mbm = mem_get_i64(sl, 6);
+      let fstk = mem_get_i64(sl, 8);
+      let dbm = mem_get_i64(sl, 32);
+      let mut top = mem_get_i64(sl, 9);
+      let mut live = mem_get_i64(sl, 10);
+      let mut quar = mem_get_i64(sl, 28);
+      let mut sl_swept = 0;
+
+      let rem_w = nw - w;
+      let rem_b = budget_steps - steps;
+      let mut batch_w = rem_w;
+      if rem_b < batch_w { batch_w = rem_b; }
+      if batch_w > 0 {
+        let boff = shl(w, 3);
+        let any_dead = simd_bm_andnot(dbm + boff, abm + boff, mbm + boff, batch_w);
+        let w_end = w + batch_w;
+        if any_dead != 0 {
+          let mut wi = w;
+          while wi < w_end {
+            let dead_w = mem_get_i64(dbm, wi);
+            if dead_w != 0 {
+              let base_idx = shl(wi, 6);
+              let mut b = 0;
+              let mut rem = dead_w;
+              while rem != 0 && b < 64 {
+                if bit_and(rem, 1) != 0 {
+                  let didx = base_idx + b;
+                  let ng = mem_get_i64(gen_arr, didx) + 1;
+                  mem_set_i64(gen_arr, didx, ng);
+                  if ng < max_g {
+                    mem_set_i64(fstk, top, didx);
+                    top = top + 1;
+                  } else {
+                    quar = quar + 1;
+                  }
+                  live = live - 1;
+                  sl_swept = sl_swept + 1;
+                }
+                rem = shr(rem, 1);
+                b = b + 1;
+              }
+            }
+            wi = wi + 1;
+          }
+        }
+        w = w_end;
+        steps = steps + batch_w;
+      }
+      mem_set_i64(sl, 9, top);
+      mem_set_i64(sl, 10, live);
+      mem_set_i64(sl, 18, mem_get_i64(sl, 18) + sl_swept);
+      mem_set_i64(sl, 28, quar);
+      swept_now = swept_now + sl_swept;
+      if w >= nw {
+        sid = sid + 1;
+        w = 0;
+      }
+    }
+    mem_set_i64(dom, 8, sid);
+    mem_set_i64(dom, 9, w);
+    mem_set_i64(dom, 10, mem_get_i64(dom, 10) + swept_now);
+    if sid >= sc {
+      mem_set_i64(dom, 7, 0);
+      mem_set_i64(dom, 11, mem_get_i64(dom, 11) + 1);
+    }
+  }
+  return swept_now;
+}
+
+pub fn gcdom_collect_full(dom: i64) -> i64 effects { mem, gc } {
+  if dom == 0 { return 0; }
+  let mut total = gcdom_collect_budget(dom, 65536);
+  while mem_get_i64(dom, 7) != 0 {
+    total = total + gcdom_collect_budget(dom, 65536);
+  }
+  return total;
+}
+
+pub fn gcdom_live_count(dom: i64) -> i64 effects { mem } {
+  if dom == 0 { return 0; }
+  let sc = mem_get_i64(dom, 0);
+  let slabs = mem_get_i64(dom, 1);
+  let mut sum = 0;
+  let mut i = 0;
+  while i < sc {
+    sum = sum + mem_get_i64(mem_get_i64(slabs, i), 10);
+    i = i + 1;
+  }
+  return sum;
+}
+
+pub fn gcdom_phase(dom: i64) -> i64 effects { mem } {
+  if dom == 0 { return 0; }
+  return mem_get_i64(dom, 7);
+}

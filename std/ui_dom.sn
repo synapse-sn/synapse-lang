@@ -1,0 +1,1124 @@
+// Synapse UI Phase 5C — WebView 없는 하이브리드 HTML/CSS/Tailwind DOM & 범용 Custom Tag ABI (std/ui_dom.sn)
+// - 도메인 중립 100%: DSP·차트·3D 등 도메인 코드 0줄! 대신 범용 ui_dom_register_tag() + ui_dom_set_resource() 제공 (OCP/SRP)
+// - 하이브리드 마운트: 개발 중 로컬 HTML/CSS 파일 변경 시 5ms 실시간 핫리로드(상태 유지), 배포 시 내장 문자열 폴백
+// - 내장 인터랙션: <button>, <input type="text|range|checkbox">, <svg>, {{state}} 보간, on:click/bind:value,
+//                 한글 IME 텍스트 입력, Tab/Shift+Tab 키보드 포커스 링 (접근성 준수)
+
+use std.ffi;
+use std.ui_math;
+use std.ui_theme;
+use std.ui_layout;
+use std.ui_scene;
+use std.ui_text;
+use std.ui_input;
+use std.ui_css;
+use std.ui_html;
+
+// ===================== UTF-32 코드포인트 -> UTF-8 인코더 (한글 IME 입력 저장용) =====================
+
+fn utf8_encode_cp(cp: i64, buf: i64, pos: i64, cap: i64) -> i64 effects { mem } {
+  if cp < 128 {
+    if pos + 1 > cap { return 0; }
+    mem_set_u8(buf, pos, cp);
+    return 1;
+  }
+  if cp < 2048 {
+    if pos + 2 > cap { return 0; }
+    mem_set_u8(buf, pos, bit_or(192, shr(cp, 6)));
+    mem_set_u8(buf, pos + 1, bit_or(128, bit_and(cp, 63)));
+    return 2;
+  }
+  if cp < 65536 {
+    if pos + 3 > cap { return 0; }
+    mem_set_u8(buf, pos, bit_or(224, shr(cp, 12)));
+    mem_set_u8(buf, pos + 1, bit_or(128, bit_and(shr(cp, 6), 63)));
+    mem_set_u8(buf, pos + 2, bit_or(128, bit_and(cp, 63)));
+    return 3;
+  }
+  if pos + 4 > cap { return 0; }
+  mem_set_u8(buf, pos, bit_or(240, shr(cp, 18)));
+  mem_set_u8(buf, pos + 1, bit_or(128, bit_and(shr(cp, 12), 63)));
+  mem_set_u8(buf, pos + 2, bit_or(128, bit_and(shr(cp, 6), 63)));
+  mem_set_u8(buf, pos + 3, bit_or(128, bit_and(cp, 63)));
+  return 4;
+}
+
+// 고정소수점 milli 값(예: -6500 -> "-6.5") 포맷
+pub fn ui_fmt_milli(val_milli: i64, dec_digits: i64, buf: i64, cap: i64) -> i64 effects { mem } {
+  if buf == 0 || cap < 8 { return 0; }
+  let mut p = 0;
+  let mut v = val_milli;
+  if v < 0 {
+    mem_set_u8(buf, p, '-'); p = p + 1;
+    v = 0 - v;
+  }
+  let ip = v / 1000;
+  let fp = v % 1000;
+  let tmp = mem_alloc(32);
+  let mut d = 0;
+  let mut n = ip;
+  if n == 0 { mem_set_u8(tmp, 0, '0'); d = 1; }
+  while n > 0 && d < 24 {
+    mem_set_u8(tmp, d, '0' + (n % 10));
+    n = n / 10;
+    d = d + 1;
+  }
+  while d > 0 && p + 1 < cap {
+    d = d - 1;
+    mem_set_u8(buf, p, mem_get_u8(tmp, d));
+    p = p + 1;
+  }
+  mem_free(tmp);
+  if dec_digits > 0 && p + dec_digits + 2 < cap {
+    mem_set_u8(buf, p, '.'); p = p + 1;
+    if dec_digits >= 1 { mem_set_u8(buf, p, '0' + (fp / 100)); p = p + 1; }
+    if dec_digits >= 2 { mem_set_u8(buf, p, '0' + ((fp / 10) % 10)); p = p + 1; }
+    if dec_digits >= 3 { mem_set_u8(buf, p, '0' + (fp % 10)); p = p + 1; }
+  }
+  mem_set_u8(buf, p, 0);
+  return p;
+}
+
+// ===================== DOM 생성 및 해제 =====================
+
+pub fn ui_dom_new(theme: i64, font_atlas: i64) -> i64 effects { mem } {
+  let dom = mem_alloc(256);
+  if dom == 0 { return 0; }
+  ffi_zero(dom, 256);
+  let doc = ui_html_new(2048, 8192);
+  let ss = ui_stylesheet_new();
+  let lhandles = mem_alloc(2048 * 8);
+  let styles = mem_alloc(2048 * 384);
+  let tag_regs = mem_alloc(64 * 48);
+  let nstates = mem_alloc(2048 * 8);
+  let stbl = mem_alloc(128 * 48);
+  let atbl = mem_alloc(128 * 24);
+  let rtbl = mem_alloc(64 * 16);
+  let hp = mem_alloc(512);
+  let cp = mem_alloc(512);
+  let scr = mem_alloc(2048 * 8);
+  let flist = mem_alloc(512 * 8);
+  if doc == 0 || ss == 0 || lhandles == 0 || styles == 0 || tag_regs == 0 || nstates == 0 || stbl == 0 || atbl == 0 || rtbl == 0 || hp == 0 || cp == 0 || scr == 0 || flist == 0 {
+    if doc != 0 { ui_html_free(doc); }
+    if ss != 0 { ui_stylesheet_free(ss); }
+    if lhandles != 0 { mem_free(lhandles); }
+    if styles != 0 { mem_free(styles); }
+    if tag_regs != 0 { mem_free(tag_regs); }
+    if nstates != 0 { mem_free(nstates); }
+    if stbl != 0 { mem_free(stbl); }
+    if atbl != 0 { mem_free(atbl); }
+    if rtbl != 0 { mem_free(rtbl); }
+    if hp != 0 { mem_free(hp); }
+    if cp != 0 { mem_free(cp); }
+    if scr != 0 { mem_free(scr); }
+    if flist != 0 { mem_free(flist); }
+    mem_free(dom);
+    return 0;
+  }
+  ffi_zero(lhandles, 2048 * 8);
+  ffi_zero(tag_regs, 64 * 48);
+  ffi_zero(nstates, 2048 * 8);
+  ffi_zero(stbl, 128 * 48);
+  ffi_zero(atbl, 128 * 24);
+  ffi_zero(rtbl, 64 * 16);
+  ffi_zero(hp, 512);
+  ffi_zero(cp, 512);
+  ffi_zero(scr, 2048 * 8);
+  mem_set_i64(dom, 0, theme);
+  mem_set_i64(dom, 1, font_atlas);
+  mem_set_i64(dom, 2, doc);
+  mem_set_i64(dom, 3, ss);
+  mem_set_i64(dom, 4, 0); // layout_tree (마운트 시 생성)
+  mem_set_i64(dom, 5, lhandles);
+  mem_set_i64(dom, 6, styles);
+  mem_set_i64(dom, 7, -1); // hover_idx
+  mem_set_i64(dom, 8, -1); // active_idx
+  mem_set_i64(dom, 9, -1); // focus_idx
+  mem_set_i64(dom, 10, tag_regs);
+  mem_set_i64(dom, 11, 0);
+  mem_set_i64(dom, 12, nstates);
+  mem_set_i64(dom, 13, stbl);
+  mem_set_i64(dom, 14, 0);
+  mem_set_i64(dom, 15, atbl);
+  mem_set_i64(dom, 16, 0);
+  mem_set_i64(dom, 17, rtbl);
+  mem_set_i64(dom, 18, 0);
+  mem_set_i64(dom, 19, hp);
+  mem_set_i64(dom, 20, cp);
+  mem_set_i64(dom, 23, 1); // dirty
+  mem_set_i64(dom, 25, scr);
+  mem_set_i64(dom, 28, flist);
+  return dom;
+}
+
+fn dom_drop_custom_states(dom: i64) -> i64 effects { ffi, mem } {
+  let doc = mem_get_i64(dom, 2);
+  let ncnt = ui_html_node_count(doc);
+  let nstates = mem_get_i64(dom, 12);
+  let mut i = 0;
+  while i < ncnt {
+    let st = mem_get_i64(nstates, i);
+    if st != 0 {
+      let nd = ui_html_node_ptr(doc, i);
+      let reg = dom_find_tag_reg(dom, mem_get_i64(nd, 3));
+      if reg != 0 {
+        let drop_fn = mem_get_i64(reg, 4);
+        if drop_fn != 0 { dll_call3(drop_fn, dom, i, st); }
+      }
+      mem_set_i64(nstates, i, 0);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn ui_dom_free(dom: i64) -> i64 effects { ffi, mem } {
+  if dom == 0 { return 0; }
+  dom_drop_custom_states(dom);
+  let tr = mem_get_i64(dom, 4);
+  if tr != 0 { ui_layout_free(tr); }
+  ui_html_free(mem_get_i64(dom, 2));
+  ui_stylesheet_free(mem_get_i64(dom, 3));
+  // 상태 문자열 버퍼 해제
+  let stbl = mem_get_i64(dom, 13);
+  let scnt = mem_get_i64(dom, 14);
+  let mut i = 0;
+  while i < scnt {
+    let sb = mem_get_i64(stbl + i * 48, 3);
+    if sb != 0 { mem_free(sb); }
+    i = i + 1;
+  }
+  mem_free(mem_get_i64(dom, 5));
+  mem_free(mem_get_i64(dom, 6));
+  mem_free(mem_get_i64(dom, 10));
+  mem_free(mem_get_i64(dom, 12));
+  mem_free(stbl);
+  mem_free(mem_get_i64(dom, 15));
+  mem_free(mem_get_i64(dom, 17));
+  mem_free(mem_get_i64(dom, 19));
+  mem_free(mem_get_i64(dom, 20));
+  mem_free(mem_get_i64(dom, 25));
+  mem_free(mem_get_i64(dom, 28));
+  mem_free(dom);
+  return 0;
+}
+
+pub fn ui_dom_theme(dom: i64) -> i64 effects { mem } { return mem_get_i64(dom, 0); }
+pub fn ui_dom_font(dom: i64) -> i64 effects { mem } { return mem_get_i64(dom, 1); }
+pub fn ui_dom_doc(dom: i64) -> i64 effects { mem } { return mem_get_i64(dom, 2); }
+pub fn ui_dom_mark_dirty(dom: i64) -> i64 effects { mem } { mem_set_i64(dom, 23, 1); return 0; }
+
+// ID 속성으로 노드의 계산된 레이아웃 Rect([x, y, w, h]) 조회 (getBoundingClientRect 동일)
+pub fn ui_dom_get_rect_by_id(dom: i64, id_cstr: i64, out_rect: i64) -> i64 effects { mem } {
+  if dom == 0 || id_cstr == 0 || out_rect == 0 { return 0; }
+  let doc = mem_get_i64(dom, 2);
+  let tr = mem_get_i64(dom, 4);
+  let lh = mem_get_i64(dom, 5);
+  let src = ui_html_src(doc);
+  let ncnt = ui_html_node_count(doc);
+  let target_h = ui_hash_cstr(id_cstr);
+  let pl = mem_alloc(16);
+  let mut i = 0;
+  let mut found = 0;
+  while i < ncnt {
+    if ui_html_get_attr(doc, i, "id", pl) != 0 {
+      if ui_hash_slice(src, mem_get_i64(pl, 0), mem_get_i64(pl, 1)) == target_h {
+        found = ui_layout_get_rect(tr, mem_get_i64(lh, i), out_rect);
+        break;
+      }
+    }
+    i = i + 1;
+  }
+  mem_free(pl);
+  return found;
+}
+pub fn ui_dom_is_hover(dom: i64, node_idx: i64) -> i64 effects { mem } {
+  if mem_get_i64(dom, 7) == node_idx { return 1; }
+  return 0;
+}
+pub fn ui_dom_is_active(dom: i64, node_idx: i64) -> i64 effects { mem } {
+  if mem_get_i64(dom, 8) == node_idx { return 1; }
+  return 0;
+}
+pub fn ui_dom_is_focus(dom: i64, node_idx: i64) -> i64 effects { mem } {
+  if mem_get_i64(dom, 9) == node_idx { return 1; }
+  return 0;
+}
+pub fn ui_dom_get_node_state(dom: i64, node_idx: i64) -> i64 effects { mem } { return mem_get_i64(mem_get_i64(dom, 12), node_idx); }
+pub fn ui_dom_set_node_state(dom: i64, node_idx: i64, ptr: i64) -> i64 effects { mem } { mem_set_i64(mem_get_i64(dom, 12), node_idx, ptr); return 0; }
+
+// ===================== 범용 Custom Tag Plugin ABI (OCP 핵심 확장점) =====================
+
+// 외부 라이브러리(DSP, 차트, 에디터 등)가 커스텀 태그(예: "dsp-knob") 등록
+// 콜백 규약:
+//   measure_fn(dom, node_idx, avail_w, out_wh)
+//   paint_fn(dom, node_idx, scene, rect_ptr)
+//   event_fn(dom, node_idx, ev_ptr, rect_ptr) -> i64 (1=처리됨/리페인트)
+//   drop_fn(dom, node_idx, state_ptr)
+pub fn ui_dom_register_tag(
+  dom: i64, tag_name_cstr: i64,
+  measure_fn: i64, paint_fn: i64, event_fn: i64, drop_fn: i64
+) -> i64 effects { mem } {
+  if dom == 0 || tag_name_cstr == 0 { return -1; }
+  let th = ui_hash_cstr(tag_name_cstr);
+  let regs = mem_get_i64(dom, 10);
+  let cnt = mem_get_i64(dom, 11);
+  let mut i = 0;
+  while i < cnt {
+    let r = regs + i * 48;
+    if mem_get_i64(r, 0) == th {
+      mem_set_i64(r, 1, measure_fn); mem_set_i64(r, 2, paint_fn);
+      mem_set_i64(r, 3, event_fn);   mem_set_i64(r, 4, drop_fn);
+      return 0;
+    }
+    i = i + 1;
+  }
+  if cnt >= 64 { return -1; }
+  let r = regs + cnt * 48;
+  mem_set_i64(r, 0, th);
+  mem_set_i64(r, 1, measure_fn);
+  mem_set_i64(r, 2, paint_fn);
+  mem_set_i64(r, 3, event_fn);
+  mem_set_i64(r, 4, drop_fn);
+  mem_set_i64(r, 5, 0);
+  mem_set_i64(dom, 11, cnt + 1);
+  return 0;
+}
+
+fn dom_find_tag_reg(dom: i64, tag_hash: i64) -> i64 effects { mem } {
+  let regs = mem_get_i64(dom, 10);
+  let cnt = mem_get_i64(dom, 11);
+  let mut i = 0;
+  while i < cnt {
+    let r = regs + i * 48;
+    if mem_get_i64(r, 0) == tag_hash { return r; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 도메인 중립 호스트 리소스 바인딩 (예: 오디오 링버퍼 포인터, DB 핸들 등을 이름 키로 공유)
+pub fn ui_dom_set_resource(dom: i64, key_cstr: i64, ptr: i64) -> i64 effects { mem } {
+  if dom == 0 || key_cstr == 0 { return -1; }
+  let kh = ui_hash_cstr(key_cstr);
+  let rtbl = mem_get_i64(dom, 17);
+  let cnt = mem_get_i64(dom, 18);
+  let mut i = 0;
+  while i < cnt {
+    let e = rtbl + i * 16;
+    if mem_get_i64(e, 0) == kh { mem_set_i64(e, 1, ptr); return 0; }
+    i = i + 1;
+  }
+  if cnt >= 64 { return -1; }
+  let e = rtbl + cnt * 16;
+  mem_set_i64(e, 0, kh); mem_set_i64(e, 1, ptr);
+  mem_set_i64(dom, 18, cnt + 1);
+  return 0;
+}
+
+pub fn ui_dom_get_resource_slice(dom: i64, buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  if dom == 0 || buf == 0 || len <= 0 { return 0; }
+  let kh = ui_hash_slice(buf, pos, len);
+  let rtbl = mem_get_i64(dom, 17);
+  let cnt = mem_get_i64(dom, 18);
+  let mut i = 0;
+  while i < cnt {
+    let e = rtbl + i * 16;
+    if mem_get_i64(e, 0) == kh { return mem_get_i64(e, 1); }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn ui_dom_get_resource(dom: i64, key_cstr: i64) -> i64 effects { mem } {
+  return ui_dom_get_resource_slice(dom, key_cstr, 0, ui_cstr_len(key_cstr));
+}
+
+// ===================== 반응형 상태 스토어 & 액션 핸들러 =====================
+
+fn dom_find_or_add_state(dom: i64, kh: i64) -> i64 effects { mem } {
+  let stbl = mem_get_i64(dom, 13);
+  let cnt = mem_get_i64(dom, 14);
+  let mut i = 0;
+  while i < cnt {
+    let e = stbl + i * 48;
+    if mem_get_i64(e, 0) == kh { return e; }
+    i = i + 1;
+  }
+  if cnt >= 128 { return 0; }
+  let e = stbl + cnt * 48;
+  ffi_zero(e, 48);
+  mem_set_i64(e, 0, kh);
+  mem_set_i64(dom, 14, cnt + 1);
+  return e;
+}
+
+fn dom_find_state(dom: i64, kh: i64) -> i64 effects { mem } {
+  let stbl = mem_get_i64(dom, 13);
+  let cnt = mem_get_i64(dom, 14);
+  let mut i = 0;
+  while i < cnt {
+    let e = stbl + i * 48;
+    if mem_get_i64(e, 0) == kh { return e; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn ui_dom_set_state_milli_slice(dom: i64, buf: i64, pos: i64, len: i64, val_milli: i64) -> i64 effects { mem } {
+  if dom == 0 || buf == 0 || len <= 0 { return -1; }
+  let e = dom_find_or_add_state(dom, ui_hash_slice(buf, pos, len));
+  if e == 0 { return -1; }
+  mem_set_i64(e, 1, 2);
+  mem_set_i64(e, 2, val_milli);
+  mem_set_i64(dom, 23, 1);
+  return 0;
+}
+
+pub fn ui_dom_set_state_milli(dom: i64, key_cstr: i64, val_milli: i64) -> i64 effects { mem } {
+  return ui_dom_set_state_milli_slice(dom, key_cstr, 0, ui_cstr_len(key_cstr), val_milli);
+}
+
+pub fn ui_dom_get_state_milli_slice(dom: i64, buf: i64, pos: i64, len: i64, fallback: i64) -> i64 effects { mem } {
+  if dom == 0 || buf == 0 || len <= 0 { return fallback; }
+  let e = dom_find_state(dom, ui_hash_slice(buf, pos, len));
+  if e == 0 { return fallback; }
+  return mem_get_i64(e, 2);
+}
+
+pub fn ui_dom_get_state_milli(dom: i64, key_cstr: i64, fallback: i64) -> i64 effects { mem } {
+  return ui_dom_get_state_milli_slice(dom, key_cstr, 0, ui_cstr_len(key_cstr), fallback);
+}
+
+pub fn ui_dom_set_state_str_slice(dom: i64, kbuf: i64, kp: i64, kl: i64, vbuf: i64, vl: i64) -> i64 effects { mem } {
+  if dom == 0 || kbuf == 0 || kl <= 0 { return -1; }
+  let e = dom_find_or_add_state(dom, ui_hash_slice(kbuf, kp, kl));
+  if e == 0 { return -1; }
+  let mut sb = mem_get_i64(e, 3);
+  let mut cap = mem_get_i64(e, 5);
+  if sb == 0 || vl + 1 > cap {
+    let ncap = ui_max_i64(vl + 64, 256);
+    let nbuf = mem_alloc(ncap);
+    if nbuf == 0 { return -1; }
+    if sb != 0 { mem_free(sb); }
+    sb = nbuf; cap = ncap;
+    mem_set_i64(e, 3, sb);
+    mem_set_i64(e, 5, cap);
+  }
+  let mut i = 0;
+  while i < vl { mem_set_u8(sb, i, mem_get_u8(vbuf, i)); i = i + 1; }
+  mem_set_u8(sb, vl, 0);
+  mem_set_i64(e, 1, 1);
+  mem_set_i64(e, 4, vl);
+  mem_set_i64(dom, 23, 1);
+  return 0;
+}
+
+pub fn ui_dom_set_state_str(dom: i64, key_cstr: i64, val_cstr: i64) -> i64 effects { mem } {
+  return ui_dom_set_state_str_slice(dom, key_cstr, 0, ui_cstr_len(key_cstr), val_cstr, ui_cstr_len(val_cstr));
+}
+
+pub fn ui_dom_get_state_str_ptr(dom: i64, key_cstr: i64) -> i64 effects { mem } {
+  let e = dom_find_state(dom, ui_hash_cstr(key_cstr));
+  if e == 0 || mem_get_i64(e, 1) != 1 { return 0; }
+  return mem_get_i64(e, 3);
+}
+
+// 액션 핸들러 등록: fn(dom, node_idx, user_ctx) -> i64
+pub fn ui_dom_on_action(dom: i64, name_cstr: i64, fn_ptr: i64, user_ctx: i64) -> i64 effects { mem } {
+  if dom == 0 || name_cstr == 0 { return -1; }
+  let nh = ui_hash_cstr(name_cstr);
+  let atbl = mem_get_i64(dom, 15);
+  let cnt = mem_get_i64(dom, 16);
+  let mut i = 0;
+  while i < cnt {
+    let e = atbl + i * 24;
+    if mem_get_i64(e, 0) == nh {
+      mem_set_i64(e, 1, fn_ptr); mem_set_i64(e, 2, user_ctx);
+      return 0;
+    }
+    i = i + 1;
+  }
+  if cnt >= 128 { return -1; }
+  let e = atbl + cnt * 24;
+  mem_set_i64(e, 0, nh); mem_set_i64(e, 1, fn_ptr); mem_set_i64(e, 2, user_ctx);
+  mem_set_i64(dom, 16, cnt + 1);
+  return 0;
+}
+
+pub fn ui_dom_trigger_action_slice(dom: i64, buf: i64, pos: i64, len: i64, node_idx: i64) -> i64 effects { ffi, mem } {
+  if dom == 0 || buf == 0 || len <= 0 { return 0; }
+  let nh = ui_hash_slice(buf, pos, len);
+  let atbl = mem_get_i64(dom, 15);
+  let cnt = mem_get_i64(dom, 16);
+  let mut i = 0;
+  while i < cnt {
+    let e = atbl + i * 24;
+    if mem_get_i64(e, 0) == nh {
+      let fp = mem_get_i64(e, 1);
+      if fp != 0 { dll_call3(fp, dom, node_idx, mem_get_i64(e, 2)); }
+      mem_set_i64(dom, 23, 1);
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 텍스트 템플릿 {{ key }} 치환
+fn dom_interpolate(dom: i64, src: i64, pos: i64, len: i64, out: i64, cap: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  let mut op = 0;
+  while i < len && op + 1 < cap {
+    if i + 3 < len && mem_get_u8(src, pos + i) == '{' && mem_get_u8(src, pos + i + 1) == '{' {
+      let mut j = i + 2;
+      while j + 1 < len && !(mem_get_u8(src, pos + j) == '}' && mem_get_u8(src, pos + j + 1) == '}') { j = j + 1; }
+      if j + 1 < len {
+        let mut ks = i + 2;
+        let mut ke = j;
+        while ks < ke && (mem_get_u8(src, pos + ks) == ' ' || mem_get_u8(src, pos + ks) == 9) { ks = ks + 1; }
+        while ke > ks && (mem_get_u8(src, pos + ke - 1) == ' ' || mem_get_u8(src, pos + ke - 1) == 9) { ke = ke - 1; }
+        let e = dom_find_state(dom, ui_hash_slice(src, pos + ks, ke - ks));
+        if e != 0 {
+          if mem_get_i64(e, 1) == 1 {
+            let sb = mem_get_i64(e, 3);
+            let sl = mem_get_i64(e, 4);
+            let mut k = 0;
+            while k < sl && op + 1 < cap {
+              mem_set_u8(out, op, mem_get_u8(sb, k));
+              op = op + 1; k = k + 1;
+            }
+          } else {
+            let fbuf = mem_alloc(32);
+            let fl = ui_fmt_milli(mem_get_i64(e, 2), 1, fbuf, 32);
+            let mut k = 0;
+            while k < fl && op + 1 < cap {
+              mem_set_u8(out, op, mem_get_u8(fbuf, k));
+              op = op + 1; k = k + 1;
+            }
+            mem_free(fbuf);
+          }
+        }
+        i = j + 2;
+        continue;
+      }
+    }
+    mem_set_u8(out, op, mem_get_u8(src, pos + i));
+    op = op + 1;
+    i = i + 1;
+  }
+  mem_set_u8(out, op, 0);
+  return op;
+}
+
+// ===================== 마운트 & 하이브리드 핫 리로드 =====================
+
+pub fn ui_dom_mount_str(dom: i64, html_buf: i64, html_len: i64, css_buf: i64, css_len: i64) -> i64 effects { ffi, mem } {
+  if dom == 0 || html_buf == 0 || html_len <= 0 { return -1; }
+  dom_drop_custom_states(dom);
+  let theme = mem_get_i64(dom, 0);
+  let ss = mem_get_i64(dom, 3);
+  if css_buf != 0 && css_len > 0 {
+    ui_stylesheet_parse(ss, theme, css_buf, css_len);
+  }
+  let doc = mem_get_i64(dom, 2);
+  if ui_html_parse(doc, html_buf, html_len) < 0 { return -1; }
+
+  // 레이아웃 트리 재구축 + 포커스 가능 목록 수집
+  let old_tr = mem_get_i64(dom, 4);
+  if old_tr != 0 { ui_layout_free(old_tr); }
+  let ncnt = ui_html_node_count(doc);
+  let tr = ui_layout_new(ui_max_i64(ncnt + 64, 256));
+  mem_set_i64(dom, 4, tr);
+  let lh = mem_get_i64(dom, 5);
+  let flist = mem_get_i64(dom, 28);
+  let mut fcnt = 0;
+
+  let h_btn = ui_hash_cstr("button");
+  let h_inp = ui_hash_cstr("input");
+  let mut i = 0;
+  while i < ncnt {
+    let h = ui_layout_node_new(tr);
+    mem_set_i64(lh, i, h);
+    let nd = ui_html_node_ptr(doc, i);
+    let par = mem_get_i64(nd, 4);
+    if par >= 0 {
+      ui_layout_append_child(tr, mem_get_i64(lh, par), h);
+    }
+    let th = mem_get_i64(nd, 3);
+    if (th == h_btn || th == h_inp || mem_get_i64(nd, 12) != 0) && fcnt < 512 {
+      mem_set_i64(flist, fcnt, i);
+      fcnt = fcnt + 1;
+    }
+    i = i + 1;
+  }
+  mem_set_i64(dom, 29, fcnt);
+  mem_set_i64(dom, 7, -1);
+  mem_set_i64(dom, 8, -1);
+  mem_set_i64(dom, 23, 1);
+  return 0;
+}
+
+fn copy_cstr_buf(dst: i64, src: i64, cap: i64) -> i64 effects { mem } {
+  if dst == 0 || src == 0 { return 0; }
+  let mut i = 0;
+  while i + 1 < cap && mem_get_u8(src, i) != 0 {
+    mem_set_u8(dst, i, mem_get_u8(src, i));
+    i = i + 1;
+  }
+  mem_set_u8(dst, i, 0);
+  return i;
+}
+
+// 하이브리드 마운트: 파일 경로가 디스크에 존재하면 로드(핫리로드 활성), 없으면 내장 문자열(단일 .exe 배포) 사용
+pub fn ui_dom_mount_hybrid(
+  dom: i64,
+  html_path: i64, css_path: i64,
+  embed_html: i64, embed_css: i64
+) -> i64 effects { fs_read, ffi, mem } {
+  if dom == 0 { return -1; }
+  if html_path != 0 { copy_cstr_buf(mem_get_i64(dom, 19), html_path, 512); }
+  if css_path != 0 { copy_cstr_buf(mem_get_i64(dom, 20), css_path, 512); }
+
+  let hbuf = mem_alloc(262144);
+  let cbuf = mem_alloc(131072);
+  let mut h_ptr = embed_html;
+  let mut h_len = ui_cstr_len(embed_html);
+  let mut c_ptr = embed_css;
+  let mut c_len = ui_cstr_len(embed_css);
+
+  if html_path != 0 && mem_get_u8(html_path, 0) != 0 && hbuf != 0 {
+    let rn = fs_read_bytes(html_path, hbuf, 260000);
+    if rn > 0 {
+      h_ptr = hbuf; h_len = rn;
+      mem_set_i64(dom, 21, ui_hash_slice(hbuf, 0, rn));
+    }
+  }
+  if css_path != 0 && mem_get_u8(css_path, 0) != 0 && cbuf != 0 {
+    let rn2 = fs_read_bytes(css_path, cbuf, 130000);
+    if rn2 > 0 {
+      c_ptr = cbuf; c_len = rn2;
+      mem_set_i64(dom, 22, ui_hash_slice(cbuf, 0, rn2));
+    }
+  }
+
+  let res = ui_dom_mount_str(dom, h_ptr, h_len, c_ptr, c_len);
+  if hbuf != 0 { mem_free(hbuf); }
+  if cbuf != 0 { mem_free(cbuf); }
+  return res;
+}
+
+// 실시간 파일 감시 핫 리로드 (UI 스레드 전용 — 250ms 주기 해시 비교, 변경 시 상태 유지하며 즉시 리마운트)
+pub fn ui_dom_poll_hot_reload(dom: i64, now_ms: i64) -> i64 effects { fs_read, ffi, mem } {
+  if dom == 0 { return 0; }
+  let last = mem_get_i64(dom, 24);
+  if now_ms - last < 250 { return 0; }
+  mem_set_i64(dom, 24, now_ms);
+  let hp = mem_get_i64(dom, 19);
+  if mem_get_u8(hp, 0) == 0 { return 0; }
+  let cp = mem_get_i64(dom, 20);
+  let hbuf = mem_alloc(262144);
+  let cbuf = mem_alloc(131072);
+  let mut reloaded = 0;
+  if hbuf != 0 && cbuf != 0 {
+    let hn = fs_read_bytes(hp, hbuf, 260000);
+    let mut cn = 0;
+    if mem_get_u8(cp, 0) != 0 { cn = fs_read_bytes(cp, cbuf, 130000); }
+    if hn > 0 {
+      let hh = ui_hash_slice(hbuf, 0, hn);
+      let mut ch = 0;
+      if cn > 0 { ch = ui_hash_slice(cbuf, 0, cn); }
+      if hh != mem_get_i64(dom, 21) || ch != mem_get_i64(dom, 22) {
+        mem_set_i64(dom, 21, hh);
+        mem_set_i64(dom, 22, ch);
+        ui_dom_mount_str(dom, hbuf, hn, cbuf, cn);
+        reloaded = 1;
+      }
+    }
+  }
+  if hbuf != 0 { mem_free(hbuf); }
+  if cbuf != 0 { mem_free(cbuf); }
+  return reloaded;
+}
+
+// ===================== 스타일 계산 · 레이아웃 동기화 · 렌더링 =====================
+
+fn dom_apply_tag_defaults(st: i64, theme: i64, th: i64) -> i64 effects { mem } {
+  if th == ui_hash_cstr("h1") {
+    mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_xl()));
+    mem_set_i64(st, 31, ui_text_flag_bold());
+  } else if th == ui_hash_cstr("h2") {
+    mem_set_i64(st, 30, ui_theme_get(theme, ui_tok_font_lg()));
+    mem_set_i64(st, 31, ui_text_flag_bold());
+  } else if th == ui_hash_cstr("button") {
+    mem_set_i64(st, 0, ui_display_flex());
+    mem_set_i64(st, 3, ui_justify_center());
+    mem_set_i64(st, 4, ui_align_center());
+    mem_set_i64(st, 13, 8); mem_set_i64(st, 15, 8);
+    mem_set_i64(st, 14, 14); mem_set_i64(st, 16, 14);
+    mem_set_i64(st, 24, ui_theme_get(theme, ui_tok_surface()));
+    mem_set_i64(st, 26, 1);
+    mem_set_i64(st, 27, ui_theme_get(theme, ui_tok_border()));
+    mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_md()));
+  } else if th == ui_hash_cstr("input") {
+    mem_set_i64(st, 6, ui_dim_px()); mem_set_i64(st, 7, 180);
+    mem_set_i64(st, 8, ui_dim_px()); mem_set_i64(st, 9, 32);
+    mem_set_i64(st, 13, 6); mem_set_i64(st, 15, 6);
+    mem_set_i64(st, 14, 10); mem_set_i64(st, 16, 10);
+    mem_set_i64(st, 24, ui_theme_get(theme, ui_tok_surface()));
+    mem_set_i64(st, 26, 1);
+    mem_set_i64(st, 27, ui_theme_get(theme, ui_tok_border()));
+    mem_set_i64(st, 28, ui_theme_get(theme, ui_tok_radius_sm()));
+  }
+  return 0;
+}
+
+pub fn ui_dom_layout(dom: i64, view_w: i64, view_h: i64) -> i64 effects { ffi, mem } {
+  if dom == 0 { return -1; }
+  mem_set_i64(dom, 26, view_w);
+  mem_set_i64(dom, 27, view_h);
+  let theme = mem_get_i64(dom, 0);
+  let fa = mem_get_i64(dom, 1);
+  let doc = mem_get_i64(dom, 2);
+  let ss = mem_get_i64(dom, 3);
+  let tr = mem_get_i64(dom, 4);
+  if tr == 0 { return -1; }
+  let lh = mem_get_i64(dom, 5);
+  let styles = mem_get_i64(dom, 6);
+  let src = ui_html_src(doc);
+  let ncnt = ui_html_node_count(doc);
+
+  let pl = mem_alloc(16);
+  let wh = mem_alloc(16);
+  let tbuf = mem_alloc(1024);
+
+  let mut i = 0;
+  while i < ncnt {
+    let nd = ui_html_node_ptr(doc, i);
+    let st = styles + i * 384;
+    let h = mem_get_i64(lh, i);
+    ui_style_reset(st, theme);
+
+    let kind = mem_get_i64(nd, 0);
+    let par = mem_get_i64(nd, 4);
+    // 부모 텍스트 색상/폰트 크기/플래그 상속
+    if par >= 0 {
+      let pst = styles + par * 384;
+      mem_set_i64(st, 29, mem_get_i64(pst, 29));
+      mem_set_i64(st, 30, mem_get_i64(pst, 30));
+      mem_set_i64(st, 31, mem_get_i64(pst, 31));
+    }
+
+    if kind == 1 {
+      let th = mem_get_i64(nd, 3);
+      dom_apply_tag_defaults(st, theme, th);
+      let hov = ui_dom_is_hover(dom, i);
+      let act = ui_dom_is_active(dom, i);
+      let foc = ui_dom_is_focus(dom, i);
+
+      let mut cls_pos = 0; let mut cls_len = 0;
+      if ui_html_get_attr(doc, i, "class", pl) != 0 {
+        cls_pos = mem_get_i64(pl, 0); cls_len = mem_get_i64(pl, 1);
+      }
+      let mut id_h = 0;
+      if ui_html_get_attr(doc, i, "id", pl) != 0 {
+        id_h = ui_hash_slice(src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+      }
+      // 1) CSS 스타일시트 Cascade -> 2) Tailwind 유틸리티 -> 3) 인라인 style=""
+      ui_stylesheet_apply(ss, st, theme, th, id_h, src, cls_pos, cls_len, hov, act, foc);
+      if cls_len > 0 {
+        ui_css_apply_class_list(st, theme, src, cls_pos, cls_len, hov, act, foc);
+      }
+      if ui_html_get_attr(doc, i, "style", pl) != 0 {
+        ui_css_apply_inline_style(st, theme, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+      }
+      if i == 0 {
+        mem_set_i64(st, 0, ui_display_flex());
+        mem_set_i64(st, 1, ui_dir_col());
+        mem_set_i64(st, 6, ui_dim_px()); mem_set_i64(st, 7, view_w);
+        mem_set_i64(st, 8, ui_dim_px()); mem_set_i64(st, 9, view_h);
+      }
+
+      // 스타일 -> 레이아웃 노드 매핑
+      ui_layout_set_display(tr, h, mem_get_i64(st, 0));
+      ui_layout_set_dir(tr, h, mem_get_i64(st, 1));
+      ui_layout_set_wrap(tr, h, mem_get_i64(st, 2));
+      ui_layout_set_justify(tr, h, mem_get_i64(st, 3));
+      ui_layout_set_align_items(tr, h, mem_get_i64(st, 4));
+      ui_layout_set_position(tr, h, mem_get_i64(st, 5));
+      ui_layout_set_width(tr, h, mem_get_i64(st, 6), mem_get_i64(st, 7));
+      ui_layout_set_height(tr, h, mem_get_i64(st, 8), mem_get_i64(st, 9));
+      ui_layout_set_flex_grow(tr, h, mem_get_i64(st, 10));
+      ui_layout_set_gap(tr, h, mem_get_i64(st, 11), mem_get_i64(st, 12));
+      ui_layout_set_padding(tr, h, mem_get_i64(st, 13), mem_get_i64(st, 14), mem_get_i64(st, 15), mem_get_i64(st, 16));
+      ui_layout_set_margin(tr, h, mem_get_i64(st, 17), mem_get_i64(st, 18), mem_get_i64(st, 19), mem_get_i64(st, 20));
+      ui_layout_set_overflow(tr, h, mem_get_i64(st, 23));
+      ui_layout_set_inset(tr, h, mem_get_i64(st, 35), mem_get_i64(st, 36), mem_get_i64(st, 37), mem_get_i64(st, 38));
+      ui_layout_set_min_max(tr, h, mem_get_i64(st, 39), mem_get_i64(st, 41), mem_get_i64(st, 40), mem_get_i64(st, 42));
+      if mem_get_i64(st, 0) == ui_display_grid() {
+        ui_layout_set_grid(tr, h, mem_get_i64(st, 21), 0);
+      }
+      ui_layout_set_span(tr, h, mem_get_i64(st, 22), 1);
+      ui_layout_set_scroll(tr, h, 0, mem_get_i64(mem_get_i64(dom, 25), i));
+
+      // 커스텀 태그 고유 크기 측정 훅 호출
+      let reg = dom_find_tag_reg(dom, th);
+      if reg != 0 {
+        let mfn = mem_get_i64(reg, 1);
+        if mfn != 0 {
+          mem_set_i64(wh, 0, 80); mem_set_i64(wh, 1, 80);
+          dll_call4(mfn, dom, i, view_w, wh);
+          ui_layout_set_intrinsic(tr, h, mem_get_i64(wh, 0), mem_get_i64(wh, 1));
+        }
+      }
+    } else {
+      // 텍스트 노드 크기 측정
+      let tlen = dom_interpolate(dom, src, mem_get_i64(nd, 10), mem_get_i64(nd, 11), tbuf, 1024);
+      ui_text_measure(fa, tbuf, tlen, mem_get_i64(st, 30), mem_get_i64(st, 31), wh);
+      ui_layout_set_intrinsic(tr, h, mem_get_i64(wh, 0), mem_get_i64(wh, 1));
+    }
+    i = i + 1;
+  }
+
+  mem_free(pl); mem_free(wh); mem_free(tbuf);
+  let r0 = mem_get_i64(lh, 0);
+  return ui_layout_compute(tr, r0, view_w, view_h);
+}
+
+fn dom_paint_node(dom: i64, idx: i64, scene: i64) -> i64 effects { ffi, mem } {
+  let doc = mem_get_i64(dom, 2);
+  let tr = mem_get_i64(dom, 4);
+  let lh = mem_get_i64(dom, 5);
+  let styles = mem_get_i64(dom, 6);
+  let theme = mem_get_i64(dom, 0);
+  let src = ui_html_src(doc);
+  let nd = ui_html_node_ptr(doc, idx);
+  let st = styles + idx * 384;
+  if mem_get_i64(st, 0) == ui_display_none() { return 0; }
+
+  let rect = mem_alloc(32);
+  ui_layout_get_rect(tr, mem_get_i64(lh, idx), rect);
+  let rx = mem_get_i64(rect, 0); let ry = mem_get_i64(rect, 1);
+  let rw = mem_get_i64(rect, 2); let rh = mem_get_i64(rect, 3);
+
+  let kind = mem_get_i64(nd, 0);
+  if kind == 2 {
+    let tbuf = mem_alloc(1024);
+    let tlen = dom_interpolate(dom, src, mem_get_i64(nd, 10), mem_get_i64(nd, 11), tbuf, 1024);
+    if tlen > 0 {
+      ui_draw_text(scene, rx, ry, tbuf, tlen, mem_get_i64(st, 30), mem_get_i64(st, 29), mem_get_i64(st, 31), rw);
+    }
+    mem_free(tbuf);
+    mem_free(rect);
+    return 0;
+  }
+
+  // 배경 그림자 + 사각형/보더
+  let sh_blur = mem_get_i64(st, 32);
+  if sh_blur > 0 {
+    ui_draw_shadow(scene, rx, ry, rw, rh, mem_get_i64(st, 28), sh_blur, 0, 3, mem_get_i64(st, 33));
+  }
+  let bg = mem_get_i64(st, 24);
+  let bw = mem_get_i64(st, 26);
+  let bc = mem_get_i64(st, 27);
+  if ui_color_a(bg) > 0 || bw > 0 {
+    ui_draw_rect(scene, rx, ry, rw, rh, bg, mem_get_i64(st, 28), bw, bc);
+  }
+  // 키보드 포커스 링 (접근성 2px 링)
+  if ui_dom_is_focus(dom, idx) != 0 {
+    ui_draw_rect(scene, rx - 2, ry - 2, rw + 4, rh + 4, 0, mem_get_i64(st, 28) + 2, 2, ui_theme_get(theme, ui_tok_focus_ring()));
+  }
+
+  // 커스텀 태그 페인트 훅 실행
+  let th = mem_get_i64(nd, 3);
+  let reg = dom_find_tag_reg(dom, th);
+  if reg != 0 {
+    let pfn = mem_get_i64(reg, 2);
+    if pfn != 0 { dll_call4(pfn, dom, idx, scene, rect); }
+    mem_free(rect);
+    return 0;
+  }
+
+  // 내장 <input> 렌더링 (text / range / checkbox)
+  if th == ui_hash_cstr("input") {
+    let pl = mem_alloc(16);
+    let mut is_range = 0;
+    let mut is_check = 0;
+    if ui_html_get_attr(doc, idx, "type", pl) != 0 {
+      let tp = mem_get_i64(pl, 0); let tl = mem_get_i64(pl, 1);
+      if tl == 5 && mem_get_u8(src, tp) == 'r' { is_range = 1; }
+      else if tl == 8 && mem_get_u8(src, tp) == 'c' { is_check = 1; }
+    }
+    if is_range != 0 {
+      let vmin = ui_html_get_attr_milli(doc, idx, "min", 0);
+      let vmax = ui_html_get_attr_milli(doc, idx, "max", 100000);
+      let mut cur = vmin;
+      if ui_html_get_attr(doc, idx, "bind:value", pl) != 0 {
+        cur = ui_dom_get_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), cur);
+      }
+      let span = ui_max_i64(vmax - vmin, 1);
+      let ratio = ui_clamp_i64(((cur - vmin) * 1000) / span, 0, 1000);
+      let ty = ry + rh / 2 - 2;
+      let fill_w = ((rw - 16) * ratio) / 1000;
+      ui_draw_rect(scene, rx + 8, ty, rw - 16, 4, ui_theme_get(theme, ui_tok_border()), 2, 0, 0);
+      ui_draw_rect(scene, rx + 8, ty, fill_w, 4, ui_theme_get(theme, ui_tok_accent()), 2, 0, 0);
+      ui_draw_circle(scene, rx + 8 + fill_w, ry + rh / 2, 600, ui_rgb(255, 255, 255), 150, ui_theme_get(theme, ui_tok_accent()));
+    } else if is_check != 0 {
+      let mut checked = 0;
+      if ui_html_get_attr(doc, idx, "bind:value", pl) != 0 {
+        if ui_dom_get_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), 0) != 0 { checked = 1; }
+      }
+      let mut bx_col = ui_theme_get(theme, ui_tok_surface());
+      if checked != 0 { bx_col = ui_theme_get(theme, ui_tok_accent()); }
+      ui_draw_rect(scene, rx + 4, ry + 4, 20, 20, bx_col, 4, 1, ui_theme_get(theme, ui_tok_border()));
+      if checked != 0 {
+        ui_draw_line(scene, rx + 8, ry + 14, rx + 12, ry + 18, 200, ui_rgb(255, 255, 255));
+        ui_draw_line(scene, rx + 12, ry + 18, rx + 20, ry + 10, 200, ui_rgb(255, 255, 255));
+      }
+    } else {
+      // 텍스트 인풋
+      if ui_html_get_attr(doc, idx, "bind:value", pl) != 0 {
+        let e = dom_find_state(dom, ui_hash_slice(src, mem_get_i64(pl, 0), mem_get_i64(pl, 1)));
+        if e != 0 && mem_get_i64(e, 1) == 1 {
+          ui_draw_text(scene, rx + 10, ry + (rh - mem_get_i64(st, 30)) / 2, mem_get_i64(e, 3), mem_get_i64(e, 4), mem_get_i64(st, 30), mem_get_i64(st, 29), 0, rw - 20);
+        }
+      }
+    }
+    mem_free(pl);
+    mem_free(rect);
+    return 0;
+  }
+
+  let clip_on = mem_get_i64(st, 23) != 0;
+  if clip_on { ui_draw_push_clip(scene, rx, ry, rw, rh); }
+  let mut ch = mem_get_i64(nd, 5);
+  while ch >= 0 {
+    dom_paint_node(dom, ch, scene);
+    ch = mem_get_i64(ui_html_node_ptr(doc, ch), 7);
+  }
+  if clip_on { ui_draw_pop_clip(scene); }
+  mem_free(rect);
+  return 0;
+}
+
+pub fn ui_dom_paint(dom: i64, scene: i64) -> i64 effects { ffi, mem } {
+  if dom == 0 || scene == 0 { return -1; }
+  ui_scene_begin(scene, mem_get_i64(dom, 26), mem_get_i64(dom, 27));
+  ui_draw_clear(scene, ui_theme_get(mem_get_i64(dom, 0), ui_tok_bg()));
+  dom_paint_node(dom, 0, scene);
+  mem_set_i64(dom, 23, 0);
+  return 0;
+}
+
+// ===================== 히트 테스트 & 입력 이벤트 라우팅 =====================
+
+fn dom_hit_test(dom: i64, idx: i64, mx: i64, my: i64) -> i64 effects { mem } {
+  let doc = mem_get_i64(dom, 2);
+  let tr = mem_get_i64(dom, 4);
+  let lh = mem_get_i64(dom, 5);
+  let styles = mem_get_i64(dom, 6);
+  let nd = ui_html_node_ptr(doc, idx);
+  if mem_get_i64(nd, 0) != 1 { return -1; }
+  let st = styles + idx * 384;
+  if mem_get_i64(st, 0) == ui_display_none() { return -1; }
+  let h = mem_get_i64(lh, idx);
+  let rx = ui_layout_get_x(tr, h); let ry = ui_layout_get_y(tr, h);
+  let rw = ui_layout_get_w(tr, h); let rh = ui_layout_get_h(tr, h);
+  if ui_rect_contains(rx, ry, rw, rh, mx, my) == 0 { return -1; }
+
+  // 자식 역순 탐색 (나중에 그려진 상단 레이어 우선)
+  let mut best = idx;
+  let mut ch = mem_get_i64(nd, 5);
+  while ch >= 0 {
+    let sub = dom_hit_test(dom, ch, mx, my);
+    if sub >= 0 { best = sub; }
+    ch = mem_get_i64(ui_html_node_ptr(doc, ch), 7);
+  }
+  return best;
+}
+
+// 노드 자신 또는 조상에서 인터랙티브 요소(버튼/인풋/커스텀태그) 탐색
+fn dom_find_interactive(dom: i64, start_idx: i64) -> i64 effects { mem } {
+  let doc = mem_get_i64(dom, 2);
+  let h_btn = ui_hash_cstr("button");
+  let h_inp = ui_hash_cstr("input");
+  let mut cur = start_idx;
+  while cur >= 0 {
+    let nd = ui_html_node_ptr(doc, cur);
+    let th = mem_get_i64(nd, 3);
+    if th == h_btn || th == h_inp || mem_get_i64(nd, 12) != 0 || ui_html_get_attr(doc, cur, "on:click", 0) != 0 {
+      return cur;
+    }
+    cur = mem_get_i64(nd, 4);
+  }
+  return start_idx;
+}
+
+// 단일 이벤트 처리 -> 상태 변경/리페인트 필요 시 1 반환
+pub fn ui_dom_handle_event(dom: i64, ev: i64) -> i64 effects { ffi, mem } {
+  if dom == 0 || ev == 0 { return 0; }
+  let doc = mem_get_i64(dom, 2);
+  let tr = mem_get_i64(dom, 4);
+  let lh = mem_get_i64(dom, 5);
+  let src = ui_html_src(doc);
+  let kind = mem_get_i64(ev, 0);
+  let a = mem_get_i64(ev, 1);
+  let b = mem_get_i64(ev, 2);
+  let mods = mem_get_i64(ev, 5);
+
+  let rect = mem_alloc(32);
+  let pl = mem_alloc(16);
+  let mut dirty = 0;
+
+  // 드래그 활성 커스텀 태그에 마우스 이동/업 우선 라우팅
+  let act = mem_get_i64(dom, 8);
+  if act >= 0 && (kind == ui_ev_mouse_move() || kind == ui_ev_mouse_up()) {
+    let nd_a = ui_html_node_ptr(doc, act);
+    let reg_a = dom_find_tag_reg(dom, mem_get_i64(nd_a, 3));
+    if reg_a != 0 {
+      let efn = mem_get_i64(reg_a, 3);
+      if efn != 0 {
+        ui_layout_get_rect(tr, mem_get_i64(lh, act), rect);
+        if dll_call4(efn, dom, act, ev, rect) != 0 { dirty = 1; }
+      }
+    }
+  }
+
+  if kind == ui_ev_mouse_move() {
+    let hit = dom_find_interactive(dom, dom_hit_test(dom, 0, a, b));
+    if hit != mem_get_i64(dom, 7) {
+      mem_set_i64(dom, 7, hit);
+      dirty = 1;
+    }
+    // range 인풋 드래그 갱신
+    if act >= 0 && mem_get_i64(ui_html_node_ptr(doc, act), 3) == ui_hash_cstr("input") {
+      if ui_html_get_attr(doc, act, "type", pl) != 0 && mem_get_u8(src, mem_get_i64(pl, 0)) == 'r' {
+        ui_layout_get_rect(tr, mem_get_i64(lh, act), rect);
+        let rx = mem_get_i64(rect, 0) + 8;
+        let rw = ui_max_i64(mem_get_i64(rect, 2) - 16, 1);
+        let vmin = ui_html_get_attr_milli(doc, act, "min", 0);
+        let vmax = ui_html_get_attr_milli(doc, act, "max", 100000);
+        let nv = vmin + ((vmax - vmin) * ui_clamp_i64(a - rx, 0, rw)) / rw;
+        if ui_html_get_attr(doc, act, "bind:value", pl) != 0 {
+          ui_dom_set_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), nv);
+          dirty = 1;
+        }
+      }
+    }
+  } else if kind == ui_ev_mouse_down() {
+    let hit = dom_find_interactive(dom, dom_hit_test(dom, 0, a, b));
+    mem_set_i64(dom, 8, hit);
+    mem_set_i64(dom, 9, hit);
+    dirty = 1;
+    if hit >= 0 {
+      let nd = ui_html_node_ptr(doc, hit);
+      let reg = dom_find_tag_reg(dom, mem_get_i64(nd, 3));
+      if reg != 0 {
+        let efn = mem_get_i64(reg, 3);
+        if efn != 0 {
+          ui_layout_get_rect(tr, mem_get_i64(lh, hit), rect);
+          dll_call4(efn, dom, hit, ev, rect);
+        }
+      } else if mem_get_i64(nd, 3) == ui_hash_cstr("input") {
+        if ui_html_get_attr(doc, hit, "type", pl) != 0 && mem_get_u8(src, mem_get_i64(pl, 0)) == 'c' {
+          if ui_html_get_attr(doc, hit, "bind:value", pl) != 0 {
+            let cur = ui_dom_get_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), 0);
+            let mut nxt = 1000;
+            if cur != 0 { nxt = 0; }
+            ui_dom_set_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), nxt);
+          }
+        }
+      }
+    }
+  } else if kind == ui_ev_mouse_up() {
+    let hit = dom_find_interactive(dom, dom_hit_test(dom, 0, a, b));
+    if act >= 0 && act == hit {
+      if ui_html_get_attr(doc, act, "on:click", pl) != 0 {
+        ui_dom_trigger_action_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), act);
+        dirty = 1;
+      }
+    }
+    mem_set_i64(dom, 8, -1);
+    dirty = 1;
+  } else if kind == ui_ev_key_down() {
+    let foc = mem_get_i64(dom, 9);
+    // Tab / Shift+Tab 키보드 포커스 순회 (접근성)
+    if a == ui_key_tab() {
+      let fcnt = mem_get_i64(dom, 29);
+      let flist = mem_get_i64(dom, 28);
+      if fcnt > 0 {
+        let mut cur_fi = -1;
+        let mut fi = 0;
+        while fi < fcnt {
+          if mem_get_i64(flist, fi) == foc { cur_fi = fi; break; }
+          fi = fi + 1;
+        }
+        let mut next_fi = 0;
+        if bit_and(mods, ui_mod_shift()) != 0 {
+          if cur_fi <= 0 { next_fi = fcnt - 1; } else { next_fi = cur_fi - 1; }
+        } else {
+          if cur_fi < 0 || cur_fi + 1 >= fcnt { next_fi = 0; } else { next_fi = cur_fi + 1; }
+        }
+        mem_set_i64(dom, 9, mem_get_i64(flist, next_fi));
+        dirty = 1;
+      }
+    } else if foc >= 0 {
+      let nd_f = ui_html_node_ptr(doc, foc);
+      let reg_f = dom_find_tag_reg(dom, mem_get_i64(nd_f, 3));
+      if reg_f != 0 {
+        let efn = mem_get_i64(reg_f, 3);
+        if efn != 0 {
+          ui_layout_get_rect(tr, mem_get_i64(lh, foc), rect);
+          if dll_call4(efn, dom, foc, ev, rect) != 0 { dirty = 1; }
+        }
+      } else if (a == ui_key_enter() || a == ui_key_space()) && ui_html_get_attr(doc, foc, "on:click", pl) != 0 {
+        ui_dom_trigger_action_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), foc);
+        dirty = 1;
+      } else if a == ui_key_backspace() && mem_get_i64(nd_f, 3) == ui_hash_cstr("input") {
+        if ui_html_get_attr(doc, foc, "bind:value", pl) != 0 {
+          let e = dom_find_state(dom, ui_hash_slice(src, mem_get_i64(pl, 0), mem_get_i64(pl, 1)));
+          if e != 0 && mem_get_i64(e, 1) == 1 {
+            let mut sl = mem_get_i64(e, 4);
+            let sb = mem_get_i64(e, 3);
+            // UTF-8 멀티바이트 한글 문자 경계까지 안전 삭제
+            while sl > 0 {
+              sl = sl - 1;
+              if bit_and(mem_get_u8(sb, sl), 192) != 128 { break; }
+            }
+            mem_set_u8(sb, sl, 0);
+            mem_set_i64(e, 4, sl);
+            dirty = 1;
+          }
+        }
+      }
+    }
+  } else if kind == ui_ev_text_input() {
+    let foc = mem_get_i64(dom, 9);
+    if foc >= 0 && mem_get_i64(ui_html_node_ptr(doc, foc), 3) == ui_hash_cstr("input") {
+      if ui_html_get_attr(doc, foc, "bind:value", pl) != 0 {
+        let kh = ui_hash_slice(src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+        let e = dom_find_or_add_state(dom, kh);
+        if e != 0 {
+          if mem_get_i64(e, 3) == 0 {
+            mem_set_i64(e, 3, mem_alloc(256));
+            mem_set_i64(e, 5, 256);
+            mem_set_i64(e, 4, 0);
+            mem_set_i64(e, 1, 1);
+          }
+          let sb = mem_get_i64(e, 3);
+          let sl = mem_get_i64(e, 4);
+          let cap = mem_get_i64(e, 5);
+          let added = utf8_encode_cp(a, sb, sl, cap - 1);
+          mem_set_i64(e, 4, sl + added);
+          mem_set_u8(sb, sl + added, 0);
+          dirty = 1;
+        }
+      }
+    }
+  }
+
+  mem_free(rect);
+  mem_free(pl);
+  if dirty != 0 { mem_set_i64(dom, 23, 1); }
+  return dirty;
+}

@@ -1,0 +1,175 @@
+// Phase 2 Flexbox / Grid / Absolute 레이아웃 엔진 검증 및 1,000노드 벤치마크 (tests/ui_layout_test.sn)
+
+use std.ui_layout;
+
+fn custom_text_measure(ctx: i64, avail_w: i64, out_wh: i64) -> i64 effects { mem } {
+  let text_w = ctx;
+  if text_w <= avail_w {
+    mem_set_i64(out_wh, 0, text_w);
+    mem_set_i64(out_wh, 1, 20);
+  } else {
+    let lines = (text_w + avail_w - 1) / avail_w;
+    mem_set_i64(out_wh, 0, avail_w);
+    mem_set_i64(out_wh, 1, lines * 20);
+  }
+  return 0;
+}
+
+fn test_flex_and_grid() -> i64 effects { ffi, mem } {
+  let tr = ui_layout_new(128);
+  if tr == 0 { return 1; }
+
+  // 1) Row flex-grow 1:2 분배 + padding(10) + gap(20) on 1000x600
+  // inner_w = 980, gap = 20 -> rem = 960 -> a=320, b=640
+  let root = ui_layout_node_new(tr);
+  ui_layout_set_dir(tr, root, ui_dir_row());
+  ui_layout_set_padding(tr, root, 10, 10, 10, 10);
+  ui_layout_set_gap(tr, root, 20, 0);
+
+  let a = ui_layout_node_new(tr);
+  ui_layout_set_flex_grow(tr, a, 1000);
+  let b = ui_layout_node_new(tr);
+  ui_layout_set_flex_grow(tr, b, 2000);
+  ui_layout_append_child(tr, root, a);
+  ui_layout_append_child(tr, root, b);
+
+  // 순환 참조 거부 확인
+  if ui_layout_append_child(tr, a, root) != -1 { ui_layout_free(tr); return 2; }
+
+  // Absolute 오버레이 배지 (right=16, bottom=16, 80x30)
+  let badge = ui_layout_node_new(tr);
+  ui_layout_set_position(tr, badge, ui_pos_absolute());
+  ui_layout_set_width(tr, badge, ui_dim_px(), 80);
+  ui_layout_set_height(tr, badge, ui_dim_px(), 30);
+  ui_layout_set_inset(tr, badge, ui_inset_unset(), ui_inset_unset(), 16, 16);
+  ui_layout_append_child(tr, root, badge);
+
+  ui_layout_compute(tr, root, 1000, 600);
+  if ui_layout_get_x(tr, a) != 10 || ui_layout_get_w(tr, a) != 320 || ui_layout_get_h(tr, a) != 580 {
+    ui_layout_free(tr); return 3;
+  }
+  if ui_layout_get_x(tr, b) != 350 || ui_layout_get_w(tr, b) != 640 {
+    ui_layout_free(tr); return 4;
+  }
+  if ui_layout_get_x(tr, badge) != 904 || ui_layout_get_y(tr, badge) != 554 {
+    ui_layout_free(tr); return 5;
+  }
+
+  // 2) Grid 200px + 1fr + 2fr (gap=10, avail=820 -> rem=820-20-200=600 -> 200, 200, 400)
+  let g = ui_layout_node_new(tr);
+  let weights = mem_alloc(24);
+  mem_set_i64(weights, 0, -200);
+  mem_set_i64(weights, 1, 1000);
+  mem_set_i64(weights, 2, 2000);
+  ui_layout_set_grid(tr, g, 3, weights);
+  ui_layout_set_gap(tr, g, 10, 12);
+
+  let g0 = ui_layout_node_new(tr); ui_layout_set_height(tr, g0, ui_dim_px(), 50);
+  let g1 = ui_layout_node_new(tr); ui_layout_set_height(tr, g1, ui_dim_px(), 80);
+  let g2 = ui_layout_node_new(tr); ui_layout_set_height(tr, g2, ui_dim_px(), 40);
+  let g3 = ui_layout_node_new(tr); ui_layout_set_span(tr, g3, 2, 1); ui_layout_set_height(tr, g3, ui_dim_px(), 60);
+  ui_layout_append_child(tr, g, g0);
+  ui_layout_append_child(tr, g, g1);
+  ui_layout_append_child(tr, g, g2);
+  ui_layout_append_child(tr, g, g3);
+
+  ui_layout_compute(tr, g, 820, 400);
+  if ui_layout_get_w(tr, g0) != 200 || ui_layout_get_x(tr, g1) != 210 || ui_layout_get_w(tr, g1) != 200 {
+    mem_free(weights); ui_layout_free(tr); return 6;
+  }
+  if ui_layout_get_x(tr, g2) != 420 || ui_layout_get_w(tr, g2) != 400 {
+    mem_free(weights); ui_layout_free(tr); return 7;
+  }
+  // 2행 span=2 -> 폭 = 200 + 10 + 200 = 410, y = 80 + 12 = 92
+  if ui_layout_get_y(tr, g3) != 92 || ui_layout_get_w(tr, g3) != 410 {
+    mem_free(weights); ui_layout_free(tr); return 8;
+  }
+  mem_free(weights);
+
+  // 3) SpaceBetween + Custom Measure 콜백 검증
+  let sb = ui_layout_node_new(tr);
+  ui_layout_set_dir(tr, sb, ui_dir_row());
+  ui_layout_set_justify(tr, sb, ui_justify_between());
+  ui_layout_set_align_items(tr, sb, ui_align_center());
+  let s0 = ui_layout_node_new(tr);
+  ui_layout_set_measure(tr, s0, fn_addr(custom_text_measure), 100);
+  let s1 = ui_layout_node_new(tr);
+  ui_layout_set_width(tr, s1, ui_dim_px(), 60);
+  ui_layout_set_height(tr, s1, ui_dim_px(), 40);
+  ui_layout_append_child(tr, sb, s0);
+  ui_layout_append_child(tr, sb, s1);
+
+  ui_layout_compute(tr, sb, 500, 100);
+  if ui_layout_get_x(tr, s0) != 0 || ui_layout_get_w(tr, s0) != 100 || ui_layout_get_y(tr, s0) != 40 {
+    ui_layout_free(tr); return 9;
+  }
+  if ui_layout_get_x(tr, s1) != 440 || ui_layout_get_y(tr, s1) != 30 {
+    ui_layout_free(tr); return 10;
+  }
+
+  // 4) Flex Wrap 멀티라인 검증 (300px 폭에 120px 카드 3개 -> 2개 1행, 1개 2행)
+  let wr = ui_layout_node_new(tr);
+  ui_layout_set_dir(tr, wr, ui_dir_row());
+  ui_layout_set_wrap(tr, wr, 1);
+  ui_layout_set_gap(tr, wr, 10, 15);
+  let w0 = ui_layout_node_new(tr); ui_layout_set_width(tr, w0, ui_dim_px(), 120); ui_layout_set_height(tr, w0, ui_dim_px(), 40);
+  let w1 = ui_layout_node_new(tr); ui_layout_set_width(tr, w1, ui_dim_px(), 120); ui_layout_set_height(tr, w1, ui_dim_px(), 40);
+  let w2 = ui_layout_node_new(tr); ui_layout_set_width(tr, w2, ui_dim_px(), 120); ui_layout_set_height(tr, w2, ui_dim_px(), 40);
+  ui_layout_append_child(tr, wr, w0);
+  ui_layout_append_child(tr, wr, w1);
+  ui_layout_append_child(tr, wr, w2);
+  ui_layout_compute(tr, wr, 300, 200);
+  if ui_layout_get_y(tr, w1) != 0 || ui_layout_get_x(tr, w2) != 0 || ui_layout_get_y(tr, w2) != 55 {
+    ui_layout_free(tr); return 11;
+  }
+
+  ui_layout_free(tr);
+  return 0;
+}
+
+fn bench_1000_nodes() -> i64 effects { io, ffi, mem } {
+  let tr = ui_layout_new(1200);
+  if tr == 0 { return -1; }
+  let root = ui_layout_node_new(tr);
+  ui_layout_set_dir(tr, root, ui_dir_col());
+  ui_layout_set_gap(tr, root, 0, 4);
+  let mut r = 0;
+  while r < 100 {
+    let row = ui_layout_node_new(tr);
+    ui_layout_set_dir(tr, row, ui_dir_row());
+    ui_layout_set_gap(tr, row, 4, 0);
+    ui_layout_set_height(tr, row, ui_dim_px(), 28);
+    let mut c = 0;
+    while c < 9 {
+      let cell = ui_layout_node_new(tr);
+      ui_layout_set_flex_grow(tr, cell, 1000);
+      ui_layout_append_child(tr, row, cell);
+      c = c + 1;
+    }
+    ui_layout_append_child(tr, root, row);
+    r = r + 1;
+  }
+  // 100회 반복 평균 측정 (1,001노드 x 100회)
+  let t0 = sys_time_ms();
+  let mut it = 0;
+  while it < 100 {
+    ui_layout_compute(tr, root, 1280, 720);
+    it = it + 1;
+  }
+  let dt = sys_time_ms() - t0;
+  print_i64(dt); // 100회 합산 ms (목표 < 50ms -> 1회 < 0.5ms!)
+  ui_layout_free(tr);
+  return dt;
+}
+
+pub fn main() -> i64 effects { io, ffi, mem } {
+  let r = test_flex_and_grid();
+  if r != 0 {
+    print_i64(r);
+    return r;
+  }
+  let dt100 = bench_1000_nodes();
+  if dt100 < 0 { return 99; }
+  print_i64(1002);
+  return 0;
+}

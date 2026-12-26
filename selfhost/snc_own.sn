@@ -9,22 +9,23 @@
 //     73 E_OWN_DOUBLE_FREE           77 E_OWN_REGION_ESCAPE
 //     74 E_OWN_BORROW_MUT_CONFLICT   78 E_OWN_MAYBE_MOVED
 
-// 소유권 검사 상태 구조체 oc (24 * 8 = 192B):
+// 소유권 검사 상태 구조체 oc (36 * 8 = 288B):
 //  0: c (compiler ctx)     1: strict (0|1)        2: json_out (0|1)
-//  3: err_code (0 or 71..78) 4: err_var_p         5: err_var_l
+//  3: err_code (0 or 71..79, 90..95) 4: err_var_p 5: err_var_l
 //  6: err_fld_p            7: err_fld_l           8: err_origin_line
-//  9: err_event_line      10: err_conflict_line  11: v_cnt (<= 128)
-// 12: v_np (128*8)        13: v_nl               14: v_scope
-// 15: v_kind (0=norm,1=own,2=region_hdr,3=region_ptr)
+//  9: err_event_line      10: err_conflict_line  11: v_cnt (<= 510)
+// 12: v_np (512*8)        13: v_nl               14: v_scope
+// 15: v_kind (0=norm,1=own,2=region_hdr,3=region_ptr,4=island_hdr,5=island_ptr,6=frozen_island,7=gc_raw_ptr)
 // 16: v_state (0=ALIVE,1=MOVED,2=DROPPED,3=MAYBE_MOVED)
 // 17: v_orig_line         18: v_ev_line          19: v_reg_depth (-1 or >=0)
 // 20: v_b_of (-1 or idx)  21: v_b_fp             22: v_b_fl
 // 23: v_b_mut (0|1)       24: v_b_last_tok       25: v_b_line
 // 26: fn_end_tok          27: scope_depth        28: reg_stack_cnt
 // 29: reg_stack_depth (32*8) 30: reg_stack_var (32*8)
+// 31: cur_fn_eff_mask     32: cur_fn_p           33: cur_fn_l
 
 pub fn oc_new(c: i64, strict: i64, json_out: i64) -> i64 effects { mem } {
-  let oc = mem_alloc(256);
+  let oc = mem_alloc(320);
   mem_set_i64(oc, 0, c);
   mem_set_i64(oc, 1, strict);
   mem_set_i64(oc, 2, json_out);
@@ -49,6 +50,9 @@ pub fn oc_new(c: i64, strict: i64, json_out: i64) -> i64 effects { mem } {
   mem_set_i64(oc, 28, 0);
   mem_set_i64(oc, 29, mem_alloc(256));
   mem_set_i64(oc, 30, mem_alloc(256));
+  mem_set_i64(oc, 31, 1);
+  mem_set_i64(oc, 32, 0);
+  mem_set_i64(oc, 33, 0);
   return oc;
 }
 
@@ -148,6 +152,12 @@ pub fn own_code_name(code: i64) -> i64 effects { mem } {
   if code == 77 { return "E_OWN_REGION_ESCAPE"; }
   if code == 78 { return "E_OWN_MAYBE_MOVED"; }
   if code == 79 { return "E_OWN_DANGLING_RETURN_REF"; }
+  if code == 90 { return "E_OWN_ISLAND_ESCAPE"; }
+  if code == 91 { return "E_OWN_FROZEN_MUTATE"; }
+  if code == 92 { return "E_OWN_GC_EFFECT_MISSING"; }
+  if code == 93 { return "E_OWN_GC_LEAK_TO_OWN"; }
+  if code == 94 { return "E_OWN_FBIP_NOT_UNIQUE"; }
+  if code == 95 { return "E_OWN_CYCLIC_IN_ACYCLIC"; }
   return "E_OWN_UNKNOWN";
 }
 
@@ -161,6 +171,12 @@ pub fn own_fix_hint(code: i64) -> i64 effects { mem } {
   if code == 77 { return "copy_out_or_promote_to_outer_region"; }
   if code == 78 { return "handle_move_in_all_branches_or_borrow"; }
   if code == 79 { return "return_owned_value_instead_of_local_ref"; }
+  if code == 90 { return "copy_out_or_freeze_and_move_island"; }
+  if code == 91 { return "mutate_before_freeze_or_clone_island"; }
+  if code == 92 { return "add_gc_effect_or_use_owned_island"; }
+  if code == 93 { return "store_gc_handle_or_move_island"; }
+  if code == 94 { return "pass_own_parameter_or_remove_alias"; }
+  if code == 95 { return "remove_cycle_or_use_island_or_gc"; }
   return "review_ownership_scope";
 }
 
@@ -526,6 +542,86 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         continue;
       }
 
+      // 3a) OWN-ISLAND Tier 2/4: island_new / island_alloc / island_freeze / island_reset / island_register_finalizer
+      let is_isl_pref = tl >= 10 && eq6(s, tp, 6, 'i', 's', 'l', 'a', 'n', 'd') && ch_at(s, tp + 6) == '_';
+      if is_isl_pref != 0 && i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
+        // island_new(...) -> 호출자가 island_hdr(4)로 태깅할 수 있도록 kind=4 전달
+        if tl == 10 && eq3(s, tp + 7, 3, 'n', 'e', 'w') {
+          if out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 4); }
+        } else if i + 2 < stop_ti && tk_kind(c, i + 2) == 2 {
+          let ivid = oc_find_var(oc, tk_pos(c, i + 2), tk_len(c, i + 2));
+          // island_freeze(isl) -> v_kind = 6 (frozen_island) 전이!
+          if tl == 13 && eq6(s, tp + 7, 6, 'f', 'r', 'e', 'e', 'z', 'e') {
+            if ivid >= 0 {
+              mem_set_i64(mem_get_i64(oc, 15), ivid, 6);
+              mem_set_i64(mem_get_i64(oc, 18), ivid, oc_tok_line(oc, i));
+            }
+          }
+          // island_alloc / island_reset / island_register_finalizer -> frozen(6)이면 E91 정적 차단!
+          let is_ialloc = tl == 12 && eq5(s, tp + 7, 5, 'a', 'l', 'l', 'o', 'c');
+          let is_ireset = tl == 12 && eq5(s, tp + 7, 5, 'r', 'e', 's', 'e', 't');
+          let is_ifin = tl == 25 && ch_at(s, tp + 7) == 'r' && ch_at(s, tp + 16) == 'f';
+          if (is_ialloc != 0 || is_ireset != 0 || is_ifin != 0) && ivid >= 0 {
+            if mem_get_i64(mem_get_i64(oc, 15), ivid) == 6 {
+              let vnp = mem_get_i64(mem_get_i64(oc, 12), ivid);
+              let vnl = mem_get_i64(mem_get_i64(oc, 13), ivid);
+              let ol = mem_get_i64(mem_get_i64(oc, 17), ivid);
+              let el = mem_get_i64(mem_get_i64(oc, 18), ivid);
+              oc_set_err(oc, 91, vnp, vnl, 0, 0, ol, el, oc_tok_line(oc, i));
+              return 1;
+            }
+            // 로컬 생성 섬(v_scope >= 1)에서 할당된 포인터는 해당 섬 스코프 깊이와 kind=5 전파 (파라미터 섬 v_scope==0은 함수간 전달 허용!)
+            if is_ialloc != 0 {
+              let isc = mem_get_i64(mem_get_i64(oc, 14), ivid);
+              if isc >= 1 {
+                if isc > max_rd { max_rd = isc; }
+                if out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 5); }
+              }
+            }
+          }
+        }
+      }
+
+      // 3b) OWN-ISLAND Tier 3: cslab_get_ptr / gcdom_get_ptr -> gc_raw_ptr(7) 태깅 + effects { gc } 정적 검증(E92)
+      let is_cslab_pref = tl >= 9 && eq6(s, tp, 6, 'c', 's', 'l', 'a', 'b', '_');
+      let is_gcdom_pref = tl >= 9 && eq6(s, tp, 6, 'g', 'c', 'd', 'o', 'm', '_');
+      if (is_cslab_pref != 0 || is_gcdom_pref != 0) && i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
+        let is_gptr = tl == 13 && eq7(s, tp + 6, 7, 'g', 'e', 't', '_', 'p', 't', 'r');
+        if is_gptr != 0 && out_reg_depth_ptr != 0 {
+          mem_set_i64(out_reg_depth_ptr, 1, 7);
+        }
+        // GC 할당·생성·수거 API는 effects { gc } (bit 128) 필수! (DSP/SNN 실시간 경로 100% 차단)
+        let need_gc = (tl == 9 && eq3(s, tp + 6, 3, 'n', 'e', 'w'))
+          || (tl == 11 && eq5(s, tp + 6, 5, 'a', 'l', 'l', 'o', 'c'))
+          || (tl == 10 && eq4(s, tp + 6, 4, 'g', 'r', 'o', 'w'))
+          || (tl >= 18 && eq7(s, tp + 6, 7, 'c', 'o', 'l', 'l', 'e', 'c', 't'))
+          || (is_gcdom_pref != 0 && tl == 19 && eq7(s, tp + 6, 7, 'r', 'e', 'g', 'i', 's', 't', 'e'));
+        if need_gc != 0 && bit_and(mem_get_i64(oc, 31), 128) == 0 {
+          oc_set_err(oc, 92, tp, tl, 0, 0, oc_tok_line(oc, i), oc_tok_line(oc, i), oc_tok_line(oc, i));
+          return 1;
+        }
+      }
+
+      // 3c) thread_spawn(...)에 gc_raw_ptr(7) 전달 차단 (E93)
+      if tl == 12 && eq6(s, tp, 6, 't', 'h', 'r', 'e', 'a', 'd') && ch_at(s, tp + 6) == '_' && eq5(s, tp + 7, 5, 's', 'p', 'a', 'w', 'n')
+        && i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '('
+      {
+        let mut pd_t = 1;
+        let mut ti_t = i + 2;
+        while ti_t < stop_ti && pd_t > 0 {
+          if tk_kind(c, ti_t) == 4 && tk_val(c, ti_t) == '(' { pd_t = pd_t + 1; }
+          else if tk_kind(c, ti_t) == 4 && tk_val(c, ti_t) == ')' { pd_t = pd_t - 1; }
+          else if tk_kind(c, ti_t) == 2 {
+            let tvid = oc_find_var(oc, tk_pos(c, ti_t), tk_len(c, ti_t));
+            if tvid >= 0 && mem_get_i64(mem_get_i64(oc, 15), tvid) == 7 {
+              oc_set_err(oc, 93, tk_pos(c, ti_t), tk_len(c, ti_t), 0, 0, mem_get_i64(mem_get_i64(oc, 17), tvid), oc_tok_line(oc, ti_t), oc_tok_line(oc, ti_t));
+              return 1;
+            }
+          }
+          ti_t = ti_t + 1;
+        }
+      }
+
       // 4) 필드명(.field)은 변수 조회 제외 (단, 메서드 호출 .m(...)은 인자 차용 검사로 진행)
       if i > start_ti && tk_kind(c, i - 1) == 4 && tk_val(c, i - 1) == '.' {
         if !(i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(') {
@@ -579,8 +675,10 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         if val_s > 0 {
           let vrd_box = mem_alloc(16);
           mem_set_i64(vrd_box, 0, -1);
+          mem_set_i64(vrd_box, 1, 0);
           oc_scan_expr_range(oc, val_s, ri - 1, vrd_box);
           let vrd = mem_get_i64(vrd_box, 0);
+          let vk_tag = mem_get_i64(vrd_box, 1);
           mem_free(vrd_box);
           let mut dst_t = i + 2;
           while dst_t < c1 && tk_kind(c, dst_t) == 4 && tk_val(c, dst_t) == '(' { dst_t = dst_t + 1; }
@@ -592,7 +690,9 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
                 let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
                 let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
                 let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
-                oc_set_err(oc, 77, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
+                let mut ecode = 77;
+                if vk_tag == 5 { ecode = 90; }
+                oc_set_err(oc, ecode, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
                 return 1;
               }
             }
@@ -609,14 +709,19 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         continue;
       }
 
-      // 7) r.alloc(...) 또는 일반 변수 -> 리전 깊이 전파 (단, *ptr 역참조 값 읽기는 탈출 아님)
+      // 7) r.alloc(...) 또는 일반 변수 -> 리전/섬 깊이 및 gc_raw_ptr 전파 (단, *ptr 역참조 값 읽기는 탈출 아님)
       let vid = oc_find_var(oc, tp, tl);
       if vid >= 0 {
         if oc_check_use_var(oc, i, vid) != 0 { return 1; }
         let is_deref = i > start_ti && tk_kind(c, i - 1) == 4 && tk_val(c, i - 1) == '*';
         if is_deref == 0 {
+          let vk = mem_get_i64(mem_get_i64(oc, 15), vid);
           let vrd = mem_get_i64(mem_get_i64(oc, 19), vid);
-          if vrd > max_rd { max_rd = vrd; }
+          if vrd > max_rd {
+            max_rd = vrd;
+            if vk == 5 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 5); }
+          }
+          if vk == 7 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 7); }
         }
       }
     }
@@ -839,6 +944,7 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
           }
           if b_nxt < 0 {
             mem_set_i64(rd_box, 0, -1);
+            mem_set_i64(rd_box, 1, 0);
             oc_scan_expr_range(oc, rhs_ti, semi, rd_box);
             // 암묵적 소유권 이전: `let [own] y = x;` 에서 x가 owned 변수이면 x를 MOVED로 전환
             if rhs_ti + 1 == semi && tk_kind(c, rhs_ti) == 2 && mem_get_i64(oc, 3) == 0 {
@@ -852,8 +958,20 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
               }
             }
             let rrd = mem_get_i64(rd_box, 0);
-            if rrd >= 0 {
-              mem_set_i64(mem_get_i64(oc, 15), dst_vid, 3);
+            let ktag = mem_get_i64(rd_box, 1);
+            // gc_raw_ptr(7)을 own 변수에 영구 저장 시도 -> E93 차단!
+            if ktag == 7 && is_own != 0 && mem_get_i64(oc, 3) == 0 {
+              oc_set_err(oc, 93, vnp, vnl, 0, 0, decl_line, decl_line, decl_line);
+              break;
+            }
+            if ktag == 4 {
+              mem_set_i64(mem_get_i64(oc, 15), dst_vid, 4);
+            } else if ktag == 7 {
+              mem_set_i64(mem_get_i64(oc, 15), dst_vid, 7);
+            } else if rrd >= 0 {
+              let mut dk = 3;
+              if ktag == 5 { dk = 5; }
+              mem_set_i64(mem_get_i64(oc, 15), dst_vid, dk);
               mem_set_i64(mem_get_i64(oc, 19), dst_vid, rrd);
             }
           }
@@ -863,17 +981,30 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       }
     }
 
-    // 3) return [expr];  -> 리전 포인터·로컬 참조(&local)·로컬 캡처 클로저 탈출 차단 (E_OWN_REGION_ESCAPE)
+    // 3) return [expr];  -> 리전/섬 포인터(E77/E90)·gc 원시포인터(E93)·로컬 참조 탈출 차단
     if k == 2 && eq6(s, tk_pos(c, i), tk_len(c, i), 'r', 'e', 't', 'u', 'r', 'n') {
       let semi = oc_find_semi(c, i + 1, close_ti);
       mem_set_i64(rd_box, 0, -1);
+      mem_set_i64(rd_box, 1, 0);
       oc_scan_expr_range(oc, i + 1, semi, rd_box);
+      let ktag_r = mem_get_i64(rd_box, 1);
       let mut esc_ret = mem_get_i64(rd_box, 0) >= 0;
+      let mut esc_code = 77;
+      if esc_ret != 0 && ktag_r == 5 { esc_code = 90; }
+      // gc_raw_ptr(7) 함수 외부 반환 차단 (단, std/island.sn 내부 원시 조회 함수 gcdom_get_ptr/cslab_get_ptr 제외)
+      if ktag_r == 7 && mem_get_i64(oc, 3) == 0 {
+        let fnp_c = mem_get_i64(oc, 32);
+        let fnl_c = mem_get_i64(oc, 33);
+        let is_rt_gptr = fnl_c == 13 && eq7(s, fnp_c + 6, 7, 'g', 'e', 't', '_', 'p', 't', 'r');
+        if is_rt_gptr == 0 {
+          esc_ret = 1;
+          esc_code = 93;
+        }
+      }
       let mut rt0 = i + 1;
       while rt0 < semi && tk_kind(c, rt0) == 4 && tk_val(c, rt0) == '(' { rt0 = rt0 + 1; }
       if rt0 < semi && tk_kind(c, rt0) == 4 && tk_val(c, rt0) == '&' { esc_ret = 1; }
       if rt0 < semi && tk_kind(c, rt0) == 4 && (tk_val(c, rt0) == '|' || tk_val(c, rt0) == ('|' * 256 + '|')) {
-        // 클로저 반환 시 로컬 참조/리전/소유 변수 캡처 탈출 검사
         let mut ck = rt0 + 1;
         while ck < semi {
           if tk_kind(c, ck) == 2 {
@@ -889,7 +1020,7 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
         let mut rvp = tk_pos(c, i + 1);
         let mut rvl = tk_len(c, i + 1);
         if i + 1 >= semi || tk_kind(c, i + 1) != 2 { rvp = tk_pos(c, i); rvl = tk_len(c, i); }
-        oc_set_err(oc, 77, rvp, rvl, 0, 0, oc_tok_line(oc, i), oc_tok_line(oc, i), oc_tok_line(oc, i));
+        oc_set_err(oc, esc_code, rvp, rvl, 0, 0, oc_tok_line(oc, i), oc_tok_line(oc, i), oc_tok_line(oc, i));
         break;
       }
       i = semi + 1;
@@ -1069,18 +1200,30 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
         if b_nxt_a < semi { oc_scan_expr_range(oc, b_nxt_a, semi, rd_box); }
       } else {
         mem_set_i64(rd_box, 0, -1);
+        mem_set_i64(rd_box, 1, 0);
         oc_scan_expr_range(oc, i + 2, semi, rd_box);
         let rrd = mem_get_i64(rd_box, 0);
+        let ktag_a = mem_get_i64(rd_box, 1);
+        if dvid >= 0 && ktag_a == 7 && mem_get_i64(mem_get_i64(oc, 15), dvid) == 1 {
+          let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
+          let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
+          let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
+          oc_set_err(oc, 93, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
+          break;
+        }
         if dvid >= 0 && rrd >= 0 {
           let dst_scope = mem_get_i64(mem_get_i64(oc, 14), dvid);
           if dst_scope < rrd {
             let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
             let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
             let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
-            oc_set_err(oc, 77, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
+            let mut ec_a = 77;
+            if ktag_a == 5 { ec_a = 90; }
+            oc_set_err(oc, ec_a, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
             break;
           }
           mem_set_i64(mem_get_i64(oc, 19), dvid, rrd);
+          if ktag_a == 5 { mem_set_i64(mem_get_i64(oc, 15), dvid, 5); }
         }
       }
       // 재대입으로 소유권 재초기화 허용 (dvid가 MOVED/DROPPED였더라도 새 값 받으면 ALIVE)
@@ -1119,9 +1262,17 @@ pub fn own_check_tokens(c: i64, strict: i64, json_out: i64) -> i64 effects { io,
       }
       if j >= tcnt || tk_val(c, j) != '(' { i = j + 1; continue; }
 
-      // 함수 단위 상태 초기화
+      // 함수 단위 상태 초기화 + 함수명/effects 마스크 수집
       mem_set_i64(oc, 11, 0);
       mem_set_i64(oc, 27, 0);
+      mem_set_i64(oc, 31, 1);
+      if i + 1 < tcnt && tk_kind(c, i + 1) == 2 {
+        mem_set_i64(oc, 32, tk_pos(c, i + 1));
+        mem_set_i64(oc, 33, tk_len(c, i + 1));
+      } else {
+        mem_set_i64(oc, 32, 0);
+        mem_set_i64(oc, 33, 0);
+      }
       let mut pi = j + 1;
       while pi < tcnt && !(tk_kind(c, pi) == 4 && tk_val(c, pi) == ')') {
         if tk_kind(c, pi) == 2 && pi + 1 < tcnt && tk_kind(c, pi + 1) == 4 && tk_val(c, pi + 1) == ':' {
@@ -1134,13 +1285,40 @@ pub fn own_check_tokens(c: i64, strict: i64, json_out: i64) -> i64 effects { io,
           pi = pi + 1;
         }
       }
-      // 본문 '{' 찾기 (effects { ... } 블록 건너뛰기)
+      // 본문 '{' 찾기 (effects { ... } 비트마스크 추출 + requires/ensures 스킵)
       let mut bi = pi + 1;
       while bi < tcnt {
         if tk_kind(c, bi) == 4 && tk_val(c, bi) == ';' { bi = tcnt; break; }
+        if tk_kind(c, bi) == 2 && eq7(s, tk_pos(c, bi), tk_len(c, bi), 'e', 'f', 'f', 'e', 'c', 't', 's') {
+          bi = bi + 1;
+          while bi < tcnt && !(tk_kind(c, bi) == 4 && tk_val(c, bi) == '{') { bi = bi + 1; }
+          if bi < tcnt {
+            let e_end = oc_find_rbrace(c, bi, tcnt);
+            let mut em = 0;
+            let mut ek = bi + 1;
+            while ek < e_end {
+              if tk_kind(c, ek) == 2 {
+                let ep = tk_pos(c, ek);
+                let el = tk_len(c, ek);
+                if eq4(s, ep, el, 'p', 'u', 'r', 'e') { em = bit_or(em, 1); }
+                else if eq2(s, ep, el, 'i', 'o') { em = bit_or(em, 2); }
+                else if eq7(s, ep, el, 'f', 's', '_', 'r', 'e', 'a', 'd') { em = bit_or(em, 4); }
+                else if el == 8 && ch_at(s, ep) == 'f' && ch_at(s, ep + 3) == 'w' { em = bit_or(em, 8); }
+                else if eq5(s, ep, el, 's', 'h', 'e', 'l', 'l') { em = bit_or(em, 16); }
+                else if eq3(s, ep, el, 'f', 'f', 'i') { em = bit_or(em, 32); }
+                else if eq3(s, ep, el, 'm', 'e', 'm') { em = bit_or(em, 64); }
+                else if eq2(s, ep, el, 'g', 'c') { em = bit_or(em, 128); }
+              }
+              ek = ek + 1;
+            }
+            if em == 0 { em = 1; }
+            mem_set_i64(oc, 31, em);
+            bi = e_end + 1;
+          }
+          continue;
+        }
         if tk_kind(c, bi) == 2 && (
-          eq7(s, tk_pos(c, bi), tk_len(c, bi), 'e', 'f', 'f', 'e', 'c', 't', 's')
-          || (tk_len(c, bi) == 8 && eq7(s, tk_pos(c, bi), 7, 'r', 'e', 'q', 'u', 'i', 'r', 'e') && ch_at(s, tk_pos(c, bi) + 7) == 's')
+          (tk_len(c, bi) == 8 && eq7(s, tk_pos(c, bi), 7, 'r', 'e', 'q', 'u', 'i', 'r', 'e') && ch_at(s, tk_pos(c, bi) + 7) == 's')
           || eq7(s, tk_pos(c, bi), tk_len(c, bi), 'e', 'n', 's', 'u', 'r', 'e', 's')
         ) {
           bi = bi + 1;

@@ -1,0 +1,114 @@
+// Synapse Lang SNN v4.0 Phase 0 검증 테스트:
+// 1) 1급 sar(x, k) 상수·가변·음수·경계값 검증 (SSA-O3 / -O0 / VM 비트 동일)
+// 2) AVX2 vs 스칼라 폴백(cpu_set_features(1)) simd_i64_q16_dot / simd_i64_q16_axpy / simd_i64_add_vec 100% 비트 일치
+// 3) signed i32 범위 초과(2^35) 원소 혼합 시 자동 스칼라 안전 폴백 정확성 검증
+// 4) Q16.16 밀집 내적 vs 이벤트 드리븐 희소 누적 성능 실측
+
+fn ref_sar(v: i64, k: i64) -> i64 effects { pure } {
+  let sh = bit_and(k, 63);
+  if v < 0 { return -1 - shr(-1 - v, sh); }
+  return shr(v, sh);
+}
+
+fn test_sar_exact() -> i64 effects { pure } {
+  // 상수 시프트 + SSA 상수 폴딩 + 가변 시프트 + 음수 경계값
+  if sar(65536, 16) != 1 { return 1; }
+  if sar(-65536, 16) != -1 { return 2; }
+  if sar(-65537, 16) != -2 { return 3; }
+  if sar(-1, 16) != -1 { return 4; }
+  if sar(0, 16) != 0 { return 5; }
+  let mut k = 0;
+  let mut v = -1234567890123;
+  while k < 48 {
+    let a = sar(v, k);
+    let b = ref_sar(v, k);
+    if a != b { return 10 + k; }
+    let ap = sar(0 - v, k);
+    let bp = ref_sar(0 - v, k);
+    if ap != bp { return 100 + k; }
+    v = v + 7919 * k;
+    k = k + 1;
+  }
+  return 0;
+}
+
+fn test_simd_bit_exact() -> i64 effects { mem } {
+  let n = 37; // 4의 배수(36) + 꼬리(1) 동시 검증
+  let a = mem_alloc(n * 8);
+  let b = mem_alloc(n * 8);
+  let d_avx = mem_alloc(n * 8);
+  let d_fb = mem_alloc(n * 8);
+  let mut i = 0;
+  while i < n {
+    mem_set_i64(a, i, (i - 18) * 12345);
+    mem_set_i64(b, i, (13 - i) * 7777);
+    mem_set_i64(d_avx, i, (i - 10) * 5000);
+    mem_set_i64(d_fb, i, (i - 10) * 5000);
+    i = i + 1;
+  }
+
+  // 1) AVX2 경로 실행
+  cpu_set_features(0); // 실제 CPUID 복원
+  let dot_avx = simd_i64_q16_dot(a, b, n);
+  simd_i64_q16_axpy(d_avx, b, -49152, n); // scale = -0.75
+  simd_i64_add_vec(d_avx, a, n);
+
+  // 2) 스칼라 폴백 경로 강제 실행 (SSE2=1, AVX2=0)
+  cpu_set_features(1);
+  let dot_fb = simd_i64_q16_dot(a, b, n);
+  simd_i64_q16_axpy(d_fb, b, -49152, n);
+  simd_i64_add_vec(d_fb, a, n);
+
+  // 3) 순수 스칼라 레퍼런스 대조
+  let mut acc = 0;
+  i = 0;
+  while i < n {
+    acc = acc + mem_get_i64(a, i) * mem_get_i64(b, i);
+    i = i + 1;
+  }
+  let dot_ref = ref_sar(acc, 16);
+  cpu_set_features(0);
+
+  if dot_avx != dot_ref { mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb); return 201; }
+  if dot_fb != dot_ref { mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb); return 202; }
+
+  i = 0;
+  while i < n {
+    let ref_v = (i - 10) * 5000 + ref_sar(mem_get_i64(b, i) * -49152, 16) + mem_get_i64(a, i);
+    if mem_get_i64(d_avx, i) != ref_v { mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb); return 300 + i; }
+    if mem_get_i64(d_fb, i) != ref_v { mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb); return 400 + i; }
+    i = i + 1;
+  }
+
+  // 4) signed i32 범위 초과(2^34) 원소 혼합 시 안전 폴백 100% 정확성 검증
+  mem_set_i64(a, 5, 17179869184); // 2^34
+  mem_set_i64(b, 5, -131072);     // -2.0
+  mem_set_i64(a, 12, -34359738368); // -2^35
+  mem_set_i64(b, 12, 65536);
+  let dot_big = simd_i64_q16_dot(a, b, n);
+  let mut acc2 = 0;
+  i = 0;
+  while i < n {
+    acc2 = acc2 + mem_get_i64(a, i) * mem_get_i64(b, i);
+    i = i + 1;
+  }
+  if dot_big != ref_sar(acc2, 16) { mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb); return 501; }
+
+  // axpy에도 i32 초과 원소 포함 테스트
+  mem_set_i64(d_avx, 5, 100);
+  simd_i64_q16_axpy(d_avx, a, 32768, n); // * 0.5
+  let exp5 = 100 + ref_sar(17179869184 * 32768, 16);
+  if mem_get_i64(d_avx, 5) != exp5 { mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb); return 502; }
+
+  mem_free(a); mem_free(b); mem_free(d_avx); mem_free(d_fb);
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  let r1 = test_sar_exact();
+  if r1 != 0 { print_i64(r1); return 1; }
+  let r2 = test_simd_bit_exact();
+  if r2 != 0 { print_i64(r2); return 2; }
+  print_i64(4000);
+  return 0;
+}
