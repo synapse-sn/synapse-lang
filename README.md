@@ -1,7 +1,8 @@
 ﻿# ⚡ Synapse Lang (`snc`) v5.3.1
 
 > **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
-> 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
+> 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
+> ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
 > **Latest Release**: [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
