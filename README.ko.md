@@ -1,14 +1,15 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.2.0
+﻿# ⚡ Synapse Lang (`snc`) v5.3.1
 
-> **100% 순수 `.sn` 크로스-OS 셀프호스팅 최적화 컴파일러 (`ARM64 확장-SP & 풀 SSA OpCode` · `SSA 1024 로컬 & Drop-Safe own` · `async fn v2(else-if/break/continue/128스텝)` · `b4: 전량 콘텐츠 증분 캐시` · `크로스플랫폼 std/async_io & POSIX poll/usleep` · `멀티파일 LSP Go to Definition`) — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `OWN-ISLAND 5계층 하이브리드 메모리`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz 뉴로모픽 SNN 오디오 DSP`, `Zero-WebView HTML/CSS UI`, `#[cfg(vm|aot)]` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> 🌐 **공식 사이트 & 문서 포털**: [**sn.minseok.online**](https://sn.minseok.online) ([공식 문서](https://sn.minseok.online/docs/overview) · [설치](https://sn.minseok.online/install) · [벤치마크](https://sn.minseok.online/benchmarks) · [실전 예제](https://sn.minseok.online/examples))  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v5.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.2.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
 
-`Synapse Lang`은 **제로 라이프타임 메모리 소유권 v2**(`let own`, RAII Auto-Drop, 필드 분리 차용, O(1) `region` 범프 아레나), 1급 **효과·계약(`requires`/`ensures`/`effects`)**, **SSA-O3 + 계약 기반 최적화(CGO)**, **0-Dep RFC 8032 Ed25519 전자서명**을 단일 컴파일러에 통합한 시스템 프로그래밍 언어입니다.  
-단일 `snc.exe` 바이너리로 **Windows x86-64 PE32+(`.exe`/`.dll`)**, **Linux x86-64 ELF64(정적 PIE / 동적 `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64(`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128(`.wasm`)**, **`.snb` 바이트코드**를 외부 툴체인 없이 직접 생성합니다.
+`Synapse Lang`은 **Pure-VEX/FMA3/SSE2 AOT 네이티브 컴파일러**와 **프로덕션 바이트코드 VM 인터프리터(`--vm` / `--sandbox`)**를 단일 `snc` 바이너리에 통합한 0-의존성 자가 호스팅 시스템 언어입니다. **OWN-ISLAND 5계층 하이브리드 메모리**, 1급 **효과·3-Hop SMT 계약(`requires`/`ensures`/`effects`)**, **48kHz 무할당 SNN 오디오 DSP**, **Zero-WebView HTML/CSS UI**, **0-Dep RFC 8032 Ed25519 공급망 서명**을 제공합니다.  
+단일 `snc` 바이너리로 **Windows x86-64 PE32+(`.exe`/`.dll`)**, **Linux x86-64 ELF64(정적 PIE / 동적 `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64**, **WebAssembly 1.0 + SIMD128(`.wasm`)**, **`.snb` 바이트코드**를 직접 생성합니다.
 
 ---
 
@@ -16,39 +17,42 @@
 
 ### 1. 1줄 자동 설치 · 패키지 매니저 · 공식 에디터 확장
 
-**방법 A — 1줄 공식 자동 설치 (Windows PowerShell 및 Linux x86-64 셸 — 관리자 권한 불필요):**
+**방법 A — 1줄 공식 자동 설치 (`SHA256SUMS.txt` 자동 무결성 검증, 관리자 권한 불필요):**
 ```powershell
-# Windows (snc.exe 다운로드 + PATH 등록 + .sn/.snb 탐색기 아이콘 자동 연결)
+# Windows (snc.exe 다운로드 + SSE2 자동 폴백 + SHA-256 검증 + PATH & .sn/.snb 아이콘 등록)
 irm https://synapse.minseok.online/install.ps1 | iex
 ```
 ```bash
-# Linux x86-64 (네이티브 셀프호스팅 snc-linux-x86_64 자동 설치)
+# Linux x86-64 (네이티브 셀프호스팅 snc-linux-x86_64 자동 설치 + SHA-256 검증)
 curl -fsSL https://synapse.minseok.online/install.sh | sh
 ```
 
-**방법 B — 패키지 매니저 (Scoop / WinGet):**
+**방법 B — 패키지 매니저 (Bun / npm / Scoop / WinGet):**
 ```powershell
+# Bun / Node.js 전역 CLI 설치 (플랫폼 바이너리 자동 다운로드 & SHA-256 검증)
+bun add -g synapse-lang
+
 # Scoop 1줄 설치 (PATH 및 .sn/.snb 아이콘 자동 등록)
 scoop install https://synapse.minseok.online/scoop.json
 # 또는 공식 Scoop 버킷 추가 후 설치:
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.2.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.2.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.3.1)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.3.1
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v5.2.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.2.0)에서 Windows `snc.exe` (`2,013,184 B`, `--release --icon assets\synapse.ico` 3-Stage 고정점) 또는 Linux `snc-linux-x86_64` (`1,979,733 B`, 크로스-OS 자가 컴파일 고정점)를 내려받아 즉시 사용할 수 있습니다.
+[v5.3.1 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1)에서 `snc.exe` (`2,141,184 B`, AVX2/FMA3 + 아이콘 3-Stage 고정점), `snc-sse2.exe` (`2,139,648 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,107,744 B`, 정적 PIE ELF64)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
-# Windows SHA-256 무결성 검증 (v5.2.0 --release --icon 3-Stage 고정점)
+# SHA-256 무결성 검증 (v5.3.1 --release --icon 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# 기대값: 08E783E2162DE8A0F5133225FE0B95A05621BC16298E6966BD58B0451F232574
-# Linux snc-linux-x86_64 SHA-256 (크로스-OS 자가 컴파일 고정점):
-# 기대값: 73D8CCDD83C67F45D9947340200C13E11350122FFBD3BCA91AE0E5DA20A8A2AD
+# snc.exe (AVX2/FMA3):      508941824C16F2D6F65E58E23BC5B8E6364802CD5700342552264F259B3095BD
+# snc-sse2.exe (SSE2 0-VEX): E354BE0F76F9A9B6001A887D2273E0267E9830A6310558B8BEA3110C2B934C6D
+# snc-linux-x86_64 (ELF64): 813772139DCE6823D2581255ADD3D0D4F7EAF592CDF5C9A9CEF23BD24355943E
 
-# VS Code 공식 마켓플레이스에서 설치 (v5.2.0)
+# VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc
 
 # Open VSX (Cursor / Windsurf / VSCodium): synapse-sn.synapse-lang
@@ -56,19 +60,26 @@ code --install-extension synapse-sn.synapse-snc
 
 ### 2. 프로젝트 생성 · 엄격 검증 · 빌드 및 실행
 ```powershell
-.\bin\snc.exe init my_app
+snc init my_app
 cd my_app
 
-# 엄격 Micro-TCB 검증 (unsafe 0건, SMT 계약 + 소유권 v2 + 효과 격리)
-..\bin\snc.exe verify src\main.sn --strict --forbid-unsafe
+# 엄격 Micro-TCB 검증 (unsafe 0건, 3-Hop SMT + 소유권 + OWN-ISLAND + 효과 격리)
+snc verify src\main.sn --strict --forbid-unsafe
 
-# 바이트코드 VM 즉시 실행 (슈퍼인스트럭션 융합) 또는 Perfetto 트레이스 포함 네이티브 릴리즈 빌드
-..\bin\snc.exe run src\main.sn --vm --sandbox --leak-fail
-..\bin\snc.exe build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
+# 프로덕션 바이트코드 VM 실행 (무제한 스텝 · 동적 힙 · 클로저 · TCO · FFI) 또는 격리 샌드박스
+snc run src\main.sn --vm
+snc run src\main.sn --sandbox --leak-fail
 
-# 옵트인 --hardened 빌드 (비신뢰 코드 무한루프 결정론적 연료 트랩 주입; 기본 빌드 오버헤드 0)
-..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
+# 네이티브 릴리즈 빌드 (Pure-VEX + FMA3 + AVX2 자동 벡터화 / 구형 CPU용 --cpu sse2)
+snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
+snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ `v5.3.1` & `v5.3.0` 주요 개편 사항
+- **프로덕션 바이트코드 VM 인터프리터 & `#[cfg(vm|aot)]` (`snc_vm.sn`, `snc_cfg.sn`, `snc_dap.sn`)**: 일반 `--vm`을 스텝 무제한 · 512 MB 기본 힙 · O(1) 해시 슬롯 재활용/동적 확장(최대 100만 객체) · O(1) 꼬리 호출(`OP_TAIL_CALL`) · 캡처 클로저(`OP_CALL_CLOSURE`) · 태그드 `fn_addr` · `extern "C"` FFI · SIMD 직결 · `.snb` 캐시 및 `#[cfg(vm|aot|engine)]` 분기까지 갖춘 프로덕션 엔진으로 개편 — VM 호환 테스트 **49 / 49 (100%)**, 5-모드 차등 퍼저 **500 / 500** 통과.
+- **OWN-ISLAND 5계층 하이브리드 메모리 (`std/island.sn`, `snc_island.sn`, `E90`–`E95`)**: Static FBIP(`@fbip`), SSA 인라인 범프 Owned Island, 0바이트 헤더 Side-Bitmap Micro-GC & 이종 도메인(`effects { gc }`), 락프리 제로-카피 Frozen Island(`freeze()`).
+- **Pure-VEX · FMA3 · `--cpu sse2` & 8개 언어 벤치마크**: `n-body` `211.9 ms`(`2.00×` 가속, `6.5 KB` PE32+ 출력), `--cpu sse2` 무-VEX 감사(`0 VEX`) + Dekker 무오차 FMA 폴백, 48kHz 무할당 SNN 오디오 DSP(`< 50 µs/블록`), 12모듈 Zero-WebView HTML/CSS UI + `packages/synapse-dsp-ui`.
+- **설치 스크립트 SHA-256 검증 & 공식 웹사이트 런칭**: `install.ps1`(SSE2 자동 폴백 포함)·`install.sh`에 `SHA256SUMS.txt` 자동 무결성 검증 추가, Scoop/WinGet/npm/VS Code 문법 최신화, 공식 언어 웹사이트 & 24편 한/영 문서 포털([**sn.minseok.online**](https://sn.minseok.online)) 오픈.
 
 ### ✨ `v5.2.0` 주요 개편 사항
 - **ARM64 ISA · SSA 1024 로컬 · `let own` 건전성 (`snc_arm64.sn`, `snc_ssa.sn`)**: 대형 프레임(`>= 4KB`) 및 오프셋(`>= 32760`)에서 `SP(31)`가 `XZR`로 디코딩되던 버그를 확장 레지스터 `ADD/SUB UXTX`로 수정, 미구현 OpCode(`SXTW`, `f32<->f64`, `mem_get/set_f32`) 완성, SSA 로컬 테이블 `256 → 1024` 확장(ARM64 320-로컬 `qemu-aarch64` 실기 통과), 커스텀 `Drop` 구조체·재대입·비진입 블록 `let own` 안전 폴백 적용.

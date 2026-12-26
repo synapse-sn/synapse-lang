@@ -123,22 +123,50 @@ function Remove-SynapseUserPath([string]$BinDir) {
   [Environment]::SetEnvironmentVariable('Path', ($filtered -join ';'), 'User')
 }
 
-function Resolve-SynapseDownloadUrl([string]$Repo, [string]$Version) {
+function Resolve-SynapseReleaseBase([string]$Repo, [string]$Version) {
   if ($Version -and $Version -ne 'latest') {
     $tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
-    return @{ Tag = $tag; Url = "https://github.com/$Repo/releases/download/$tag/snc.exe" }
+    return @{ Tag = $tag; BaseUrl = "https://github.com/$Repo/releases/download/$tag" }
   }
   try {
     $api = "https://api.github.com/repos/$Repo/releases/latest"
     $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'synapse-lang-installer' } -TimeoutSec 15
-    $asset = $rel.assets | Where-Object { $_.name -eq 'snc.exe' } | Select-Object -First 1
-    if ($asset -and $asset.browser_download_url) {
-      return @{ Tag = [string]$rel.tag_name; Url = [string]$asset.browser_download_url }
+    if ($rel -and $rel.tag_name) {
+      $tag = [string]$rel.tag_name
+      return @{ Tag = $tag; BaseUrl = "https://github.com/$Repo/releases/download/$tag" }
     }
   } catch {
     # GitHub API 레이트 리밋 시 latest/download 리다이렉트 폴백 사용
   }
-  return @{ Tag = 'latest'; Url = "https://github.com/$Repo/releases/latest/download/snc.exe" }
+  return @{ Tag = 'latest'; BaseUrl = "https://github.com/$Repo/releases/latest/download" }
+}
+
+function Verify-SynapseChecksum([string]$FilePath, [string]$AssetName, [string]$BaseUrl) {
+  if ($env:SYNAPSE_SKIP_CHECKSUM -eq '1') { return }
+  $sumsUrl = "$BaseUrl/SHA256SUMS.txt"
+  try {
+    $resp = Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing -TimeoutSec 20
+    $expected = $null
+    foreach ($line in ($resp.Content -split "`r?`n")) {
+      $trim = $line.Trim()
+      if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+        if ($Matches[2].Trim() -eq $AssetName) {
+          $expected = $Matches[1].ToUpperInvariant()
+          break
+        }
+      }
+    }
+    if ($expected) {
+      $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+      if ($actual -ne $expected) {
+        Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
+        throw "SHA-256 무결성 검증 실패 ($AssetName): 기대값=$expected, 실제값=$actual"
+      }
+      Write-Output "[synapse] SHA-256 무결성 검증 통과 ($AssetName): $actual"
+    }
+  } catch [System.Net.WebException] {
+    # 구형 릴리즈 태그에 SHA256SUMS.txt가 없는 경우에만 조용히 건너뜀
+  }
 }
 
 try {
@@ -165,14 +193,17 @@ try {
     exit 0
   }
 
-  $info = Resolve-SynapseDownloadUrl -Repo $repo -Version $version
-  Write-Output "[synapse] Synapse Lang ($($info.Tag)) 다운로드 중: $($info.Url)"
+  $info = Resolve-SynapseReleaseBase -Repo $repo -Version $version
+  $assetName = 'snc.exe'
+  $downloadUrl = "$($info.BaseUrl)/$assetName"
+  Write-Output "[synapse] Synapse Lang ($($info.Tag)) 다운로드 중: $downloadUrl"
 
   New-Item -ItemType Directory -Force -Path $binDir | Out-Null
   $tmpExe = Join-Path $binDir 'snc.new.exe'
-  Invoke-WebRequest -Uri $info.Url -OutFile $tmpExe -UseBasicParsing -TimeoutSec 60
+  Invoke-WebRequest -Uri $downloadUrl -OutFile $tmpExe -UseBasicParsing -TimeoutSec 60
+  Verify-SynapseChecksum -FilePath $tmpExe -AssetName $assetName -BaseUrl $info.BaseUrl
 
-  # PE32+ MZ 시그니처 및 실제 실행 무결성 검증
+  # PE32+ MZ 시그니처 및 실제 실행 무결성 검증 (AVX2 미지원 구형 CPU 시 snc-sse2.exe 자동 폴백)
   $hdr = [System.IO.File]::ReadAllBytes($tmpExe)
   if ($hdr.Length -lt 4096 -or $hdr[0] -ne 0x4D -or $hdr[1] -ne 0x5A) {
     Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
@@ -180,9 +211,17 @@ try {
   }
 
   $verOut = (& $tmpExe --version 2>&1 | Out-String).Trim()
+  if ($LASTEXITCODE -eq -1073741795 -or $LASTEXITCODE -eq 3221225501) {
+    Write-Output '[synapse] AVX2 미지원 CPU 감지 — SSE2 베이스라인(snc-sse2.exe)으로 자동 전환합니다.'
+    $assetName = 'snc-sse2.exe'
+    $sse2Url = "$($info.BaseUrl)/$assetName"
+    Invoke-WebRequest -Uri $sse2Url -OutFile $tmpExe -UseBasicParsing -TimeoutSec 60
+    Verify-SynapseChecksum -FilePath $tmpExe -AssetName $assetName -BaseUrl $info.BaseUrl
+    $verOut = (& $tmpExe --version 2>&1 | Out-String).Trim()
+  }
   if ($LASTEXITCODE -ne 0 -or -not $verOut) {
     Remove-Item $tmpExe -Force -ErrorAction SilentlyContinue
-    throw "다운로드한 snc.exe 검증 실행에 실패했습니다 (exit=$LASTEXITCODE)."
+    throw "다운로드한 $assetName 검증 실행에 실패했습니다 (exit=$LASTEXITCODE)."
   }
 
   Move-Item -Path $tmpExe -Destination $targetExe -Force

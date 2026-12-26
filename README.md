@@ -1,14 +1,15 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.2.0
+﻿# ⚡ Synapse Lang (`snc`) v5.3.1
 
-> **100% Pure `.sn` Cross-OS Self-Hosting Optimizing Compiler (`ARM64 Extended-SP & Full SSA Ops` + `SSA 1024 Locals & Drop-Safe Own` + `Async v2 (else-if/break/continue/128-step)` + `b4: Full-Content Incremental Cache` + `Cross-Platform std/async_io & POSIX poll/usleep` + `Multi-File LSP Definition`) — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v5.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.2.0) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
 
-`Synapse Lang` is a zero-dependency, self-hosting systems programming language that combines **Zero-Lifetime Ownership v2** (`let own`, RAII Auto-Drop, Field Split-Borrow, O(1) `region` Bump Arena), first-class **Effects & Contracts (`requires`/`ensures`/`effects`)**, **SSA-O3 + Contract-Guided Optimization (CGO)**, and **cryptographic supply-chain signing (0-Dep RFC 8032 Ed25519)**.  
-A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.dll`)**, **Linux x86-64 ELF64 (static PIE & dynamic `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64 (`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128 (`.wasm`)**, and **`.snb` bytecode** for instant VM execution.
+`Synapse Lang` is a zero-dependency, self-hosting systems programming language uniting a **Pure-VEX/FMA3/SSE2 AOT Native Compiler** and a **Production Bytecode VM Interpreter (`--vm` / `--sandbox`)** inside a single `snc` binary. It features **OWN-ISLAND 5-Tier Hybrid Memory** (Static FBIP · Owned Island · Headerless Side-Bitmap Micro-GC · Hetero GC Domain · Frozen Island), first-class **Effects & 3-Hop SMT Contracts (`requires`/`ensures`/`effects`)**, **48kHz Zero-Alloc SNN Audio DSP**, **Zero-WebView HTML/CSS UI**, and **0-Dep RFC 8032 Ed25519 package signing**.  
+A single `snc` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.dll`)**, **Linux x86-64 ELF64 (static PIE & dynamic `.so`)**, **Linux AArch64 ELF64 + NEON**, **macOS Apple Silicon Mach-O 64 (`LC_UUID`/`LC_BUILD_VERSION`/Ad-Hoc SHA-256)**, **WebAssembly 1.0 + SIMD128 (`.wasm`)**, and **`.snb` bytecode**.
 
 ---
 
@@ -16,39 +17,42 @@ A single `snc.exe` binary compiles directly to **Windows x86-64 PE32+ (`.exe`/`.
 
 ### 1. One-Line Install, Package Managers & Official Editor Extensions
 
-**Option A — One-Line Official Installer (Windows PowerShell & Linux x86-64 shell — no admin required):**
+**Option A — One-Line Official Installer (auto SHA-256 verification via `SHA256SUMS.txt`, no admin required):**
 ```powershell
-# Windows (downloads snc.exe, adds PATH, registers .sn/.snb Explorer icons)
+# Windows (downloads snc.exe with automatic SSE2 fallback, verifies SHA-256, adds PATH & .sn/.snb icons)
 irm https://synapse.minseok.online/install.ps1 | iex
 ```
 ```bash
-# Linux x86-64 (downloads native self-hosted snc-linux-x86_64)
+# Linux x86-64 (downloads native self-hosted snc-linux-x86_64 & verifies SHA-256)
 curl -fsSL https://synapse.minseok.online/install.sh | sh
 ```
 
-**Option B — Package Managers (Scoop / WinGet):**
+**Option B — Package Managers (Bun / npm / Scoop / WinGet):**
 ```powershell
+# Bun / Node.js global CLI (auto-downloads & SHA-256 verifies platform binary)
+bun add -g synapse-lang
+
 # Scoop 1-line install (auto-registers PATH & .sn/.snb icons)
 scoop install https://synapse.minseok.online/scoop.json
 # Or add the official Scoop bucket:
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.2.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.2.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.3.1)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.3.1
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,013,184 B`, Windows `--release --icon assets\synapse.ico` 3-Stage Fixed Point) or `snc-linux-x86_64` (`1,979,733 B`, Cross-OS Self-Hosting Fixed Point) from [v5.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.2.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,141,184 B`, Windows AVX2/FMA3 + icon 3-Stage Fixed Point), `snc-sse2.exe` (`2,139,648 B`, 0-VEX SSE2 Baseline), or `snc-linux-x86_64` (`2,107,744 B`, Static PIE ELF64) from [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify Windows SHA-256 checksum (v5.2.0 --release --icon 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v5.3.1 --release --icon 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# Expected: 08E783E2162DE8A0F5133225FE0B95A05621BC16298E6966BD58B0451F232574
-# Linux snc-linux-x86_64 SHA-256 (Cross-OS Fixed Point):
-# Expected: 73D8CCDD83C67F45D9947340200C13E11350122FFBD3BCA91AE0E5DA20A8A2AD
+# snc.exe (AVX2/FMA3):      508941824C16F2D6F65E58E23BC5B8E6364802CD5700342552264F259B3095BD
+# snc-sse2.exe (SSE2 0-VEX): E354BE0F76F9A9B6001A887D2273E0267E9830A6310558B8BEA3110C2B934C6D
+# snc-linux-x86_64 (ELF64): 813772139DCE6823D2581255ADD3D0D4F7EAF592CDF5C9A9CEF23BD24355943E
 
-# Install from Visual Studio Code Marketplace (official, v5.2.0)
+# Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
 
 # Or install from Open VSX Registry (VSCodium / Cursor / Windsurf): synapse-sn.synapse-lang
@@ -56,19 +60,26 @@ code --install-extension synapse-sn.synapse-snc
 
 ### 2. Initialize, Verify, Build & Run
 ```powershell
-.\bin\snc.exe init my_app
+snc init my_app
 cd my_app
 
-# Strict Micro-TCB verification (zero unsafe, SMT contract + Ownership v2 + Effect checks)
-..\bin\snc.exe verify src\main.sn --strict --forbid-unsafe
+# Strict Micro-TCB verification (zero unsafe, 3-Hop SMT + Ownership + OWN-ISLAND + Effects)
+snc verify src\main.sn --strict --forbid-unsafe
 
-# Instant bytecode VM run (with fused superinstructions) or native release build with Perfetto trace
-..\bin\snc.exe run src\main.sn --vm --sandbox --leak-fail
-..\bin\snc.exe build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
+# Production Bytecode VM (unlimited steps, dynamic heap, closures, TCO, extern FFI) or isolated --sandbox
+snc run src\main.sn --vm
+snc run src\main.sn --sandbox --leak-fail
 
-# Opt-in --hardened build (injects deterministic loop fuel trap for untrusted code; 0 overhead by default)
-..\bin\snc.exe build src\main.sn --hardened --fuel 10000000 -o out\my_app_hardened.exe
+# Native release build (Pure-VEX + FMA3 + AVX2 AutoVec, or --cpu sse2 for 0-VEX baseline)
+snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
+snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ What's New in `v5.3.1` & `v5.3.0`
+- **Production Bytecode VM Interpreter & `#[cfg(vm|aot)]` (`snc_vm.sn`, `snc_cfg.sn`, `snc_dap.sn`)**: Upgraded `--vm` to a production engine with unlimited default steps, 512 MB default cap, O(1) MRU + open-addressing hash heap slot recycling & dynamic growth (up to 1M live objects), O(1) tail-call optimization (`OP_TAIL_CALL`), lexical capture closures (`OP_CALL_CLOSURE`), tagged `fn_addr` callbacks, `extern "C"` FFI (`OP_CALL_EXT`), native SIMD intrinsics, `.snb` bytecode cache, and `#[cfg(vm)]` / `#[cfg(aot)]` / `#[cfg(engine = "vm"|"aot")]` conditional compilation — verified **49 / 49 (100%)** across all VM-compatible tests and **500 / 500** in 5-mode differential fuzzing (`-O0`/`-O1`/`avx2`/`sse2`/`--vm`).
+- **OWN-ISLAND 5-Tier Hybrid Memory (`std/island.sn`, `snc_island.sn`, `E90`–`E95`)**: Static FBIP (`@fbip`), SSA inline bump-allocated Owned Islands, Headerless Side-Bitmap Micro-GC & Heterogeneous GC Domain (`effects { gc }`), and lock-free zero-copy Frozen Islands (`freeze()`).
+- **Pure-VEX · FMA3 · `--cpu sse2` & Benchmarks Game**: Achieved 2.00× speedup on `n-body` (`211.9 ms`, `6.5 KB` native PE32+ output), `SSE2_VEX_INSTR_COUNT = 0` audit with bit-exact Dekker FMA fallback, 48kHz zero-alloc SNN audio DSP (`< 50 µs/block`), and 12-module Zero-WebView HTML/CSS UI + `packages/synapse-dsp-ui`.
+- **Supply-Chain Installer Hardening & Official Portal**: Added `SHA256SUMS.txt` auto-verification to `install.ps1` (with automatic SSE2 fallback) & `install.sh`, updated Scoop/WinGet/npm/`editors/vscode-synapse`, and launched the official site & 24-guide bilingual docs portal at [**sn.minseok.online**](https://sn.minseok.online).
 
 ### ✨ What's New in `v5.2.0`
 - **ARM64 ISA & SSA 1024-Local Upgrade (`snc_arm64.sn`, `snc_ssa.sn`)**: Fixed AArch64 extended-register `SP` arithmetic (`ADD/SUB (extended register)` `UXTX` for `fsz >= 4096` & `off >= 32760`), implemented missing SSA opcodes (`SXTW`, `f32<->f64`, `mem_get/set_f32`), expanded SSA local variable capacity `256 → 1024` (unblocking 320-local ARM64 builds verified live on `qemu-aarch64`), and hardened SSA `let own` against custom `Drop` structs, non-entry declarations, and reassignments.
