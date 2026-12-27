@@ -2,6 +2,15 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [5.4.0] - 2026-12-27
+
+### Added
+- Bundled `snc v5.4.0` binaries with SNN v5.0 (`std.snn_jev`, `std.snn_md`, `std.snn_deep` Int8 sparse `.snqs`, `simd_i8_dot` AVX2/NEON/WASM/VM), 0-Copy SNJV v2 3-channel hybrid runtime, and `snc snn <status|bench|compile-md|keygen|sign|verify|export-md|inspect>` CLI.
+- Pure `.sn` RFC 8032 Ed25519 signing/verification with strict canonical public-key & small-order validation.
+
+### Security
+- Full dual-audit security hardening (26 findings resolved): Fail-Closed Ed25519 signature verification & key pinning, binary parser bounds guards, `snc pkg install` strict verification, zeroized secret buffers, and VM builtin ID isolation (`simd_i8_dot` -> ID 109).
+
 ## [5.3.3] - 2026-12-26
 
 ### Added
