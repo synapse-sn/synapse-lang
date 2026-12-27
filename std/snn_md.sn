@@ -526,7 +526,24 @@ pub fn snn_md_compile_guard_expr(buf: i64, start: i64, len: i64, out: i64, cap: 
 //  [12]=g_cnt,  [13]=g_arr  (16 * 32B: eff, bias_q16, expr_off, expr_len)
 //  [14]=br_cnt, [15]=br_arr (16 * 40B: op, gain_q16, tok_cnt, buckets_ptr(8*8B), name_off)
 //  [16]=lk_cnt, [17]=lk_arr (16 * 32B: kind(0=imp,1=conf), w_q16, tgt_off, tgt_len)
-//  [18]=opt_cnt,[19]=opt_arr(16 * 32B: id_off, id_len, desc_off, desc_len)
+//  [18]=opt_cnt,[19]=opt_arr(16 * 96B = 12 i64/opt: id_off,id_len,desc_off,desc_len,pos_cnt,pos_arr,neg_cnt,neg_arr,al_cnt,al_arr,g_cnt,g_arr)
+
+fn md_opt_stride() -> i64 effects { pure } { return 12; }
+fn md_opt_max_samples() -> i64 effects { pure } { return 32; }
+fn md_opt_max_aliases() -> i64 effects { pure } { return 16; }
+fn md_opt_max_guards() -> i64 effects { pure } { return 8; }
+fn md_max_vault_files() -> i64 effects { pure } { return 64; }
+
+fn md_opt_init(oarr: i64, idx: i64) -> i64 effects { mem } {
+  let ob = idx * md_opt_stride();
+  let mut k = 0;
+  while k < 12 { mem_set_i64(oarr, ob + k, 0); k = k + 1; }
+  mem_set_i64(oarr, ob + 5, mem_alloc(md_opt_max_samples() * 16));
+  mem_set_i64(oarr, ob + 7, mem_alloc(md_opt_max_samples() * 16));
+  mem_set_i64(oarr, ob + 9, mem_alloc(md_opt_max_aliases() * 16));
+  mem_set_i64(oarr, ob + 11, mem_alloc(md_opt_max_guards() * 32));
+  return 0;
+}
 
 fn md_doc_new() -> i64 effects { mem } {
   let d = mem_alloc(224);
@@ -542,7 +559,7 @@ fn md_doc_new() -> i64 effects { mem } {
   mem_set_i64(d, 13, mem_alloc(md_max_guards() * 32));
   mem_set_i64(d, 15, mem_alloc(md_max_branches() * 40));
   mem_set_i64(d, 17, mem_alloc(md_max_links() * 32));
-  mem_set_i64(d, 19, mem_alloc(md_max_options() * 32));
+  mem_set_i64(d, 19, mem_alloc(md_max_options() * 96));
   return d;
 }
 
@@ -559,12 +576,25 @@ fn md_doc_free(d: i64) -> i64 effects { mem } {
     }
     mem_free(barr);
   }
+  let ocnt = mem_get_i64(d, 18);
+  let oarr = mem_get_i64(d, 19);
+  if oarr != 0 {
+    let mut oi = 0;
+    while oi < ocnt {
+      let ob = oi * md_opt_stride();
+      if mem_get_i64(oarr, ob + 5) != 0 { mem_free(mem_get_i64(oarr, ob + 5)); }
+      if mem_get_i64(oarr, ob + 7) != 0 { mem_free(mem_get_i64(oarr, ob + 7)); }
+      if mem_get_i64(oarr, ob + 9) != 0 { mem_free(mem_get_i64(oarr, ob + 9)); }
+      if mem_get_i64(oarr, ob + 11) != 0 { mem_free(mem_get_i64(oarr, ob + 11)); }
+      oi = oi + 1;
+    }
+    mem_free(oarr);
+  }
   if mem_get_i64(d, 7) != 0 { mem_free(mem_get_i64(d, 7)); }
   if mem_get_i64(d, 9) != 0 { mem_free(mem_get_i64(d, 9)); }
   if mem_get_i64(d, 11) != 0 { mem_free(mem_get_i64(d, 11)); }
   if mem_get_i64(d, 13) != 0 { mem_free(mem_get_i64(d, 13)); }
   if mem_get_i64(d, 17) != 0 { mem_free(mem_get_i64(d, 17)); }
-  if mem_get_i64(d, 19) != 0 { mem_free(mem_get_i64(d, 19)); }
   mem_free(d);
   return 0;
 }
@@ -576,6 +606,75 @@ fn md_push_pair(arr: i64, cnt_ptr: i64, max_cnt: i64, off: i64, len: i64) -> i64
   mem_set_i64(arr, c * 2, off);
   mem_set_i64(arr, c * 2 + 1, len);
   mem_set_i64(cnt_ptr, 0, c + 1);
+  return 1;
+}
+
+fn md_parse_inline_pairs(buf: i64, s0: i64, e0: i64, out_arr: i64, cnt_ptr: i64, max_cnt: i64) -> i64 effects { mem } {
+  let s = md_trim_start(buf, s0, e0);
+  let e = md_trim_end(buf, s, e0);
+  if e - s < 2 || mem_get_u8(buf, s) != '[' || mem_get_u8(buf, e - 1) != ']' { return 0; }
+  let pair = mem_alloc(16);
+  let mut cur = s + 1;
+  let lim = e - 1;
+  while cur < lim {
+    let mut nxt = cur;
+    let mut in_q = 0;
+    while nxt < lim {
+      let c = mem_get_u8(buf, nxt);
+      if in_q == 0 && (c == 34 || c == 39) { in_q = c; }
+      else if in_q != 0 && c == in_q { in_q = 0; }
+      else if in_q == 0 && c == ',' { break; }
+      nxt = nxt + 1;
+    }
+    let ilen = md_strip_quotes(buf, cur, nxt, pair);
+    let ioff = mem_get_i64(pair, 0);
+    if ilen > 0 { md_push_pair(out_arr, cnt_ptr, max_cnt, ioff, ilen); }
+    cur = nxt + 1;
+  }
+  mem_free(pair);
+  return 1;
+}
+
+fn md_guard_parse_line(
+  buf: i64, item_s: i64, le2: i64, is_dash: i64,
+  garr: i64, gcnt_ptr: i64, max_g: i64, pair: i64
+) -> i64 effects { mem } {
+  if garr == 0 { return 0; }
+  let mut col = item_s;
+  while col < le2 && mem_get_u8(buf, col) != ':' { col = col + 1; }
+  if col >= le2 { return 0; }
+  let sk = md_fnv32_slice(buf, item_s, col - item_s);
+  let vlen = md_strip_quotes(buf, col + 1, le2, pair);
+  let voff = mem_get_i64(pair, 0);
+  if is_dash != 0 {
+    let gc = mem_get_i64(gcnt_ptr, 0);
+    if gc < max_g {
+      mem_set_i64(garr, gc * 4, 2);
+      mem_set_i64(garr, gc * 4 + 1, 0);
+      mem_set_i64(garr, gc * 4 + 2, 0);
+      mem_set_i64(garr, gc * 4 + 3, 0);
+      mem_set_i64(gcnt_ptr, 0, gc + 1);
+    }
+  }
+  let gi = mem_get_i64(gcnt_ptr, 0) - 1;
+  if gi >= 0 {
+    if sk == 3592884910 { // expr
+      mem_set_i64(garr, gi * 4 + 2, voff);
+      mem_set_i64(garr, gi * 4 + 3, vlen);
+    } else if sk == 1852738900 { // effect
+      let eh = md_fnv32_slice(buf, voff, vlen);
+      if eh == 2809228001 { mem_set_i64(garr, gi * 4, 0); } // hard_true
+      else if eh == 1515991196 { mem_set_i64(garr, gi * 4, 1); } // hard_false
+      else {
+        mem_set_i64(garr, gi * 4, 2); // bias:+N
+        let mut bp = voff;
+        while bp < voff + vlen && mem_get_u8(buf, bp) != ':' { bp = bp + 1; }
+        if bp + 1 < voff + vlen {
+          mem_set_i64(garr, gi * 4 + 1, md_parse_q16(buf, bp + 1, voff + vlen));
+        }
+      }
+    }
+  }
   return 1;
 }
 
@@ -647,12 +746,15 @@ fn md_fnv32_slice(buf: i64, off: i64, len: i64) -> i64 effects { mem } {
 // options=4012403877, rubric_levels=635956526
 // expr=3592884910, effect=1852738900, op=1597254826, gain=458499838, gain_q16=1237946553, tokens=4243309651, terms=4000988204
 // noul=2795269091, choice=2406701654, score=3526332565
+// key=1746258028, label=4137097213, level=2610554845, description=879704937, anchors=592852805
 // hard_true=2809228001, hard_false=1515991196, all=321211332, any=740945997, not_any=2806369903
 
 fn md_parse_frontmatter(buf: i64, fm_start: i64, fm_end: i64, doc: i64) -> i64 effects { mem } {
   let pair = mem_alloc(16);
-  // cur_list: 0=none, 1=should_trigger, 2=should_not_trigger, 3=aliases, 4=guards, 5=branches, 6=implies, 7=conflicts, 8=options
+  // cur_list: 0=none, 1=should_trigger, 2=should_not_trigger, 3=aliases, 4=guards, 5=branches, 6=implies, 7=conflicts, 8=options/rubric_levels
   let mut cur_list = 0;
+  // opt_sub (cur_list==8): 0=none, 1=should_trigger/anchors, 2=should_not_trigger, 3=aliases, 4=symbolic_guards
+  let mut opt_sub = 0;
   let mut pos = fm_start;
   while pos < fm_end {
     let mut le = pos;
@@ -672,6 +774,7 @@ fn md_parse_frontmatter(buf: i64, fm_start: i64, fm_end: i64, doc: i64) -> i64 e
           let vlen = md_strip_quotes(buf, vs, le2, pair);
           let voff = mem_get_i64(pair, 0);
           cur_list = 0;
+          opt_sub = 0;
 
           if kh == 926444256 { // id
             mem_set_i64(doc, 0, voff);
@@ -740,43 +843,7 @@ fn md_parse_frontmatter(buf: i64, fm_start: i64, fm_end: i64, doc: i64) -> i64 e
           }
         } else if cur_list == 4 {
           // symbolic_guards 항목: - expr: "..." / effect: "..."
-          let mut col = item_s;
-          while col < le2 && mem_get_u8(buf, col) != ':' { col = col + 1; }
-          if col < le2 {
-            let sk = md_fnv32_slice(buf, item_s, col - item_s);
-            let vlen = md_strip_quotes(buf, col + 1, le2, pair);
-            let voff = mem_get_i64(pair, 0);
-            let garr = mem_get_i64(doc, 13);
-            if is_dash != 0 {
-              let gc = mem_get_i64(doc, 12);
-              if gc < md_max_guards() {
-                mem_set_i64(garr, gc * 4, 2);
-                mem_set_i64(garr, gc * 4 + 1, 0);
-                mem_set_i64(garr, gc * 4 + 2, 0);
-                mem_set_i64(garr, gc * 4 + 3, 0);
-                mem_set_i64(doc, 12, gc + 1);
-              }
-            }
-            let gi = mem_get_i64(doc, 12) - 1;
-            if gi >= 0 {
-              if sk == 3592884910 { // expr
-                mem_set_i64(garr, gi * 4 + 2, voff);
-                mem_set_i64(garr, gi * 4 + 3, vlen);
-              } else if sk == 1852738900 { // effect
-                let eh = md_fnv32_slice(buf, voff, vlen);
-                if eh == 2809228001 { mem_set_i64(garr, gi * 4, 0); } // hard_true
-                else if eh == 1515991196 { mem_set_i64(garr, gi * 4, 1); } // hard_false
-                else {
-                  mem_set_i64(garr, gi * 4, 2); // bias:+N
-                  let mut bp = voff;
-                  while bp < voff + vlen && mem_get_u8(buf, bp) != ':' { bp = bp + 1; }
-                  if bp + 1 < voff + vlen {
-                    mem_set_i64(garr, gi * 4 + 1, md_parse_q16(buf, bp + 1, voff + vlen));
-                  }
-                }
-              }
-            }
-          }
+          md_guard_parse_line(buf, item_s, le2, is_dash, mem_get_i64(doc, 13), doc + 96, md_max_guards(), pair);
         } else if cur_list == 5 {
           // dendritic_branches 항목: - op: all|any|not_any / gain|gain_q16 / tokens|terms: ["a", "b"]
           let mut col = item_s;
@@ -842,29 +909,113 @@ fn md_parse_frontmatter(buf: i64, fm_start: i64, fm_end: i64, doc: i64) -> i64 e
               }
             }
           }
-        } else if cur_list == 8 && is_dash != 0 {
-          // options / rubric_levels: - "id: 설명..." 또는 - id
-          let ilen = md_strip_quotes(buf, item_s, le2, pair);
-          let ioff = mem_get_i64(pair, 0);
-          let oc = mem_get_i64(doc, 18);
-          if oc < md_max_options() && ilen > 0 {
-            let oarr = mem_get_i64(doc, 19);
-            let mut col = ioff;
-            while col < ioff + ilen && mem_get_u8(buf, col) != ':' { col = col + 1; }
-            if col < ioff + ilen {
-              let id_e = md_trim_end(buf, ioff, col);
-              let ds = md_trim_start(buf, col + 1, ioff + ilen);
-              mem_set_i64(oarr, oc * 4, ioff);
-              mem_set_i64(oarr, oc * 4 + 1, id_e - ioff);
-              mem_set_i64(oarr, oc * 4 + 2, ds);
-              mem_set_i64(oarr, oc * 4 + 3, ioff + ilen - ds);
-            } else {
-              mem_set_i64(oarr, oc * 4, ioff);
-              mem_set_i64(oarr, oc * 4 + 1, ilen);
-              mem_set_i64(oarr, oc * 4 + 2, ioff);
-              mem_set_i64(oarr, oc * 4 + 3, ilen);
+        } else if cur_list == 8 {
+          // options / rubric_levels 중첩 객체 파서 (choice / score 멀티 뉴런 완전 지원)
+          let oarr = mem_get_i64(doc, 19);
+          if indent <= 3 && is_dash != 0 {
+            let oc = mem_get_i64(doc, 18);
+            if oc < md_max_options() {
+              md_opt_init(oarr, oc);
+              mem_set_i64(doc, 18, oc + 1);
+              opt_sub = 0;
+              let ob = oc * md_opt_stride();
+              let mut col = item_s;
+              while col < le2 && mem_get_u8(buf, col) != ':' { col = col + 1; }
+              if col < le2 {
+                let sk = md_fnv32_slice(buf, item_s, col - item_s);
+                let vlen = md_strip_quotes(buf, col + 1, le2, pair);
+                let voff = mem_get_i64(pair, 0);
+                if sk == 1746258028 || sk == 4137097213 || sk == 2610554845 { // key / label / level
+                  mem_set_i64(oarr, ob + 0, voff);
+                  mem_set_i64(oarr, ob + 1, vlen);
+                } else if sk == 879704937 { // description
+                  mem_set_i64(oarr, ob + 2, voff);
+                  mem_set_i64(oarr, ob + 3, vlen);
+                  md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), voff, vlen);
+                } else {
+                  // 단축 표기: - "id: 설명..."
+                  let ilen = md_strip_quotes(buf, item_s, le2, pair);
+                  let ioff = mem_get_i64(pair, 0);
+                  let mut c2 = ioff;
+                  while c2 < ioff + ilen && mem_get_u8(buf, c2) != ':' { c2 = c2 + 1; }
+                  if c2 < ioff + ilen {
+                    let id_e = md_trim_end(buf, ioff, c2);
+                    let ds = md_trim_start(buf, c2 + 1, ioff + ilen);
+                    mem_set_i64(oarr, ob + 0, ioff);
+                    mem_set_i64(oarr, ob + 1, id_e - ioff);
+                    mem_set_i64(oarr, ob + 2, ds);
+                    mem_set_i64(oarr, ob + 3, ioff + ilen - ds);
+                    md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), ds, ioff + ilen - ds);
+                  }
+                }
+              } else {
+                let ilen = md_strip_quotes(buf, item_s, le2, pair);
+                let ioff = mem_get_i64(pair, 0);
+                mem_set_i64(oarr, ob + 0, ioff);
+                mem_set_i64(oarr, ob + 1, ilen);
+                md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), ioff, ilen);
+              }
             }
-            mem_set_i64(doc, 18, oc + 1);
+          } else if mem_get_i64(doc, 18) > 0 {
+            let oi = mem_get_i64(doc, 18) - 1;
+            let ob = oi * md_opt_stride();
+            if opt_sub == 4 && indent >= 6 {
+              md_guard_parse_line(buf, item_s, le2, is_dash, mem_get_i64(oarr, ob + 11), oarr + (ob + 10) * 8, md_opt_max_guards(), pair);
+            } else if indent >= 6 && is_dash != 0 {
+              let ilen = md_strip_quotes(buf, item_s, le2, pair);
+              let ioff = mem_get_i64(pair, 0);
+              if opt_sub == 1 {
+                md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), ioff, ilen);
+              } else if opt_sub == 2 {
+                md_push_pair(mem_get_i64(oarr, ob + 7), oarr + (ob + 6) * 8, md_opt_max_samples(), ioff, ilen);
+              } else if opt_sub == 3 {
+                md_push_pair(mem_get_i64(oarr, ob + 9), oarr + (ob + 8) * 8, md_opt_max_aliases(), ioff, ilen);
+                md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), ioff, ilen);
+              }
+            } else {
+              // 옵션 내부 속성 (indent 4..5)
+              let mut col = item_s;
+              while col < le2 && mem_get_u8(buf, col) != ':' { col = col + 1; }
+              if col < le2 {
+                let sk = md_fnv32_slice(buf, item_s, col - item_s);
+                let vs = md_trim_start(buf, col + 1, le2);
+                let vlen = md_strip_quotes(buf, vs, le2, pair);
+                let voff = mem_get_i64(pair, 0);
+                opt_sub = 0;
+                if sk == 1746258028 || sk == 4137097213 { // key / label
+                  mem_set_i64(oarr, ob + 0, voff);
+                  mem_set_i64(oarr, ob + 1, vlen);
+                } else if sk == 2610554845 { // level
+                  if mem_get_i64(oarr, ob + 1) <= 0 {
+                    mem_set_i64(oarr, ob + 0, voff);
+                    mem_set_i64(oarr, ob + 1, vlen);
+                  }
+                } else if sk == 879704937 { // description
+                  mem_set_i64(oarr, ob + 2, voff);
+                  mem_set_i64(oarr, ob + 3, vlen);
+                  md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), voff, vlen);
+                } else if sk == 4145225073 || sk == 592852805 { // should_trigger / anchors
+                  opt_sub = 1;
+                } else if sk == 3382940459 { // should_not_trigger
+                  opt_sub = 2;
+                } else if sk == 734062879 { // aliases
+                  let before_al = mem_get_i64(oarr, ob + 8);
+                  if md_parse_inline_pairs(buf, vs, le2, mem_get_i64(oarr, ob + 9), oarr + (ob + 8) * 8, md_opt_max_aliases()) == 1 {
+                    let after_al = mem_get_i64(oarr, ob + 8);
+                    let al_arr = mem_get_i64(oarr, ob + 9);
+                    let mut ai = before_al;
+                    while ai < after_al {
+                      md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), mem_get_i64(al_arr, ai * 2), mem_get_i64(al_arr, ai * 2 + 1));
+                      ai = ai + 1;
+                    }
+                  } else {
+                    opt_sub = 3;
+                  }
+                } else if sk == 2361115536 { // symbolic_guards
+                  opt_sub = 4;
+                }
+              }
+            }
           }
         }
       }
@@ -924,10 +1075,38 @@ fn md_parse_body(buf: i64, body_start: i64, len: i64, doc: i64) -> i64 effects {
           let ilen = md_strip_quotes(buf, item_s, arr_p, pair);
           let ioff = mem_get_i64(pair, 0);
           let rs = md_trim_start(buf, arr_p + 2, le2);
-          if rs + 4 <= le2 && mem_get_u8(buf, rs) == 't' && mem_get_u8(buf, rs + 1) == 'r' {
-            md_push_pair(mem_get_i64(doc, 7), doc + 48, md_max_samples(), ioff, ilen);
-          } else if rs + 5 <= le2 && mem_get_u8(buf, rs) == 'f' && mem_get_u8(buf, rs + 1) == 'a' {
-            md_push_pair(mem_get_i64(doc, 9), doc + 64, md_max_samples(), ioff, ilen);
+          let kind = mem_get_i64(doc, 2);
+          if kind == 0 {
+            if rs + 4 <= le2 && mem_get_u8(buf, rs) == 't' && mem_get_u8(buf, rs + 1) == 'r' {
+              md_push_pair(mem_get_i64(doc, 7), doc + 48, md_max_samples(), ioff, ilen);
+            } else if rs + 5 <= le2 && mem_get_u8(buf, rs) == 'f' && mem_get_u8(buf, rs + 1) == 'a' {
+              md_push_pair(mem_get_i64(doc, 9), doc + 64, md_max_samples(), ioff, ilen);
+            }
+          } else if mem_get_i64(doc, 18) > 0 {
+            // choice / score 경계 반례 타깃 매칭 ("..." -> billing 또는 "..." -> 4 | state=...)
+            let mut te = rs;
+            while te < le2 && mem_get_u8(buf, te) != '|' && md_is_space(mem_get_u8(buf, te)) == 0 { te = te + 1; }
+            let tlen = te - rs;
+            let ocnt = mem_get_i64(doc, 18);
+            let oarr = mem_get_i64(doc, 19);
+            if kind == 2 && tlen >= 1 && mem_get_u8(buf, rs) >= '1' && mem_get_u8(buf, rs) <= '9' {
+              let lv_idx = md_parse_int(buf, rs, te) - 1;
+              if lv_idx >= 0 && lv_idx < ocnt {
+                let ob = lv_idx * md_opt_stride();
+                md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), ioff, ilen);
+              }
+            } else if tlen > 0 {
+              let th = md_fnv32_slice(buf, rs, tlen);
+              let mut oi = 0;
+              while oi < ocnt {
+                let ob = oi * md_opt_stride();
+                if md_fnv32_slice(buf, mem_get_i64(oarr, ob + 0), mem_get_i64(oarr, ob + 1)) == th {
+                  md_push_pair(mem_get_i64(oarr, ob + 5), oarr + (ob + 4) * 8, md_opt_max_samples(), ioff, ilen);
+                  break;
+                }
+                oi = oi + 1;
+              }
+            }
           }
         }
       }
@@ -995,10 +1174,10 @@ fn md_accumulate_sample(
   return n_sp;
 }
 
-// 정렬된 (bucket, i8_weight) 추출 + Platt(a, b) 캘리브레이션용 양/음 전위 추정
-// 반환: sparse_cnt; out_meta[0]=a_q16, out_meta[1]=b_q16
-fn md_train_noul_neuron(
-  src: i64, doc: i64,
+// 범용 희소 Int8 뉴런 학습기 (noul / choice / score 공통):
+// 정렬된 (bucket, i8_weight) 추출 + Platt(a, b) 캘리브레이션 파라미터 추정
+fn md_train_sparse_neuron(
+  src: i64, parr: i64, pcnt: i64, narr: i64, ncnt: i64,
   out_bkts: i64, out_wts: i64, max_out: i64, out_meta: i64
 ) -> i64 effects { mem } {
   let cap = md_table_cap();
@@ -1010,11 +1189,6 @@ fn md_train_noul_neuron(
   let ws = mem_alloc(512 * 8);
   let mut i = 0;
   while i < cap { mem_set_i64(used, i, 0); i = i + 1; }
-
-  let pcnt = mem_get_i64(doc, 6);
-  let parr = mem_get_i64(doc, 7);
-  let ncnt = mem_get_i64(doc, 8);
-  let narr = mem_get_i64(doc, 9);
 
   // 1) 초기 흥분성/억제성 누적 (+24.0 / -26.0 in Q16)
   i = 0;
@@ -1209,17 +1383,11 @@ fn md_train_noul_neuron(
   return out_cnt;
 }
 
-// ===================== 5. SNJV v2 바이너리 인코더 (TS snjvCodec.ts & std/snn_jev.sn 100% 호환) =====================
+// ===================== 5. SNJV v2 멀티유닛/멀티뉴런(noul/choice/score) 바이너리 인코더 =====================
 
-pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem } {
-  if md_buf == 0 || md_len <= 0 || out_buf == 0 || out_cap < 256 { return -1; }
-  let sec = snn_md_security_gate(md_buf, md_len);
-  if sec != 0 { return sec; }
-
+fn md_parse_md_to_doc(md_buf: i64, md_len: i64) -> i64 effects { mem } {
   let doc = md_doc_new();
-  if doc == 0 { return -2; }
-
-  // Frontmatter 경계 탐색 (--- ... ---)
+  if doc == 0 { return 0; }
   let mut body_start = 0;
   let s0 = md_trim_start(md_buf, 0, md_len);
   if s0 + 3 < md_len && mem_get_u8(md_buf, s0) == '-' && mem_get_u8(md_buf, s0 + 1) == '-' && mem_get_u8(md_buf, s0 + 2) == '-' {
@@ -1244,86 +1412,39 @@ pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64
     }
   }
   md_parse_body(md_buf, body_start, md_len, doc);
+  return doc;
+}
 
-  // 기본 id가 없으면 "md-unit" 합성
-  let def_id = mem_alloc(16);
-  mem_set_u8(def_id, 0, 'm'); mem_set_u8(def_id, 1, 'd'); mem_set_u8(def_id, 2, '-');
-  mem_set_u8(def_id, 3, 'u'); mem_set_u8(def_id, 4, 'n'); mem_set_u8(def_id, 5, 'i'); mem_set_u8(def_id, 6, 't');
-  let mut id_src = md_buf;
-  let mut id_off = mem_get_i64(doc, 0);
-  let mut id_len = mem_get_i64(doc, 1);
-  if id_len <= 0 { id_src = def_id; id_off = 0; id_len = 7; }
-
-  // 희소 가중치 학습 (현재 Noul 1-뉴런 기준 + 옵션 있으면 멀티 뉴런)
-  let bkts = mem_alloc(md_table_cap() * 8);
-  let wts = mem_alloc(md_table_cap() * 8);
-  let meta = mem_alloc(16);
-  let sp_cnt = md_train_noul_neuron(md_buf, doc, bkts, wts, md_table_cap(), meta);
-  let a_q16 = mem_get_i64(meta, 0);
-  let b_q16 = mem_get_i64(meta, 1);
-
-  // SNJV v2 플래그 계산
-  let g_cnt = mem_get_i64(doc, 12);
-  let br_cnt = mem_get_i64(doc, 14);
-  let lk_cnt = mem_get_i64(doc, 16);
+fn md_doc_compute_flags(doc: i64) -> i64 effects { mem } {
   let mut flags = 0;
-  if g_cnt > 0 { flags = bit_or(flags, 2 + 16); } // HAS_SYMBOLIC | HAS_COMPILED_GUARD_BC
-  if br_cnt > 0 { flags = bit_or(flags, 8); }     // HAS_DENDRITIC_BRANCHES
-  if lk_cnt > 0 { flags = bit_or(flags, 32); }    // HAS_WIKILINK_GRAPH
-
-  // 1) 64바이트 고정 헤더 작성
-  let mut p = 0;
-  p = md_wr_u8(out_buf, p, out_cap, 'S');
-  p = md_wr_u8(out_buf, p, out_cap, 'N');
-  p = md_wr_u8(out_buf, p, out_cap, 'J');
-  p = md_wr_u8(out_buf, p, out_cap, 'V');
-  p = md_wr_u16(out_buf, p, out_cap, 2);                       // version = 2
-  p = md_wr_u16(out_buf, p, out_cap, flags);                   // flags
-  p = md_wr_u32(out_buf, p, out_cap, md_default_feature_dim());// feature_dim
-  p = md_wr_u32(out_buf, p, out_cap, 1);                       // unit_count = 1
-  p = md_wr_u32(out_buf, p, out_cap, 0);                       // proto_dim = 0 (순수 희소+분지+가드 모드)
-  p = md_wr_u32(out_buf, p, out_cap, 0);                       // reserved
-  // [24..56] 32B vault hash (FNV64 반복 채움)
-  let h_src = jev_fnv64(md_buf, 0, md_len);
-  p = md_wr_i64(out_buf, p, out_cap, h_src);
-  p = md_wr_i64(out_buf, p, out_cap, bit_xor(h_src, 11400714819323198485));
-  p = md_wr_i64(out_buf, p, out_cap, 0);
-  p = md_wr_i64(out_buf, p, out_cap, 0);
-  p = md_wr_i64(out_buf, p, out_cap, 0); // compiled_at_ms = 0 (완전 결정론)
-
-  // 2) 유닛 헤더 작성
-  p = md_wr_str16(out_buf, p, out_cap, id_src, id_off, id_len);
-  p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(doc, 2)); // kind
-  p = md_wr_u8(out_buf, p, out_cap, 1);                   // neuron_count
-  p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 4));// esc_lo
-  p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 5));// esc_hi
-  p = md_wr_u32(out_buf, p, out_cap, a_q16);              // slope
-  p = md_wr_u32(out_buf, p, out_cap, b_q16);              // intercept
-  p = md_wr_u32(out_buf, p, out_cap, 1966);               // ece ~ 0.03
-  p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 6) + mem_get_i64(doc, 8));
-  p = md_wr_u8(out_buf, p, out_cap, 0);                   // cut_cnt = 0
-
-  // 위키링크 간선
-  p = md_wr_u16(out_buf, p, out_cap, lk_cnt);
-  let larr = mem_get_i64(doc, 17);
-  let mut i = 0;
-  while i < lk_cnt {
-    p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(larr, i * 4));
-    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(larr, i * 4 + 1));
-    p = md_wr_str16(out_buf, p, out_cap, md_buf, mem_get_i64(larr, i * 4 + 2), mem_get_i64(larr, i * 4 + 3));
-    i = i + 1;
+  let mut has_guards = mem_get_i64(doc, 12);
+  let ocnt = mem_get_i64(doc, 18);
+  let oarr = mem_get_i64(doc, 19);
+  let mut oi = 0;
+  while oi < ocnt {
+    if mem_get_i64(oarr, oi * md_opt_stride() + 10) > 0 { has_guards = 1; }
+    oi = oi + 1;
   }
-  p = md_wr_u16(out_buf, p, out_cap, 0); // file_path len = 0
-  p = md_wr_u16(out_buf, p, out_cap, 0); // sha len = 0
+  if has_guards > 0 { flags = bit_or(flags, 2 + 16); } // HAS_SYMBOLIC | HAS_COMPILED_GUARD_BC
+  if mem_get_i64(doc, 14) > 0 { flags = bit_or(flags, 8); } // HAS_DENDRITIC_BRANCHES
+  if mem_get_i64(doc, 16) > 0 { flags = bit_or(flags, 32); } // HAS_WIKILINK_GRAPH
+  return flags;
+}
 
-  // 3) 뉴런 0 직렬화
+fn md_write_one_neuron(
+  md_buf: i64, out_buf: i64, p0: i64, out_cap: i64, global_flags: i64,
+  id_src: i64, id_off: i64, id_len: i64, th_q16: i64,
+  bkts: i64, wts: i64, sp_cnt: i64,
+  garr: i64, g_cnt: i64, al_arr: i64, al_cnt: i64
+) -> i64 effects { mem } {
+  let mut p = p0;
   p = md_wr_str16(out_buf, p, out_cap, id_src, id_off, id_len);
-  p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 3)); // threshold
-  p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 3)); // base_threshold
+  p = md_wr_u32(out_buf, p, out_cap, th_q16); // threshold
+  p = md_wr_u32(out_buf, p, out_cap, th_q16); // base_threshold
 
   // Channel A: 희소 Int8 시냅스 (버킷 오름차순)
   p = md_wr_u32(out_buf, p, out_cap, sp_cnt);
-  i = 0;
+  let mut i = 0;
   while i < sp_cnt {
     p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(bkts, i));
     p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(wts, i));
@@ -1334,7 +1455,6 @@ pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64
 
   // Channel C: 심볼릭 가드 헤더
   p = md_wr_u16(out_buf, p, out_cap, g_cnt);
-  let garr = mem_get_i64(doc, 13);
   i = 0;
   while i < g_cnt {
     p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(garr, i * 4));
@@ -1344,8 +1464,6 @@ pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64
   }
 
   // 별칭
-  let al_cnt = mem_get_i64(doc, 10);
-  let al_arr = mem_get_i64(doc, 11);
   p = md_wr_u16(out_buf, p, out_cap, al_cnt);
   i = 0;
   while i < al_cnt {
@@ -1354,8 +1472,8 @@ pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64
   }
   p = md_wr_u16(out_buf, p, out_cap, 0); // hint_json len = 0
 
-  // SNJV v2 확장 섹션: (1) 가드 바이트코드, (2) 수상돌기 분지
-  if bit_and(flags, 16) != 0 {
+  // SNJV v2 확장 섹션 (1): 가드 바이트코드
+  if bit_and(global_flags, 16) != 0 {
     let bc_tmp = mem_alloc(512);
     i = 0;
     while i < g_cnt {
@@ -1365,30 +1483,308 @@ pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64
     }
     mem_free(bc_tmp);
   }
-  if bit_and(flags, 8) != 0 {
-    p = md_wr_u16(out_buf, p, out_cap, br_cnt);
-    let barr = mem_get_i64(doc, 15);
-    i = 0;
-    while i < br_cnt {
-      p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(barr, i * 5));
-      p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(barr, i * 5 + 1));
-      let tcnt = mem_get_i64(barr, i * 5 + 2);
-      let bptr = mem_get_i64(barr, i * 5 + 3);
-      p = md_wr_u8(out_buf, p, out_cap, tcnt);
-      let mut k = 0;
-      while k < tcnt {
-        p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(bptr, k));
-        k = k + 1;
-      }
-      p = md_wr_u16(out_buf, p, out_cap, 0); // branch name len = 0
+  return p;
+}
+
+fn md_write_branches_section(doc: i64, out_buf: i64, p0: i64, out_cap: i64, global_flags: i64, write_doc_branches: i64) -> i64 effects { mem } {
+  if bit_and(global_flags, 8) == 0 { return p0; }
+  let mut p = p0;
+  if write_doc_branches == 0 {
+    return md_wr_u16(out_buf, p, out_cap, 0);
+  }
+  let br_cnt = mem_get_i64(doc, 14);
+  let barr = mem_get_i64(doc, 15);
+  p = md_wr_u16(out_buf, p, out_cap, br_cnt);
+  let mut i = 0;
+  while i < br_cnt {
+    p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(barr, i * 5));
+    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(barr, i * 5 + 1));
+    let tcnt = mem_get_i64(barr, i * 5 + 2);
+    let bptr = mem_get_i64(barr, i * 5 + 3);
+    p = md_wr_u8(out_buf, p, out_cap, tcnt);
+    let mut k = 0;
+    while k < tcnt {
+      p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(bptr, k));
+      k = k + 1;
+    }
+    p = md_wr_u16(out_buf, p, out_cap, 0); // branch name len = 0
+    i = i + 1;
+  }
+  return p;
+}
+
+fn md_serialize_doc_unit(
+  md_buf: i64, doc: i64, global_flags: i64,
+  out_buf: i64, p0: i64, out_cap: i64
+) -> i64 effects { mem } {
+  let def_id = mem_alloc(16);
+  mem_set_u8(def_id, 0, 'm'); mem_set_u8(def_id, 1, 'd'); mem_set_u8(def_id, 2, '-');
+  mem_set_u8(def_id, 3, 'u'); mem_set_u8(def_id, 4, 'n'); mem_set_u8(def_id, 5, 'i'); mem_set_u8(def_id, 6, 't');
+  let mut id_src = md_buf;
+  let mut id_off = mem_get_i64(doc, 0);
+  let mut id_len = mem_get_i64(doc, 1);
+  if id_len <= 0 { id_src = def_id; id_off = 0; id_len = 7; }
+
+  let kind = mem_get_i64(doc, 2);
+  let ocnt = mem_get_i64(doc, 18);
+  let mut is_multi = 0;
+  if (kind == 1 || kind == 2) && ocnt >= 2 { is_multi = 1; }
+
+  let bkts = mem_alloc(md_table_cap() * 8);
+  let wts = mem_alloc(md_table_cap() * 8);
+  let meta = mem_alloc(16);
+  let mut p = p0;
+
+  if is_multi == 0 {
+    // 단일 뉴런 Noul 모드
+    let sp_cnt = md_train_sparse_neuron(
+      md_buf, mem_get_i64(doc, 7), mem_get_i64(doc, 6),
+      mem_get_i64(doc, 9), mem_get_i64(doc, 8),
+      bkts, wts, md_table_cap(), meta
+    );
+    let a_q16 = mem_get_i64(meta, 0);
+    let b_q16 = mem_get_i64(meta, 1);
+    let lk_cnt = mem_get_i64(doc, 16);
+
+    p = md_wr_str16(out_buf, p, out_cap, id_src, id_off, id_len);
+    p = md_wr_u8(out_buf, p, out_cap, kind);
+    p = md_wr_u8(out_buf, p, out_cap, 1); // neuron_count = 1
+    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 4));
+    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 5));
+    p = md_wr_u32(out_buf, p, out_cap, a_q16);
+    p = md_wr_u32(out_buf, p, out_cap, b_q16);
+    p = md_wr_u32(out_buf, p, out_cap, 1966);
+    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 6) + mem_get_i64(doc, 8));
+    p = md_wr_u8(out_buf, p, out_cap, 0); // cut_cnt = 0
+
+    p = md_wr_u16(out_buf, p, out_cap, lk_cnt);
+    let larr = mem_get_i64(doc, 17);
+    let mut i = 0;
+    while i < lk_cnt {
+      p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(larr, i * 4));
+      p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(larr, i * 4 + 1));
+      p = md_wr_str16(out_buf, p, out_cap, md_buf, mem_get_i64(larr, i * 4 + 2), mem_get_i64(larr, i * 4 + 3));
       i = i + 1;
     }
+    p = md_wr_u16(out_buf, p, out_cap, 0); // file_path
+    p = md_wr_u16(out_buf, p, out_cap, 0); // sha
+
+    p = md_write_one_neuron(
+      md_buf, out_buf, p, out_cap, global_flags,
+      id_src, id_off, id_len, mem_get_i64(doc, 3),
+      bkts, wts, sp_cnt,
+      mem_get_i64(doc, 13), mem_get_i64(doc, 12),
+      mem_get_i64(doc, 11), mem_get_i64(doc, 10)
+    );
+    p = md_write_branches_section(doc, out_buf, p, out_cap, global_flags, 1);
+  } else {
+    // 멀티 뉴런 Choice (kind=1) / Score (kind=2) 모드
+    let oarr = mem_get_i64(doc, 19);
+    let mut total_samples = 0;
+    let mut oi = 0;
+    while oi < ocnt {
+      let ob = oi * md_opt_stride();
+      total_samples = total_samples + mem_get_i64(oarr, ob + 4) + mem_get_i64(oarr, ob + 6);
+      oi = oi + 1;
+    }
+
+    let mut slope_t = 1638400; // choice Softmax T = 25.0 Q16.16
+    let mut cut_cnt = 0;
+    if kind == 2 {
+      slope_t = 131072; // score Ordinal slope = 2.0 Q16.16
+      cut_cnt = ocnt - 1;
+    }
+
+    p = md_wr_str16(out_buf, p, out_cap, id_src, id_off, id_len);
+    p = md_wr_u8(out_buf, p, out_cap, kind);
+    p = md_wr_u8(out_buf, p, out_cap, ocnt);
+    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 4));
+    p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(doc, 5));
+    p = md_wr_u32(out_buf, p, out_cap, slope_t);
+    p = md_wr_u32(out_buf, p, out_cap, 0); // intercept = 0
+    p = md_wr_u32(out_buf, p, out_cap, 2621); // ece ~ 0.04
+    p = md_wr_u32(out_buf, p, out_cap, total_samples);
+    p = md_wr_u8(out_buf, p, out_cap, cut_cnt);
+    let mut ci = 0;
+    while ci < cut_cnt {
+      // cuts = [1.5, 2.5, ..., ocnt - 0.5] in Q16.16
+      p = md_wr_u32(out_buf, p, out_cap, shl(ci + 1, 16) + 32768);
+      ci = ci + 1;
+    }
+
+    let lk_cnt = mem_get_i64(doc, 16);
+    p = md_wr_u16(out_buf, p, out_cap, lk_cnt);
+    let larr = mem_get_i64(doc, 17);
+    let mut li = 0;
+    while li < lk_cnt {
+      p = md_wr_u8(out_buf, p, out_cap, mem_get_i64(larr, li * 4));
+      p = md_wr_u32(out_buf, p, out_cap, mem_get_i64(larr, li * 4 + 1));
+      p = md_wr_str16(out_buf, p, out_cap, md_buf, mem_get_i64(larr, li * 4 + 2), mem_get_i64(larr, li * 4 + 3));
+      li = li + 1;
+    }
+    p = md_wr_u16(out_buf, p, out_cap, 0); // file_path
+    p = md_wr_u16(out_buf, p, out_cap, 0); // sha
+
+    // One-vs-Rest 대조 학습용 임시 음성 배열 (최대 160 샘플)
+    let neg_pool = mem_alloc(160 * 16);
+    oi = 0;
+    while oi < ocnt {
+      let ob = oi * md_opt_stride();
+      let mut n_neg = 0;
+      let own_nc = mem_get_i64(oarr, ob + 6);
+      let own_na = mem_get_i64(oarr, ob + 7);
+      let mut k = 0;
+      while k < own_nc && n_neg < 160 {
+        mem_set_i64(neg_pool, n_neg * 2, mem_get_i64(own_na, k * 2));
+        mem_set_i64(neg_pool, n_neg * 2 + 1, mem_get_i64(own_na, k * 2 + 1));
+        n_neg = n_neg + 1;
+        k = k + 1;
+      }
+      let mut oj = 0;
+      while oj < ocnt {
+        if oj != oi {
+          let ob2 = oj * md_opt_stride();
+          let pc2 = mem_get_i64(oarr, ob2 + 4);
+          let pa2 = mem_get_i64(oarr, ob2 + 5);
+          k = 0;
+          while k < pc2 && n_neg < 160 {
+            mem_set_i64(neg_pool, n_neg * 2, mem_get_i64(pa2, k * 2));
+            mem_set_i64(neg_pool, n_neg * 2 + 1, mem_get_i64(pa2, k * 2 + 1));
+            n_neg = n_neg + 1;
+            k = k + 1;
+          }
+        }
+        oj = oj + 1;
+      }
+
+      let sp_cnt = md_train_sparse_neuron(
+        md_buf, mem_get_i64(oarr, ob + 5), mem_get_i64(oarr, ob + 4),
+        neg_pool, n_neg,
+        bkts, wts, md_table_cap(), meta
+      );
+
+      let mut n_src = md_buf;
+      let mut n_off = mem_get_i64(oarr, ob + 0);
+      let mut n_len = mem_get_i64(oarr, ob + 1);
+      if n_len <= 0 { n_src = def_id; n_off = 0; n_len = 7; }
+
+      p = md_write_one_neuron(
+        md_buf, out_buf, p, out_cap, global_flags,
+        n_src, n_off, n_len, mem_get_i64(doc, 3),
+        bkts, wts, sp_cnt,
+        mem_get_i64(oarr, ob + 11), mem_get_i64(oarr, ob + 10),
+        mem_get_i64(oarr, ob + 9), mem_get_i64(oarr, ob + 8)
+      );
+      p = md_write_branches_section(doc, out_buf, p, out_cap, global_flags, 0);
+      oi = oi + 1;
+    }
+    mem_free(neg_pool);
   }
 
-  mem_free(meta); mem_free(wts); mem_free(bkts); mem_free(def_id); md_doc_free(doc);
+  mem_free(meta); mem_free(wts); mem_free(bkts); mem_free(def_id);
+  return p;
+}
+
+fn md_write_snjv_header(out_buf: i64, out_cap: i64, flags: i64, unit_cnt: i64, vault_hash: i64) -> i64 effects { mem } {
+  let mut p = 0;
+  p = md_wr_u8(out_buf, p, out_cap, 'S');
+  p = md_wr_u8(out_buf, p, out_cap, 'N');
+  p = md_wr_u8(out_buf, p, out_cap, 'J');
+  p = md_wr_u8(out_buf, p, out_cap, 'V');
+  p = md_wr_u16(out_buf, p, out_cap, 2);                        // version = 2
+  p = md_wr_u16(out_buf, p, out_cap, flags);                    // flags
+  p = md_wr_u32(out_buf, p, out_cap, md_default_feature_dim()); // feature_dim
+  p = md_wr_u32(out_buf, p, out_cap, unit_cnt);                 // unit_count
+  p = md_wr_u32(out_buf, p, out_cap, 0);                        // proto_dim = 0
+  p = md_wr_u32(out_buf, p, out_cap, 0);                        // reserved
+  p = md_wr_i64(out_buf, p, out_cap, vault_hash);
+  p = md_wr_i64(out_buf, p, out_cap, bit_xor(vault_hash, 11400714819323198485));
+  p = md_wr_i64(out_buf, p, out_cap, 0);
+  p = md_wr_i64(out_buf, p, out_cap, 0);
+  p = md_wr_i64(out_buf, p, out_cap, 0);                        // compiled_at_ms = 0 (결정론)
+  return p;
+}
+
+pub fn snn_md_compile_bytes(md_buf: i64, md_len: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem } {
+  if md_buf == 0 || md_len <= 0 || out_buf == 0 || out_cap < 256 { return -1; }
+  let sec = snn_md_security_gate(md_buf, md_len);
+  if sec != 0 { return sec; }
+
+  let doc = md_parse_md_to_doc(md_buf, md_len);
+  if doc == 0 { return -2; }
+
+  let flags = md_doc_compute_flags(doc);
+  let h_src = jev_fnv64(md_buf, 0, md_len);
+  let mut p = md_write_snjv_header(out_buf, out_cap, flags, 1, h_src);
+  p = md_serialize_doc_unit(md_buf, doc, flags, out_buf, p, out_cap);
+  md_doc_free(doc);
   if p < 64 || p + 8 > out_cap { return -3; }
 
-  // 4) 8바이트 FNV-64 무결성 체크섬 부착
+  let csum = jev_fnv64(out_buf, 0, p);
+  p = md_wr_i64(out_buf, p, out_cap, csum);
+  return p;
+}
+
+// 멀티 .md 볼트 메모리 버퍼 일괄 컴파일 -> 단일 다중 유닛 SNJV v2 바이너리
+// Fail-Closed: 어느 1개 문서라도 보안 게이트를 위반하면 전체 컴파일 즉시 거부
+pub fn snn_md_compile_vault_bufs(
+  buf_ptrs: i64, buf_lens: i64, file_cnt: i64,
+  out_buf: i64, out_cap: i64
+) -> i64 effects { mem } {
+  if buf_ptrs == 0 || buf_lens == 0 || out_buf == 0 || out_cap < 512 { return -1; }
+  if file_cnt <= 0 || file_cnt > md_max_vault_files() { return -1; }
+
+  // Pass 1: 전 파일 보안 게이트 검증 + 파싱 + 모델 전역 플래그 합집합 계산
+  let docs = mem_alloc(file_cnt * 8);
+  if docs == 0 { return -2; }
+  let mut i = 0;
+  while i < file_cnt { mem_set_i64(docs, i, 0); i = i + 1; }
+
+  let mut global_flags = 0;
+  let mut vault_hash = 14695981039346656037;
+  i = 0;
+  while i < file_cnt {
+    let bp = mem_get_i64(buf_ptrs, i);
+    let bl = mem_get_i64(buf_lens, i);
+    if bp == 0 || bl <= 0 {
+      let mut fi = 0; while fi < i { md_doc_free(mem_get_i64(docs, fi)); fi = fi + 1; }
+      mem_free(docs);
+      return -1;
+    }
+    let sec = snn_md_security_gate(bp, bl);
+    if sec != 0 {
+      let mut fi = 0; while fi < i { md_doc_free(mem_get_i64(docs, fi)); fi = fi + 1; }
+      mem_free(docs);
+      return sec;
+    }
+    let d = md_parse_md_to_doc(bp, bl);
+    if d == 0 {
+      let mut fi = 0; while fi < i { md_doc_free(mem_get_i64(docs, fi)); fi = fi + 1; }
+      mem_free(docs);
+      return -2;
+    }
+    mem_set_i64(docs, i, d);
+    global_flags = bit_or(global_flags, md_doc_compute_flags(d));
+    vault_hash = bit_xor(vault_hash * 1099511628211, jev_fnv64(bp, 0, bl));
+    i = i + 1;
+  }
+
+  // Pass 2: 64B 통합 헤더 + N개 유닛 직렬화 + 8B FNV-64 체크섬
+  let mut p = md_write_snjv_header(out_buf, out_cap, global_flags, file_cnt, vault_hash);
+  i = 0;
+  while i < file_cnt && p >= 64 {
+    p = md_serialize_doc_unit(
+      mem_get_i64(buf_ptrs, i), mem_get_i64(docs, i),
+      global_flags, out_buf, p, out_cap
+    );
+    i = i + 1;
+  }
+
+  i = 0;
+  while i < file_cnt { md_doc_free(mem_get_i64(docs, i)); i = i + 1; }
+  mem_free(docs);
+
+  if p < 64 || p + 8 > out_cap { return -3; }
   let csum = jev_fnv64(out_buf, 0, p);
   p = md_wr_i64(out_buf, p, out_cap, csum);
   return p;
@@ -1413,6 +1809,69 @@ pub fn snn_md_compile_file(in_md_path: i64, out_snjv_path: i64) -> i64 effects {
   let wr = fs_write_bytes(out_snjv_path, out_buf, out_len);
   mem_free(out_buf);
   if wr != out_len { return -4; }
+  return out_len;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn snn_md_compile_vault_files(path_ptrs: i64, file_cnt: i64, out_snjv_path: i64) -> i64 effects { fs_read, fs_write, mem } {
+  if path_ptrs == 0 || out_snjv_path == 0 || file_cnt <= 0 || file_cnt > md_max_vault_files() { return -1; }
+  let max_sz = md_max_file_bytes();
+  let bufs = mem_alloc(file_cnt * 8);
+  let lens = mem_alloc(file_cnt * 8);
+  if bufs == 0 || lens == 0 {
+    if bufs != 0 { mem_free(bufs); }
+    if lens != 0 { mem_free(lens); }
+    return -2;
+  }
+  let mut i = 0;
+  while i < file_cnt { mem_set_i64(bufs, i, 0); mem_set_i64(lens, i, 0); i = i + 1; }
+
+  let mut read_ok = 1;
+  i = 0;
+  while i < file_cnt {
+    let p_cstr = mem_get_i64(path_ptrs, i);
+    if p_cstr == 0 {
+      read_ok = 0; break;
+    }
+    let b = mem_alloc(max_sz + 1);
+    if b == 0 {
+      read_ok = 0; break;
+    }
+    let n = fs_read_bytes(p_cstr, b, max_sz + 1);
+    if n <= 0 || n > max_sz {
+      mem_free(b);
+      read_ok = 0; break;
+    } else {
+      mem_set_i64(bufs, i, b);
+      mem_set_i64(lens, i, n);
+    }
+    i = i + 1;
+  }
+
+  let mut out_len = -3;
+  if read_ok == 1 {
+    let out_cap = max_sz * 2;
+    let out_buf = mem_alloc(out_cap);
+    if out_buf != 0 {
+      out_len = snn_md_compile_vault_bufs(bufs, lens, file_cnt, out_buf, out_cap);
+      if out_len > 0 {
+        let wr = fs_write_bytes(out_snjv_path, out_buf, out_len);
+        if wr != out_len { out_len = -4; }
+      }
+      mem_free(out_buf);
+    } else {
+      out_len = -2;
+    }
+  }
+
+  i = 0;
+  while i < file_cnt {
+    let b = mem_get_i64(bufs, i);
+    if b != 0 { mem_free(b); }
+    i = i + 1;
+  }
+  mem_free(bufs);
+  mem_free(lens);
   return out_len;
 }
 
