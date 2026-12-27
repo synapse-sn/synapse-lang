@@ -1348,6 +1348,28 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
   a64_cset(c, 0, 1);          // CSET X0, NE (0|1)
   a64_emit(c, 0xD65F03C0);
 
+  // 14b) __sn_simd_i8_dot (slot 217): X0=a_i8, X1=b_i8, X2=n -> X0 = sum(sext64(a[i]) * sext64(b[i]))
+  bind_lbl(c, cget(c, 217));
+  a64_movz(c, 9, 0, 0);       // X9 = acc = 0
+  a64_cmp_rr(c, 2, 31);       // CMP X2, XZR
+  let l_i8d_done = new_lbl(c);
+  a64_bcc(c, 13, l_i8d_done); // B.LE done
+  a64_movz(c, 10, 0, 0);      // X10 = i = 0
+  let l_i8d_lp = new_lbl(c);
+  bind_lbl(c, l_i8d_lp);
+  // LDRSB X11, [X0, X10] (0x38A06800 | (10<<16) | (0<<5) | 11)
+  a64_emit(c, bit_or(0x38A06800, bit_or(shl(10, 16), 11)));
+  // LDRSB X12, [X1, X10] (0x38A06800 | (10<<16) | (1<<5) | 12)
+  a64_emit(c, bit_or(0x38A06800, bit_or(shl(10, 16), bit_or(shl(1, 5), 12))));
+  // MADD X9, X11, X12, X9
+  a64_emit(c, bit_or(0x9B000000, bit_or(shl(12, 16), bit_or(shl(9, 10), bit_or(shl(11, 5), 9)))));
+  a64_add_imm(c, 10, 10, 1);
+  a64_cmp_rr(c, 10, 2);
+  a64_bcc(c, 11, l_i8d_lp);   // B.LT loop
+  bind_lbl(c, l_i8d_done);
+  a64_mov_rr(c, 0, 9);
+  a64_emit(c, 0xD65F03C0);    // RET
+
   // 15) ARMv8.0 LL/SC 원자 연산 (slots 209..213 — Cortex-A53 ARMv8.0-A ~ ARMv9 전 기종 100% SIGILL 안전!)
   // 209: __sn_atomic_load(X0=ptr) -> LDAR X0, [X0]
   bind_lbl(c, cget(c, 209));

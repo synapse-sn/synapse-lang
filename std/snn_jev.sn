@@ -1,0 +1,3176 @@
+// Synapse Lang 0-Dep MD-Compiled Spiking Jev v2.0 런타임 (std/snn_jev.sn)
+// - 외부 의존성 0% · 순수 정수 Q16.16 비트 결정론 (x86-64 / ARM64 / WASM / VM 100% 동일)
+// - SNJV v1 & v2 듀얼 로더 + FNV-64 무결성 검증 + 32 KB 점진적 로드 (구 16 MB 피크 500배 축소!)
+// - 모델 핸들 내부 스크래치 버퍼 재사용 -> 추론 호출당 동적 힙 할당 0 B!
+// - 완전 패리티 6대 엔진:
+//   1) 토크나이저: 한국어 조사 어간(s/w), 전/후 부정 스코프(-0.85 + neg:), 미* 접두어, 별칭 매칭, 장문 밀도 게이트
+//   2) Channel A+: 비선형 수상돌기 분지(Dendritic Coincidence Gate: all / any / not_any)
+//   3) Channel B: 수상돌기 Int8 의미 프로토타입 (AVX2/NEON/WASM simd_i8_dot 하드웨어 내적!)
+//   4) Channel C: 0-eval 16-opcode 심볼릭 가드 스택 VM + 구조화 상태맵(jev_state_*)
+//   5) Pass 2: [[wikilink]] 다중 홉 시냅스 전파(implies) & 상호 배타 억제(conflicts)
+//   6) 온라인 deltaWeights R-STDP(jev_apply_feedback) + 원자적 SNJV 재저장(jev_save_snjv)
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn jev_q16_one() -> i64 effects { pure } { return 65536; }
+fn jev_q16_half() -> i64 effects { pure } { return 32768; }
+fn jev_q16_logit_clamp() -> i64 effects { pure } { return 524288; }
+fn jev_fnv64_offset() -> i64 effects { pure } { return 1469598103934665603; }
+fn jev_fnv64_prime() -> i64 effects { pure } { return 1099511628211; }
+fn jev_fnv32_offset() -> i64 effects { pure } { return 2166136261; }
+fn jev_fnv32_prime() -> i64 effects { pure } { return 16777619; }
+fn jev_u32_mask() -> i64 effects { pure } { return 4294967295; }
+fn jev_init_load_cap() -> i64 effects { pure } { return 32768; }
+fn jev_max_file_bytes() -> i64 effects { pure } { return 16777216; }
+fn jev_hard_guard_q16() -> i64 effects { pure } { return 17039360; }    // 260.0 * 65536
+fn jev_alias_bonus_q16() -> i64 effects { pure } { return 2490368; }    // 38.0 * 65536
+fn jev_alias_neg_q16() -> i64 effects { pure } { return 1743258; }      // 26.6 * 65536
+fn jev_dendritic_gain_q16() -> i64 effects { pure } { return 4587520; } // 70.0 * 65536
+fn jev_neg_factor_q16() -> i64 effects { pure } { return -55706; }      // -0.85 * 65536
+fn jev_delta_clamp() -> i64 effects { pure } { return 32; }
+fn jev_max_dyn_deltas() -> i64 effects { pure } { return 128; }
+fn jev_flag_ed25519_sig() -> i64 effects { pure } { return 128; }
+fn jev_max_proto_dim() -> i64 effects { pure } { return 128; }
+fn jev_max_neurons_per_unit() -> i64 effects { pure } { return 255; }
+fn jev_max_sparse_cnt() -> i64 effects { pure } { return 200000; }
+fn jev_max_delta_cnt() -> i64 effects { pure } { return 200000; }
+fn jev_max_guards_per_neuron() -> i64 effects { pure } { return 128; }
+fn jev_max_branches_per_neuron() -> i64 effects { pure } { return 128; }
+fn jev_max_aliases_per_neuron() -> i64 effects { pure } { return 1024; }
+fn jev_max_links_per_unit() -> i64 effects { pure } { return 1024; }
+fn jev_guard_stack_limit() -> i64 effects { pure } { return 120; }
+
+pub fn jev_kind_noul() -> i64 effects { pure } { return 0; }
+pub fn jev_kind_choice() -> i64 effects { pure } { return 1; }
+pub fn jev_kind_score() -> i64 effects { pure } { return 2; }
+
+pub fn jev_status_local() -> i64 effects { pure } { return 0; }
+pub fn jev_status_escalate() -> i64 effects { pure } { return 1; }
+
+// ===================== Q16.16 비트 결정론 수학 & LUT (TS calibration.ts 100% 일치) =====================
+
+pub fn jev_clamp(v: i64, lo: i64, hi: i64) -> i64 effects { pure } {
+  if v < lo { return lo; }
+  if v > hi { return hi; }
+  return v;
+}
+
+pub fn jev_q16_mul(a: i64, b: i64) -> i64 effects { pure } {
+  return sar(a * b, 16);
+}
+
+fn jev_sigmoid_lut(idx: i64) -> i64 effects { pure } {
+  if idx <= 0 { return 22; }
+  if idx == 1 { return 36; }
+  if idx == 2 { return 60; }
+  if idx == 3 { return 98; }
+  if idx == 4 { return 162; }
+  if idx == 5 { return 267; }
+  if idx == 6 { return 439; }
+  if idx == 7 { return 720; }
+  if idx == 8 { return 1179; }
+  if idx == 9 { return 1922; }
+  if idx == 10 { return 3108; }
+  if idx == 11 { return 4971; }
+  if idx == 12 { return 7812; }
+  if idx == 13 { return 11955; }
+  if idx == 14 { return 17625; }
+  if idx == 15 { return 24743; }
+  if idx == 16 { return 32768; }
+  if idx == 17 { return 40793; }
+  if idx == 18 { return 47911; }
+  if idx == 19 { return 53581; }
+  if idx == 20 { return 57724; }
+  if idx == 21 { return 60565; }
+  if idx == 22 { return 62428; }
+  if idx == 23 { return 63614; }
+  if idx == 24 { return 64357; }
+  if idx == 25 { return 64816; }
+  if idx == 26 { return 65097; }
+  if idx == 27 { return 65269; }
+  if idx == 28 { return 65374; }
+  if idx == 29 { return 65438; }
+  if idx == 30 { return 65476; }
+  if idx == 31 { return 65500; }
+  return 65514;
+}
+
+fn jev_exp_neg_lut(idx: i64) -> i64 effects { pure } {
+  if idx <= 0 { return 22; }
+  if idx == 1 { return 36; }
+  if idx == 2 { return 60; }
+  if idx == 3 { return 99; }
+  if idx == 4 { return 162; }
+  if idx == 5 { return 268; }
+  if idx == 6 { return 442; }
+  if idx == 7 { return 729; }
+  if idx == 8 { return 1200; }
+  if idx == 9 { return 1978; }
+  if idx == 10 { return 3263; }
+  if idx == 11 { return 5380; }
+  if idx == 12 { return 8870; }
+  if idx == 13 { return 14623; }
+  if idx == 14 { return 24109; }
+  if idx == 15 { return 39747; }
+  return 65536;
+}
+
+pub fn jev_sigmoid_q16(x_q16: i64) -> i64 effects { pure } {
+  let clamped = jev_clamp(x_q16, 0 - jev_q16_logit_clamp(), jev_q16_logit_clamp());
+  let shifted = clamped + jev_q16_logit_clamp();
+  let seg = shr(shifted, 15);
+  if seg >= 32 { return jev_sigmoid_lut(32); }
+  let frac = bit_and(shifted, 32767);
+  let y0 = jev_sigmoid_lut(seg);
+  let y1 = jev_sigmoid_lut(seg + 1);
+  return y0 + sar((y1 - y0) * frac, 15);
+}
+
+pub fn jev_exp_neg_q16(x_q16: i64) -> i64 effects { pure } {
+  if x_q16 >= 0 { return jev_q16_one(); }
+  if x_q16 <= 0 - jev_q16_logit_clamp() { return jev_exp_neg_lut(0); }
+  let shifted = x_q16 + jev_q16_logit_clamp();
+  let seg = shr(shifted, 15);
+  if seg >= 16 { return jev_exp_neg_lut(16); }
+  let frac = bit_and(shifted, 32767);
+  let y0 = jev_exp_neg_lut(seg);
+  let y1 = jev_exp_neg_lut(seg + 1);
+  return y0 + sar((y1 - y0) * frac, 15);
+}
+
+pub fn jev_isqrt_u64(n: i64) -> i64 effects { pure } {
+  if n <= 0 { return 0; }
+  if n == 1 { return 1; }
+  let mut x = n;
+  let mut y = shr(x + 1, 1);
+  let mut it = 0;
+  while y < x && it < 64 {
+    x = y;
+    let mut denom = x;
+    if denom < 1 { denom = 1; } else { }
+    y = shr(x + n / denom, 1);
+    it = it + 1;
+  }
+  return x;
+}
+
+pub fn jev_softmax_q16(pots_q16: i64, n: i64, temp_q16: i64, out_probs: i64) -> i64 effects { mem } {
+  if pots_q16 == 0 || out_probs == 0 || n <= 0 { return -1; }
+  let mut safe_t = temp_q16;
+  if safe_t < 1024 { safe_t = 1024; } else { }
+  let mut max_v = mem_get_i64(pots_q16, 0);
+  let mut i = 1;
+  while i < n {
+    let v = mem_get_i64(pots_q16, i);
+    if v > max_v { max_v = v; }
+    i = i + 1;
+  }
+  let mut sum = 0;
+  i = 0;
+  while i < n {
+    let diff = mem_get_i64(pots_q16, i) - max_v;
+    let scaled = shl(diff, 16) / safe_t;
+    let e = jev_exp_neg_q16(scaled);
+    mem_set_i64(out_probs, i, e);
+    sum = sum + e;
+    i = i + 1;
+  }
+  if sum < 1 { sum = 1; } else { }
+  let mut acc = 0;
+  let mut max_idx = 0;
+  let mut best_p = -1;
+  i = 0;
+  while i < n {
+    let e = mem_get_i64(out_probs, i);
+    let p = shl(e, 16) / sum;
+    mem_set_i64(out_probs, i, p);
+    acc = acc + p;
+    if p > best_p {
+      best_p = p;
+      max_idx = i;
+    }
+    i = i + 1;
+  }
+  let rem = jev_q16_one() - acc;
+  mem_set_i64(out_probs, max_idx, mem_get_i64(out_probs, max_idx) + rem);
+  return max_idx;
+}
+
+pub fn jev_ordinal_probs_q16(scalar_q16: i64, slope_q16: i64, cuts_q16: i64, n_cuts: i64, out_probs: i64) -> i64 effects { mem } {
+  if out_probs == 0 || n_cuts < 0 { return -1; }
+  let k = n_cuts + 1;
+  if k <= 1 {
+    mem_set_i64(out_probs, 0, jev_q16_one());
+    return 0;
+  }
+  let mut prev_cum = 0;
+  let mut sum = 0;
+  let mut max_idx = 0;
+  let mut best_p = -1;
+  let mut j = 0;
+  while j < k {
+    let mut cur_cum = jev_q16_one();
+    if j < n_cuts {
+      let cut_v = mem_get_i64(cuts_q16, j);
+      let logit = jev_q16_mul(slope_q16, cut_v - scalar_q16);
+      cur_cum = jev_sigmoid_q16(logit);
+    }
+    if cur_cum < prev_cum { cur_cum = prev_cum; }
+    let p = cur_cum - prev_cum;
+    mem_set_i64(out_probs, j, p);
+    prev_cum = cur_cum;
+    sum = sum + p;
+    if p > best_p {
+      best_p = p;
+      max_idx = j;
+    }
+    j = j + 1;
+  }
+  if sum != jev_q16_one() {
+    mem_set_i64(out_probs, max_idx, mem_get_i64(out_probs, max_idx) + (jev_q16_one() - sum));
+  }
+  return max_idx;
+}
+
+// ===================== 바이너리 읽기/쓰기 & FNV 해시 헬퍼 =====================
+
+pub fn jev_fnv64(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  let mut h = jev_fnv64_offset();
+  let mut i = 0;
+  while i < len {
+    h = bit_xor(h, mem_get_u8(buf, start + i)) * jev_fnv64_prime();
+    i = i + 1;
+  }
+  return h;
+}
+
+fn jev_fnv32_raw(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  let mut h = jev_fnv32_offset();
+  let mut i = 0;
+  while i < len {
+    h = bit_and(bit_xor(h, mem_get_u8(buf, start + i)) * jev_fnv32_prime(), jev_u32_mask());
+    i = i + 1;
+  }
+  return h;
+}
+
+pub fn jev_fnv1a20(buf: i64, start: i64, len: i64, dim: i64) -> i64 effects { mem } {
+  let mut safe_dim = dim;
+  if safe_dim < 1 { safe_dim = 1; } else { }
+  return jev_fnv32_raw(buf, start, len) % safe_dim;
+}
+
+fn jev_fnv1a20_prefixed(p0: i64, p1: i64, p2: i64, p3: i64, plen: i64, buf: i64, start: i64, len: i64, dim: i64) -> i64 effects { mem } {
+  let mut safe_dim = dim;
+  if safe_dim < 1 { safe_dim = 1; } else { }
+  let mut h = jev_fnv32_offset();
+  if plen >= 1 { h = bit_and(bit_xor(h, p0) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 2 { h = bit_and(bit_xor(h, p1) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 3 { h = bit_and(bit_xor(h, p2) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 4 { h = bit_and(bit_xor(h, p3) * jev_fnv32_prime(), jev_u32_mask()); }
+  let mut i = 0;
+  while i < len {
+    h = bit_and(bit_xor(h, mem_get_u8(buf, start + i)) * jev_fnv32_prime(), jev_u32_mask());
+    i = i + 1;
+  }
+  return h % safe_dim;
+}
+
+fn jev_fnv1a20_p6(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, plen: i64, buf: i64, start: i64, len: i64, dim: i64) -> i64 effects { mem } {
+  let mut safe_dim = dim;
+  if safe_dim < 1 { safe_dim = 1; } else { }
+  let mut h = jev_fnv32_offset();
+  if plen >= 1 { h = bit_and(bit_xor(h, p0) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 2 { h = bit_and(bit_xor(h, p1) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 3 { h = bit_and(bit_xor(h, p2) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 4 { h = bit_and(bit_xor(h, p3) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 5 { h = bit_and(bit_xor(h, p4) * jev_fnv32_prime(), jev_u32_mask()); }
+  if plen >= 6 { h = bit_and(bit_xor(h, p5) * jev_fnv32_prime(), jev_u32_mask()); }
+  let mut i = 0;
+  while i < len {
+    h = bit_and(bit_xor(h, mem_get_u8(buf, start + i)) * jev_fnv32_prime(), jev_u32_mask());
+    i = i + 1;
+  }
+  return h % safe_dim;
+}
+
+fn rd_u16(buf: i64, pos: i64) -> i64 effects { mem } {
+  return bit_or(mem_get_u8(buf, pos), shl(mem_get_u8(buf, pos + 1), 8));
+}
+
+fn rd_u32(buf: i64, pos: i64) -> i64 effects { mem } {
+  let b0 = mem_get_u8(buf, pos);
+  let b1 = mem_get_u8(buf, pos + 1);
+  let b2 = mem_get_u8(buf, pos + 2);
+  let b3 = mem_get_u8(buf, pos + 3);
+  return bit_or(bit_or(b0, shl(b1, 8)), bit_or(shl(b2, 16), shl(b3, 24)));
+}
+
+fn rd_i32(buf: i64, pos: i64) -> i64 effects { mem } {
+  let u = rd_u32(buf, pos);
+  if u >= 2147483648 { return u - 4294967296; }
+  return u;
+}
+
+fn rd_i8(buf: i64, pos: i64) -> i64 effects { mem } {
+  let u = mem_get_u8(buf, pos);
+  if u >= 128 { return u - 256; }
+  return u;
+}
+
+fn rd_i64(buf: i64, pos: i64) -> i64 effects { mem } {
+  let mut r = 0;
+  let mut i = 7;
+  while i >= 0 {
+    r = bit_or(shl(r, 8), mem_get_u8(buf, pos + i));
+    i = i - 1;
+  }
+  return r;
+}
+
+fn wr_u32(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(buf, pos, bit_and(v, 255));
+  mem_set_u8(buf, pos + 1, bit_and(shr(v, 8), 255));
+  mem_set_u8(buf, pos + 2, bit_and(shr(v, 16), 255));
+  mem_set_u8(buf, pos + 3, bit_and(shr(v, 24), 255));
+  return pos + 4;
+}
+
+fn wr_i64(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  let mut x = v;
+  let mut i = 0;
+  while i < 8 {
+    mem_set_u8(buf, pos + i, bit_and(x, 255));
+    x = shr(x, 8);
+    i = i + 1;
+  }
+  return pos + 8;
+}
+
+fn cstr_len(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let mut n = 0;
+  while mem_get_u8(s, n) != 0 && n < 65536 { n = n + 1; }
+  return n;
+}
+
+fn bytes_eq(a: i64, a_off: i64, a_len: i64, b: i64, b_off: i64, b_len: i64) -> i64 effects { mem } {
+  if a_len != b_len { return 0; }
+  let mut i = 0;
+  while i < a_len {
+    if mem_get_u8(a, a_off + i) != mem_get_u8(b, b_off + i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn bytes_eq_cstr(buf: i64, off: i64, len: i64, cs: i64) -> i64 effects { mem } {
+  let cl = cstr_len(cs);
+  return bytes_eq(buf, off, len, cs, 0, cl);
+}
+
+fn bytes_ends_with_cstr(buf: i64, off: i64, len: i64, cs: i64) -> i64 effects { mem } {
+  let cl = cstr_len(cs);
+  if cl <= 0 || len < cl { return 0; }
+  return bytes_eq(buf, off + len - cl, cl, cs, 0, cl);
+}
+
+fn bytes_contains(hay: i64, hlen: i64, ned: i64, noff: i64, nlen: i64) -> i64 effects { mem } {
+  if nlen <= 0 || hlen < nlen { return -1; }
+  let lim = hlen - nlen;
+  let mut i = 0;
+  while i <= lim {
+    if bytes_eq(hay, i, nlen, ned, noff, nlen) == 1 { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// ===================== 순수 .sn 0-리터럴 RFC 8032 Ed25519 서명 검증 (WASM 1.0 MVP 호환) =====================
+// - 문자열 리터럴 0개 · 함수당 로컬 <= 64개 · 스트리밍 SHA-512 (추가 대형 힙 복사 0B)
+// - RFC 8032 엄격 검증: 정규 S < L, 정규 y < p, !(x == 0 && sign == 1), 소위수 8점/항등원([8]A != O) 거부
+
+fn jev_s512_add(ahi: i64, alo: i64, bhi: i64, blo: i64, out: i64) -> i64 effects { mem } {
+  let m = jev_u32_mask();
+  let lo = bit_and(alo, m) + bit_and(blo, m);
+  let carry = shr(lo, 32);
+  let hi = bit_and(bit_and(ahi, m) + bit_and(bhi, m) + carry, m);
+  mem_set_i64(out, 0, hi);
+  mem_set_i64(out, 1, bit_and(lo, m));
+  return 0;
+}
+
+fn jev_s512_rotr(hi: i64, lo: i64, n: i64, out: i64) -> i64 effects { mem } {
+  let m = jev_u32_mask();
+  let uhi = bit_and(hi, m);
+  let ulo = bit_and(lo, m);
+  if n < 32 {
+    mem_set_i64(out, 0, bit_and(bit_or(shr(uhi, n), shl(ulo, 32 - n)), m));
+    mem_set_i64(out, 1, bit_and(bit_or(shr(ulo, n), shl(uhi, 32 - n)), m));
+  } else {
+    let k = n - 32;
+    mem_set_i64(out, 0, bit_and(bit_or(shr(ulo, k), shl(uhi, 32 - k)), m));
+    mem_set_i64(out, 1, bit_and(bit_or(shr(uhi, k), shl(ulo, 32 - k)), m));
+  }
+  return 0;
+}
+
+fn jev_s512_shr(hi: i64, lo: i64, n: i64, out: i64) -> i64 effects { mem } {
+  let m = jev_u32_mask();
+  let uhi = bit_and(hi, m);
+  let ulo = bit_and(lo, m);
+  mem_set_i64(out, 0, shr(uhi, n));
+  mem_set_i64(out, 1, bit_and(bit_or(shr(ulo, n), shl(uhi, 32 - n)), m));
+  return 0;
+}
+
+fn jev_s512_init_k(k: i64) -> i64 effects { mem } {
+  mem_set_i64(k, 0, 0x428a2f98); mem_set_i64(k, 1, 0xd728ae22);
+  mem_set_i64(k, 2, 0x71374491); mem_set_i64(k, 3, 0x23ef65cd);
+  mem_set_i64(k, 4, 0xb5c0fbcf); mem_set_i64(k, 5, 0xec4d3b2f);
+  mem_set_i64(k, 6, 0xe9b5dba5); mem_set_i64(k, 7, 0x8189dbbc);
+  mem_set_i64(k, 8, 0x3956c25b); mem_set_i64(k, 9, 0xf348b538);
+  mem_set_i64(k, 10, 0x59f111f1); mem_set_i64(k, 11, 0xb605d019);
+  mem_set_i64(k, 12, 0x923f82a4); mem_set_i64(k, 13, 0xaf194f9b);
+  mem_set_i64(k, 14, 0xab1c5ed5); mem_set_i64(k, 15, 0xda6d8118);
+  mem_set_i64(k, 16, 0xd807aa98); mem_set_i64(k, 17, 0xa3030242);
+  mem_set_i64(k, 18, 0x12835b01); mem_set_i64(k, 19, 0x45706fbe);
+  mem_set_i64(k, 20, 0x243185be); mem_set_i64(k, 21, 0x4ee4b28c);
+  mem_set_i64(k, 22, 0x550c7dc3); mem_set_i64(k, 23, 0xd5ffb4e2);
+  mem_set_i64(k, 24, 0x72be5d74); mem_set_i64(k, 25, 0xf27b896f);
+  mem_set_i64(k, 26, 0x80deb1fe); mem_set_i64(k, 27, 0x3b1696b1);
+  mem_set_i64(k, 28, 0x9bdc06a7); mem_set_i64(k, 29, 0x25c71235);
+  mem_set_i64(k, 30, 0xc19bf174); mem_set_i64(k, 31, 0xcf692694);
+  mem_set_i64(k, 32, 0xe49b69c1); mem_set_i64(k, 33, 0x9ef14ad2);
+  mem_set_i64(k, 34, 0xefbe4786); mem_set_i64(k, 35, 0x384f25e3);
+  mem_set_i64(k, 36, 0x0fc19dc6); mem_set_i64(k, 37, 0x8b8cd5b5);
+  mem_set_i64(k, 38, 0x240ca1cc); mem_set_i64(k, 39, 0x77ac9c65);
+  mem_set_i64(k, 40, 0x2de92c6f); mem_set_i64(k, 41, 0x592b0275);
+  mem_set_i64(k, 42, 0x4a7484aa); mem_set_i64(k, 43, 0x6ea6e483);
+  mem_set_i64(k, 44, 0x5cb0a9dc); mem_set_i64(k, 45, 0xbd41fbd4);
+  mem_set_i64(k, 46, 0x76f988da); mem_set_i64(k, 47, 0x831153b5);
+  mem_set_i64(k, 48, 0x983e5152); mem_set_i64(k, 49, 0xee66dfab);
+  mem_set_i64(k, 50, 0xa831c66d); mem_set_i64(k, 51, 0x2db43210);
+  mem_set_i64(k, 52, 0xb00327c8); mem_set_i64(k, 53, 0x98fb213f);
+  mem_set_i64(k, 54, 0xbf597fc7); mem_set_i64(k, 55, 0xbeef0ee4);
+  mem_set_i64(k, 56, 0xc6e00bf3); mem_set_i64(k, 57, 0x3da88fc2);
+  mem_set_i64(k, 58, 0xd5a79147); mem_set_i64(k, 59, 0x930aa725);
+  mem_set_i64(k, 60, 0x06ca6351); mem_set_i64(k, 61, 0xe003826f);
+  mem_set_i64(k, 62, 0x14292967); mem_set_i64(k, 63, 0x0a0e6e70);
+  mem_set_i64(k, 64, 0x27b70a85); mem_set_i64(k, 65, 0x46d22ffc);
+  mem_set_i64(k, 66, 0x2e1b2138); mem_set_i64(k, 67, 0x5c26c926);
+  mem_set_i64(k, 68, 0x4d2c6dfc); mem_set_i64(k, 69, 0x5ac42aed);
+  mem_set_i64(k, 70, 0x53380d13); mem_set_i64(k, 71, 0x9d95b3df);
+  mem_set_i64(k, 72, 0x650a7354); mem_set_i64(k, 73, 0x8baf63de);
+  mem_set_i64(k, 74, 0x766a0abb); mem_set_i64(k, 75, 0x3c77b2a8);
+  mem_set_i64(k, 76, 0x81c2c92e); mem_set_i64(k, 77, 0x47edaee6);
+  mem_set_i64(k, 78, 0x92722c85); mem_set_i64(k, 79, 0x1482353b);
+  mem_set_i64(k, 80, 0xa2bfe8a1); mem_set_i64(k, 81, 0x4cf10364);
+  mem_set_i64(k, 82, 0xa81a664b); mem_set_i64(k, 83, 0xbc423001);
+  mem_set_i64(k, 84, 0xc24b8b70); mem_set_i64(k, 85, 0xd0f89791);
+  mem_set_i64(k, 86, 0xc76c51a3); mem_set_i64(k, 87, 0x0654be30);
+  mem_set_i64(k, 88, 0xd192e819); mem_set_i64(k, 89, 0xd6ef5218);
+  mem_set_i64(k, 90, 0xd6990624); mem_set_i64(k, 91, 0x5565a910);
+  mem_set_i64(k, 92, 0xf40e3585); mem_set_i64(k, 93, 0x5771202a);
+  mem_set_i64(k, 94, 0x106aa070); mem_set_i64(k, 95, 0x32bbd1b8);
+  mem_set_i64(k, 96, 0x19a4c116); mem_set_i64(k, 97, 0xb8d2d0c8);
+  mem_set_i64(k, 98, 0x1e376c08); mem_set_i64(k, 99, 0x5141ab53);
+  mem_set_i64(k, 100, 0x2748774c); mem_set_i64(k, 101, 0xdf8eeb99);
+  mem_set_i64(k, 102, 0x34b0bcb5); mem_set_i64(k, 103, 0xe19b48a8);
+  mem_set_i64(k, 104, 0x391c0cb3); mem_set_i64(k, 105, 0xc5c95a63);
+  mem_set_i64(k, 106, 0x4ed8aa4a); mem_set_i64(k, 107, 0xe3418acb);
+  mem_set_i64(k, 108, 0x5b9cca4f); mem_set_i64(k, 109, 0x7763e373);
+  mem_set_i64(k, 110, 0x682e6ff3); mem_set_i64(k, 111, 0xd6b2b8a3);
+  mem_set_i64(k, 112, 0x748f82ee); mem_set_i64(k, 113, 0x5defb2fc);
+  mem_set_i64(k, 114, 0x78a5636f); mem_set_i64(k, 115, 0x43172f60);
+  mem_set_i64(k, 116, 0x84c87814); mem_set_i64(k, 117, 0xa1f0ab72);
+  mem_set_i64(k, 118, 0x8cc70208); mem_set_i64(k, 119, 0x1a6439ec);
+  mem_set_i64(k, 120, 0x90befffa); mem_set_i64(k, 121, 0x23631e28);
+  mem_set_i64(k, 122, 0xa4506ceb); mem_set_i64(k, 123, 0xde82bde9);
+  mem_set_i64(k, 124, 0xbef9a3f7); mem_set_i64(k, 125, 0xb2c67915);
+  mem_set_i64(k, 126, 0xc67178f2); mem_set_i64(k, 127, 0xe372532b);
+  mem_set_i64(k, 128, 0xca273ece); mem_set_i64(k, 129, 0xea26619c);
+  mem_set_i64(k, 130, 0xd186b8c7); mem_set_i64(k, 131, 0x21c0c207);
+  mem_set_i64(k, 132, 0xeada7dd6); mem_set_i64(k, 133, 0xcde0eb1e);
+  mem_set_i64(k, 134, 0xf57d4f7f); mem_set_i64(k, 135, 0xee6ed178);
+  mem_set_i64(k, 136, 0x06f067aa); mem_set_i64(k, 137, 0x72176fba);
+  mem_set_i64(k, 138, 0x0a637dc5); mem_set_i64(k, 139, 0xa2c898a6);
+  mem_set_i64(k, 140, 0x113f9804); mem_set_i64(k, 141, 0xbef90dae);
+  mem_set_i64(k, 142, 0x1b710b35); mem_set_i64(k, 143, 0x131c471b);
+  mem_set_i64(k, 144, 0x28db77f5); mem_set_i64(k, 145, 0x23047d84);
+  mem_set_i64(k, 146, 0x32caab7b); mem_set_i64(k, 147, 0x40c72493);
+  mem_set_i64(k, 148, 0x3c9ebe0a); mem_set_i64(k, 149, 0x15c9bebc);
+  mem_set_i64(k, 150, 0x431d67c4); mem_set_i64(k, 151, 0x9c100d4c);
+  mem_set_i64(k, 152, 0x4cc5d4be); mem_set_i64(k, 153, 0xcb3e42b6);
+  mem_set_i64(k, 154, 0x597f299c); mem_set_i64(k, 155, 0xfc657e2a);
+  mem_set_i64(k, 156, 0x5fcb6fab); mem_set_i64(k, 157, 0x3ad6faec);
+  mem_set_i64(k, 158, 0x6c44198c); mem_set_i64(k, 159, 0x4a475817);
+  return 0;
+}
+
+fn jev_s512_expand_w(blk: i64, off: i64, w: i64, scratch: i64) -> i64 effects { mem } {
+  let t1 = scratch;
+  let t2 = scratch + 16;
+  let t3 = scratch + 32;
+  let tmp = scratch + 48;
+  let mut i = 0;
+  while i < 16 {
+    let bo = off + i * 8;
+    let hi = bit_or(bit_or(shl(mem_get_u8(blk, bo), 24), shl(mem_get_u8(blk, bo + 1), 16)), bit_or(shl(mem_get_u8(blk, bo + 2), 8), mem_get_u8(blk, bo + 3)));
+    let lo = bit_or(bit_or(shl(mem_get_u8(blk, bo + 4), 24), shl(mem_get_u8(blk, bo + 5), 16)), bit_or(shl(mem_get_u8(blk, bo + 6), 8), mem_get_u8(blk, bo + 7)));
+    mem_set_i64(w, i * 2, hi);
+    mem_set_i64(w, i * 2 + 1, lo);
+    i = i + 1;
+  }
+  while i < 80 {
+    let w15h = mem_get_i64(w, (i - 15) * 2);
+    let w15l = mem_get_i64(w, (i - 15) * 2 + 1);
+    jev_s512_rotr(w15h, w15l, 1, t1);
+    jev_s512_rotr(w15h, w15l, 8, t2);
+    jev_s512_shr(w15h, w15l, 7, t3);
+    let s0h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let s0l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    let w2h = mem_get_i64(w, (i - 2) * 2);
+    let w2l = mem_get_i64(w, (i - 2) * 2 + 1);
+    jev_s512_rotr(w2h, w2l, 19, t1);
+    jev_s512_rotr(w2h, w2l, 61, t2);
+    jev_s512_shr(w2h, w2l, 6, t3);
+    let s1h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let s1l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    jev_s512_add(mem_get_i64(w, (i - 16) * 2), mem_get_i64(w, (i - 16) * 2 + 1), s0h, s0l, tmp);
+    jev_s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), mem_get_i64(w, (i - 7) * 2), mem_get_i64(w, (i - 7) * 2 + 1), tmp);
+    jev_s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), s1h, s1l, tmp);
+    mem_set_i64(w, i * 2, mem_get_i64(tmp, 0));
+    mem_set_i64(w, i * 2 + 1, mem_get_i64(tmp, 1));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn jev_s512_compress(h: i64, blk: i64, off: i64, k: i64, w: i64, scratch: i64) -> i64 effects { mem } {
+  jev_s512_expand_w(blk, off, w, scratch);
+  let t1 = scratch;
+  let t2 = scratch + 16;
+  let t3 = scratch + 32;
+  let tmp = scratch + 48;
+  let m = jev_u32_mask();
+  let mut ah = mem_get_i64(h, 0);  let mut al = mem_get_i64(h, 1);
+  let mut bh = mem_get_i64(h, 2);  let mut bl = mem_get_i64(h, 3);
+  let mut ch = mem_get_i64(h, 4);  let mut cl = mem_get_i64(h, 5);
+  let mut dh = mem_get_i64(h, 6);  let mut dl = mem_get_i64(h, 7);
+  let mut eh = mem_get_i64(h, 8);  let mut el = mem_get_i64(h, 9);
+  let mut fh = mem_get_i64(h, 10); let mut fl = mem_get_i64(h, 11);
+  let mut gh = mem_get_i64(h, 12); let mut gl = mem_get_i64(h, 13);
+  let mut hh = mem_get_i64(h, 14); let mut hl = mem_get_i64(h, 15);
+
+  let mut r = 0;
+  while r < 80 {
+    jev_s512_rotr(eh, el, 14, t1); jev_s512_rotr(eh, el, 18, t2); jev_s512_rotr(eh, el, 41, t3);
+    let s1h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let s1l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    let chh = bit_xor(bit_and(eh, fh), bit_and(bit_xor(eh, m), gh));
+    let chl = bit_xor(bit_and(el, fl), bit_and(bit_xor(el, m), gl));
+    jev_s512_add(hh, hl, s1h, s1l, tmp);
+    jev_s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), chh, chl, tmp);
+    jev_s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), mem_get_i64(k, r * 2), mem_get_i64(k, r * 2 + 1), tmp);
+    jev_s512_add(mem_get_i64(tmp, 0), mem_get_i64(tmp, 1), mem_get_i64(w, r * 2), mem_get_i64(w, r * 2 + 1), tmp);
+    let t1h = mem_get_i64(tmp, 0); let t1l = mem_get_i64(tmp, 1);
+
+    jev_s512_rotr(ah, al, 28, t1); jev_s512_rotr(ah, al, 34, t2); jev_s512_rotr(ah, al, 39, t3);
+    let s0h = bit_xor(bit_xor(mem_get_i64(t1, 0), mem_get_i64(t2, 0)), mem_get_i64(t3, 0));
+    let s0l = bit_xor(bit_xor(mem_get_i64(t1, 1), mem_get_i64(t2, 1)), mem_get_i64(t3, 1));
+    let majh = bit_xor(bit_xor(bit_and(ah, bh), bit_and(ah, ch)), bit_and(bh, ch));
+    let majl = bit_xor(bit_xor(bit_and(al, bl), bit_and(al, cl)), bit_and(bl, cl));
+    jev_s512_add(s0h, s0l, majh, majl, tmp);
+    let t2h = mem_get_i64(tmp, 0); let t2l = mem_get_i64(tmp, 1);
+
+    hh = gh; hl = gl;
+    gh = fh; gl = fl;
+    fh = eh; fl = el;
+    jev_s512_add(dh, dl, t1h, t1l, tmp);
+    eh = mem_get_i64(tmp, 0); el = mem_get_i64(tmp, 1);
+    dh = ch; dl = cl;
+    ch = bh; cl = bl;
+    bh = ah; bl = al;
+    jev_s512_add(t1h, t1l, t2h, t2l, tmp);
+    ah = mem_get_i64(tmp, 0); al = mem_get_i64(tmp, 1);
+    r = r + 1;
+  }
+
+  jev_s512_add(mem_get_i64(h, 0), mem_get_i64(h, 1), ah, al, tmp); mem_set_i64(h, 0, mem_get_i64(tmp, 0)); mem_set_i64(h, 1, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 2), mem_get_i64(h, 3), bh, bl, tmp); mem_set_i64(h, 2, mem_get_i64(tmp, 0)); mem_set_i64(h, 3, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 4), mem_get_i64(h, 5), ch, cl, tmp); mem_set_i64(h, 4, mem_get_i64(tmp, 0)); mem_set_i64(h, 5, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 6), mem_get_i64(h, 7), dh, dl, tmp); mem_set_i64(h, 6, mem_get_i64(tmp, 0)); mem_set_i64(h, 7, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 8), mem_get_i64(h, 9), eh, el, tmp); mem_set_i64(h, 8, mem_get_i64(tmp, 0)); mem_set_i64(h, 9, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 10), mem_get_i64(h, 11), fh, fl, tmp); mem_set_i64(h, 10, mem_get_i64(tmp, 0)); mem_set_i64(h, 11, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 12), mem_get_i64(h, 13), gh, gl, tmp); mem_set_i64(h, 12, mem_get_i64(tmp, 0)); mem_set_i64(h, 13, mem_get_i64(tmp, 1));
+  jev_s512_add(mem_get_i64(h, 14), mem_get_i64(h, 15), hh, hl, tmp); mem_set_i64(h, 14, mem_get_i64(tmp, 0)); mem_set_i64(h, 15, mem_get_i64(tmp, 1));
+  return 0;
+}
+
+fn jev_s512_write_pad_len(pad: i64, plen: i64, bits: i64) -> i64 effects { mem } {
+  mem_set_u8(pad, plen - 8, bit_and(shr(bits, 56), 255));
+  mem_set_u8(pad, plen - 7, bit_and(shr(bits, 48), 255));
+  mem_set_u8(pad, plen - 6, bit_and(shr(bits, 40), 255));
+  mem_set_u8(pad, plen - 5, bit_and(shr(bits, 32), 255));
+  mem_set_u8(pad, plen - 4, bit_and(shr(bits, 24), 255));
+  mem_set_u8(pad, plen - 3, bit_and(shr(bits, 16), 255));
+  mem_set_u8(pad, plen - 2, bit_and(shr(bits, 8), 255));
+  mem_set_u8(pad, plen - 1, bit_and(bits, 255));
+  return 0;
+}
+
+// 스트리밍 SHA-512(pre64[0..64] || msg[0..mlen]): 대형 모델 복사 없이 256B 버퍼로 해시
+fn jev_s512_hash_prefixed(pre64: i64, msg: i64, mlen: i64, out64: i64) -> i64 effects { mem } {
+  if pre64 == 0 || msg == 0 || out64 == 0 || mlen < 0 { return 0; }
+  let h = mem_alloc(128);
+  let k = mem_alloc(1280);
+  let w = mem_alloc(1280);
+  let pad = mem_alloc(256);
+  let sc = mem_alloc(64);
+  if h == 0 || k == 0 || w == 0 || pad == 0 || sc == 0 {
+    if h != 0 { mem_free(h); }
+    if k != 0 { mem_free(k); }
+    if w != 0 { mem_free(w); }
+    if pad != 0 { mem_free(pad); }
+    if sc != 0 { mem_free(sc); }
+    return 0;
+  }
+  jev_s512_init_k(k);
+  mem_set_i64(h, 0, 0x6a09e667); mem_set_i64(h, 1, 0xf3bcc908);
+  mem_set_i64(h, 2, 0xbb67ae85); mem_set_i64(h, 3, 0x84caa73b);
+  mem_set_i64(h, 4, 0x3c6ef372); mem_set_i64(h, 5, 0xfe94f82b);
+  mem_set_i64(h, 6, 0xa54ff53a); mem_set_i64(h, 7, 0x5f1d36f1);
+  mem_set_i64(h, 8, 0x510e527f); mem_set_i64(h, 9, 0xade682d1);
+  mem_set_i64(h, 10, 0x9b05688c); mem_set_i64(h, 11, 0x2b3e6c1f);
+  mem_set_i64(h, 12, 0x1f83d9ab); mem_set_i64(h, 13, 0xfb41bd6b);
+  mem_set_i64(h, 14, 0x5be0cd19); mem_set_i64(h, 15, 0x137e2179);
+
+  let mut i = 0;
+  let bits = (64 + mlen) * 8;
+  if mlen >= 64 {
+    i = 0;
+    while i < 64 { mem_set_u8(pad, i, mem_get_u8(pre64, i)); i = i + 1; }
+    i = 0;
+    while i < 64 { mem_set_u8(pad, 64 + i, mem_get_u8(msg, i)); i = i + 1; }
+    jev_s512_compress(h, pad, 0, k, w, sc);
+    let mut off = 64;
+    while off + 128 <= mlen {
+      jev_s512_compress(h, msg, off, k, w, sc);
+      off = off + 128;
+    }
+    let rem = mlen - off;
+    i = 0;
+    while i < 256 { mem_set_u8(pad, i, 0); i = i + 1; }
+    i = 0;
+    while i < rem { mem_set_u8(pad, i, mem_get_u8(msg, off + i)); i = i + 1; }
+    mem_set_u8(pad, rem, 128);
+    let mut plen = 128;
+    if rem >= 112 { plen = 256; }
+    jev_s512_write_pad_len(pad, plen, bits);
+    jev_s512_compress(h, pad, 0, k, w, sc);
+    if plen == 256 { jev_s512_compress(h, pad, 128, k, w, sc); }
+  } else {
+    i = 0;
+    while i < 256 { mem_set_u8(pad, i, 0); i = i + 1; }
+    i = 0;
+    while i < 64 { mem_set_u8(pad, i, mem_get_u8(pre64, i)); i = i + 1; }
+    i = 0;
+    while i < mlen { mem_set_u8(pad, 64 + i, mem_get_u8(msg, i)); i = i + 1; }
+    let rem = 64 + mlen;
+    mem_set_u8(pad, rem, 128);
+    let mut plen = 128;
+    if rem >= 112 { plen = 256; }
+    jev_s512_write_pad_len(pad, plen, bits);
+    jev_s512_compress(h, pad, 0, k, w, sc);
+    if plen == 256 { jev_s512_compress(h, pad, 128, k, w, sc); }
+  }
+
+  i = 0;
+  while i < 8 {
+    let hi = mem_get_i64(h, i * 2);
+    let lo = mem_get_i64(h, i * 2 + 1);
+    mem_set_u8(out64, i * 8 + 0, bit_and(shr(hi, 24), 255));
+    mem_set_u8(out64, i * 8 + 1, bit_and(shr(hi, 16), 255));
+    mem_set_u8(out64, i * 8 + 2, bit_and(shr(hi, 8), 255));
+    mem_set_u8(out64, i * 8 + 3, bit_and(hi, 255));
+    mem_set_u8(out64, i * 8 + 4, bit_and(shr(lo, 24), 255));
+    mem_set_u8(out64, i * 8 + 5, bit_and(shr(lo, 16), 255));
+    mem_set_u8(out64, i * 8 + 6, bit_and(shr(lo, 8), 255));
+    mem_set_u8(out64, i * 8 + 7, bit_and(lo, 255));
+    i = i + 1;
+  }
+  mem_free(h); mem_free(k); mem_free(w); mem_free(pad); mem_free(sc);
+  return 1;
+}
+
+fn jev_ed_sar(v: i64, sh: i64) -> i64 effects { pure } {
+  if v < 0 { return -1 - shr(-1 - v, sh); }
+  return shr(v, sh);
+}
+
+fn jev_ed_gf_zero(o: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, 0); i = i + 1; }
+  return 0;
+}
+
+fn jev_ed_gf_set1(o: i64) -> i64 effects { mem } {
+  jev_ed_gf_zero(o);
+  mem_set_i64(o, 0, 1);
+  return 0;
+}
+
+fn jev_ed_gf_copy(o: i64, a: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(a, i)); i = i + 1; }
+  return 0;
+}
+
+fn jev_ed_gf_add(o: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(a, i) + mem_get_i64(b, i)); i = i + 1; }
+  return 0;
+}
+
+fn jev_ed_gf_sub(o: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(a, i) - mem_get_i64(b, i)); i = i + 1; }
+  return 0;
+}
+
+fn jev_ed_car25519(o: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 {
+    let v = mem_get_i64(o, i) + 65536;
+    let c = jev_ed_sar(v, 16);
+    if i < 15 {
+      mem_set_i64(o, i + 1, mem_get_i64(o, i + 1) + (c - 1));
+    } else {
+      mem_set_i64(o, 0, mem_get_i64(o, 0) + 38 * (c - 1));
+    }
+    mem_set_i64(o, i, v - shl(c, 16));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn jev_ed_gf_mul(o: i64, a: i64, b: i64) -> i64 effects { mem } {
+  let t = mem_alloc(256);
+  if t == 0 { return 0; }
+  let mut i = 0;
+  while i < 31 { mem_set_i64(t, i, 0); i = i + 1; }
+  i = 0;
+  while i < 16 {
+    let ai = mem_get_i64(a, i);
+    let mut j = 0;
+    while j < 16 {
+      mem_set_i64(t, i + j, mem_get_i64(t, i + j) + ai * mem_get_i64(b, j));
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < 15 {
+    mem_set_i64(t, i, mem_get_i64(t, i) + 38 * mem_get_i64(t, i + 16));
+    i = i + 1;
+  }
+  i = 0;
+  while i < 16 { mem_set_i64(o, i, mem_get_i64(t, i)); i = i + 1; }
+  jev_ed_car25519(o);
+  jev_ed_car25519(o);
+  mem_free(t);
+  return 0;
+}
+
+fn jev_ed_gf_sq(o: i64, a: i64) -> i64 effects { mem } {
+  return jev_ed_gf_mul(o, a, a);
+}
+
+fn jev_ed_sel25519(p: i64, q: i64, b: i64) -> i64 effects { mem } {
+  let c = 0 - b;
+  let mut i = 0;
+  while i < 16 {
+    let pi = mem_get_i64(p, i);
+    let qi = mem_get_i64(q, i);
+    let t = bit_and(c, bit_xor(pi, qi));
+    mem_set_i64(p, i, bit_xor(pi, t));
+    mem_set_i64(q, i, bit_xor(qi, t));
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn jev_ed_pack25519(o32: i64, n: i64) -> i64 effects { mem } {
+  let t = mem_alloc(128);
+  let m = mem_alloc(128);
+  if t == 0 || m == 0 {
+    if t != 0 { mem_free(t); }
+    if m != 0 { mem_free(m); }
+    return 0;
+  }
+  jev_ed_gf_copy(t, n);
+  jev_ed_car25519(t); jev_ed_car25519(t); jev_ed_car25519(t);
+  let mut j = 0;
+  while j < 2 {
+    mem_set_i64(m, 0, mem_get_i64(t, 0) - 65517);
+    let mut i = 1;
+    while i < 15 {
+      mem_set_i64(m, i, mem_get_i64(t, i) - 65535 - bit_and(jev_ed_sar(mem_get_i64(m, i - 1), 16), 1));
+      mem_set_i64(m, i - 1, bit_and(mem_get_i64(m, i - 1), 65535));
+      i = i + 1;
+    }
+    mem_set_i64(m, 15, mem_get_i64(t, 15) - 32767 - bit_and(jev_ed_sar(mem_get_i64(m, 14), 16), 1));
+    let b = bit_and(jev_ed_sar(mem_get_i64(m, 15), 16), 1);
+    mem_set_i64(m, 14, bit_and(mem_get_i64(m, 14), 65535));
+    jev_ed_sel25519(t, m, 1 - b);
+    j = j + 1;
+  }
+  let mut i = 0;
+  while i < 16 {
+    let ti = mem_get_i64(t, i);
+    mem_set_u8(o32, 2 * i, bit_and(ti, 255));
+    mem_set_u8(o32, 2 * i + 1, bit_and(shr(ti, 8), 255));
+    i = i + 1;
+  }
+  mem_free(t); mem_free(m);
+  return 0;
+}
+
+fn jev_ed_unpack25519(o: i64, n32: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < 16 {
+    mem_set_i64(o, i, mem_get_u8(n32, 2 * i) + shl(mem_get_u8(n32, 2 * i + 1), 8));
+    i = i + 1;
+  }
+  mem_set_i64(o, 15, bit_and(mem_get_i64(o, 15), 32767));
+  return 0;
+}
+
+fn jev_ed_inv25519(o: i64, x: i64) -> i64 effects { mem } {
+  let c = mem_alloc(128);
+  if c == 0 { return 0; }
+  jev_ed_gf_copy(c, x);
+  let mut a = 253;
+  while a >= 0 {
+    jev_ed_gf_sq(c, c);
+    if a != 2 && a != 4 { jev_ed_gf_mul(c, c, x); }
+    a = a - 1;
+  }
+  jev_ed_gf_copy(o, c);
+  mem_free(c);
+  return 0;
+}
+
+fn jev_ed_pow2523(o: i64, x: i64) -> i64 effects { mem } {
+  let c = mem_alloc(128);
+  if c == 0 { return 0; }
+  jev_ed_gf_copy(c, x);
+  let mut a = 250;
+  while a >= 0 {
+    jev_ed_gf_sq(c, c);
+    if a != 1 { jev_ed_gf_mul(c, c, x); }
+    a = a - 1;
+  }
+  jev_ed_gf_copy(o, c);
+  mem_free(c);
+  return 0;
+}
+
+fn jev_ed_neq25519(a: i64, b: i64) -> i64 effects { mem } {
+  let c = mem_alloc(32);
+  let d = mem_alloc(32);
+  if c == 0 || d == 0 {
+    if c != 0 { mem_free(c); }
+    if d != 0 { mem_free(d); }
+    return 1;
+  }
+  jev_ed_pack25519(c, a);
+  jev_ed_pack25519(d, b);
+  let mut diff = 0;
+  let mut i = 0;
+  while i < 32 {
+    diff = bit_or(diff, bit_xor(mem_get_u8(c, i), mem_get_u8(d, i)));
+    i = i + 1;
+  }
+  mem_free(c); mem_free(d);
+  if diff != 0 { return 1; }
+  return 0;
+}
+
+fn jev_ed_par25519(a: i64) -> i64 effects { mem } {
+  let d = mem_alloc(32);
+  if d == 0 { return 0; }
+  jev_ed_pack25519(d, a);
+  let r = bit_and(mem_get_u8(d, 0), 1);
+  mem_free(d);
+  return r;
+}
+
+fn jev_ed_load_consts(c_d: i64, c_d2: i64, c_x: i64, c_y: i64, c_i: i64) -> i64 effects { mem } {
+  mem_set_i64(c_d, 0, 30883); mem_set_i64(c_d, 1, 4953); mem_set_i64(c_d, 2, 19914); mem_set_i64(c_d, 3, 30187);
+  mem_set_i64(c_d, 4, 55467); mem_set_i64(c_d, 5, 16705); mem_set_i64(c_d, 6, 2637); mem_set_i64(c_d, 7, 112);
+  mem_set_i64(c_d, 8, 59544); mem_set_i64(c_d, 9, 30585); mem_set_i64(c_d, 10, 16505); mem_set_i64(c_d, 11, 36039);
+  mem_set_i64(c_d, 12, 65139); mem_set_i64(c_d, 13, 11119); mem_set_i64(c_d, 14, 27886); mem_set_i64(c_d, 15, 20995);
+
+  mem_set_i64(c_d2, 0, 61785); mem_set_i64(c_d2, 1, 9906); mem_set_i64(c_d2, 2, 39828); mem_set_i64(c_d2, 3, 60374);
+  mem_set_i64(c_d2, 4, 45398); mem_set_i64(c_d2, 5, 33411); mem_set_i64(c_d2, 6, 5274); mem_set_i64(c_d2, 7, 224);
+  mem_set_i64(c_d2, 8, 53552); mem_set_i64(c_d2, 9, 61171); mem_set_i64(c_d2, 10, 33010); mem_set_i64(c_d2, 11, 6542);
+  mem_set_i64(c_d2, 12, 64743); mem_set_i64(c_d2, 13, 22239); mem_set_i64(c_d2, 14, 55772); mem_set_i64(c_d2, 15, 9222);
+
+  mem_set_i64(c_x, 0, 54554); mem_set_i64(c_x, 1, 36645); mem_set_i64(c_x, 2, 11616); mem_set_i64(c_x, 3, 51542);
+  mem_set_i64(c_x, 4, 42930); mem_set_i64(c_x, 5, 38181); mem_set_i64(c_x, 6, 51040); mem_set_i64(c_x, 7, 26924);
+  mem_set_i64(c_x, 8, 56412); mem_set_i64(c_x, 9, 64982); mem_set_i64(c_x, 10, 57905); mem_set_i64(c_x, 11, 49316);
+  mem_set_i64(c_x, 12, 21502); mem_set_i64(c_x, 13, 52590); mem_set_i64(c_x, 14, 14035); mem_set_i64(c_x, 15, 8553);
+
+  mem_set_i64(c_y, 0, 26200);
+  let mut k = 1;
+  while k < 16 { mem_set_i64(c_y, k, 26214); k = k + 1; }
+
+  mem_set_i64(c_i, 0, 41136); mem_set_i64(c_i, 1, 18958); mem_set_i64(c_i, 2, 6951); mem_set_i64(c_i, 3, 50414);
+  mem_set_i64(c_i, 4, 58488); mem_set_i64(c_i, 5, 44335); mem_set_i64(c_i, 6, 6150); mem_set_i64(c_i, 7, 12099);
+  mem_set_i64(c_i, 8, 55207); mem_set_i64(c_i, 9, 15867); mem_set_i64(c_i, 10, 153); mem_set_i64(c_i, 11, 11085);
+  mem_set_i64(c_i, 12, 57099); mem_set_i64(c_i, 13, 20417); mem_set_i64(c_i, 14, 9344); mem_set_i64(c_i, 15, 11139);
+  return 0;
+}
+
+fn jev_ed_pt_add(p: i64, q: i64, c_d2: i64) -> i64 effects { mem } {
+  let ws = mem_alloc(1152);
+  if ws == 0 { return 0; }
+  let a = ws; let b = ws + 128; let cc = ws + 256;
+  let d = ws + 384; let t = ws + 512; let e = ws + 640;
+  let f = ws + 768; let g = ws + 896; let h = ws + 1024;
+  let p0 = p; let p1 = p + 128; let p2 = p + 256; let p3 = p + 384;
+  let q0 = q; let q1 = q + 128; let q2 = q + 256; let q3 = q + 384;
+
+  jev_ed_gf_sub(a, p1, p0); jev_ed_gf_sub(t, q1, q0); jev_ed_gf_mul(a, a, t);
+  jev_ed_gf_add(b, p0, p1); jev_ed_gf_add(t, q0, q1); jev_ed_gf_mul(b, b, t);
+  jev_ed_gf_mul(cc, p3, q3); jev_ed_gf_mul(cc, cc, c_d2);
+  jev_ed_gf_mul(d, p2, q2); jev_ed_gf_add(d, d, d);
+  jev_ed_gf_sub(e, b, a); jev_ed_gf_sub(f, d, cc); jev_ed_gf_add(g, d, cc); jev_ed_gf_add(h, b, a);
+  jev_ed_gf_mul(p0, e, f); jev_ed_gf_mul(p1, h, g); jev_ed_gf_mul(p2, g, f); jev_ed_gf_mul(p3, e, h);
+  mem_free(ws);
+  return 0;
+}
+
+fn jev_ed_pt_cswap(p: i64, q: i64, b: i64) -> i64 effects { mem } {
+  jev_ed_sel25519(p, q, b);
+  jev_ed_sel25519(p + 128, q + 128, b);
+  jev_ed_sel25519(p + 256, q + 256, b);
+  jev_ed_sel25519(p + 384, q + 384, b);
+  return 0;
+}
+
+fn jev_ed_scalarmult(p: i64, q_in: i64, s32: i64, c_d2: i64) -> i64 effects { mem } {
+  let q = mem_alloc(512);
+  if q == 0 { return 0; }
+  jev_ed_gf_copy(q, q_in); jev_ed_gf_copy(q + 128, q_in + 128);
+  jev_ed_gf_copy(q + 256, q_in + 256); jev_ed_gf_copy(q + 384, q_in + 384);
+  jev_ed_gf_zero(p); jev_ed_gf_set1(p + 128); jev_ed_gf_set1(p + 256); jev_ed_gf_zero(p + 384);
+  let mut i = 255;
+  while i >= 0 {
+    let b = bit_and(shr(mem_get_u8(s32, shr(i, 3)), bit_and(i, 7)), 1);
+    jev_ed_pt_cswap(p, q, b);
+    jev_ed_pt_add(q, p, c_d2);
+    jev_ed_pt_add(p, p, c_d2);
+    jev_ed_pt_cswap(p, q, b);
+    i = i - 1;
+  }
+  mem_free(q);
+  return 0;
+}
+
+fn jev_ed_scalarbase(p: i64, s32: i64, c_d2: i64, c_x: i64, c_y: i64) -> i64 effects { mem } {
+  let q = mem_alloc(512);
+  if q == 0 { return 0; }
+  jev_ed_gf_copy(q, c_x);
+  jev_ed_gf_copy(q + 128, c_y);
+  jev_ed_gf_set1(q + 256);
+  jev_ed_gf_mul(q + 384, c_x, c_y);
+  jev_ed_scalarmult(p, q, s32, c_d2);
+  mem_free(q);
+  return 0;
+}
+
+fn jev_ed_pack_pt(r32: i64, p: i64) -> i64 effects { mem } {
+  let ws = mem_alloc(384);
+  if ws == 0 { return 0; }
+  let tx = ws; let ty = ws + 128; let zi = ws + 256;
+  jev_ed_inv25519(zi, p + 256);
+  jev_ed_gf_mul(tx, p, zi);
+  jev_ed_gf_mul(ty, p + 128, zi);
+  jev_ed_pack25519(r32, ty);
+  let top = bit_xor(mem_get_u8(r32, 31), shl(jev_ed_par25519(tx), 7));
+  mem_set_u8(r32, 31, top);
+  mem_free(ws);
+  return 0;
+}
+
+// RFC 8032 §5.1.3: 정규 y < p (2^255 - 19) 검증 (비정규 공개키 거부)
+fn jev_ed_is_canonical_y(p32: i64) -> i64 effects { mem } {
+  let mut all_ff = 1;
+  if bit_and(mem_get_u8(p32, 31), 127) != 127 { all_ff = 0; }
+  let mut i = 1;
+  while i < 31 {
+    if mem_get_u8(p32, i) != 255 { all_ff = 0; }
+    i = i + 1;
+  }
+  if all_ff == 1 && mem_get_u8(p32, 0) >= 237 { return 0; }
+  return 1;
+}
+
+// 소위수 8점 및 항등원 거부: [8]pt == (0, 1) (확장 좌표 X == 0 && Y == Z) 검사
+fn jev_ed_is_small_order(pt: i64, c_d2: i64) -> i64 effects { mem } {
+  let q = mem_alloc(512);
+  let z0 = mem_alloc(128);
+  if q == 0 || z0 == 0 {
+    if q != 0 { mem_free(q); }
+    if z0 != 0 { mem_free(z0); }
+    return 1;
+  }
+  jev_ed_gf_zero(z0);
+  jev_ed_gf_copy(q, pt);
+  jev_ed_gf_copy(q + 128, pt + 128);
+  jev_ed_gf_copy(q + 256, pt + 256);
+  jev_ed_gf_copy(q + 384, pt + 384);
+  // [2]pt -> [4]pt -> [8]pt
+  jev_ed_pt_add(q, q, c_d2);
+  jev_ed_pt_add(q, q, c_d2);
+  jev_ed_pt_add(q, q, c_d2);
+  let mut is_id = 0;
+  if jev_ed_neq25519(q, z0) == 0 && jev_ed_neq25519(q + 128, q + 256) == 0 {
+    is_id = 1;
+  }
+  mem_free(q);
+  mem_free(z0);
+  return is_id;
+}
+
+// RFC 8032 공개키 점 디코딩 (-A): 정규 y < p + !(x==0 && sign==1) + 소위수 거부
+fn jev_ed_unpackneg(r: i64, p32: i64, c_d: i64, c_d2: i64, c_i: i64) -> i64 effects { mem } {
+  if jev_ed_is_canonical_y(p32) == 0 { return -1; }
+  let ws = mem_alloc(1024);
+  if ws == 0 { return -1; }
+  let t = ws; let chk = ws + 128; let num = ws + 256; let den = ws + 384;
+  let den2 = ws + 512; let den4 = ws + 640; let den6 = ws + 768; let z0 = ws + 896;
+  jev_ed_gf_zero(z0);
+  jev_ed_gf_set1(r + 256);
+  jev_ed_unpack25519(r + 128, p32);
+  jev_ed_gf_sq(num, r + 128);
+  jev_ed_gf_mul(den, num, c_d);
+  jev_ed_gf_sub(num, num, r + 256);
+  jev_ed_gf_add(den, r + 256, den);
+  jev_ed_gf_sq(den2, den);
+  jev_ed_gf_sq(den4, den2);
+  jev_ed_gf_mul(den6, den4, den2);
+  jev_ed_gf_mul(t, den6, num);
+  jev_ed_gf_mul(t, t, den);
+  jev_ed_pow2523(t, t);
+  jev_ed_gf_mul(t, t, num);
+  jev_ed_gf_mul(t, t, den);
+  jev_ed_gf_mul(t, t, den);
+  jev_ed_gf_mul(r, t, den);
+  jev_ed_gf_sq(chk, r);
+  jev_ed_gf_mul(chk, chk, den);
+  if jev_ed_neq25519(chk, num) != 0 { jev_ed_gf_mul(r, r, c_i); }
+  jev_ed_gf_sq(chk, r);
+  jev_ed_gf_mul(chk, chk, den);
+  let mut rc = 0;
+  let sign_bit = shr(mem_get_u8(p32, 31), 7);
+  if jev_ed_neq25519(chk, num) != 0 {
+    rc = -1;
+  } else if jev_ed_neq25519(r, z0) == 0 && sign_bit == 1 {
+    // RFC 8032 §5.1.3 필수 실패 조건: x == 0 이면서 sign == 1
+    rc = -1;
+  } else {
+    if jev_ed_par25519(r) == sign_bit { jev_ed_gf_sub(r, z0, r); }
+    jev_ed_gf_mul(r + 384, r, r + 128);
+    if jev_ed_is_small_order(r, c_d2) != 0 { rc = -1; }
+  }
+  mem_free(ws);
+  return rc;
+}
+
+fn jev_ed_modL(r32: i64, x64: i64) -> i64 effects { mem } {
+  let l_arr = mem_alloc(256);
+  if l_arr == 0 { return 0; }
+  mem_set_i64(l_arr, 0, 237); mem_set_i64(l_arr, 1, 211); mem_set_i64(l_arr, 2, 245); mem_set_i64(l_arr, 3, 92);
+  mem_set_i64(l_arr, 4, 26);  mem_set_i64(l_arr, 5, 99);  mem_set_i64(l_arr, 6, 18);  mem_set_i64(l_arr, 7, 88);
+  mem_set_i64(l_arr, 8, 214); mem_set_i64(l_arr, 9, 156); mem_set_i64(l_arr, 10, 247); mem_set_i64(l_arr, 11, 162);
+  mem_set_i64(l_arr, 12, 222); mem_set_i64(l_arr, 13, 249); mem_set_i64(l_arr, 14, 222); mem_set_i64(l_arr, 15, 20);
+  let mut k = 16;
+  while k < 31 { mem_set_i64(l_arr, k, 0); k = k + 1; }
+  mem_set_i64(l_arr, 31, 16);
+
+  let mut i = 63;
+  while i >= 32 {
+    let mut carry = 0;
+    let mut j = i - 32;
+    let jend = i - 12;
+    let xi = mem_get_i64(x64, i);
+    while j < jend {
+      let v = mem_get_i64(x64, j) + carry - 16 * xi * mem_get_i64(l_arr, j - (i - 32));
+      carry = jev_ed_sar(v + 128, 8);
+      mem_set_i64(x64, j, v - shl(carry, 8));
+      j = j + 1;
+    }
+    mem_set_i64(x64, j, mem_get_i64(x64, j) + carry);
+    mem_set_i64(x64, i, 0);
+    i = i - 1;
+  }
+  let mut carry = 0;
+  let mut j = 0;
+  let x31 = mem_get_i64(x64, 31);
+  while j < 32 {
+    let v = mem_get_i64(x64, j) + carry - jev_ed_sar(x31, 4) * mem_get_i64(l_arr, j);
+    carry = jev_ed_sar(v, 8);
+    mem_set_i64(x64, j, bit_and(v, 255));
+    j = j + 1;
+  }
+  j = 0;
+  while j < 32 { mem_set_i64(x64, j, mem_get_i64(x64, j) - carry * mem_get_i64(l_arr, j)); j = j + 1; }
+  i = 0;
+  while i < 32 {
+    if i < 31 {
+      mem_set_i64(x64, i + 1, mem_get_i64(x64, i + 1) + jev_ed_sar(mem_get_i64(x64, i), 8));
+    }
+    mem_set_u8(r32, i, bit_and(mem_get_i64(x64, i), 255));
+    i = i + 1;
+  }
+  mem_free(l_arr);
+  return 0;
+}
+
+fn jev_ed_reduce64(r64_bytes: i64) -> i64 effects { mem } {
+  let x = mem_alloc(512);
+  if x == 0 { return 0; }
+  let mut i = 0;
+  while i < 64 { mem_set_i64(x, i, mem_get_u8(r64_bytes, i)); i = i + 1; }
+  jev_ed_modL(r64_bytes, x);
+  mem_free(x);
+  return 0;
+}
+
+// RFC 8032 §5.1.7 스칼라 정규성 검증: 0 <= S < L (서명 가변성 원천 차단)
+fn jev_ed_is_canonical_scalar(s32: i64) -> i64 effects { mem } {
+  let l_arr = mem_alloc(32);
+  if l_arr == 0 { return 0; }
+  mem_set_u8(l_arr, 0, 237); mem_set_u8(l_arr, 1, 211); mem_set_u8(l_arr, 2, 245); mem_set_u8(l_arr, 3, 92);
+  mem_set_u8(l_arr, 4, 26);  mem_set_u8(l_arr, 5, 99);  mem_set_u8(l_arr, 6, 18);  mem_set_u8(l_arr, 7, 88);
+  mem_set_u8(l_arr, 8, 214); mem_set_u8(l_arr, 9, 156); mem_set_u8(l_arr, 10, 247); mem_set_u8(l_arr, 11, 162);
+  mem_set_u8(l_arr, 12, 222); mem_set_u8(l_arr, 13, 249); mem_set_u8(l_arr, 14, 222); mem_set_u8(l_arr, 15, 20);
+  let mut k = 16;
+  while k < 31 { mem_set_u8(l_arr, k, 0); k = k + 1; }
+  mem_set_u8(l_arr, 31, 16);
+
+  let mut i = 31;
+  let mut res = 0;
+  while i >= 0 {
+    let sb = mem_get_u8(s32, i);
+    let lb = mem_get_u8(l_arr, i);
+    if sb < lb { res = 1; i = -1; }
+    else if sb > lb { res = 0; i = -1; }
+    else { i = i - 1; }
+  }
+  mem_free(l_arr);
+  return res;
+}
+
+// 상수시간 32바이트 비교 (공개키 피닝 검증용, 타이밍 부채널 방지)
+pub fn jev_ct_eq_32(a32: i64, b32: i64) -> i64 effects { mem } {
+  if a32 == 0 || b32 == 0 { return 0; }
+  let mut diff = 0;
+  let mut i = 0;
+  while i < 32 {
+    diff = bit_or(diff, bit_xor(mem_get_u8(a32, i), mem_get_u8(b32, i)));
+    i = i + 1;
+  }
+  if diff == 0 { return 1; }
+  return 0;
+}
+
+// 순수 .sn 0-리터럴 RFC 8032 Ed25519 서명 검증 (유효=1, 위조/비정규/소위수=0)
+pub fn jev_ed25519_verify(sig64: i64, msg: i64, mlen: i64, pk32: i64) -> i64 effects { mem } {
+  if sig64 == 0 || msg == 0 || pk32 == 0 || mlen < 0 { return 0; }
+  if jev_ed_is_canonical_scalar(sig64 + 32) == 0 { return 0; }
+  let consts = mem_alloc(640);
+  let p = mem_alloc(512);
+  let q = mem_alloc(512);
+  let pre64 = mem_alloc(64);
+  let h = mem_alloc(64);
+  let t32 = mem_alloc(32);
+  if consts == 0 || p == 0 || q == 0 || pre64 == 0 || h == 0 || t32 == 0 {
+    if consts != 0 { mem_free(consts); }
+    if p != 0 { mem_free(p); }
+    if q != 0 { mem_free(q); }
+    if pre64 != 0 { mem_free(pre64); }
+    if h != 0 { mem_free(h); }
+    if t32 != 0 { mem_free(t32); }
+    return 0;
+  }
+  let c_d = consts;
+  let c_d2 = consts + 128;
+  let c_x = consts + 256;
+  let c_y = consts + 384;
+  let c_i = consts + 512;
+  jev_ed_load_consts(c_d, c_d2, c_x, c_y, c_i);
+
+  let mut ok = 0;
+  if jev_ed_unpackneg(p, pk32, c_d, c_d2, c_i) == 0 {
+    let mut i = 0;
+    while i < 32 {
+      mem_set_u8(pre64, i, mem_get_u8(sig64, i));
+      mem_set_u8(pre64, 32 + i, mem_get_u8(pk32, i));
+      i = i + 1;
+    }
+    if jev_s512_hash_prefixed(pre64, msg, mlen, h) == 1 {
+      jev_ed_reduce64(h);
+      jev_ed_scalarmult(p, p, h, c_d2);
+      jev_ed_scalarbase(q, sig64 + 32, c_d2, c_x, c_y);
+      jev_ed_pt_add(p, q, c_d2);
+      jev_ed_pack_pt(t32, p);
+      ok = jev_ct_eq_32(t32, sig64);
+    }
+  }
+  mem_free(consts); mem_free(p); mem_free(q); mem_free(pre64); mem_free(h); mem_free(t32);
+  return ok;
+}
+
+// ===================== Channel C: 구조화 입력 상태맵 (0-eval 심볼릭 가드 VM용) =====================
+// State 핸들 (32B = 4 * i64): [0]=count, [1]=cap(64), [2]=entries (5 * i64/entry: key_ptr, key_len, kind, v1, v2)
+// kind: 1=null, 2=bool(v1=0|1), 3=num_q16(v1=q16), 4=str(v1=ptr, v2=len)
+
+pub fn jev_state_new() -> i64 effects { mem } {
+  let st = mem_alloc(32);
+  if st == 0 { return 0; }
+  let cap = 64;
+  let ent = mem_alloc(cap * 40);
+  if ent == 0 { mem_free(st); return 0; }
+  mem_set_i64(st, 0, 0);
+  mem_set_i64(st, 1, cap);
+  mem_set_i64(st, 2, ent);
+  mem_set_i64(st, 3, 0);
+  return st;
+}
+
+pub fn jev_state_free(st: i64) -> i64 effects { mem } {
+  if st == 0 { return 0; }
+  let ent = mem_get_i64(st, 2);
+  if ent != 0 { mem_free(ent); }
+  mem_free(st);
+  return 0;
+}
+
+fn jev_state_put_raw(st: i64, key_cstr: i64, kind: i64, v1: i64, v2: i64) -> i64 effects { mem } {
+  if st == 0 || key_cstr == 0 { return 0; }
+  let cnt = mem_get_i64(st, 0);
+  let cap = mem_get_i64(st, 1);
+  let ent = mem_get_i64(st, 2);
+  let klen = cstr_len(key_cstr);
+  let mut i = 0;
+  while i < cnt {
+    let base = i * 5;
+    if bytes_eq(mem_get_i64(ent, base), 0, mem_get_i64(ent, base + 1), key_cstr, 0, klen) == 1 {
+      mem_set_i64(ent, base + 2, kind);
+      mem_set_i64(ent, base + 3, v1);
+      mem_set_i64(ent, base + 4, v2);
+      return 1;
+    }
+    i = i + 1;
+  }
+  if cnt >= cap { return 0; }
+  let base = cnt * 5;
+  mem_set_i64(ent, base, key_cstr);
+  mem_set_i64(ent, base + 1, klen);
+  mem_set_i64(ent, base + 2, kind);
+  mem_set_i64(ent, base + 3, v1);
+  mem_set_i64(ent, base + 4, v2);
+  mem_set_i64(st, 0, cnt + 1);
+  return 1;
+}
+
+pub fn jev_state_set_i64(st: i64, key_cstr: i64, val: i64) -> i64 effects { mem } {
+  return jev_state_put_raw(st, key_cstr, 3, shl(val, 16), 0);
+}
+
+pub fn jev_state_set_q16(st: i64, key_cstr: i64, val_q16: i64) -> i64 effects { mem } {
+  return jev_state_put_raw(st, key_cstr, 3, val_q16, 0);
+}
+
+pub fn jev_state_set_bool(st: i64, key_cstr: i64, val_bool: i64) -> i64 effects { mem } {
+  let mut b = 0;
+  if val_bool != 0 { b = 1; }
+  return jev_state_put_raw(st, key_cstr, 2, b, 0);
+}
+
+pub fn jev_state_set_str(st: i64, key_cstr: i64, val_cstr: i64) -> i64 effects { mem } {
+  if val_cstr == 0 { return jev_state_put_raw(st, key_cstr, 1, 0, 0); }
+  return jev_state_put_raw(st, key_cstr, 4, val_cstr, cstr_len(val_cstr));
+}
+
+fn jev_state_find(st: i64, key_buf: i64, key_off: i64, key_len: i64, out_triple: i64) -> i64 effects { mem } {
+  if st == 0 {
+    mem_set_i64(out_triple, 0, 0);
+    mem_set_i64(out_triple, 1, 0);
+    mem_set_i64(out_triple, 2, 0);
+    return 0;
+  }
+  let cnt = mem_get_i64(st, 0);
+  let ent = mem_get_i64(st, 2);
+  let mut i = 0;
+  while i < cnt {
+    let base = i * 5;
+    if bytes_eq(mem_get_i64(ent, base), 0, mem_get_i64(ent, base + 1), key_buf, key_off, key_len) == 1 {
+      mem_set_i64(out_triple, 0, mem_get_i64(ent, base + 2));
+      mem_set_i64(out_triple, 1, mem_get_i64(ent, base + 3));
+      mem_set_i64(out_triple, 2, mem_get_i64(ent, base + 4));
+      return 1;
+    }
+    i = i + 1;
+  }
+  mem_set_i64(out_triple, 0, 0);
+  mem_set_i64(out_triple, 1, 0);
+  mem_set_i64(out_triple, 2, 0);
+  return 0;
+}
+
+// ===================== SNJV v1/v2 메모리 모델 레이아웃 =====================
+// Model 헤더 (160B = 20 * i64):
+//   [0]=raw_buf, [1]=raw_len, [2]=version(1|2), [3]=flags, [4]=feature_dim, [5]=unit_count, [6]=proto_dim, [7]=units_ptr
+//   [8]=sc_idxs (1024*8), [9]=sc_ws (1024*8), [10]=sc_pots (256*8), [11]=sc_probs (256*8), [12]=sc_wts (256*8),
+//   [13]=sc_proto_q (128B), [14]=sc_guard_stk (128*24B), [15]=sc_guard_arr (128*24B),
+//   [16]=sc_lbuf (4096B), [17]=sc_words (256*40B: start,len,nchars,stem_len,neg), [18]=sc_coff (256*8), [19]=sc_peak_pots (256*8)
+//
+// Unit 디스크립터 (128B = 16 * i64):
+//   [0]=id_off, [1]=id_len, [2]=kind, [3]=neuron_count, [4]=esc_lo_q16, [5]=esc_hi_q16,
+//   [6]=slope_or_temp_q16, [7]=intercept_q16, [8]=ece_q16, [9]=sample_count,
+//   [10]=cut_count, [11]=cuts_ptr, [12]=neurons_ptr, [13]=link_cnt, [14]=links_ptr (4*i64/link: kind,w_q16,target_off,target_len -> resolved idx in [3]), [15]=link_target_idxs
+//
+// Neuron 디스크립터 (144B = 18 * i64):
+//   [0]=label_off, [1]=label_len, [2]=threshold_q16, [3]=base_threshold_q16,
+//   [4]=sparse_cnt, [5]=sparse_off, [6]=delta_cnt, [7]=delta_off,
+//   [8]=alias_cnt, [9]=alias_arr_ptr, [10]=has_proto, [11]=proto_off,
+//   [12]=guard_cnt, [13]=guards_ptr (4*i64: eff_kind, bias_q16, bc_off, bc_len),
+//   [14]=branch_cnt, [15]=branches_ptr (4*i64: op, gain_q16, bcnt, buckets_off),
+//   [16]=dyn_delta_cnt, [17]=dyn_delta_ptr (max 128 * 2 * i64: bucket, val_i8)
+
+pub fn jev_free(model: i64) -> i64 effects { mem } {
+  if model == 0 { return 0; }
+  let ucnt = mem_get_i64(model, 5);
+  let units = mem_get_i64(model, 7);
+  if units != 0 {
+    let mut u = 0;
+    while u < ucnt {
+      let uptr = mem_get_i64(units, u);
+      if uptr != 0 {
+        let cuts = mem_get_i64(uptr, 11);
+        if cuts != 0 { mem_free(cuts); }
+        let lks = mem_get_i64(uptr, 14);
+        if lks != 0 { mem_free(lks); }
+        let ltgt = mem_get_i64(uptr, 15);
+        if ltgt != 0 { mem_free(ltgt); }
+        let ncnt = mem_get_i64(uptr, 3);
+        let neurons = mem_get_i64(uptr, 12);
+        if neurons != 0 {
+          let mut ni = 0;
+          while ni < ncnt {
+            let nptr = mem_get_i64(neurons, ni);
+            if nptr != 0 {
+              let al = mem_get_i64(nptr, 9);
+              if al != 0 { mem_free(al); }
+              let gr = mem_get_i64(nptr, 13);
+              if gr != 0 { mem_free(gr); }
+              let br = mem_get_i64(nptr, 15);
+              if br != 0 { mem_free(br); }
+              let dd = mem_get_i64(nptr, 17);
+              if dd != 0 { mem_free(dd); }
+              mem_free(nptr);
+            }
+            ni = ni + 1;
+          }
+          mem_free(neurons);
+        }
+        mem_free(uptr);
+      }
+      u = u + 1;
+    }
+    mem_free(units);
+  }
+  let mut s = 8;
+  while s <= 19 {
+    let sp = mem_get_i64(model, s);
+    if sp != 0 { mem_free(sp); }
+    s = s + 1;
+  }
+  let raw = mem_get_i64(model, 0);
+  if raw != 0 { mem_free(raw); }
+  mem_free(model);
+  return 0;
+}
+
+pub fn jev_estimate_ram_bytes(model: i64) -> i64 effects { mem } {
+  if model == 0 { return 0; }
+  let raw_len = mem_get_i64(model, 1);
+  let ucnt = mem_get_i64(model, 5);
+  // 헤더(160) + raw_copy + 재사용 스크래치 버퍼 + 유닛/뉴런 디스크립터
+  let scratch = 8192 + 8192 + 2048 + 2048 + 2048 + 128 + 3072 + 3072 + 4096 + 10240 + 2048 + 2048;
+  let mut tot = 160 + raw_len + scratch + ucnt * 8;
+  let units = mem_get_i64(model, 7);
+  let mut u = 0;
+  while u < ucnt {
+    let uptr = mem_get_i64(units, u);
+    if uptr != 0 {
+      tot = tot + 128 + mem_get_i64(uptr, 10) * 8 + mem_get_i64(uptr, 13) * 40;
+      let ncnt = mem_get_i64(uptr, 3);
+      let neurons = mem_get_i64(uptr, 12);
+      tot = tot + ncnt * 8;
+      let mut ni = 0;
+      while ni < ncnt {
+        let nptr = mem_get_i64(neurons, ni);
+        if nptr != 0 {
+          tot = tot + 144 + mem_get_i64(nptr, 8) * 16 + mem_get_i64(nptr, 12) * 32 + mem_get_i64(nptr, 14) * 32;
+          if mem_get_i64(nptr, 17) != 0 { tot = tot + jev_max_dyn_deltas() * 16; }
+        }
+        ni = ni + 1;
+      }
+    }
+    u = u + 1;
+  }
+  return tot;
+}
+
+fn jev_load_one_neuron(
+  raw_copy: i64,
+  payload_len: i64,
+  version: i64,
+  flags: i64,
+  proto_dim: i64,
+  p_box: i64
+) -> i64 effects { mem } {
+  let mut p = mem_get_i64(p_box, 0);
+  if p + 18 > payload_len { return 0; }
+  let lbl_len = rd_u16(raw_copy, p); p = p + 2;
+  let lbl_off = p; p = p + lbl_len;
+  if p + 12 > payload_len { return 0; }
+  let th_q16 = rd_i32(raw_copy, p); p = p + 4;
+  let bth_q16 = rd_i32(raw_copy, p); p = p + 4;
+
+  let sp_cnt = rd_u32(raw_copy, p); p = p + 4;
+  if sp_cnt > jev_max_sparse_cnt() { return 0; }
+  let sp_off = p;
+  p = p + sp_cnt * 5;
+  if p + 5 > payload_len { return 0; }
+
+  let dl_cnt = rd_u32(raw_copy, p); p = p + 4;
+  if dl_cnt > jev_max_delta_cnt() { return 0; }
+  let dl_off = p;
+  p = p + dl_cnt * 5;
+  if p + 1 > payload_len { return 0; }
+
+  let has_proto = mem_get_u8(raw_copy, p); p = p + 1;
+  let proto_off = p;
+  if has_proto == 1 && proto_dim > 0 {
+    p = p + (4 + proto_dim) * 2;
+  }
+  if p + 2 > payload_len { return 0; }
+
+  let g_cnt = rd_u16(raw_copy, p); p = p + 2;
+  if g_cnt > jev_max_guards_per_neuron() { return 0; }
+  let mut gr_arr = 0;
+  if g_cnt > 0 {
+    gr_arr = mem_alloc(g_cnt * 32);
+    if gr_arr == 0 { return 0; }
+  }
+  let mut gi = 0;
+  while gi < g_cnt {
+    if p + 7 > payload_len {
+      if gr_arr != 0 { mem_free(gr_arr); }
+      return 0;
+    }
+    let geff = mem_get_u8(raw_copy, p); p = p + 1;
+    let gbias = rd_i32(raw_copy, p); p = p + 4;
+    let elen = rd_u16(raw_copy, p); p = p + 2 + elen;
+    if p > payload_len {
+      if gr_arr != 0 { mem_free(gr_arr); }
+      return 0;
+    }
+    mem_set_i64(gr_arr, gi * 4, geff);
+    mem_set_i64(gr_arr, gi * 4 + 1, gbias);
+    mem_set_i64(gr_arr, gi * 4 + 2, 0);
+    mem_set_i64(gr_arr, gi * 4 + 3, 0);
+    gi = gi + 1;
+  }
+
+  if p + 2 > payload_len {
+    if gr_arr != 0 { mem_free(gr_arr); }
+    return 0;
+  }
+  let al_cnt = rd_u16(raw_copy, p); p = p + 2;
+  if al_cnt > jev_max_aliases_per_neuron() || p + al_cnt * 2 > payload_len {
+    if gr_arr != 0 { mem_free(gr_arr); }
+    return 0;
+  }
+  let al_arr = mem_alloc(al_cnt * 16 + 8);
+  if al_arr == 0 {
+    if gr_arr != 0 { mem_free(gr_arr); }
+    return 0;
+  }
+  let mut ai = 0;
+  while ai < al_cnt {
+    if p + 2 > payload_len {
+      mem_free(al_arr);
+      if gr_arr != 0 { mem_free(gr_arr); }
+      return 0;
+    }
+    let alen = rd_u16(raw_copy, p); p = p + 2;
+    if p + alen > payload_len {
+      mem_free(al_arr);
+      if gr_arr != 0 { mem_free(gr_arr); }
+      return 0;
+    }
+    mem_set_i64(al_arr, ai * 2, p);
+    mem_set_i64(al_arr, ai * 2 + 1, alen);
+    p = p + alen;
+    ai = ai + 1;
+  }
+
+  if p + 2 > payload_len {
+    mem_free(al_arr);
+    if gr_arr != 0 { mem_free(gr_arr); }
+    return 0;
+  }
+  let hint_len = rd_u16(raw_copy, p); p = p + 2 + hint_len;
+  if p > payload_len {
+    mem_free(al_arr);
+    if gr_arr != 0 { mem_free(gr_arr); }
+    return 0;
+  }
+
+  let mut br_cnt = 0;
+  let mut br_arr = 0;
+  if version >= 2 {
+    if bit_and(flags, 16) != 0 {
+      gi = 0;
+      while gi < g_cnt {
+        if p + 2 > payload_len {
+          mem_free(al_arr);
+          if gr_arr != 0 { mem_free(gr_arr); }
+          return 0;
+        }
+        let bc_len = rd_u16(raw_copy, p); p = p + 2;
+        if p + bc_len > payload_len {
+          mem_free(al_arr);
+          if gr_arr != 0 { mem_free(gr_arr); }
+          return 0;
+        }
+        mem_set_i64(gr_arr, gi * 4 + 2, p);
+        mem_set_i64(gr_arr, gi * 4 + 3, bc_len);
+        p = p + bc_len;
+        gi = gi + 1;
+      }
+    }
+    if bit_and(flags, 8) != 0 {
+      if p + 2 > payload_len {
+        mem_free(al_arr);
+        if gr_arr != 0 { mem_free(gr_arr); }
+        return 0;
+      }
+      br_cnt = rd_u16(raw_copy, p); p = p + 2;
+      if br_cnt > jev_max_branches_per_neuron() {
+        mem_free(al_arr);
+        if gr_arr != 0 { mem_free(gr_arr); }
+        return 0;
+      }
+      if br_cnt > 0 {
+        br_arr = mem_alloc(br_cnt * 32);
+        if br_arr == 0 {
+          mem_free(al_arr);
+          if gr_arr != 0 { mem_free(gr_arr); }
+          return 0;
+        }
+      }
+      let mut bi = 0;
+      while bi < br_cnt {
+        if p + 6 > payload_len {
+          if br_arr != 0 { mem_free(br_arr); }
+          mem_free(al_arr);
+          if gr_arr != 0 { mem_free(gr_arr); }
+          return 0;
+        }
+        let bop = mem_get_u8(raw_copy, p); p = p + 1;
+        let bgain = rd_i32(raw_copy, p); p = p + 4;
+        let bcnt = mem_get_u8(raw_copy, p); p = p + 1;
+        let boff = p; p = p + bcnt * 4;
+        if p + 2 > payload_len {
+          if br_arr != 0 { mem_free(br_arr); }
+          mem_free(al_arr);
+          if gr_arr != 0 { mem_free(gr_arr); }
+          return 0;
+        }
+        let nlen = rd_u16(raw_copy, p); p = p + 2 + nlen;
+        if p > payload_len {
+          if br_arr != 0 { mem_free(br_arr); }
+          mem_free(al_arr);
+          if gr_arr != 0 { mem_free(gr_arr); }
+          return 0;
+        }
+        mem_set_i64(br_arr, bi * 4, bop);
+        mem_set_i64(br_arr, bi * 4 + 1, bgain);
+        mem_set_i64(br_arr, bi * 4 + 2, bcnt);
+        mem_set_i64(br_arr, bi * 4 + 3, boff);
+        bi = bi + 1;
+      }
+    }
+  }
+
+  let nptr = mem_alloc(144);
+  if nptr == 0 {
+    if br_arr != 0 { mem_free(br_arr); }
+    mem_free(al_arr);
+    if gr_arr != 0 { mem_free(gr_arr); }
+    return 0;
+  }
+  mem_set_i64(nptr, 0, lbl_off);
+  mem_set_i64(nptr, 1, lbl_len);
+  mem_set_i64(nptr, 2, th_q16);
+  mem_set_i64(nptr, 3, bth_q16);
+  mem_set_i64(nptr, 4, sp_cnt);
+  mem_set_i64(nptr, 5, sp_off);
+  mem_set_i64(nptr, 6, dl_cnt);
+  mem_set_i64(nptr, 7, dl_off);
+  mem_set_i64(nptr, 8, al_cnt);
+  mem_set_i64(nptr, 9, al_arr);
+  mem_set_i64(nptr, 10, has_proto);
+  mem_set_i64(nptr, 11, proto_off);
+  mem_set_i64(nptr, 12, g_cnt);
+  mem_set_i64(nptr, 13, gr_arr);
+  mem_set_i64(nptr, 14, br_cnt);
+  mem_set_i64(nptr, 15, br_arr);
+  mem_set_i64(nptr, 16, 0);
+  mem_set_i64(nptr, 17, 0);
+  mem_set_i64(p_box, 0, p);
+  return nptr;
+}
+
+fn jev_load_one_unit(
+  raw_copy: i64,
+  payload_len: i64,
+  version: i64,
+  flags: i64,
+  proto_dim: i64,
+  p_box: i64
+) -> i64 effects { mem } {
+  let mut p = mem_get_i64(p_box, 0);
+  if p + 32 > payload_len { return 0; }
+  let id_len = rd_u16(raw_copy, p); p = p + 2;
+  let id_off = p; p = p + id_len;
+  if p + 30 > payload_len { return 0; }
+
+  let kind = mem_get_u8(raw_copy, p); p = p + 1;
+  let ncnt = mem_get_u8(raw_copy, p); p = p + 1;
+  if ncnt <= 0 || ncnt > jev_max_neurons_per_unit() { return 0; }
+  let esc_lo = rd_i32(raw_copy, p); p = p + 4;
+  let esc_hi = rd_i32(raw_copy, p); p = p + 4;
+  let slope_t = rd_i32(raw_copy, p); p = p + 4;
+  let intercept = rd_i32(raw_copy, p); p = p + 4;
+  let ece_q16 = rd_i32(raw_copy, p); p = p + 4;
+  let sample_cnt = rd_u32(raw_copy, p); p = p + 4;
+
+  let cut_cnt = mem_get_u8(raw_copy, p); p = p + 1;
+  if p + cut_cnt * 4 + 2 > payload_len { return 0; }
+  let cuts = mem_alloc(cut_cnt * 8 + 8);
+  if cuts == 0 { return 0; }
+  let mut k = 0;
+  while k < cut_cnt {
+    mem_set_i64(cuts, k, rd_i32(raw_copy, p));
+    p = p + 4;
+    k = k + 1;
+  }
+
+  let link_cnt = rd_u16(raw_copy, p); p = p + 2;
+  if link_cnt > jev_max_links_per_unit() || p + link_cnt * 7 > payload_len {
+    mem_free(cuts); return 0;
+  }
+  let mut lks = 0;
+  let mut ltgt = 0;
+  if link_cnt > 0 {
+    lks = mem_alloc(link_cnt * 32);
+    ltgt = mem_alloc(link_cnt * 8);
+    if lks == 0 || ltgt == 0 {
+      if lks != 0 { mem_free(lks); }
+      if ltgt != 0 { mem_free(ltgt); }
+      mem_free(cuts); return 0;
+    }
+  }
+  k = 0;
+  while k < link_cnt {
+    if p + 7 > payload_len {
+      if lks != 0 { mem_free(lks); }
+      if ltgt != 0 { mem_free(ltgt); }
+      mem_free(cuts); return 0;
+    }
+    let lk_kind = mem_get_u8(raw_copy, p); p = p + 1;
+    let lk_w = rd_i32(raw_copy, p); p = p + 4;
+    let tlen = rd_u16(raw_copy, p); p = p + 2;
+    let toff = p; p = p + tlen;
+    if p > payload_len {
+      if lks != 0 { mem_free(lks); }
+      if ltgt != 0 { mem_free(ltgt); }
+      mem_free(cuts); return 0;
+    }
+    mem_set_i64(lks, k * 4, lk_kind);
+    mem_set_i64(lks, k * 4 + 1, lk_w);
+    mem_set_i64(lks, k * 4 + 2, toff);
+    mem_set_i64(lks, k * 4 + 3, tlen);
+    mem_set_i64(ltgt, k, -1);
+    k = k + 1;
+  }
+
+  if p + 2 > payload_len {
+    if lks != 0 { mem_free(lks); }
+    if ltgt != 0 { mem_free(ltgt); }
+    mem_free(cuts); return 0;
+  }
+  let fplen = rd_u16(raw_copy, p); p = p + 2 + fplen;
+  if p + 2 > payload_len {
+    if lks != 0 { mem_free(lks); }
+    if ltgt != 0 { mem_free(ltgt); }
+    mem_free(cuts); return 0;
+  }
+  let shalen = rd_u16(raw_copy, p); p = p + 2 + shalen;
+  if p > payload_len {
+    if lks != 0 { mem_free(lks); }
+    if ltgt != 0 { mem_free(ltgt); }
+    mem_free(cuts); return 0;
+  }
+
+  let uptr = mem_alloc(128);
+  let neurons = mem_alloc(ncnt * 8 + 8);
+  if uptr == 0 || neurons == 0 {
+    if uptr != 0 { mem_free(uptr); }
+    if neurons != 0 { mem_free(neurons); }
+    if lks != 0 { mem_free(lks); }
+    if ltgt != 0 { mem_free(ltgt); }
+    mem_free(cuts); return 0;
+  }
+  let mut zn = 0;
+  while zn < ncnt { mem_set_i64(neurons, zn, 0); zn = zn + 1; }
+
+  mem_set_i64(uptr, 0, id_off);
+  mem_set_i64(uptr, 1, id_len);
+  mem_set_i64(uptr, 2, kind);
+  mem_set_i64(uptr, 3, ncnt);
+  mem_set_i64(uptr, 4, esc_lo);
+  mem_set_i64(uptr, 5, esc_hi);
+  mem_set_i64(uptr, 6, slope_t);
+  mem_set_i64(uptr, 7, intercept);
+  mem_set_i64(uptr, 8, ece_q16);
+  mem_set_i64(uptr, 9, sample_cnt);
+  mem_set_i64(uptr, 10, cut_cnt);
+  mem_set_i64(uptr, 11, cuts);
+  mem_set_i64(uptr, 12, neurons);
+  mem_set_i64(uptr, 13, link_cnt);
+  mem_set_i64(uptr, 14, lks);
+  mem_set_i64(uptr, 15, ltgt);
+
+  mem_set_i64(p_box, 0, p);
+  let mut ni = 0;
+  while ni < ncnt {
+    let nptr = jev_load_one_neuron(raw_copy, payload_len, version, flags, proto_dim, p_box);
+    if nptr == 0 {
+      let mut fi = 0;
+      while fi < ni {
+        let np = mem_get_i64(neurons, fi);
+        if np != 0 {
+          if mem_get_i64(np, 9) != 0 { mem_free(mem_get_i64(np, 9)); }
+          if mem_get_i64(np, 13) != 0 { mem_free(mem_get_i64(np, 13)); }
+          if mem_get_i64(np, 15) != 0 { mem_free(mem_get_i64(np, 15)); }
+          mem_free(np);
+        }
+        fi = fi + 1;
+      }
+      mem_free(neurons);
+      if lks != 0 { mem_free(lks); }
+      if ltgt != 0 { mem_free(ltgt); }
+      mem_free(cuts);
+      mem_free(uptr);
+      return 0;
+    }
+    mem_set_i64(neurons, ni, nptr);
+    ni = ni + 1;
+  }
+  return uptr;
+}
+
+fn jev_init_model_scratch(model: i64) -> i64 effects { mem } {
+  let s8 = mem_alloc(1024 * 8);
+  let s9 = mem_alloc(1024 * 8);
+  let s10 = mem_alloc(256 * 8);
+  let s11 = mem_alloc(256 * 8);
+  let s12 = mem_alloc(256 * 8);
+  let s13 = mem_alloc(128);
+  let s14 = mem_alloc(128 * 24);
+  let s15 = mem_alloc(128 * 24);
+  let s16 = mem_alloc(4096);
+  let s17 = mem_alloc(256 * 40);
+  let s18 = mem_alloc(256 * 8);
+  let s19 = mem_alloc(256 * 8);
+  mem_set_i64(model, 8, s8); mem_set_i64(model, 9, s9);
+  mem_set_i64(model, 10, s10); mem_set_i64(model, 11, s11);
+  mem_set_i64(model, 12, s12); mem_set_i64(model, 13, s13);
+  mem_set_i64(model, 14, s14); mem_set_i64(model, 15, s15);
+  mem_set_i64(model, 16, s16); mem_set_i64(model, 17, s17);
+  mem_set_i64(model, 18, s18); mem_set_i64(model, 19, s19);
+  if s8 == 0 || s9 == 0 || s10 == 0 || s11 == 0 || s12 == 0 || s13 == 0 || s14 == 0 || s15 == 0 || s16 == 0 || s17 == 0 || s18 == 0 || s19 == 0 {
+    return 0;
+  }
+  return 1;
+}
+
+// 공개키 피닝 + RFC 8032 Ed25519 Fail-Closed 검증 로더
+// - require_signed != 0 또는 pk32 != 0 이면 서명 없는 바이너리 즉시 거부
+// - HAS_ED25519_SIG(bit 7=128) 플래그 설정 시 항상 실제 암호학적 Ed25519 검증 실행
+pub fn jev_load_bytes_pinned(buf: i64, len: i64, require_signed: i64, pk32: i64) -> i64 effects { mem } {
+  if buf == 0 || len < 72 || len > jev_max_file_bytes() { return 0; }
+  if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'J' || mem_get_u8(buf, 3) != 'V' {
+    return 0;
+  }
+  let version = rd_u16(buf, 4);
+  if version < 1 || version > 2 { return 0; }
+  let flags = rd_u16(buf, 6);
+  let has_sig = bit_and(flags, jev_flag_ed25519_sig());
+  if (require_signed != 0 || pk32 != 0) && has_sig == 0 {
+    return 0;
+  }
+  let mut payload_len = len - 8;
+  if has_sig != 0 {
+    if len < 168 { return 0; }
+    payload_len = len - 104;
+  }
+  let saved_csum = rd_i64(buf, payload_len);
+  let actual_csum = jev_fnv64(buf, 0, payload_len);
+  if saved_csum != actual_csum { return 0; }
+
+  // HAS_ED25519_SIG 설정 시 공개키 피닝(상수시간) 및 RFC 8032 Ed25519 Fail-Closed 서명 검증
+  if has_sig != 0 {
+    let emb_pk = buf + payload_len + 8;
+    let emb_sig = buf + payload_len + 40;
+    if pk32 != 0 {
+      if jev_ct_eq_32(emb_pk, pk32) == 0 { return 0; }
+    }
+    if jev_ed25519_verify(emb_sig, buf, payload_len + 8, emb_pk) != 1 {
+      return 0;
+    }
+  }
+
+  let feature_dim = rd_u32(buf, 8);
+  let unit_cnt = rd_u32(buf, 12);
+  let proto_dim = rd_u32(buf, 16);
+  if feature_dim < 16 || unit_cnt > 1024 || proto_dim > jev_max_proto_dim() { return 0; }
+
+  let raw_copy = mem_alloc(len);
+  if raw_copy == 0 { return 0; }
+  let mut ci = 0;
+  while ci < len {
+    mem_set_u8(raw_copy, ci, mem_get_u8(buf, ci));
+    ci = ci + 1;
+  }
+
+  let model = mem_alloc(160);
+  if model == 0 { mem_free(raw_copy); return 0; }
+  let mut mi = 0;
+  while mi < 20 { mem_set_i64(model, mi, 0); mi = mi + 1; }
+
+  let units = mem_alloc(unit_cnt * 8 + 8);
+  if units == 0 { mem_free(raw_copy); mem_free(model); return 0; }
+  let mut zi = 0;
+  while zi < unit_cnt { mem_set_i64(units, zi, 0); zi = zi + 1; }
+
+  mem_set_i64(model, 0, raw_copy);
+  mem_set_i64(model, 1, len);
+  mem_set_i64(model, 2, version);
+  mem_set_i64(model, 3, flags);
+  mem_set_i64(model, 4, feature_dim);
+  mem_set_i64(model, 5, unit_cnt);
+  mem_set_i64(model, 6, proto_dim);
+  mem_set_i64(model, 7, units);
+
+  if jev_init_model_scratch(model) == 0 {
+    jev_free(model);
+    return 0;
+  }
+
+  let p_box = mem_get_i64(model, 19);
+  mem_set_i64(p_box, 0, 64);
+  let mut u = 0;
+  while u < unit_cnt {
+    let uptr = jev_load_one_unit(raw_copy, payload_len, version, flags, proto_dim, p_box);
+    if uptr == 0 { jev_free(model); return 0; }
+    mem_set_i64(units, u, uptr);
+    u = u + 1;
+  }
+  if mem_get_i64(p_box, 0) > payload_len {
+    jev_free(model);
+    return 0;
+  }
+
+  // Pass 2: 위키링크 target_id -> unit_idx O(1) 인덱스 해석
+  u = 0;
+  while u < unit_cnt {
+    let uptr = mem_get_i64(units, u);
+    let lcnt = mem_get_i64(uptr, 13);
+    let lks = mem_get_i64(uptr, 14);
+    let ltgt = mem_get_i64(uptr, 15);
+    let mut k = 0;
+    while k < lcnt {
+      let toff = mem_get_i64(lks, k * 4 + 2);
+      let tlen = mem_get_i64(lks, k * 4 + 3);
+      let mut found = -1;
+      let mut j = 0;
+      while j < unit_cnt {
+        let up2 = mem_get_i64(units, j);
+        if bytes_eq(raw_copy, mem_get_i64(up2, 0), mem_get_i64(up2, 1), raw_copy, toff, tlen) == 1 {
+          found = j;
+          break;
+        }
+        j = j + 1;
+      }
+      mem_set_i64(ltgt, k, found);
+      k = k + 1;
+    }
+    u = u + 1;
+  }
+
+  return model;
+}
+
+pub fn jev_load_bytes(buf: i64, len: i64) -> i64 effects { mem } {
+  return jev_load_bytes_pinned(buf, len, 0, 0);
+}
+
+// v5.0 피크 메모리 수정: 32 KB 시작 점진적 읽기 + 센티널(+1) 잘림/크기 상한 Fail-Closed 탐지
+#[cfg(not(target_arch = "wasm32"))]
+pub fn jev_load_file_pinned(path: i64, require_signed: i64, pk32: i64) -> i64 effects { fs_read, mem } {
+  if path == 0 { return 0; }
+  let max_sz = jev_max_file_bytes();
+  let mut cap = jev_init_load_cap();
+  while cap <= max_sz {
+    // VM fs_read_bytes 16MB 한도와 호환하면서 잘림(truncation) Fail-Closed 탐지
+    let mut req = cap + 1;
+    if req > max_sz { req = max_sz; }
+    let buf = mem_alloc(req);
+    if buf == 0 { return 0; }
+    let n = fs_read_bytes(path, buf, req);
+    if n < 72 {
+      mem_free(buf);
+      return 0;
+    }
+    if n < req {
+      let model = jev_load_bytes_pinned(buf, n, require_signed, pk32);
+      mem_free(buf);
+      return model;
+    }
+    mem_free(buf);
+    if cap >= max_sz {
+      // 최대 허용 크기(16 MB) 도달/초과 잘림 감지 -> Fail-Closed 거부
+      return 0;
+    }
+    cap = shl(cap, 1);
+    if cap > max_sz { cap = max_sz; }
+  }
+  return 0;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn jev_load_file(path: i64) -> i64 effects { fs_read, mem } {
+  return jev_load_file_pinned(path, 0, 0);
+}
+
+pub fn jev_alloc(sz: i64) -> i64 effects { mem } {
+  return mem_alloc(sz);
+}
+
+pub fn jev_free_buf(ptr: i64) -> i64 effects { mem } {
+  if ptr != 0 { mem_free(ptr); }
+  return 0;
+}
+
+pub fn jev_model_version(model: i64) -> i64 effects { mem } {
+  if model == 0 { return 0; }
+  return mem_get_i64(model, 2);
+}
+
+pub fn jev_model_flags(model: i64) -> i64 effects { mem } {
+  if model == 0 { return 0; }
+  return mem_get_i64(model, 3);
+}
+
+pub fn jev_unit_count(model: i64) -> i64 effects { mem } {
+  if model == 0 { return 0; }
+  return mem_get_i64(model, 5);
+}
+
+pub fn jev_unit_kind(model: i64, unit_idx: i64) -> i64 effects { mem } {
+  if model == 0 || unit_idx < 0 || unit_idx >= mem_get_i64(model, 5) { return -1; }
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  return mem_get_i64(uptr, 2);
+}
+
+pub fn jev_find_unit(model: i64, id_cstr: i64) -> i64 effects { mem } {
+  if model == 0 || id_cstr == 0 { return -1; }
+  let raw = mem_get_i64(model, 0);
+  let ucnt = mem_get_i64(model, 5);
+  let units = mem_get_i64(model, 7);
+  let qlen = cstr_len(id_cstr);
+  let mut i = 0;
+  while i < ucnt {
+    let uptr = mem_get_i64(units, i);
+    if bytes_eq(raw, mem_get_i64(uptr, 0), mem_get_i64(uptr, 1), id_cstr, 0, qlen) == 1 {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// ===================== Channel A: O(log S) 희소 이진 탐색 + 온라인 동적 Delta =====================
+
+fn jev_lookup_sorted_i8(raw: i64, table_off: i64, cnt: i64, target_bucket: i64) -> i64 effects { mem } {
+  if cnt <= 0 { return 0; }
+  let mut lo = 0;
+  let mut hi = cnt - 1;
+  while lo <= hi {
+    let mid = shr(lo + hi, 1);
+    let b = rd_u32(raw, table_off + mid * 5);
+    if b == target_bucket {
+      return rd_i8(raw, table_off + mid * 5 + 4);
+    }
+    if b < target_bucket { lo = mid + 1; }
+    else { hi = mid - 1; }
+  }
+  return 0;
+}
+
+fn jev_lookup_dyn_delta(nptr: i64, target_bucket: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(nptr, 16);
+  let dd = mem_get_i64(nptr, 17);
+  if cnt <= 0 || dd == 0 { return 0; }
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(dd, i * 2) == target_bucket {
+      return mem_get_i64(dd, i * 2 + 1);
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn jev_eval_neuron_spikes(model: i64, unit_idx: i64, neuron_idx: i64, spike_idxs: i64, spike_w_q16: i64, n_spikes: i64) -> i64 effects { mem } {
+  if model == 0 || n_spikes <= 0 { return 0; }
+  let ucnt = mem_get_i64(model, 5);
+  if unit_idx < 0 || unit_idx >= ucnt { return 0; }
+  let raw = mem_get_i64(model, 0);
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  let ncnt = mem_get_i64(uptr, 3);
+  if neuron_idx < 0 || neuron_idx >= ncnt { return 0; }
+  let nptr = mem_get_i64(mem_get_i64(uptr, 12), neuron_idx);
+
+  let sp_cnt = mem_get_i64(nptr, 4);
+  let sp_off = mem_get_i64(nptr, 5);
+  let dl_cnt = mem_get_i64(nptr, 6);
+  let dl_off = mem_get_i64(nptr, 7);
+
+  let mut sum_q16 = 0;
+  let mut i = 0;
+  while i < n_spikes {
+    let b = mem_get_i64(spike_idxs, i);
+    let sw = mem_get_i64(spike_w_q16, i);
+    let bw = jev_lookup_sorted_i8(raw, sp_off, sp_cnt, b);
+    let dw = jev_lookup_sorted_i8(raw, dl_off, dl_cnt, b) + jev_lookup_dyn_delta(nptr, b);
+    let tw = bw + dw;
+    if tw != 0 {
+      sum_q16 = sum_q16 + sw * tw;
+    }
+    i = i + 1;
+  }
+
+  let norm_sq_q16 = jev_q16_one() + n_spikes * 4096;
+  let mut norm_q16 = jev_isqrt_u64(shl(norm_sq_q16, 16));
+  if norm_q16 < 1 { norm_q16 = 1; } else { }
+  return shl(sum_q16, 16) / norm_q16;
+}
+
+// ===================== Channel A+: 비선형 수상돌기 분지 (Dendritic Coincidence Gate) =====================
+
+fn jev_has_pos_spike(spike_idxs: i64, spike_w_q16: i64, n_spikes: i64, target_b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n_spikes {
+    if mem_get_i64(spike_idxs, i) == target_b && mem_get_i64(spike_w_q16, i) > 0 {
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn jev_eval_branches_q16(model: i64, nptr: i64, spike_idxs: i64, spike_w_q16: i64, n_spikes: i64) -> i64 effects { mem } {
+  let br_cnt = mem_get_i64(nptr, 14);
+  let br_arr = mem_get_i64(nptr, 15);
+  if br_cnt <= 0 || br_arr == 0 { return 0; }
+  let raw = mem_get_i64(model, 0);
+  let mut total_q16 = 0;
+  let mut bi = 0;
+  while bi < br_cnt {
+    let bop = mem_get_i64(br_arr, bi * 4);
+    let bgain = mem_get_i64(br_arr, bi * 4 + 1);
+    let bcnt = mem_get_i64(br_arr, bi * 4 + 2);
+    let boff = mem_get_i64(br_arr, bi * 4 + 3);
+    if bcnt > 0 {
+      let mut fired = 0;
+      if bop == 0 {
+        // all (AND)
+        fired = 1;
+        let mut k = 0;
+        while k < bcnt {
+          if jev_has_pos_spike(spike_idxs, spike_w_q16, n_spikes, rd_u32(raw, boff + k * 4)) == 0 {
+            fired = 0;
+            break;
+          }
+          k = k + 1;
+        }
+      } else if bop == 1 {
+        // any (OR)
+        let mut k = 0;
+        while k < bcnt {
+          if jev_has_pos_spike(spike_idxs, spike_w_q16, n_spikes, rd_u32(raw, boff + k * 4)) == 1 {
+            fired = 1;
+            break;
+          }
+          k = k + 1;
+        }
+      } else {
+        // not_any (NOR)
+        fired = 1;
+        let mut k = 0;
+        while k < bcnt {
+          if jev_has_pos_spike(spike_idxs, spike_w_q16, n_spikes, rd_u32(raw, boff + k * 4)) == 1 {
+            fired = 0;
+            break;
+          }
+          k = k + 1;
+        }
+      }
+      if fired != 0 { total_q16 = total_q16 + bgain; }
+    }
+    bi = bi + 1;
+  }
+  return total_q16;
+}
+
+// ===================== Channel B: 수상돌기 Int8 프로토타입 (하드웨어 simd_i8_dot!) =====================
+
+fn jev_cosine_i8_q16(a_ptr: i64, b_ptr: i64, dim: i64) -> i64 effects { mem } {
+  if dim <= 0 { return 0; }
+  let dot = simd_i8_dot(a_ptr, b_ptr, dim);
+  let na = simd_i8_dot(a_ptr, a_ptr, dim);
+  let nb = simd_i8_dot(b_ptr, b_ptr, dim);
+  let prod = na * nb;
+  if prod <= 0 { return 0; }
+  let mut denom = jev_isqrt_u64(prod);
+  if denom < 1 { denom = 1; } else { }
+  return shl(dot, 16) / denom;
+}
+
+pub fn jev_eval_dendritic_q16(model: i64, nptr: i64, input_proto_q: i64) -> i64 effects { mem } {
+  let has_p = mem_get_i64(nptr, 10);
+  let pdim = mem_get_i64(model, 6);
+  if has_p == 0 || pdim <= 0 || input_proto_q == 0 { return 0; }
+  let raw = mem_get_i64(model, 0);
+  let poff = mem_get_i64(nptr, 11);
+  let pos_scale = rd_i32(raw, poff);
+  let pos_ptr = raw + poff + 4;
+  let neg_scale = rd_i32(raw, poff + 4 + pdim);
+  let neg_ptr = raw + poff + 4 + pdim + 4;
+
+  let mut sim_pos = 0;
+  if pos_scale > 0 { sim_pos = jev_cosine_i8_q16(input_proto_q, pos_ptr, pdim); }
+  let mut sim_neg = 0;
+  if neg_scale > 0 { sim_neg = jev_cosine_i8_q16(input_proto_q, neg_ptr, pdim); }
+  let diff_q16 = sim_pos - sar(sim_neg * 3, 2);
+  return jev_q16_mul(diff_q16, jev_dendritic_gain_q16());
+}
+
+// ===================== Channel C: 0-eval 16-opcode 심볼릭 가드 스택 VM =====================
+
+fn gvm_is_truthy(k: i64, v1: i64, v2: i64) -> i64 effects { pure } {
+  if k == 0 || k == 1 { return 0; }
+  if k == 2 || k == 3 {
+    if v1 != 0 { return 1; }
+    return 0;
+  }
+  if k == 4 || k == 5 {
+    if v2 > 0 { return 1; }
+    return 0;
+  }
+  return 0;
+}
+
+fn gvm_vals_eq(k1: i64, a1: i64, a2: i64, k2: i64, b1: i64, b2: i64) -> i64 effects { mem } {
+  if k1 == 0 || k2 == 0 || k1 != k2 { return 0; }
+  if k1 == 1 { return 1; }
+  if k1 == 2 || k1 == 3 {
+    if a1 == b1 { return 1; }
+    return 0;
+  }
+  if k1 == 4 {
+    return bytes_eq(a1, 0, a2, b1, 0, b2);
+  }
+  return 0;
+}
+
+pub fn jev_eval_guard_bc(raw: i64, bc_off: i64, bc_len: i64, state: i64, stk: i64, arr_buf: i64) -> i64 effects { mem } {
+  if bc_len <= 0 || state == 0 || stk == 0 || arr_buf == 0 { return 0; }
+  let mut pc = 0;
+  let mut sp = 0;
+  let mut arr_top = 0;
+  let mut tmp_v = 0;
+  while pc < bc_len {
+    let op = mem_get_u8(raw, bc_off + pc);
+    pc = pc + 1;
+    if op == 255 { break; }
+
+    if op == 1 {
+      // PUSH_NULL
+      if sp >= 120 { return 0; }
+      mem_set_i64(stk, sp * 3, 1); mem_set_i64(stk, sp * 3 + 1, 0); mem_set_i64(stk, sp * 3 + 2, 0);
+      sp = sp + 1;
+    } else if op == 2 {
+      // PUSH_BOOL
+      if pc >= bc_len || sp >= 120 { return 0; }
+      let mut bv = 0;
+      if mem_get_u8(raw, bc_off + pc) != 0 { bv = 1; }
+      pc = pc + 1;
+      mem_set_i64(stk, sp * 3, 2); mem_set_i64(stk, sp * 3 + 1, bv); mem_set_i64(stk, sp * 3 + 2, 0);
+      sp = sp + 1;
+    } else if op == 3 {
+      // PUSH_NUM_Q16 (i64 LE)
+      if pc + 8 > bc_len || sp >= 120 { return 0; }
+      let qv = rd_i64(raw, bc_off + pc);
+      pc = pc + 8;
+      mem_set_i64(stk, sp * 3, 3); mem_set_i64(stk, sp * 3 + 1, qv); mem_set_i64(stk, sp * 3 + 2, 0);
+      sp = sp + 1;
+    } else if op == 4 {
+      // PUSH_STR
+      if pc + 2 > bc_len || sp >= 120 { return 0; }
+      let slen = rd_u16(raw, bc_off + pc);
+      pc = pc + 2;
+      if pc + slen > bc_len { return 0; }
+      mem_set_i64(stk, sp * 3, 4);
+      mem_set_i64(stk, sp * 3 + 1, raw + bc_off + pc);
+      mem_set_i64(stk, sp * 3 + 2, slen);
+      pc = pc + slen;
+      sp = sp + 1;
+    } else if op == 5 {
+      // LOAD_IDENT
+      if pc + 2 > bc_len || sp >= 120 { return 0; }
+      let plen = rd_u16(raw, bc_off + pc);
+      pc = pc + 2;
+      if pc + plen > bc_len { return 0; }
+      jev_state_find(state, raw, bc_off + pc, plen, stk + sp * 24);
+      pc = pc + plen;
+      sp = sp + 1;
+    } else if op == 6 {
+      // MAKE_ARRAY: sp - cnt >= 120 상한 체크로 cnt==0 반복 시 sc_guard_stk 힙 오버플로 차단
+      if pc + 2 > bc_len { return 0; }
+      let cnt = rd_u16(raw, bc_off + pc);
+      pc = pc + 2;
+      let lim = jev_guard_stack_limit();
+      if sp < cnt || sp - cnt >= lim || arr_top + cnt > lim { return 0; }
+      let base_a = arr_top;
+      let start_s = sp - cnt;
+      let mut k = 0;
+      while k < cnt {
+        mem_set_i64(arr_buf, (base_a + k) * 3, mem_get_i64(stk, (start_s + k) * 3));
+        mem_set_i64(arr_buf, (base_a + k) * 3 + 1, mem_get_i64(stk, (start_s + k) * 3 + 1));
+        mem_set_i64(arr_buf, (base_a + k) * 3 + 2, mem_get_i64(stk, (start_s + k) * 3 + 2));
+        k = k + 1;
+      }
+      arr_top = arr_top + cnt;
+      sp = start_s;
+      mem_set_i64(stk, sp * 3, 5);
+      mem_set_i64(stk, sp * 3 + 1, base_a);
+      mem_set_i64(stk, sp * 3 + 2, cnt);
+      sp = sp + 1;
+    } else if op == 16 {
+      // OP_NOT
+      if sp < 1 { return 0; }
+      let idx = sp - 1;
+      let t = gvm_is_truthy(mem_get_i64(stk, idx * 3), mem_get_i64(stk, idx * 3 + 1), mem_get_i64(stk, idx * 3 + 2));
+      mem_set_i64(stk, idx * 3, 2);
+      mem_set_i64(stk, idx * 3 + 1, 1 - t);
+      mem_set_i64(stk, idx * 3 + 2, 0);
+    } else if op >= 17 && op <= 25 {
+      // Binary ops: 17=AND, 18=OR, 19=EQ, 20=NE, 21=LT, 22=LE, 23=GT, 24=GE, 25=IN
+      if sp < 2 { return 0; }
+      let ri = sp - 1;
+      let li = sp - 2;
+      let lk = mem_get_i64(stk, li * 3); let la = mem_get_i64(stk, li * 3 + 1); let lb = mem_get_i64(stk, li * 3 + 2);
+      let rk = mem_get_i64(stk, ri * 3); let ra = mem_get_i64(stk, ri * 3 + 1); let rb = mem_get_i64(stk, ri * 3 + 2);
+      sp = sp - 1;
+      let mut res = 0;
+      if op == 17 {
+        if gvm_is_truthy(lk, la, lb) != 0 && gvm_is_truthy(rk, ra, rb) != 0 { res = 1; }
+      } else if op == 18 {
+        if gvm_is_truthy(lk, la, lb) != 0 || gvm_is_truthy(rk, ra, rb) != 0 { res = 1; }
+      } else if op == 19 {
+        res = gvm_vals_eq(lk, la, lb, rk, ra, rb);
+      } else if op == 20 {
+        if lk != 0 && gvm_vals_eq(lk, la, lb, rk, ra, rb) == 0 { res = 1; }
+      } else if op >= 21 && op <= 24 {
+        if lk == 3 && rk == 3 {
+          if op == 21 && la < ra { res = 1; }
+          if op == 22 && la <= ra { res = 1; }
+          if op == 23 && la > ra { res = 1; }
+          if op == 24 && la >= ra { res = 1; }
+        }
+      } else if op == 25 {
+        if rk == 5 {
+          let mut k = 0;
+          while k < rb {
+            let ek = mem_get_i64(arr_buf, (ra + k) * 3);
+            let ea = mem_get_i64(arr_buf, (ra + k) * 3 + 1);
+            let eb = mem_get_i64(arr_buf, (ra + k) * 3 + 2);
+            if gvm_vals_eq(lk, la, lb, ek, ea, eb) == 1 { res = 1; break; }
+            k = k + 1;
+          }
+        }
+      }
+      mem_set_i64(stk, li * 3, 2);
+      mem_set_i64(stk, li * 3 + 1, res);
+      mem_set_i64(stk, li * 3 + 2, 0);
+    } else {
+      return 0;
+    }
+    tmp_v = tmp_v + 1;
+  }
+  if sp <= 0 { return 0; }
+  let top = sp - 1;
+  return gvm_is_truthy(mem_get_i64(stk, top * 3), mem_get_i64(stk, top * 3 + 1), mem_get_i64(stk, top * 3 + 2));
+}
+
+// 뉴런의 전체 심볼릭 가드 평가: 반환값=total_bias_q16, out_hard(0=none, 1=hard_true, 2=hard_false)
+fn jev_eval_neuron_guards(model: i64, nptr: i64, state: i64, out_hard: i64) -> i64 effects { mem } {
+  mem_set_i64(out_hard, 0, 0);
+  let g_cnt = mem_get_i64(nptr, 12);
+  let gr_arr = mem_get_i64(nptr, 13);
+  if g_cnt <= 0 || gr_arr == 0 || state == 0 { return 0; }
+  let raw = mem_get_i64(model, 0);
+  let stk = mem_get_i64(model, 14);
+  let arr_buf = mem_get_i64(model, 15);
+  let mut total_bias = 0;
+  let mut hard = 0;
+  let mut gi = 0;
+  while gi < g_cnt {
+    let eff = mem_get_i64(gr_arr, gi * 4);
+    let bias = mem_get_i64(gr_arr, gi * 4 + 1);
+    let bc_off = mem_get_i64(gr_arr, gi * 4 + 2);
+    let bc_len = mem_get_i64(gr_arr, gi * 4 + 3);
+    if bc_len > 0 && jev_eval_guard_bc(raw, bc_off, bc_len, state, stk, arr_buf) != 0 {
+      if eff == 1 {
+        // hard_false 우선 (Fail-Safe)
+        hard = 2;
+      } else if eff == 0 && hard != 2 {
+        hard = 1;
+      } else if eff == 2 {
+        total_bias = total_bias + bias;
+      }
+    }
+    gi = gi + 1;
+  }
+  mem_set_i64(out_hard, 0, hard);
+  return total_bias;
+}
+
+// ===================== 순수 .sn UTF-8 토크나이저 v2 (어간·부정 스코프·미*·별칭·밀도 게이트) =====================
+
+fn is_ascii_sep(ch: i64) -> i64 effects { pure } {
+  if ch <= 32 { return 1; }
+  if ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == ':' || ch == ';' || ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '"' || ch == '\'' || ch == '/' {
+    return 1;
+  }
+  return 0;
+}
+
+fn to_ascii_lower(ch: i64) -> i64 effects { pure } {
+  if ch >= 'A' && ch <= 'Z' { return ch + 32; }
+  return ch;
+}
+
+fn utf8_char_bytes(b0: i64) -> i64 effects { pure } {
+  if b0 < 128 { return 1; }
+  if b0 < 224 { return 2; }
+  if b0 < 240 { return 3; }
+  return 4;
+}
+
+// 0-문자열 리터럴 O(1) FNV-32 매칭 (WASM MVP 100% 호환 + 초고속)
+fn jev_is_stopword(buf: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let h = jev_fnv32_raw(buf, off, len);
+  if h == 3020861980 || h == 254395046 || h == 2901640080 || h == 206241385 || h == 3407360812 { return 1; }
+  if h == 3660305025 || h == 2513272949 || h == 1081029709 || h == 383959538 || h == 4123919355 || h == 1305840995 { return 1; }
+  if h == 4062978007 || h == 2541067040 || h == 2624066712 || h == 2749323407 || h == 959758986 || h == 1308809678 || h == 3422133046 || h == 4248162666 { return 1; }
+  return 0;
+}
+
+fn jev_is_pre_negator(buf: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let h = jev_fnv32_raw(buf, off, len);
+  if h == 699505802 || h == 1647734778 || h == 1072831971 || h == 180965513 || h == 800171516 { return 1; }
+  if h == 1057903670 || h == 2960358433 || h == 1268923223 || h == 998215653 || h == 196498012 { return 1; }
+  return 0;
+}
+
+fn jev_is_post_negator(buf: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let h = jev_fnv32_raw(buf, off, len);
+  if h == 466570878 || h == 4001050541 || h == 1643026416 || h == 4034089036 || h == 1829266983 || h == 1963487935 || h == 2858035583 { return 1; }
+  if h == 196498012 || h == 87891288 || h == 135240677 || h == 4238858807 || h == 4155912928 || h == 1323009702 { return 1; }
+  if h == 2992116453 || h == 1871966725 || h == 1939077201 || h == 1199582037 || h == 998250609 || h == 3166497081 { return 1; }
+  if h == 3034349381 || h == 728079550 || h == 1251042052 || h == 4131086108 || h == 2585387899 || h == 1885297682 { return 1; }
+  return 0;
+}
+
+fn jev_strip_ko_suffix_len(buf: i64, off: i64, len: i64, nchars: i64) -> i64 effects { mem } {
+  if nchars < 3 || len < 9 { return len; }
+  let b0 = mem_get_u8(buf, off);
+  if b0 < 234 || b0 > 237 { return len; }
+  // 3음절(9B) 접미사 FNV-32 매칭
+  if nchars >= 5 && len >= 15 {
+    let h9 = jev_fnv32_raw(buf, off + len - 9, 9);
+    if h9 == 864175615 || h9 == 3930427140 || h9 == 669213906 || h9 == 2224284046 || h9 == 3145778893 || h9 == 2047212736 || h9 == 1517512243 || h9 == 3665530353 {
+      return len - 9;
+    }
+  }
+  // 2음절(6B) 접미사 FNV-32 매칭
+  if nchars >= 4 && len >= 12 {
+    let h6 = jev_fnv32_raw(buf, off + len - 6, 6);
+    if h6 == 103664208 || h6 == 477326333 || h6 == 834706159 || h6 == 465907547 || h6 == 3289793050 || h6 == 2610081846 || h6 == 4275572695 { return len - 6; }
+    if h6 == 2350255140 || h6 == 3935429477 || h6 == 969500242 || h6 == 2324495627 || h6 == 3699421742 || h6 == 2372639445 { return len - 6; }
+    if h6 == 1665634557 || h6 == 3568180766 || h6 == 2657916447 || h6 == 1212482582 || h6 == 1522800784 || h6 == 2479687940 { return len - 6; }
+  }
+  // 1음절(3B) 조사 FNV-32 매칭
+  let h3 = jev_fnv32_raw(buf, off + len - 3, 3);
+  if h3 == 385415814 || h3 == 1237383388 || h3 == 184084386 || h3 == 3452996373 || h3 == 452526290 || h3 == 3013000883 || h3 == 788078670 || h3 == 3943256780 { return len - 3; }
+  if h3 == 4023306785 || h3 == 1737607649 || h3 == 327993463 || h3 == 2129699810 || h3 == 533837762 || h3 == 519300343 || h3 == 1827452405 { return len - 3; }
+  return len;
+}
+
+fn push_spike_unique(idxs: i64, ws: i64, cnt: i64, cap: i64, b: i64, w_q16: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(idxs, i) == b {
+      let prev = mem_get_i64(ws, i);
+      let mut ap = prev; if ap < 0 { ap = 0 - ap; }
+      let mut aw = w_q16; if aw < 0 { aw = 0 - aw; }
+      if aw > ap { mem_set_i64(ws, i, w_q16); }
+      return cnt;
+    }
+    i = i + 1;
+  }
+  if cnt >= cap { return cnt; }
+  mem_set_i64(idxs, cnt, b);
+  mem_set_i64(ws, cnt, w_q16);
+  return cnt + 1;
+}
+
+// 0-alloc 내부 인코더: 스파이크 생성 + Channel B 서브워드 Int8 프로토타입 동시 투영 + 단어 수 반환
+fn jev_encode_internal(
+  text_cstr: i64,
+  dim: i64,
+  pdim: i64,
+  lbuf: i64,
+  lcap: i64,
+  words: i64,
+  coff: i64,
+  out_idxs: i64,
+  out_w_q16: i64,
+  max_spikes: i64,
+  out_proto_q: i64,
+  out_n_words: i64
+) -> i64 effects { mem } {
+  if text_cstr == 0 || out_idxs == 0 || out_w_q16 == 0 || max_spikes <= 0 { return 0; }
+  let mut tlen = cstr_len(text_cstr);
+  if tlen <= 0 { return 0; }
+  if tlen >= lcap { tlen = lcap - 1; }
+
+  let mut i = 0;
+  while i < tlen {
+    mem_set_u8(lbuf, i, to_ascii_lower(mem_get_u8(text_cstr, i)));
+    i = i + 1;
+  }
+  mem_set_u8(lbuf, tlen, 0);
+
+  // Pass 1: 단어 분할 & 어간 길이 계산 (최대 250단어)
+  let mut wcnt = 0;
+  let mut pos = 0;
+  while pos < tlen && wcnt < 250 {
+    while pos < tlen && is_ascii_sep(mem_get_u8(lbuf, pos)) == 1 { pos = pos + 1; }
+    if pos >= tlen { break; }
+    let wstart = pos;
+    let mut nchars = 0;
+    while pos < tlen && is_ascii_sep(mem_get_u8(lbuf, pos)) == 0 {
+      let step = utf8_char_bytes(mem_get_u8(lbuf, pos));
+      pos = pos + step;
+      if pos > tlen { pos = tlen; }
+      nchars = nchars + 1;
+    }
+    let wlen = pos - wstart;
+    let slen = jev_strip_ko_suffix_len(lbuf, wstart, wlen, nchars);
+    let wb = wcnt * 5;
+    mem_set_i64(words, wb, wstart);
+    mem_set_i64(words, wb + 1, wlen);
+    mem_set_i64(words, wb + 2, nchars);
+    mem_set_i64(words, wb + 3, slen);
+    mem_set_i64(words, wb + 4, 0); // is_negated
+    wcnt = wcnt + 1;
+  }
+  if out_n_words != 0 { mem_set_i64(out_n_words, 0, wcnt); }
+
+  // Pass 2: 전/후 부정 스코프 윈도우(2토큰) 마킹
+  i = 0;
+  while i < wcnt {
+    let wb = i * 5;
+    let ws = mem_get_i64(words, wb);
+    let wl = mem_get_i64(words, wb + 1);
+    let sl = mem_get_i64(words, wb + 3);
+    if jev_is_pre_negator(lbuf, ws, wl) != 0 || jev_is_pre_negator(lbuf, ws, sl) != 0 {
+      if i + 1 < wcnt { mem_set_i64(words, (i + 1) * 5 + 4, 1); }
+      if i + 2 < wcnt { mem_set_i64(words, (i + 2) * 5 + 4, 1); }
+    }
+    if jev_is_post_negator(lbuf, ws, wl) != 0 || jev_is_post_negator(lbuf, ws, sl) != 0 {
+      if i - 1 >= 0 { mem_set_i64(words, (i - 1) * 5 + 4, 1); }
+      if i - 2 >= 0 { mem_set_i64(words, (i - 2) * 5 + 4, 1); }
+    }
+    i = i + 1;
+  }
+
+  // Channel B 서브워드 투영 누적 버퍼 (coff 후반부 128..255 슬롯 재사용 -> 0-alloc!)
+  let mut do_proto = 0;
+  if out_proto_q != 0 && pdim > 0 && pdim <= 128 {
+    do_proto = 1;
+    let mut pi = 0;
+    while pi < pdim {
+      mem_set_i64(coff, 128 + pi, 0);
+      pi = pi + 1;
+    }
+  }
+
+  // Pass 3: 20-bit 계층 스파이크 + Channel B 서브워드 SRP 생성
+  let mut cnt = 0;
+  i = 0;
+  while i < wcnt {
+    let wb = i * 5;
+    let ws = mem_get_i64(words, wb);
+    let wl = mem_get_i64(words, wb + 1);
+    let nchars = mem_get_i64(words, wb + 2);
+    let sl = mem_get_i64(words, wb + 3);
+    let neg = mem_get_i64(words, wb + 4);
+
+    if nchars >= 2 && jev_is_stopword(lbuf, ws, wl) == 0 && jev_is_stopword(lbuf, ws, sl) == 0 {
+      let mut w_word = 196608; // 3.0
+      let mut w_stem = 170394; // 2.6
+      let mut w_g3 = 72090;    // 1.1
+      let mut w_g2 = 42598;    // 0.65
+      if neg != 0 {
+        w_word = jev_q16_mul(w_word, jev_neg_factor_q16());
+        w_stem = jev_q16_mul(w_stem, jev_neg_factor_q16());
+        w_g3 = jev_q16_mul(w_g3, jev_neg_factor_q16());
+        w_g2 = jev_q16_mul(w_g2, jev_neg_factor_q16());
+      }
+
+      // 1) 원형 단어 "w:<word>"
+      let bw = jev_fnv1a20_prefixed('w', ':', 0, 0, 2, lbuf, ws, wl, dim);
+      cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bw, w_word);
+
+      if neg != 0 {
+        // 부정 전용 버킷 "neg:<stem>"
+        let bn = jev_fnv1a20_prefixed('n', 'e', 'g', ':', 4, lbuf, ws, sl, dim);
+        cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bn, 196608);
+      }
+
+      if sl != wl && sl >= 2 {
+        let bs = jev_fnv1a20_prefixed('w', ':', 0, 0, 2, lbuf, ws, sl, dim);
+        cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bs, w_stem);
+      }
+
+      // Channel B: "sem:w:<stem>" 서브워드 투영
+      if do_proto != 0 && sl >= 2 {
+        let h1 = jev_fnv1a20_p6('s', 'e', 'm', ':', 'w', ':', 6, lbuf, ws, sl, pdim);
+        let s1 = jev_fnv1a20_p6('s', 'e', 'm', ':', 's', ':', 6, lbuf, ws, sl, 2);
+        let mut d1 = 36045; // 0.55 Q16
+        if s1 != 0 { d1 = 0 - d1; }
+        mem_set_i64(coff, 128 + h1, mem_get_i64(coff, 128 + h1) + d1);
+      }
+
+      // 한국어 "미<2+음절>" 접두어 ("미개봉", "미사용") -> 내부 단어 부정 발행 + 흥분 n-gram 차단
+      let is_mi_prefix = wl >= 9 && nchars >= 3 && mem_get_u8(lbuf, ws) == 235 && mem_get_u8(lbuf, ws + 1) == 175 && mem_get_u8(lbuf, ws + 2) == 184;
+      if is_mi_prefix {
+        let in_off = ws + 3;
+        let in_len = wl - 3;
+        let bin_w = jev_fnv1a20_prefixed('w', ':', 0, 0, 2, lbuf, in_off, in_len, dim);
+        cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bin_w, jev_q16_mul(196608, jev_neg_factor_q16()));
+        let bin_n = jev_fnv1a20_prefixed('n', 'e', 'g', ':', 4, lbuf, in_off, in_len, dim);
+        cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bin_n, 196608);
+      } else {
+        // 어간 기준 문자 오프셋 테이블 구축 (coff[0..120])
+        let mut blen = sl;
+        if blen < 2 { blen = wl; }
+        let mut cp = ws;
+        let end_p = ws + blen;
+        let mut nc_b = 0;
+        while cp < end_p && nc_b < 120 {
+          mem_set_i64(coff, nc_b, cp);
+          cp = cp + utf8_char_bytes(mem_get_u8(lbuf, cp));
+          if cp > end_p { cp = end_p; }
+          nc_b = nc_b + 1;
+        }
+        mem_set_i64(coff, nc_b, end_p);
+
+        if nc_b >= 4 {
+          let mut lim3 = nc_b - 3;
+          if lim3 > 14 { lim3 = 14; }
+          let mut k = 0;
+          while k <= lim3 && k + 3 <= nc_b {
+            let s0 = mem_get_i64(coff, k);
+            let e0 = mem_get_i64(coff, k + 3);
+            let bg3 = jev_fnv1a20_prefixed('g', '3', ':', 0, 3, lbuf, s0, e0 - s0, dim);
+            cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bg3, w_g3);
+            k = k + 1;
+          }
+        }
+        if nc_b >= 3 {
+          let mut lim2 = nc_b - 2;
+          if lim2 > 12 { lim2 = 12; }
+          let mut k = 0;
+          while k <= lim2 && k + 2 <= nc_b {
+            let s0 = mem_get_i64(coff, k);
+            let e0 = mem_get_i64(coff, k + 2);
+            let bg2 = jev_fnv1a20_prefixed('g', '2', ':', 0, 3, lbuf, s0, e0 - s0, dim);
+            cnt = push_spike_unique(out_idxs, out_w_q16, cnt, max_spikes, bg2, w_g2);
+            if do_proto != 0 && k <= 8 {
+              let hg = jev_fnv1a20_p6('s', 'e', 'm', ':', 'g', ':', 6, lbuf, s0, e0 - s0, pdim);
+              let sg = jev_fnv1a20_p6('s', 'e', 'm', ':', 'g', 's', 6, lbuf, s0, e0 - s0, 2);
+              let mut dg = 14418; // 0.22 Q16
+              if sg != 0 { dg = 0 - dg; }
+              mem_set_i64(coff, 128 + hg, mem_get_i64(coff, 128 + hg) + dg);
+            }
+            k = k + 1;
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+
+  // Channel B Int8 대칭 양자화 (out_proto_q[0..pdim-1])
+  if do_proto != 0 {
+    let mut mx = 0;
+    let mut pi = 0;
+    while pi < pdim {
+      let mut av = mem_get_i64(coff, 128 + pi);
+      if av < 0 { av = 0 - av; }
+      if av > mx { mx = av; }
+      pi = pi + 1;
+    }
+    if mx <= 0 {
+      pi = 0;
+      while pi < pdim { mem_set_u8(out_proto_q, pi, 0); pi = pi + 1; }
+    } else {
+      let half_m = shr(mx, 1);
+      pi = 0;
+      while pi < pdim {
+        let v = mem_get_i64(coff, 128 + pi);
+        let mut q = 0;
+        if v >= 0 { q = (v * 127 + half_m) / mx; }
+        else { q = (v * 127 - half_m) / mx; }
+        q = jev_clamp(q, -127, 127);
+        mem_set_u8(out_proto_q, pi, bit_and(q, 255));
+        pi = pi + 1;
+      }
+    }
+  }
+
+  return cnt;
+}
+
+// 하위 호환 공개 인코더 (독립 호출용)
+pub fn jev_encode_text_spikes(text_cstr: i64, dim: i64, out_idxs: i64, out_w_q16: i64, max_spikes: i64) -> i64 effects { mem } {
+  let lbuf = mem_alloc(4096);
+  let words = mem_alloc(256 * 40);
+  let coff = mem_alloc(256 * 8);
+  if lbuf == 0 || words == 0 || coff == 0 {
+    if lbuf != 0 { mem_free(lbuf); }
+    if words != 0 { mem_free(words); }
+    if coff != 0 { mem_free(coff); }
+    return 0;
+  }
+  let n = jev_encode_internal(text_cstr, dim, 0, lbuf, 4096, words, coff, out_idxs, out_w_q16, max_spikes, 0, 0);
+  mem_free(lbuf);
+  mem_free(words);
+  mem_free(coff);
+  return n;
+}
+
+fn bytes_has_u3(buf: i64, off: i64, len: i64, b0: i64, b1: i64, b2: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 3 <= len {
+    if mem_get_u8(buf, off + i) == b0 && mem_get_u8(buf, off + i + 1) == b1 && mem_get_u8(buf, off + i + 2) == b2 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn bytes_has_u4(buf: i64, off: i64, len: i64, b0: i64, b1: i64, b2: i64, b3: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 4 <= len {
+    if mem_get_u8(buf, off + i) == b0 && mem_get_u8(buf, off + i + 1) == b1 && mem_get_u8(buf, off + i + 2) == b2 && mem_get_u8(buf, off + i + 3) == b3 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn bytes_has_u6(buf: i64, off: i64, len: i64, b0: i64, b1: i64, b2: i64, b3: i64, b4: i64, b5: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 6 <= len {
+    if mem_get_u8(buf, off + i) == b0 && mem_get_u8(buf, off + i + 1) == b1 && mem_get_u8(buf, off + i + 2) == b2
+      && mem_get_u8(buf, off + i + 3) == b3 && mem_get_u8(buf, off + i + 4) == b4 && mem_get_u8(buf, off + i + 5) == b5 {
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 별칭 매칭 보너스 (0-문자열 리터럴, 부정 접두/접미 문맥 검사 포함)
+fn jev_eval_aliases_q16(model: i64, nptr: i64, lbuf: i64, tlen: i64) -> i64 effects { mem } {
+  let al_cnt = mem_get_i64(nptr, 8);
+  let al_arr = mem_get_i64(nptr, 9);
+  if al_cnt <= 0 || al_arr == 0 || tlen <= 0 { return 0; }
+  let raw = mem_get_i64(model, 0);
+  let mut saw_neg = 0;
+  let mut ai = 0;
+  while ai < al_cnt {
+    let aoff = mem_get_i64(al_arr, ai * 2);
+    let alen = mem_get_i64(al_arr, ai * 2 + 1);
+    if alen >= 2 {
+      let pos = bytes_contains(lbuf, tlen, raw, aoff, alen);
+      if pos >= 0 {
+        let mut is_neg = 0;
+        // 뒤쪽 18B 이내 부정어 검사 (말고 / 없이 / 아닌 / 제외)
+        let after_off = pos + alen;
+        let mut after_len = tlen - after_off;
+        if after_len > 18 { after_len = 18; }
+        if after_len >= 6 {
+          if bytes_has_u6(lbuf, after_off, after_len, 235, 167, 144, 234, 179, 160) == 1 { is_neg = 1; } // 말고
+          if bytes_has_u6(lbuf, after_off, after_len, 236, 151, 134, 236, 157, 180) == 1 { is_neg = 1; } // 없이
+          if bytes_has_u6(lbuf, after_off, after_len, 236, 149, 132, 235, 139, 140) == 1 { is_neg = 1; } // 아닌
+          if bytes_has_u6(lbuf, after_off, after_len, 236, 160, 156, 236, 153, 184) == 1 { is_neg = 1; } // 제외
+        }
+        // 앞쪽 10B 이내 부정어 검사 ("not ", "no ", "안 ", "미")
+        let mut bef_start = pos - 10;
+        if bef_start < 0 { bef_start = 0; }
+        let bef_len = pos - bef_start;
+        if bef_len >= 3 {
+          if bytes_has_u4(lbuf, bef_start, bef_len, 110, 111, 116, 32) == 1 { is_neg = 1; } // "not "
+          if bytes_has_u3(lbuf, bef_start, bef_len, 110, 111, 32) == 1 { is_neg = 1; }      // "no "
+          if bytes_has_u4(lbuf, bef_start, bef_len, 236, 149, 136, 32) == 1 { is_neg = 1; } // "안 "
+          if bytes_has_u3(lbuf, bef_start, bef_len, 235, 175, 184) == 1 { is_neg = 1; }     // "미"
+        }
+        if is_neg == 0 { return jev_alias_bonus_q16(); }
+        saw_neg = 1;
+      }
+    }
+    ai = ai + 1;
+  }
+  if saw_neg != 0 { return 0 - jev_alias_neg_q16(); }
+  return 0;
+}
+
+// ===================== 통합 3채널 + 2-Hop 추론 코어 (0-Alloc!) =====================
+
+fn jev_eval_neuron_full_q16(
+  model: i64,
+  unit_idx: i64,
+  neuron_idx: i64,
+  n_spikes: i64,
+  n_words: i64,
+  tlen: i64,
+  state: i64,
+  out_hard: i64
+) -> i64 effects { mem } {
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  let nptr = mem_get_i64(mem_get_i64(uptr, 12), neuron_idx);
+  let idxs = mem_get_i64(model, 8);
+  let ws = mem_get_i64(model, 9);
+  let lbuf = mem_get_i64(model, 16);
+  let proto_q = mem_get_i64(model, 13);
+
+  // Channel C: 심볼릭 가드 우선 평가 (hard_false / hard_true 즉시 결정)
+  let guard_bias = jev_eval_neuron_guards(model, nptr, state, out_hard);
+  let hard = mem_get_i64(out_hard, 0);
+  if hard == 1 { return jev_hard_guard_q16(); }
+  if hard == 2 { return 0 - jev_hard_guard_q16(); }
+
+  // Channel A: 희소 어휘 + 온라인 Delta + 장문 밀도 감쇠 + 별칭 보너스
+  let mut lex_q16 = jev_eval_neuron_spikes(model, unit_idx, neuron_idx, idxs, ws, n_spikes);
+  if n_words >= 20 && n_spikes < n_words {
+    lex_q16 = sar(lex_q16 * 29491, 16); // * 0.45
+  }
+  lex_q16 = lex_q16 + jev_eval_aliases_q16(model, nptr, lbuf, tlen);
+
+  // Channel A+: 비선형 수상돌기 분지
+  let br_q16 = jev_eval_branches_q16(model, nptr, idxs, ws, n_spikes);
+
+  // Channel B: 수상돌기 Int8 프로토타입 (하드웨어 simd_i8_dot)
+  let dend_q16 = jev_eval_dendritic_q16(model, nptr, proto_q);
+
+  return lex_q16 + br_q16 + dend_q16 + guard_bias;
+}
+
+// Pass 2: [[wikilink]] 다중 홉 시냅스 전파(implies) & 상호 배타 억제(conflicts) 계산
+fn jev_compute_hop_delta_q16(
+  model: i64,
+  unit_idx: i64,
+  n_spikes: i64,
+  n_words: i64,
+  tlen: i64,
+  state: i64
+) -> i64 effects { mem } {
+  let ucnt = mem_get_i64(model, 5);
+  let units = mem_get_i64(model, 7);
+  let uptr = mem_get_i64(units, unit_idx);
+  let mut hop_q16 = 0;
+  let hard_tmp = mem_get_i64(model, 19); // sc_peak_pots[0] 임시 사용
+
+  // (a) 현재 유닛이 conflicts로 가리키는 타 유닛 발화 시 억제
+  let lcnt = mem_get_i64(uptr, 13);
+  let lks = mem_get_i64(uptr, 14);
+  let ltgt = mem_get_i64(uptr, 15);
+  let mut k = 0;
+  while k < lcnt {
+    if mem_get_i64(lks, k * 4) == 1 {
+      let tidx = mem_get_i64(ltgt, k);
+      if tidx >= 0 && tidx < ucnt && tidx != unit_idx {
+        let tu = mem_get_i64(units, tidx);
+        let tpot = jev_eval_neuron_full_q16(model, tidx, 0, n_spikes, n_words, tlen, state, hard_tmp);
+        let tth = mem_get_i64(mem_get_i64(mem_get_i64(tu, 12), 0), 2);
+        if tpot >= sar(tth * 3, 2) {
+          let mut wq = mem_get_i64(lks, k * 4 + 1);
+          if wq < 0 { wq = 0 - wq; }
+          hop_q16 = hop_q16 - jev_q16_mul(tpot, wq);
+        }
+      }
+    }
+    k = k + 1;
+  }
+
+  // (b) 타 유닛이 implies로 현재 유닛을 가리키고 강하게 발화 시 흥분 주입
+  let mut other = 0;
+  while other < ucnt {
+    if other != unit_idx {
+      let ou = mem_get_i64(units, other);
+      let olcnt = mem_get_i64(ou, 13);
+      let olks = mem_get_i64(ou, 14);
+      let oltgt = mem_get_i64(ou, 15);
+      k = 0;
+      while k < olcnt {
+        if mem_get_i64(olks, k * 4) == 0 && mem_get_i64(oltgt, k) == unit_idx {
+          let spot = jev_eval_neuron_full_q16(model, other, 0, n_spikes, n_words, tlen, state, hard_tmp);
+          let sth = mem_get_i64(mem_get_i64(mem_get_i64(ou, 12), 0), 2);
+          if spot >= sar(sth * 4, 2) {
+            hop_q16 = hop_q16 + jev_q16_mul(spot, mem_get_i64(olks, k * 4 + 1));
+          }
+        }
+        k = k + 1;
+      }
+    }
+    other = other + 1;
+  }
+
+  return hop_q16;
+}
+
+// ===================== 고수준 Jev 3대 프리미티브 추론 API (0-Alloc + State 지원!) =====================
+
+pub fn jev_eval_noul_ex(model: i64, unit_idx: i64, text_cstr: i64, state: i64, out_verdict: i64, out_status: i64) -> i64 effects { mem } {
+  if model == 0 || unit_idx < 0 || unit_idx >= mem_get_i64(model, 5) { return -1; }
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  let dim = mem_get_i64(model, 4);
+  let pdim = mem_get_i64(model, 6);
+  let idxs = mem_get_i64(model, 8);
+  let ws = mem_get_i64(model, 9);
+  let proto_q = mem_get_i64(model, 13);
+  let lbuf = mem_get_i64(model, 16);
+  let words = mem_get_i64(model, 17);
+  let coff = mem_get_i64(model, 18);
+  let peak_sc = mem_get_i64(model, 19);
+
+  let n_sp = jev_encode_internal(text_cstr, dim, pdim, lbuf, 4096, words, coff, idxs, ws, 1024, proto_q, peak_sc + 8);
+  let n_words = mem_get_i64(peak_sc, 1);
+  let tlen = cstr_len(lbuf);
+  let mut pot_q16 = jev_eval_neuron_full_q16(model, unit_idx, 0, n_sp, n_words, tlen, state, peak_sc + 16);
+  let hard = mem_get_i64(peak_sc, 2);
+  if hard == 0 {
+    pot_q16 = pot_q16 + jev_compute_hop_delta_q16(model, unit_idx, n_sp, n_words, tlen, state);
+  }
+
+  let a_q16 = mem_get_i64(uptr, 6);
+  let b_q16 = mem_get_i64(uptr, 7);
+  let logit = jev_q16_mul(a_q16, pot_q16) + b_q16;
+  let prob_q16 = jev_sigmoid_q16(logit);
+
+  if out_verdict != 0 {
+    if prob_q16 >= jev_q16_half() { mem_set_i64(out_verdict, 0, 1); }
+    else { mem_set_i64(out_verdict, 0, 0); }
+  }
+  if out_status != 0 {
+    let esc_lo = mem_get_i64(uptr, 4);
+    let esc_hi = mem_get_i64(uptr, 5);
+    if hard == 0 && prob_q16 > esc_lo && prob_q16 < esc_hi { mem_set_i64(out_status, 0, jev_status_escalate()); }
+    else { mem_set_i64(out_status, 0, jev_status_local()); }
+  }
+  return prob_q16;
+}
+
+pub fn jev_eval_noul_text(model: i64, unit_idx: i64, text_cstr: i64, out_verdict: i64, out_status: i64) -> i64 effects { mem } {
+  return jev_eval_noul_ex(model, unit_idx, text_cstr, 0, out_verdict, out_status);
+}
+
+pub fn jev_eval_choice_ex(model: i64, unit_idx: i64, text_cstr: i64, state: i64, out_probs_q16: i64, out_status: i64) -> i64 effects { mem } {
+  if model == 0 || unit_idx < 0 || unit_idx >= mem_get_i64(model, 5) { return -1; }
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  let ncnt = mem_get_i64(uptr, 3);
+  if ncnt <= 0 || ncnt > 255 { return -1; }
+  let dim = mem_get_i64(model, 4);
+  let pdim = mem_get_i64(model, 6);
+  let idxs = mem_get_i64(model, 8);
+  let ws = mem_get_i64(model, 9);
+  let pots = mem_get_i64(model, 10);
+  let probs = mem_get_i64(model, 11);
+  let proto_q = mem_get_i64(model, 13);
+  let lbuf = mem_get_i64(model, 16);
+  let words = mem_get_i64(model, 17);
+  let coff = mem_get_i64(model, 18);
+  let peak_sc = mem_get_i64(model, 19);
+
+  let n_sp = jev_encode_internal(text_cstr, dim, pdim, lbuf, 4096, words, coff, idxs, ws, 1024, proto_q, peak_sc + 8);
+  let n_words = mem_get_i64(peak_sc, 1);
+  let tlen = cstr_len(lbuf);
+  let hop_q16 = jev_compute_hop_delta_q16(model, unit_idx, n_sp, n_words, tlen, state);
+
+  let mut i = 0;
+  while i < ncnt {
+    let mut pv = jev_eval_neuron_full_q16(model, unit_idx, i, n_sp, n_words, tlen, state, peak_sc + 16);
+    if mem_get_i64(peak_sc, 2) == 0 { pv = pv + hop_q16; }
+    mem_set_i64(pots, i, pv);
+    i = i + 1;
+  }
+
+  // Divisive Lateral Inhibition
+  let mut max_p = mem_get_i64(pots, 0);
+  i = 1;
+  while i < ncnt {
+    let pv = mem_get_i64(pots, i);
+    if pv > max_p { max_p = pv; }
+    i = i + 1;
+  }
+  i = 0;
+  while i < ncnt {
+    let pv = mem_get_i64(pots, i);
+    if pv < max_p {
+      mem_set_i64(pots, i, pv - sar((max_p - pv) * 6881, 16)); // 0.42 * 0.25 = 0.105
+    }
+    i = i + 1;
+  }
+
+  let temp_q16 = mem_get_i64(uptr, 6);
+  let best_idx = jev_softmax_q16(pots, ncnt, temp_q16, probs);
+
+  if out_probs_q16 != 0 {
+    i = 0;
+    while i < ncnt {
+      mem_set_i64(out_probs_q16, i, mem_get_i64(probs, i));
+      i = i + 1;
+    }
+  }
+  if out_status != 0 {
+    let best_p = mem_get_i64(probs, best_idx);
+    let esc_hi = mem_get_i64(uptr, 5);
+    if best_p < esc_hi { mem_set_i64(out_status, 0, jev_status_escalate()); }
+    else { mem_set_i64(out_status, 0, jev_status_local()); }
+  }
+  return best_idx;
+}
+
+pub fn jev_eval_choice_text(model: i64, unit_idx: i64, text_cstr: i64, out_probs_q16: i64, out_status: i64) -> i64 effects { mem } {
+  return jev_eval_choice_ex(model, unit_idx, text_cstr, 0, out_probs_q16, out_status);
+}
+
+pub fn jev_eval_score_ex(model: i64, unit_idx: i64, text_cstr: i64, state: i64, out_probs_q16: i64, out_status: i64) -> i64 effects { mem } {
+  if model == 0 || unit_idx < 0 || unit_idx >= mem_get_i64(model, 5) { return -1; }
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  let ncnt = mem_get_i64(uptr, 3);
+  if ncnt <= 0 || ncnt > 255 { return -1; }
+  let dim = mem_get_i64(model, 4);
+  let pdim = mem_get_i64(model, 6);
+  let idxs = mem_get_i64(model, 8);
+  let ws = mem_get_i64(model, 9);
+  let pots = mem_get_i64(model, 10);
+  let probs = mem_get_i64(model, 11);
+  let wts = mem_get_i64(model, 12);
+  let proto_q = mem_get_i64(model, 13);
+  let lbuf = mem_get_i64(model, 16);
+  let words = mem_get_i64(model, 17);
+  let coff = mem_get_i64(model, 18);
+  let peak_sc = mem_get_i64(model, 19);
+
+  let n_sp = jev_encode_internal(text_cstr, dim, pdim, lbuf, 4096, words, coff, idxs, ws, 1024, proto_q, peak_sc + 8);
+  let n_words = mem_get_i64(peak_sc, 1);
+  let tlen = cstr_len(lbuf);
+  let hop_q16 = jev_compute_hop_delta_q16(model, unit_idx, n_sp, n_words, tlen, state);
+
+  let mut i = 0;
+  while i < ncnt {
+    let mut pv = jev_eval_neuron_full_q16(model, unit_idx, i, n_sp, n_words, tlen, state, peak_sc + 16);
+    if mem_get_i64(peak_sc, 2) == 0 { pv = pv + hop_q16; }
+    mem_set_i64(pots, i, pv);
+    i = i + 1;
+  }
+
+  jev_softmax_q16(pots, ncnt, 2293760, wts);
+  let mut scalar_q16 = 0;
+  i = 0;
+  while i < ncnt {
+    scalar_q16 = scalar_q16 + mem_get_i64(wts, i) * (i + 1);
+    i = i + 1;
+  }
+
+  let slope_q16 = mem_get_i64(uptr, 6);
+  let cuts = mem_get_i64(uptr, 11);
+  let n_cuts = mem_get_i64(uptr, 10);
+  let best_idx = jev_ordinal_probs_q16(scalar_q16, slope_q16, cuts, n_cuts, probs);
+
+  if out_probs_q16 != 0 {
+    i = 0;
+    while i < ncnt {
+      mem_set_i64(out_probs_q16, i, mem_get_i64(probs, i));
+      i = i + 1;
+    }
+  }
+  if out_status != 0 {
+    let best_p = mem_get_i64(probs, best_idx);
+    let esc_hi = mem_get_i64(uptr, 5);
+    if best_p < esc_hi { mem_set_i64(out_status, 0, jev_status_escalate()); }
+    else { mem_set_i64(out_status, 0, jev_status_local()); }
+  }
+  return best_idx + 1;
+}
+
+pub fn jev_eval_score_text(model: i64, unit_idx: i64, text_cstr: i64, out_probs_q16: i64, out_status: i64) -> i64 effects { mem } {
+  return jev_eval_score_ex(model, unit_idx, text_cstr, 0, out_probs_q16, out_status);
+}
+
+// ===================== 온라인 deltaWeights R-STDP 실시간 보정 ([-32, +32] 안전 클램핑) =====================
+
+pub fn jev_apply_feedback(model: i64, unit_idx: i64, neuron_idx: i64, text_cstr: i64, direction: i64) -> i64 effects { mem } {
+  if model == 0 || text_cstr == 0 || direction == 0 { return 0; }
+  if unit_idx < 0 || unit_idx >= mem_get_i64(model, 5) { return 0; }
+  let uptr = mem_get_i64(mem_get_i64(model, 7), unit_idx);
+  if neuron_idx < 0 || neuron_idx >= mem_get_i64(uptr, 3) { return 0; }
+  let nptr = mem_get_i64(mem_get_i64(uptr, 12), neuron_idx);
+
+  let mut dd = mem_get_i64(nptr, 17);
+  if dd == 0 {
+    dd = mem_alloc(jev_max_dyn_deltas() * 16);
+    if dd == 0 { return 0; }
+    mem_set_i64(nptr, 17, dd);
+    mem_set_i64(nptr, 16, 0);
+  }
+
+  let dim = mem_get_i64(model, 4);
+  let idxs = mem_get_i64(model, 8);
+  let ws = mem_get_i64(model, 9);
+  let lbuf = mem_get_i64(model, 16);
+  let words = mem_get_i64(model, 17);
+  let coff = mem_get_i64(model, 18);
+  let n_sp = jev_encode_internal(text_cstr, dim, 0, lbuf, 4096, words, coff, idxs, ws, 1024, 0, 0);
+
+  let mut sgn = 1;
+  if direction < 0 { sgn = -1; }
+  let mut updated = 0;
+  let mut i = 0;
+  while i < n_sp {
+    let sw = mem_get_i64(ws, i);
+    let mut asw = sw;
+    if asw < 0 { asw = 0 - asw; }
+    if asw >= 65536 {
+      let b = mem_get_i64(idxs, i);
+      let step = sar(sgn * 6 * sw, 17); // lr=6.0 * (sw/3.0) 근사 -> 정수 [-6..+6]
+      if step != 0 {
+        let mut dcnt = mem_get_i64(nptr, 16);
+        let mut found = -1;
+        let mut k = 0;
+        while k < dcnt {
+          if mem_get_i64(dd, k * 2) == b { found = k; break; }
+          k = k + 1;
+        }
+        if found >= 0 {
+          let cur = mem_get_i64(dd, found * 2 + 1);
+          let nxt = jev_clamp(cur + step, 0 - jev_delta_clamp(), jev_delta_clamp());
+          mem_set_i64(dd, found * 2 + 1, nxt);
+          updated = updated + 1;
+        } else if dcnt < jev_max_dyn_deltas() {
+          let nxt = jev_clamp(step, 0 - jev_delta_clamp(), jev_delta_clamp());
+          mem_set_i64(dd, dcnt * 2, b);
+          mem_set_i64(dd, dcnt * 2 + 1, nxt);
+          mem_set_i64(nptr, 16, dcnt + 1);
+          updated = updated + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return updated;
+}
+
+// 현재 모델의 raw_buf를 FNV-64 무결성 체크섬과 함께 안전 저장 (온라인 패치 영속화 지원)
+// - 서명 모델(HAS_ED25519_SIG 설정) 재저장 시 96B 서명 트레일러를 절단하고 비트 7을 해제해
+//   유효한 미서명 SNJV로 저장함으로써 서명 끝 8B 파괴를 원천 방지함
+#[cfg(not(target_arch = "wasm32"))]
+pub fn jev_save_raw_snjv(model: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if model == 0 || path == 0 { return -1; }
+  let raw = mem_get_i64(model, 0);
+  let len = mem_get_i64(model, 1);
+  if raw == 0 || len < 72 { return -1; }
+  let flags = rd_u16(raw, 6);
+  if bit_and(flags, jev_flag_ed25519_sig()) != 0 {
+    if len < 168 { return -1; }
+    let payload_len = len - 104;
+    let out_len = payload_len + 8;
+    let tmp = mem_alloc(out_len);
+    if tmp == 0 { return -1; }
+    let mut i = 0;
+    while i < payload_len {
+      mem_set_u8(tmp, i, mem_get_u8(raw, i));
+      i = i + 1;
+    }
+    let unsigned_flags = bit_and(flags, 65407); // HAS_ED25519_SIG (bit 7 = 128) 해제
+    mem_set_u8(tmp, 6, bit_and(unsigned_flags, 255));
+    mem_set_u8(tmp, 7, bit_and(shr(unsigned_flags, 8), 255));
+    let csum = jev_fnv64(tmp, 0, payload_len);
+    wr_i64(tmp, payload_len, csum);
+    let wr = fs_write_bytes(path, tmp, out_len);
+    mem_free(tmp);
+    return wr;
+  }
+  let csum = jev_fnv64(raw, 0, len - 8);
+  wr_i64(raw, len - 8, csum);
+  return fs_write_bytes(path, raw, len);
+}

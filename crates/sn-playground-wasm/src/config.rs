@@ -3,9 +3,27 @@
 pub const DEFAULT_MAX_STEPS: u64 = 500_000;
 pub const MAX_ALLOWED_STEPS: u64 = 2_000_000;
 pub const DEFAULT_MAX_MEM_BYTES: usize = 8 * 1024 * 1024;
+pub const HEAP_BUDGET: usize = DEFAULT_MAX_MEM_BYTES;
 pub const MAX_CALL_DEPTH: usize = 256;
+pub const MAX_PARSE_DEPTH: usize = 96;
+pub const MAX_VALUE_DEPTH: usize = 128;
+pub const MAX_VERIFY_CLOSURE_RECHECK_DEPTH: usize = 4;
+pub const MAX_SOURCE_BYTES: usize = 128 * 1024;
 pub const MAX_STDOUT_BYTES: usize = 64 * 1024;
 pub const MAX_ALLOC_SLOTS: usize = 32_768;
+
+// VM 값·메타데이터 메모리 예산 추정 상수 (32/64비트 공통 결정론적 회계)
+pub const VALUE_SLOT_BYTES: usize = 64;
+pub const MAP_ENTRY_BYTES: usize = 48;
+pub const CSLAB_BASE_BYTES: usize = 64;
+pub const CSLAB_SLOT_META_BYTES: usize = 24;
+pub const ISLAND_META_BYTES: usize = 64;
+pub const DEFER_ENTRY_BYTES: usize = 64;
+pub const OWNED_ENTRY_BYTES: usize = 32;
+pub const MIN_HEAP_BLOCK_BYTES: usize = 8;
+pub const MAX_CSLAB_CAP: i64 = 4096;
+pub const MIN_CSLAB_OBJ_SIZE: i64 = 8;
+pub const MAX_CSLAB_OBJ_SIZE: i64 = 4096;
 
 // 가상 힙 주소 베이스 (각 슬롯당 1 MiB 간격 — OOB/UAF 정밀 탐지 + ptr+offset 연산 호환)
 pub const HEAP_BASE_ADDR: i64 = 0x1000_0000;
@@ -37,6 +55,7 @@ pub const TRAP_DOUBLE_FREE: i32 = 108;
 pub const TRAP_OOB: i32 = 109;
 pub const TRAP_OOM: i32 = 110;
 pub const TRAP_LEAK: i32 = 111;
+pub const TRAP_FROZEN_WRITE: i32 = 113;
 
 // 이펙트 비트마스크
 pub const EFF_PURE: u32 = 0;

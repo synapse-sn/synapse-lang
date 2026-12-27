@@ -1,0 +1,320 @@
+// SNN/JEV/MD 보안 하드닝 종합 회귀 테스트 (tests/snn_sec_hardening_test.sn)
+// 검증 대상:
+//  1) [SEC-C1] std/snn_jev.sn 순수 .sn 0-리터럴 RFC 8032 Ed25519 검증 (공식 테스트 벡터 + 비정규 S/y/x=0&sign=1/소위수 거부)
+//  2) [SEC-C1] 위조 서명 SNJV(FNV-64만 재계산) 거부 + jev_load_bytes_pinned 피닝 검증 + jev_save_raw_snjv 재저장 시 트레일러 절단
+//  3) [SEC-C3] std/snn_jev.sn 파서 경계(proto_dim>128, ncnt==0, lbl_len OOB, sp_cnt>200000) & OP_MAKE_ARRAY 스택 오버플로 차단
+//  4) [SEC-M5] std/snn_md.sn Bidi Isolate(U+2066..2069), Unicode Tags(U+E0000..U+E007F), AKIA, 가드 재귀 깊이(>16), Deep Card frontmatter 정확 매칭
+
+use std.snn_jev;
+use std.snn_md;
+use std.snn_deep;
+
+fn hex_nib(ch: i64) -> i64 effects { pure } {
+  if ch >= '0' && ch <= '9' { return ch - '0'; }
+  if ch >= 'a' && ch <= 'f' { return 10 + (ch - 'a'); }
+  if ch >= 'A' && ch <= 'F' { return 10 + (ch - 'A'); }
+  return -1;
+}
+
+fn hex_to_buf(hex_cstr: i64, n_bytes: i64, dst: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n_bytes {
+    let hi = hex_nib(mem_get_u8(hex_cstr, i * 2));
+    let lo = hex_nib(mem_get_u8(hex_cstr, i * 2 + 1));
+    if hi < 0 || lo < 0 { return 0; }
+    mem_set_u8(dst, i, shl(hi, 4) + lo);
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn put_u16_le(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(buf, pos, bit_and(v, 255));
+  mem_set_u8(buf, pos + 1, bit_and(shr(v, 8), 255));
+  return 0;
+}
+
+fn put_u32_le(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(buf, pos, bit_and(v, 255));
+  mem_set_u8(buf, pos + 1, bit_and(shr(v, 8), 255));
+  mem_set_u8(buf, pos + 2, bit_and(shr(v, 16), 255));
+  mem_set_u8(buf, pos + 3, bit_and(shr(v, 24), 255));
+  return 0;
+}
+
+fn put_i64_le(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  let mut x = v;
+  let mut i = 0;
+  while i < 8 {
+    mem_set_u8(buf, pos + i, bit_and(x, 255));
+    x = shr(x, 8);
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 1) RFC 8032 공식 벡터 & 비정규/소위수 거부 검증
+fn test_jev_ed25519_rfc8032() -> i64 effects { mem } {
+  let pk = mem_alloc(32);
+  let sig = mem_alloc(64);
+  let msg = mem_alloc(16);
+
+  // RFC 8032 §7.1 테스트 벡터 1 (빈 메시지 "")
+  hex_to_buf("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", 32, pk);
+  hex_to_buf("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b", 64, sig);
+  if jev_ed25519_verify(sig, msg, 0, pk) != 1 { mem_free(pk); mem_free(sig); mem_free(msg); return 101; }
+
+  // 1비트 변조 서명 거부
+  mem_set_u8(sig, 0, bit_xor(mem_get_u8(sig, 0), 1));
+  if jev_ed25519_verify(sig, msg, 0, pk) != 0 { mem_free(pk); mem_free(sig); mem_free(msg); return 102; }
+  mem_set_u8(sig, 0, bit_xor(mem_get_u8(sig, 0), 1));
+
+  // RFC 8032 §7.1 테스트 벡터 3 (2바이트 0xaf 0x82)
+  hex_to_buf("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", 32, pk);
+  hex_to_buf("6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a", 64, sig);
+  mem_set_u8(msg, 0, 175);
+  mem_set_u8(msg, 1, 130);
+  if jev_ed25519_verify(sig, msg, 2, pk) != 1 { mem_free(pk); mem_free(sig); mem_free(msg); return 103; }
+
+  // 비정규 S == L 거부
+  hex_to_buf("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010", 32, sig + 32);
+  if jev_ed25519_verify(sig, msg, 2, pk) != 0 { mem_free(pk); mem_free(sig); mem_free(msg); return 104; }
+
+  // 항등원 공개키 (0, 1) + R=(0,1), S=0 위조 거부 (소위수 차단 핵심 검증!)
+  let mut i = 0;
+  while i < 32 { mem_set_u8(pk, i, 0); mem_set_u8(sig, i, 0); mem_set_u8(sig, 32 + i, 0); i = i + 1; }
+  mem_set_u8(pk, 0, 1);
+  mem_set_u8(sig, 0, 1);
+  if jev_ed25519_verify(sig, msg, 2, pk) != 0 { mem_free(pk); mem_free(sig); mem_free(msg); return 105; }
+
+  // x == 0 && sign == 1 비정규 공개키 거부
+  mem_set_u8(pk, 31, 128);
+  if jev_ed25519_verify(sig, msg, 2, pk) != 0 { mem_free(pk); mem_free(sig); mem_free(msg); return 106; }
+
+  // 비정규 y == p (2^255 - 19) 거부
+  hex_to_buf("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", 32, pk);
+  if jev_ed25519_verify(sig, msg, 2, pk) != 0 { mem_free(pk); mem_free(sig); mem_free(msg); return 107; }
+
+  // 소위수 8점 공개키 거부
+  hex_to_buf("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a", 32, pk);
+  if jev_ed25519_verify(sig, msg, 2, pk) != 0 { mem_free(pk); mem_free(sig); mem_free(msg); return 108; }
+
+  mem_free(pk); mem_free(sig); mem_free(msg);
+  return 0;
+}
+
+// 2) 위조 서명 SNJV 거부 + 피닝 + 재저장 트레일러 절단 검증
+fn test_snjv_forged_sig_and_pinning() -> i64 effects { fs_read, fs_write, mem } {
+  let md = "---\nid: sec-test-unit\nkind: noul\nshould_trigger:\n  - \"alpha beta\"\nshould_not_trigger:\n  - \"gamma delta\"\n---\n";
+  let raw_u = mem_alloc(16384);
+  let ulen = snn_md_compile_bytes(md, 108, raw_u, 16384);
+  if ulen < 72 { mem_free(raw_u); return 201; }
+
+  // 미서명 SNJV: 일반 로드는 성공, require_signed=1 또는 pk32!=0 피닝은 Fail-Closed 거부
+  let m_ok = jev_load_bytes(raw_u, ulen);
+  if m_ok == 0 { mem_free(raw_u); return 202; }
+  jev_free(m_ok);
+
+  if jev_load_bytes_pinned(raw_u, ulen, 1, 0) != 0 { mem_free(raw_u); return 203; }
+  let fake_pk = mem_alloc(32);
+  hex_to_buf("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", 32, fake_pk);
+  if jev_load_bytes_pinned(raw_u, ulen, 0, fake_pk) != 0 { mem_free(fake_pk); mem_free(raw_u); return 204; }
+
+  // 유효한 서명 SNJV 구성 (RFC 8032 공개 테스트 키, 303B -> 399B 다중블록 SHA-512 검증!)
+  let plen = ulen - 8;
+  let signed_buf = mem_alloc(plen + 104);
+  let mut i = 0;
+  while i < plen { mem_set_u8(signed_buf, i, mem_get_u8(raw_u, i)); i = i + 1; }
+  let flg = bit_or(mem_get_u8(signed_buf, 6) + shl(mem_get_u8(signed_buf, 7), 8), 128);
+  put_u16_le(signed_buf, 6, flg);
+  let csum = jev_fnv64(signed_buf, 0, plen);
+  put_i64_le(signed_buf, plen, csum);
+  i = 0;
+  while i < 32 { mem_set_u8(signed_buf, plen + 8 + i, mem_get_u8(fake_pk, i)); i = i + 1; }
+  hex_to_buf("448d78f9e9a5777e09f99e71b6bb703ada30f3480460ac83f07cf3143166649b4c2d304aec97a8e405be01af33ee4444400422ca090e6d159fa6e5bd09a48204", 64, signed_buf + plen + 40);
+
+  // (a) 유효 서명 SNJV: jev_load_bytes 및 jev_load_bytes_pinned(일치 공개키) 모두 성공
+  let m_sig = jev_load_bytes(signed_buf, plen + 104);
+  if m_sig == 0 { mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 205; }
+  let m_pin = jev_load_bytes_pinned(signed_buf, plen + 104, 1, fake_pk);
+  if m_pin == 0 { jev_free(m_sig); mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 206; }
+  jev_free(m_pin);
+
+  // (b) 다른 공개키로 피닝 시 Fail-Closed 거부
+  let wrong_pk = mem_alloc(32);
+  i = 0; while i < 32 { mem_set_u8(wrong_pk, i, mem_get_u8(fake_pk, i)); i = i + 1; }
+  mem_set_u8(wrong_pk, 0, bit_xor(mem_get_u8(wrong_pk, 0), 1));
+  if jev_load_bytes_pinned(signed_buf, plen + 104, 1, wrong_pk) != 0 {
+    mem_free(wrong_pk); jev_free(m_sig); mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 207;
+  }
+  mem_free(wrong_pk);
+
+  // (c) jev_save_raw_snjv 재저장 보호: HAS_ED25519_SIG 해제 + 96B 트레일러 절단 -> 유효 미서명 SNJV
+  let resave_p = "build/test_sec_resave_unsigned.snjv";
+  let wr_n = jev_save_raw_snjv(m_sig, resave_p);
+  jev_free(m_sig);
+  if wr_n != ulen { fs_remove(resave_p); mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 208; }
+  let m_res = jev_load_file(resave_p);
+  fs_remove(resave_p);
+  if m_res == 0 { mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 209; }
+  if bit_and(jev_model_flags(m_res), 128) != 0 { jev_free(m_res); mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 210; }
+  jev_free(m_res);
+
+  // (d) 핵심 [SEC-C1]: 페이로드 1비트 변조 후 FNV-64 체크섬만 재계산한 위조 서명 SNJV -> 반드시 거부(0)
+  mem_set_u8(signed_buf, 20, bit_xor(mem_get_u8(signed_buf, 20), 1));
+  put_i64_le(signed_buf, plen, jev_fnv64(signed_buf, 0, plen));
+  if jev_load_bytes(signed_buf, plen + 104) != 0 {
+    mem_free(signed_buf); mem_free(fake_pk); mem_free(raw_u); return 211;
+  }
+
+  mem_free(signed_buf);
+  mem_free(fake_pk);
+  mem_free(raw_u);
+  return 0;
+}
+
+// 3) SNJV 파서 경계(proto_dim>128, ncnt==0, lbl_len OOB, sp_cnt>200000) & OP_MAKE_ARRAY 스택 오버플로 차단
+fn test_jev_parser_bounds_and_guard_vm() -> i64 effects { mem } {
+  // (a) OP_MAKE_ARRAY(cnt=0) 130회 반복 -> sc_guard_stk(128슬롯) 힙 오버플로 없이 0 반환
+  let bc = mem_alloc(512);
+  let mut i = 0;
+  while i < 130 {
+    mem_set_u8(bc, i * 3, 6);     // OP_MAKE_ARRAY
+    mem_set_u8(bc, i * 3 + 1, 0); // cnt lo = 0
+    mem_set_u8(bc, i * 3 + 2, 0); // cnt hi = 0
+    i = i + 1;
+  }
+  mem_set_u8(bc, 390, 255); // HALT
+  let st = jev_state_new();
+  let stk = mem_alloc(128 * 24);
+  let arr = mem_alloc(128 * 24);
+  let gr = jev_eval_guard_bc(bc, 0, 391, st, stk, arr);
+  mem_free(arr); mem_free(stk); jev_state_free(st); mem_free(bc);
+  if gr != 0 { return 301; }
+
+  // (b) proto_dim = 129 (> 128) 거부
+  let bad = mem_alloc(256);
+  i = 0; while i < 256 { mem_set_u8(bad, i, 0); i = i + 1; }
+  mem_set_u8(bad, 0, 'S'); mem_set_u8(bad, 1, 'N'); mem_set_u8(bad, 2, 'J'); mem_set_u8(bad, 3, 'V');
+  put_u16_le(bad, 4, 2);     // version = 2
+  put_u16_le(bad, 6, 0);     // flags = 0
+  put_u32_le(bad, 8, 1024);  // feature_dim = 1024
+  put_u32_le(bad, 12, 0);    // unit_cnt = 0
+  put_u32_le(bad, 16, 129);  // proto_dim = 129 (상한 128 초과!)
+  put_i64_le(bad, 64, jev_fnv64(bad, 0, 64));
+  if jev_load_bytes(bad, 72) != 0 { mem_free(bad); return 302; }
+
+  // (c) unit_cnt = 1, ncnt = 0 거부
+  i = 0; while i < 256 { mem_set_u8(bad, i, 0); i = i + 1; }
+  mem_set_u8(bad, 0, 'S'); mem_set_u8(bad, 1, 'N'); mem_set_u8(bad, 2, 'J'); mem_set_u8(bad, 3, 'V');
+  put_u16_le(bad, 4, 2);
+  put_u32_le(bad, 8, 1024);
+  put_u32_le(bad, 12, 1);    // unit_cnt = 1
+  put_u32_le(bad, 16, 0);    // proto_dim = 0
+  // offset 64: id_len=1, id='a', kind=0, ncnt=0
+  put_u16_le(bad, 64, 1);
+  mem_set_u8(bad, 66, 'a');
+  mem_set_u8(bad, 67, 0);
+  mem_set_u8(bad, 68, 0);    // ncnt = 0 (거부 대상!)
+  put_i64_le(bad, 120, jev_fnv64(bad, 0, 120));
+  if jev_load_bytes(bad, 128) != 0 { mem_free(bad); return 303; }
+
+  // (d) unit_cnt = 1, ncnt = 1, lbl_len = 50000 OOB 거부
+  mem_set_u8(bad, 68, 1);    // ncnt = 1
+  // offset 69..93 (24B esc/slope/int/ece/samples) + 93(cut=0) + 94..96(link=0) + 96..98(fp=0) + 98..100(sha=0)
+  // neuron 0 starts at 100: lbl_len = 50000
+  put_u16_le(bad, 100, 50000);
+  put_i64_le(bad, 160, jev_fnv64(bad, 0, 160));
+  if jev_load_bytes(bad, 168) != 0 { mem_free(bad); return 304; }
+
+  // (e) unit_cnt = 1, ncnt = 1, sp_cnt = 200001 상한 초과 거부
+  put_u16_le(bad, 100, 0);      // lbl_len = 0
+  put_u32_le(bad, 110, 200001); // sp_cnt = 200001 (> 200000)
+  put_i64_le(bad, 160, jev_fnv64(bad, 0, 160));
+  if jev_load_bytes(bad, 168) != 0 { mem_free(bad); return 305; }
+
+  mem_free(bad);
+  return 0;
+}
+
+// 4) std/snn_md.sn 보안 게이트(Bidi Isolate/Unicode Tags/AKIA), 가드 재귀 깊이, Deep Card frontmatter 검증
+fn test_snn_md_security_hardening() -> i64 effects { fs_read, fs_write, mem } {
+  // Bidi Isolate U+2066 (E2 81 A6) 차단
+  let b1 = mem_alloc(16);
+  mem_set_u8(b1, 0, 'a'); mem_set_u8(b1, 1, 226); mem_set_u8(b1, 2, 129); mem_set_u8(b1, 3, 166);
+  let r1 = snn_md_security_gate(b1, 4);
+  mem_free(b1);
+  if r1 != md_sec_err_unicode() { return 401; }
+
+  // Unicode Tags U+E0001 (F3 A0 80 81) 차단
+  let b2 = mem_alloc(16);
+  mem_set_u8(b2, 0, 'a'); mem_set_u8(b2, 1, 243); mem_set_u8(b2, 2, 160); mem_set_u8(b2, 3, 128); mem_set_u8(b2, 4, 129);
+  let r2 = snn_md_security_gate(b2, 5);
+  mem_free(b2);
+  if r2 != md_sec_err_unicode() { return 402; }
+
+  // AKIA 패턴 차단
+  let b3 = mem_alloc(16);
+  mem_set_u8(b3, 0, 'A'); mem_set_u8(b3, 1, 'K'); mem_set_u8(b3, 2, 'I'); mem_set_u8(b3, 3, 'A'); mem_set_u8(b3, 4, '9');
+  let r3 = snn_md_security_gate(b3, 5);
+  mem_free(b3);
+  if r3 != md_sec_err_secret() { return 403; }
+
+  // 가드 중첩 배열 깊이 > 16 거부
+  let deep_arr = "x in [[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]";
+  let bc_out = mem_alloc(512);
+  let bc_len = snn_md_compile_guard_expr(deep_arr, 0, 46, bc_out, 512);
+  mem_free(bc_out);
+  if bc_len != 0 { return 404; }
+
+  // Deep Card 본문 해시 스머글링 거부 vs frontmatter weights_fnv64 정상 통과
+  let dims = mem_alloc(24);
+  mem_set_i64(dims, 0, 4); mem_set_i64(dims, 1, 4); mem_set_i64(dims, 2, 2);
+  let net = dsnn_new(dims, 3, 7);
+  mem_free(dims);
+  if net == 0 { return 405; }
+  let bin_p = "build/test_sec_card.snqs";
+  let md_good = "build/test_sec_card_good.md";
+  let md_fake = "build/test_sec_card_fake.md";
+  let bsz = dsnn_save_quant_i8_sparse(net, bin_p, 4);
+  dsnn_free(net);
+  if bsz <= 0 { return 406; }
+  if snn_md_export_deep_card(bin_p, md_good, 99) <= 0 { return 407; }
+  if snn_md_verify_deep_card(md_good, bin_p) != 1 { return 408; }
+
+  // 정상 카드에서 실제 해시 16바이트 추출 후 본문 스머글링 위조 카드 작성
+  let gbuf = mem_alloc(2048);
+  let gn = fs_read_bytes(md_good, gbuf, 2048);
+  // 위조 카드: frontmatter에는 잘못된 weights_fnv64, 본문에 정상 카드 내용(진짜 해시 포함) 삽입
+  let fbuf = mem_alloc(4096);
+  let hdr = "---\nkind: deep_snn_card\nweights_fnv64: \"0000000000000000\"\n---\n";
+  let mut p = 0;
+  let mut k = 0;
+  while k < 62 { mem_set_u8(fbuf, p, mem_get_u8(hdr, k)); p = p + 1; k = k + 1; }
+  k = 0;
+  while k < gn && p < 4096 { mem_set_u8(fbuf, p, mem_get_u8(gbuf, k)); p = p + 1; k = k + 1; }
+  fs_write_bytes(md_fake, fbuf, p);
+  mem_free(gbuf);
+  mem_free(fbuf);
+
+  let fake_ok = snn_md_verify_deep_card(md_fake, bin_p);
+  fs_remove(bin_p);
+  fs_remove(md_good);
+  fs_remove(md_fake);
+  if fake_ok != 0 { return 409; }
+
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, mem } {
+  let r1 = test_jev_ed25519_rfc8032();
+  if r1 != 0 { return r1; }
+  let r2 = test_snjv_forged_sig_and_pinning();
+  if r2 != 0 { return r2; }
+  let r3 = test_jev_parser_bounds_and_guard_vm();
+  if r3 != 0 { return r3; }
+  let r4 = test_snn_md_security_hardening();
+  if r4 != 0 { return r4; }
+  print_i64(5555);
+  return 0;
+}

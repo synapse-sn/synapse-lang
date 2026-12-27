@@ -65,7 +65,12 @@ pub enum Expr {
     StructLit { name: String, fields: Vec<(String, Expr)>, span: Span },
     EnumLit { enum_name: String, variant: String, args: Vec<Expr>, span: Span },
     IfExpr { cond: Box<Expr>, then_branch: Vec<Stmt>, else_branch: Vec<Stmt>, span: Span },
-    Closure { params: Vec<String>, body: Vec<Stmt>, span: Span },
+    Closure {
+        params: Vec<String>,
+        param_types: Vec<Option<TypeRef>>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
 }
 
 impl Expr {

@@ -6,9 +6,70 @@ use crate::ast::*;
 use crate::config::*;
 
 #[derive(Debug, Clone)]
+struct ClosureSig {
+    params: Vec<String>,
+    param_types: Vec<Option<TypeRef>>,
+    body: Vec<Stmt>,
+    captured_vars: HashMap<String, (bool, SecurityTag)>,
+    return_sec: SecurityTag,
+}
+
+#[derive(Debug, Clone)]
 struct VarInfo {
     mutable: bool,
     security: SecurityTag,
+    closure: Option<Box<ClosureSig>>,
+}
+
+#[derive(Debug, Clone)]
+struct ExprInfo {
+    security: SecurityTag,
+    closure: Option<Box<ClosureSig>>,
+}
+
+impl ExprInfo {
+    fn plain() -> Self {
+        Self {
+            security: SecurityTag::Plain,
+            closure: None,
+        }
+    }
+
+    fn with_sec(security: SecurityTag) -> Self {
+        Self {
+            security,
+            closure: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VerifyCtx<'a> {
+    func: &'a FnDecl,
+    forbid_unsafe: bool,
+    fn_effects: &'a HashMap<String, u32>,
+    extern_set: &'a HashSet<&'a str>,
+    enum_map: &'a HashMap<&'a str, Vec<&'a str>>,
+    recheck_depth: usize,
+}
+
+fn merge_security(a: SecurityTag, b: SecurityTag) -> SecurityTag {
+    if a == SecurityTag::Secret || b == SecurityTag::Secret {
+        SecurityTag::Secret
+    } else if a == SecurityTag::Tainted || b == SecurityTag::Tainted {
+        SecurityTag::Tainted
+    } else if a == SecurityTag::Trusted && b == SecurityTag::Trusted {
+        SecurityTag::Trusted
+    } else {
+        SecurityTag::Plain
+    }
+}
+
+fn combine_ret_sec(acc: &mut Option<SecurityTag>, next: SecurityTag) {
+    *acc = Some(match acc.take() {
+        None => next,
+        Some(prev) => merge_security(prev, next),
+    });
 }
 
 pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
@@ -26,6 +87,43 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
         );
     }
 
+    // 최상위 `const` 초기식도 순수 컨텍스트로 정적 검사하여 `IfExpr`/`Closure` 우회를 차단한다.
+    if !prog.consts.is_empty() {
+        let const_fn = FnDecl {
+            name: "<const>".to_string(),
+            is_pub: false,
+            params: Vec::new(),
+            ret_ty: None,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            effects_mask: EFF_PURE,
+            has_effects_clause: true,
+            body: Vec::new(),
+            span: Span { line: 1, col: 1 },
+        };
+        let const_ctx = VerifyCtx {
+            func: &const_fn,
+            forbid_unsafe,
+            fn_effects: &fn_effects,
+            extern_set: &extern_set,
+            enum_map: &enum_map,
+            recheck_depth: 0,
+        };
+        let mut const_vars: HashMap<String, VarInfo> = HashMap::new();
+        let mut const_frozen: HashSet<String> = HashSet::new();
+        for c in &prog.consts {
+            let info = check_expr(&c.value, &const_ctx, &const_vars, &mut const_frozen, &mut diags);
+            const_vars.insert(
+                c.name.clone(),
+                VarInfo {
+                    mutable: false,
+                    security: info.security,
+                    closure: info.closure,
+                },
+            );
+        }
+    }
+
     for f in &prog.functions {
         let mut vars: HashMap<String, VarInfo> = HashMap::new();
         for p in &f.params {
@@ -34,50 +132,46 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                 VarInfo {
                     mutable: false,
                     security: p.ty.security.clone(),
+                    closure: None,
                 },
             );
         }
         let mut frozen_islands: HashSet<String> = HashSet::new();
-
-        check_stmts(
-            &f.body,
-            f,
+        let ctx = VerifyCtx {
+            func: f,
             forbid_unsafe,
-            &fn_effects,
-            &extern_set,
-            &enum_map,
-            &mut vars,
-            &mut frozen_islands,
-            &mut diags,
-        );
+            fn_effects: &fn_effects,
+            extern_set: &extern_set,
+            enum_map: &enum_map,
+            recheck_depth: 0,
+        };
+
+        let _ = check_stmts(&f.body, &ctx, &mut vars, &mut frozen_islands, &mut diags, false);
     }
 
     diags
 }
 
-#[allow(clippy::too_many_arguments)]
 fn check_stmts(
     stmts: &[Stmt],
-    func: &FnDecl,
-    forbid_unsafe: bool,
-    fn_effects: &HashMap<String, u32>,
-    extern_set: &HashSet<&str>,
-    enum_map: &HashMap<&str, Vec<&str>>,
+    ctx: &VerifyCtx<'_>,
     vars: &mut HashMap<String, VarInfo>,
     frozen_islands: &mut HashSet<String>,
     diags: &mut Vec<Diagnostic>,
-) {
-    for stmt in stmts {
+    is_value_block: bool,
+) -> Option<SecurityTag> {
+    let mut ret_sec: Option<SecurityTag> = None;
+
+    for (idx, stmt) in stmts.iter().enumerate() {
+        let is_last = idx + 1 == stmts.len();
         match stmt {
             Stmt::Let { name, mutable, ty, value, .. } => {
-                let inferred_sec = check_expr(
-                    value, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let val_info = check_expr(value, ctx, vars, frozen_islands, diags);
                 let declared_sec = ty
                     .as_ref()
                     .map(|t| t.security.clone())
                     .unwrap_or(SecurityTag::Plain);
-                let final_sec = match (&declared_sec, &inferred_sec) {
+                let final_sec = match (&declared_sec, &val_info.security) {
                     (SecurityTag::Trusted, SecurityTag::Tainted) => {
                         diags.push(Diagnostic {
                             code: ERR_TAINT.to_string(),
@@ -100,13 +194,12 @@ fn check_stmts(
                     VarInfo {
                         mutable: *mutable,
                         security: final_sec,
+                        closure: val_info.closure,
                     },
                 );
             }
             Stmt::Assign { name, value, span } => {
-                let sec = check_expr(
-                    value, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let val_info = check_expr(value, ctx, vars, frozen_islands, diags);
                 if let Some(info) = vars.get_mut(name) {
                     if !info.mutable {
                         diags.push(Diagnostic {
@@ -118,15 +211,26 @@ fn check_stmts(
                             fix: format!("선언부를 `let mut {} = ...;`로 변경하세요.", name),
                         });
                     }
-                    if sec != SecurityTag::Plain {
-                        info.security = sec;
+                    if info.security == SecurityTag::Trusted && val_info.security == SecurityTag::Tainted {
+                        diags.push(Diagnostic {
+                            code: ERR_TAINT.to_string(),
+                            id: "SN-SEC-001".to_string(),
+                            line: value.span().line,
+                            col: value.span().col,
+                            message: format!(
+                                "오염된(Tainted) 값을 검증 없이 Trusted 변수 '{}'에 재대입할 수 없습니다.",
+                                name
+                            ),
+                            fix: "`sanitize_i32(val, min, max)` 같은 살균 함수를 거쳐 Trusted<T>로 승격하세요.".to_string(),
+                        });
+                    } else if val_info.security != SecurityTag::Plain {
+                        info.security = val_info.security;
                     }
+                    info.closure = val_info.closure;
                 }
             }
             Stmt::FieldAssign { obj, value, span, .. } => {
-                let _ = check_expr(
-                    value, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let _ = check_expr(value, ctx, vars, frozen_islands, diags);
                 if let Some(info) = vars.get(obj) {
                     if !info.mutable {
                         diags.push(Diagnostic {
@@ -141,59 +245,48 @@ fn check_stmts(
                 }
             }
             Stmt::IndexAssign { obj, index, value, .. } => {
-                let _ = check_expr(
-                    index, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
-                let _ = check_expr(
-                    value, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let _ = check_expr(index, ctx, vars, frozen_islands, diags);
+                let _ = check_expr(value, ctx, vars, frozen_islands, diags);
                 let _ = obj;
             }
             Stmt::If { cond, then_body, else_body, .. } => {
-                let _ = check_expr(
-                    cond, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let _ = check_expr(cond, ctx, vars, frozen_islands, diags);
                 let mut then_vars = vars.clone();
                 let mut then_frozen = frozen_islands.clone();
-                check_stmts(
-                    then_body, func, forbid_unsafe, fn_effects, extern_set, enum_map,
-                    &mut then_vars, &mut then_frozen, diags,
-                );
+                if let Some(s) = check_stmts(then_body, ctx, &mut then_vars, &mut then_frozen, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
                 let mut else_vars = vars.clone();
                 let mut else_frozen = frozen_islands.clone();
-                check_stmts(
-                    else_body, func, forbid_unsafe, fn_effects, extern_set, enum_map,
-                    &mut else_vars, &mut else_frozen, diags,
-                );
+                if let Some(s) = check_stmts(else_body, ctx, &mut else_vars, &mut else_frozen, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
             }
             Stmt::While { cond, invariant, body, .. } => {
-                let _ = check_expr(
-                    cond, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let _ = check_expr(cond, ctx, vars, frozen_islands, diags);
                 if let Some(inv) = invariant {
-                    let _ = check_expr(
-                        inv, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                    );
+                    let _ = check_expr(inv, ctx, vars, frozen_islands, diags);
                 }
                 let mut loop_vars = vars.clone();
                 let mut loop_frozen = frozen_islands.clone();
-                check_stmts(
-                    body, func, forbid_unsafe, fn_effects, extern_set, enum_map,
-                    &mut loop_vars, &mut loop_frozen, diags,
-                );
+                if let Some(s) = check_stmts(body, ctx, &mut loop_vars, &mut loop_frozen, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
             }
-            Stmt::Loop { body, .. }
-            | Stmt::Defer { body, .. }
-            | Stmt::Region { body, .. } => {
+            Stmt::Loop { body, .. } | Stmt::Region { body, .. } => {
                 let mut inner_vars = vars.clone();
                 let mut inner_frozen = frozen_islands.clone();
-                check_stmts(
-                    body, func, forbid_unsafe, fn_effects, extern_set, enum_map,
-                    &mut inner_vars, &mut inner_frozen, diags,
-                );
+                if let Some(s) = check_stmts(body, ctx, &mut inner_vars, &mut inner_frozen, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
+            }
+            Stmt::Defer { body, .. } => {
+                let mut inner_vars = vars.clone();
+                let mut inner_frozen = frozen_islands.clone();
+                let _ = check_stmts(body, ctx, &mut inner_vars, &mut inner_frozen, diags, false);
             }
             Stmt::Unsafe { body, span } => {
-                if forbid_unsafe {
+                if ctx.forbid_unsafe {
                     diags.push(Diagnostic {
                         code: ERR_UNSAFE_FORBIDDEN.to_string(),
                         id: "SN-UNSAFE-001".to_string(),
@@ -205,15 +298,12 @@ fn check_stmts(
                 }
                 let mut inner_vars = vars.clone();
                 let mut inner_frozen = frozen_islands.clone();
-                check_stmts(
-                    body, func, forbid_unsafe, fn_effects, extern_set, enum_map,
-                    &mut inner_vars, &mut inner_frozen, diags,
-                );
+                if let Some(s) = check_stmts(body, ctx, &mut inner_vars, &mut inner_frozen, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
             }
             Stmt::Match { subject, arms, span } => {
-                let _ = check_expr(
-                    subject, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+                let _ = check_expr(subject, ctx, vars, frozen_islands, diags);
                 let mut has_wildcard = false;
                 let mut matched_enum: Option<&str> = None;
                 let mut covered: HashSet<&str> = HashSet::new();
@@ -231,21 +321,24 @@ fn check_stmts(
                             for b in bindings {
                                 arm_vars.insert(
                                     b.clone(),
-                                    VarInfo { mutable: false, security: SecurityTag::Plain },
+                                    VarInfo {
+                                        mutable: false,
+                                        security: SecurityTag::Plain,
+                                        closure: None,
+                                    },
                                 );
                             }
                         }
                     }
                     let mut arm_frozen = frozen_islands.clone();
-                    check_stmts(
-                        &arm.body, func, forbid_unsafe, fn_effects, extern_set, enum_map,
-                        &mut arm_vars, &mut arm_frozen, diags,
-                    );
+                    if let Some(s) = check_stmts(&arm.body, ctx, &mut arm_vars, &mut arm_frozen, diags, false) {
+                        combine_ret_sec(&mut ret_sec, s);
+                    }
                 }
 
                 if !has_wildcard {
                     if let Some(ename) = matched_enum {
-                        if let Some(all_vars) = enum_map.get(ename) {
+                        if let Some(all_vars) = ctx.enum_map.get(ename) {
                             let missing: Vec<&str> = all_vars
                                 .iter()
                                 .copied()
@@ -272,16 +365,24 @@ fn check_stmts(
                     }
                 }
             }
-            Stmt::Return { value: Some(v), .. } | Stmt::ExprStmt { expr: v, .. } => {
-                let _ = check_expr(
-                    v, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                );
+            Stmt::Return { value: Some(v), .. } => {
+                let info = check_expr(v, ctx, vars, frozen_islands, diags);
+                combine_ret_sec(&mut ret_sec, info.security);
             }
-            Stmt::Return { value: None, .. }
-            | Stmt::Break { .. }
-            | Stmt::Continue { .. } => {}
+            Stmt::Return { value: None, .. } => {
+                combine_ret_sec(&mut ret_sec, SecurityTag::Plain);
+            }
+            Stmt::ExprStmt { expr: v, .. } => {
+                let info = check_expr(v, ctx, vars, frozen_islands, diags);
+                if is_value_block && is_last {
+                    combine_ret_sec(&mut ret_sec, info.security);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
         }
     }
+
+    ret_sec
 }
 
 fn required_effect_for_builtin(name: &str) -> u32 {
@@ -296,7 +397,7 @@ fn required_effect_for_builtin(name: &str) -> u32 {
         "cslab_new" | "cslab_alloc" | "cslab_pin" | "cslab_unpin" | "cslab_collect_full"
         | "cslab_live_count" | "cslab_get_ptr" | "cslab_free" | "gcdom_new" => EFF_GC,
         "dll_open" | "dll_sym" | "dll_call0" | "dll_call1" | "dll_call2" | "dll_call3"
-        | "dll_call6" => EFF_FFI,
+        | "dll_call4" | "dll_call5" | "dll_call6" => EFF_FFI,
         _ => EFF_PURE,
     }
 }
@@ -314,29 +415,119 @@ fn effect_label(bit: u32) -> &'static str {
     }
 }
 
+/// 호출 지점의 실제 인자 보안 태그와 현재 동결 아일랜드 집합을 반영해 클로저 본문을 재검증한다.
+fn recheck_closure_call(
+    sig: &ClosureSig,
+    arg_secs: &[SecurityTag],
+    call_span: Span,
+    ctx: &VerifyCtx<'_>,
+    frozen_islands: &HashSet<String>,
+    diags: &mut Vec<Diagnostic>,
+) -> SecurityTag {
+    let mut call_vars: HashMap<String, VarInfo> = sig
+        .captured_vars
+        .iter()
+        .map(|(k, (mutable, sec))| {
+            (
+                k.clone(),
+                VarInfo {
+                    mutable: *mutable,
+                    security: sec.clone(),
+                    closure: None,
+                },
+            )
+        })
+        .collect();
+
+    for (idx, pname) in sig.params.iter().enumerate() {
+        let decl_sec = sig
+            .param_types
+            .get(idx)
+            .and_then(|t| t.as_ref())
+            .map(|t| t.security.clone())
+            .unwrap_or(SecurityTag::Plain);
+        let arg_sec = arg_secs.get(idx).cloned().unwrap_or(SecurityTag::Plain);
+        let psec = match (&decl_sec, &arg_sec) {
+            (SecurityTag::Trusted, SecurityTag::Tainted) => {
+                diags.push(Diagnostic {
+                    code: ERR_TAINT.to_string(),
+                    id: "SN-SEC-001".to_string(),
+                    line: call_span.line,
+                    col: call_span.col,
+                    message: format!(
+                        "오염된(Tainted) 인자를 클로저의 Trusted 파라미터 '{}'에 전달할 수 없습니다.",
+                        pname
+                    ),
+                    fix: "`sanitize_i32(...)`로 살균된 Trusted<T> 값을 전달하세요.".to_string(),
+                });
+                SecurityTag::Trusted
+            }
+            (SecurityTag::Plain, sec) => sec.clone(),
+            (sec, SecurityTag::Plain) => sec.clone(),
+            _ => merge_security(decl_sec, arg_sec),
+        };
+        call_vars.insert(
+            pname.clone(),
+            VarInfo {
+                mutable: false,
+                security: psec,
+                closure: None,
+            },
+        );
+    }
+
+    let mut call_frozen = frozen_islands.clone();
+    let mut tmp_diags = Vec::new();
+    let next_ctx = VerifyCtx {
+        recheck_depth: ctx.recheck_depth + 1,
+        ..*ctx
+    };
+    let ret_sec = check_stmts(
+        &sig.body,
+        &next_ctx,
+        &mut call_vars,
+        &mut call_frozen,
+        &mut tmp_diags,
+        true,
+    )
+    .unwrap_or(SecurityTag::Plain);
+
+    for d in tmp_diags {
+        let dup = diags
+            .iter()
+            .any(|e| e.code == d.code && e.line == d.line && e.col == d.col);
+        if !dup {
+            diags.push(d);
+        }
+    }
+    ret_sec
+}
+
 fn check_expr(
     expr: &Expr,
-    func: &FnDecl,
-    fn_effects: &HashMap<String, u32>,
-    extern_set: &HashSet<&str>,
+    ctx: &VerifyCtx<'_>,
     vars: &HashMap<String, VarInfo>,
     frozen_islands: &mut HashSet<String>,
     diags: &mut Vec<Diagnostic>,
-) -> SecurityTag {
+) -> ExprInfo {
     match expr {
         Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::Str { .. } => {
-            SecurityTag::Plain
+            ExprInfo::plain()
         }
         Expr::Ident { name, .. } => vars
             .get(name)
-            .map(|v| v.security.clone())
-            .unwrap_or(SecurityTag::Plain),
+            .map(|v| ExprInfo {
+                security: v.security.clone(),
+                closure: v.closure.clone(),
+            })
+            .unwrap_or_else(ExprInfo::plain),
         Expr::Unary { operand, .. } => {
-            check_expr(operand, func, fn_effects, extern_set, vars, frozen_islands, diags)
+            let info = check_expr(operand, ctx, vars, frozen_islands, diags);
+            ExprInfo::with_sec(info.security)
         }
         Expr::Binary { op, left, right, span } => {
-            let ls = check_expr(left, func, fn_effects, extern_set, vars, frozen_islands, diags);
-            let rs = check_expr(right, func, fn_effects, extern_set, vars, frozen_islands, diags);
+            let ls = check_expr(left, ctx, vars, frozen_islands, diags).security;
+            let rs = check_expr(right, ctx, vars, frozen_islands, diags).security;
             if matches!(op, BinOp::Div | BinOp::Rem) {
                 if let Expr::Int { value: 0, .. } = right.as_ref() {
                     diags.push(Diagnostic {
@@ -349,20 +540,36 @@ fn check_expr(
                     });
                 }
             }
-            if ls == SecurityTag::Secret || rs == SecurityTag::Secret {
+            let sec = if ls == SecurityTag::Secret || rs == SecurityTag::Secret {
                 SecurityTag::Secret
             } else if ls == SecurityTag::Tainted || rs == SecurityTag::Tainted {
                 SecurityTag::Tainted
             } else {
                 SecurityTag::Plain
-            }
+            };
+            ExprInfo::with_sec(sec)
         }
         Expr::Call { callee, args, span } => {
             let mut arg_secs = Vec::with_capacity(args.len());
             for a in args {
-                arg_secs.push(check_expr(
-                    a, func, fn_effects, extern_set, vars, frozen_islands, diags,
-                ));
+                arg_secs.push(check_expr(a, ctx, vars, frozen_islands, diags).security);
+            }
+
+            // 로컬 클로저 변수 호출인 경우 호출 시점 인자 보안 태그·동결 아일랜드로 재검증한다.
+            if let Some(var_info) = vars.get(callee) {
+                if let Some(sig) = &var_info.closure {
+                    let has_sensitive_arg = arg_secs
+                        .iter()
+                        .any(|s| matches!(s, SecurityTag::Secret | SecurityTag::Tainted));
+                    let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH
+                        && (has_sensitive_arg || !frozen_islands.is_empty())
+                    {
+                        recheck_closure_call(sig, &arg_secs, *span, ctx, frozen_islands, diags)
+                    } else {
+                        sig.return_sec.clone()
+                    };
+                    return ExprInfo::with_sec(ret_sec);
+                }
             }
 
             // 1) Secret<T> 출력 유출 차단 (E82)
@@ -426,15 +633,15 @@ fn check_expr(
             }
 
             // 4) 이펙트 검증 (E47 / E92)
-            let needed = if let Some(&fe) = fn_effects.get(callee) {
+            let needed = if let Some(&fe) = ctx.fn_effects.get(callee) {
                 fe
-            } else if extern_set.contains(callee.as_str()) {
+            } else if ctx.extern_set.contains(callee.as_str()) {
                 EFF_FFI
             } else {
                 required_effect_for_builtin(callee)
             };
 
-            let missing = needed & !func.effects_mask;
+            let missing = needed & !ctx.func.effects_mask;
             if missing != 0 {
                 if (missing & EFF_GC) != 0 {
                     diags.push(Diagnostic {
@@ -444,9 +651,9 @@ fn check_expr(
                         col: span.col,
                         message: format!(
                             "함수 `{}`가 `effects {{ gc }}` 선언 없이 Tier 3 Micro-GC API `{}`를 호출했습니다.",
-                            func.name, callee
+                            ctx.func.name, callee
                         ),
-                        fix: format!("함수 시그니처에 `effects {{ ..., gc }}`를 추가하세요."),
+                        fix: "함수 시그니처에 `effects { ..., gc }`를 추가하세요.".to_string(),
                     });
                 } else {
                     let mut names = Vec::new();
@@ -462,7 +669,7 @@ fn check_expr(
                         col: span.col,
                         message: format!(
                             "함수 `{}`에서 선언되지 않은 이펙트({})가 필요한 `{}`를 호출했습니다.",
-                            func.name,
+                            ctx.func.name,
                             names.join(", "),
                             callee
                         ),
@@ -471,58 +678,149 @@ fn check_expr(
                 }
             }
 
+            // 5) `dll_call*` 간접 콜백 경유 클로저 호출도 인자 보안 태그·동결 아일랜드로 재검증한다.
+            if matches!(
+                callee.as_str(),
+                "dll_call0"
+                    | "dll_call1"
+                    | "dll_call2"
+                    | "dll_call3"
+                    | "dll_call4"
+                    | "dll_call5"
+                    | "dll_call6"
+            ) {
+                if let Some(Expr::Ident { name, .. }) = args.first() {
+                    if let Some(sig) = vars.get(name).and_then(|v| v.closure.as_deref()) {
+                        let rest_secs = &arg_secs[1..];
+                        let has_sensitive = rest_secs
+                            .iter()
+                            .any(|s| matches!(s, SecurityTag::Secret | SecurityTag::Tainted));
+                        let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH
+                            && (has_sensitive || !frozen_islands.is_empty())
+                        {
+                            recheck_closure_call(sig, rest_secs, *span, ctx, frozen_islands, diags)
+                        } else {
+                            sig.return_sec.clone()
+                        };
+                        return ExprInfo::with_sec(ret_sec);
+                    }
+                }
+            }
+
             if callee == "sanitize_i32" {
-                SecurityTag::Trusted
+                ExprInfo::with_sec(SecurityTag::Trusted)
             } else {
-                SecurityTag::Plain
+                ExprInfo::plain()
             }
         }
-        Expr::CallExpr { callee, args, .. } => {
-            let _ = check_expr(callee, func, fn_effects, extern_set, vars, frozen_islands, diags);
+        Expr::CallExpr { callee, args, span } => {
+            let callee_info = check_expr(callee, ctx, vars, frozen_islands, diags);
+            let mut arg_secs = Vec::with_capacity(args.len());
             for a in args {
-                let _ = check_expr(a, func, fn_effects, extern_set, vars, frozen_islands, diags);
+                arg_secs.push(check_expr(a, ctx, vars, frozen_islands, diags).security);
             }
-            SecurityTag::Plain
+            if let Some(sig) = callee_info.closure {
+                let has_sensitive_arg = arg_secs
+                    .iter()
+                    .any(|s| matches!(s, SecurityTag::Secret | SecurityTag::Tainted));
+                let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH
+                    && (has_sensitive_arg || !frozen_islands.is_empty())
+                {
+                    recheck_closure_call(&sig, &arg_secs, *span, ctx, frozen_islands, diags)
+                } else {
+                    sig.return_sec
+                };
+                return ExprInfo::with_sec(ret_sec);
+            }
+            ExprInfo::plain()
         }
         Expr::Field { obj, .. } => {
-            check_expr(obj, func, fn_effects, extern_set, vars, frozen_islands, diags)
+            let info = check_expr(obj, ctx, vars, frozen_islands, diags);
+            ExprInfo::with_sec(info.security)
         }
         Expr::Index { obj, index, .. } => {
-            let _ = check_expr(index, func, fn_effects, extern_set, vars, frozen_islands, diags);
-            check_expr(obj, func, fn_effects, extern_set, vars, frozen_islands, diags)
+            let _ = check_expr(index, ctx, vars, frozen_islands, diags);
+            let info = check_expr(obj, ctx, vars, frozen_islands, diags);
+            ExprInfo::with_sec(info.security)
         }
         Expr::ArrayLit { items, .. } => {
+            let mut agg = SecurityTag::Plain;
             for item in items {
-                let _ = check_expr(item, func, fn_effects, extern_set, vars, frozen_islands, diags);
+                let s = check_expr(item, ctx, vars, frozen_islands, diags).security;
+                if s == SecurityTag::Secret || s == SecurityTag::Tainted {
+                    agg = merge_security(agg, s);
+                }
             }
-            SecurityTag::Plain
+            ExprInfo::with_sec(agg)
         }
         Expr::StructLit { fields, .. } => {
+            let mut agg = SecurityTag::Plain;
             for (_, v) in fields {
-                let _ = check_expr(v, func, fn_effects, extern_set, vars, frozen_islands, diags);
+                let s = check_expr(v, ctx, vars, frozen_islands, diags).security;
+                if s == SecurityTag::Secret || s == SecurityTag::Tainted {
+                    agg = merge_security(agg, s);
+                }
             }
-            SecurityTag::Plain
+            ExprInfo::with_sec(agg)
         }
         Expr::EnumLit { args, .. } => {
+            let mut agg = SecurityTag::Plain;
             for a in args {
-                let _ = check_expr(a, func, fn_effects, extern_set, vars, frozen_islands, diags);
+                let s = check_expr(a, ctx, vars, frozen_islands, diags).security;
+                if s == SecurityTag::Secret || s == SecurityTag::Tainted {
+                    agg = merge_security(agg, s);
+                }
             }
-            SecurityTag::Plain
+            ExprInfo::with_sec(agg)
         }
         Expr::IfExpr { cond, then_branch, else_branch, .. } => {
-            let _ = check_expr(cond, func, fn_effects, extern_set, vars, frozen_islands, diags);
+            let _ = check_expr(cond, ctx, vars, frozen_islands, diags);
             let mut tv = vars.clone();
             let mut tf = frozen_islands.clone();
-            check_stmts(
-                then_branch, func, false, fn_effects, extern_set, &HashMap::new(), &mut tv, &mut tf, diags,
-            );
+            let ts = check_stmts(then_branch, ctx, &mut tv, &mut tf, diags, true)
+                .unwrap_or(SecurityTag::Plain);
             let mut ev = vars.clone();
             let mut ef = frozen_islands.clone();
-            check_stmts(
-                else_branch, func, false, fn_effects, extern_set, &HashMap::new(), &mut ev, &mut ef, diags,
-            );
-            SecurityTag::Plain
+            let es = check_stmts(else_branch, ctx, &mut ev, &mut ef, diags, true)
+                .unwrap_or(SecurityTag::Plain);
+            ExprInfo::with_sec(merge_security(ts, es))
         }
-        Expr::Closure { .. } => SecurityTag::Plain,
+        Expr::Closure { params, param_types, body, .. } => {
+            // 클로저 파라미터 바인딩과 본문 문장/표현식 전체를 정밀 재귀 검사한다.
+            let mut closure_vars = vars.clone();
+            for (idx, pname) in params.iter().enumerate() {
+                let psec = param_types
+                    .get(idx)
+                    .and_then(|t| t.as_ref())
+                    .map(|t| t.security.clone())
+                    .unwrap_or(SecurityTag::Plain);
+                closure_vars.insert(
+                    pname.clone(),
+                    VarInfo {
+                        mutable: false,
+                        security: psec,
+                        closure: None,
+                    },
+                );
+            }
+            let mut closure_frozen = frozen_islands.clone();
+            let return_sec = check_stmts(body, ctx, &mut closure_vars, &mut closure_frozen, diags, true)
+                .unwrap_or(SecurityTag::Plain);
+
+            let captured_vars: HashMap<String, (bool, SecurityTag)> = vars
+                .iter()
+                .map(|(k, v)| (k.clone(), (v.mutable, v.security.clone())))
+                .collect();
+            ExprInfo {
+                security: SecurityTag::Plain,
+                closure: Some(Box::new(ClosureSig {
+                    params: params.clone(),
+                    param_types: param_types.clone(),
+                    body: body.clone(),
+                    captured_vars,
+                    return_sec,
+                })),
+            }
+        }
     }
 }

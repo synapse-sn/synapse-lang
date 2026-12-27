@@ -1,0 +1,120 @@
+// std/snn_deep.sn 바이너리 역직렬화 보안 경계 회귀 테스트 (tests/snn_deep_sec_bounds_test.sn)
+// 검증:
+//  1) 유효 FNV-64 체크섬 + 악의적 dims=[4096, 4096] (16MB > 8MB 버퍼) OOB 조작 파일 거부 (0 반환, 크래시 0)
+//  2) 유효 FNV-64 체크섬 + 악의적 스킵 인덱스 fl=999 / tl=1000 NULL-proj 크래시 조작 파일 거부 (0 반환)
+
+use std.snn_deep;
+
+fn make_and_test_oob_snq4() -> i64 effects { fs_read, fs_write, mem } {
+  let path = "build/test_malformed_oob.snq4";
+  let buf = mem_alloc(256);
+  let mut i = 0;
+  while i < 256 { mem_set_u8(buf, i, 0); i = i + 1; }
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'Q'); mem_set_u8(buf, 3, '4');
+  dsnn_put_i64(buf, 8, 2);     // nl = 2
+  dsnn_put_i64(buf, 16, 0);    // ns = 0
+  dsnn_put_i64(buf, 24, 4096); // dim[0] = 4096
+  dsnn_put_i64(buf, 32, 4096); // dim[1] = 4096 (wn = 16,777,216 > 8MB!)
+  // 120B 페이로드 + 8B 유효 FNV-64 체크섬
+  let csum = dsnn_fnv64(buf, 0, 120);
+  dsnn_put_i64(buf, 120, csum);
+  fs_write_bytes(path, buf, 128);
+  mem_free(buf);
+
+  let m1 = dsnn_load_quant_i8(path);
+  let m2 = dsnn_load_quant_i8_infer(path);
+  if m1 != 0 { dsnn_free(m1); return 101; }
+  if m2 != 0 { dsnn_free(m2); return 102; }
+  return 0;
+}
+
+fn make_and_test_bad_skip_snq4() -> i64 effects { fs_read, fs_write, mem } {
+  let path = "build/test_malformed_skip.snq4";
+  let buf = mem_alloc(512);
+  let mut i = 0;
+  while i < 512 { mem_set_u8(buf, i, 0); i = i + 1; }
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'Q'); mem_set_u8(buf, 3, '4');
+  dsnn_put_i64(buf, 8, 2);  // nl = 2
+  dsnn_put_i64(buf, 16, 1); // ns = 1 (악성 스킵 1개)
+  dsnn_put_i64(buf, 24, 2); // dim[0] = 2
+  dsnn_put_i64(buf, 32, 2); // dim[1] = 2
+  // layer 1: 80B header (off 40..120) + 4B weights (off 120..124) + 16B bias (off 124..140)
+  // skip 0 (off 140..172): fl=999, tl=1000, sscale=65536, has_p=1
+  dsnn_put_i64(buf, 140, 999);
+  dsnn_put_i64(buf, 148, 1000);
+  dsnn_put_i64(buf, 156, 65536);
+  dsnn_put_i64(buf, 164, 1);
+  let csum = dsnn_fnv64(buf, 0, 200);
+  dsnn_put_i64(buf, 200, csum);
+  fs_write_bytes(path, buf, 208);
+  mem_free(buf);
+
+  let m1 = dsnn_load_quant_i8(path);
+  let m2 = dsnn_load_quant_i8_infer(path);
+  if m1 != 0 { dsnn_free(m1); return 201; }
+  if m2 != 0 { dsnn_free(m2); return 202; }
+  return 0;
+}
+
+fn make_and_test_oob_sns4() -> i64 effects { fs_read, fs_write, mem } {
+  let path = "build/test_malformed_oob.sns4";
+  let buf = mem_alloc(256);
+  let mut i = 0;
+  while i < 256 { mem_set_u8(buf, i, 0); i = i + 1; }
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'S'); mem_set_u8(buf, 3, '4');
+  dsnn_put_i64(buf, 8, 2);     // nl = 2
+  dsnn_put_i64(buf, 16, 0);    // ns = 0
+  dsnn_put_i64(buf, 24, 1024); // hlr
+  dsnn_put_i64(buf, 32, 4096); // dim[0] = 4096
+  dsnn_put_i64(buf, 40, 4096); // dim[1] = 4096 (wn=16M > 상한 & 128MB > buf)
+  let csum = dsnn_fnv64(buf, 0, 128);
+  dsnn_put_i64(buf, 128, csum);
+  fs_write_bytes(path, buf, 136);
+  mem_free(buf);
+
+  let m = dsnn_load(path);
+  fs_remove(path);
+  if m != 0 { dsnn_free(m); return 301; }
+  return 0;
+}
+
+fn make_and_test_bad_skip_sns4() -> i64 effects { fs_read, fs_write, mem } {
+  let path = "build/test_malformed_skip.sns4";
+  let buf = mem_alloc(512);
+  let mut i = 0;
+  while i < 512 { mem_set_u8(buf, i, 0); i = i + 1; }
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'S'); mem_set_u8(buf, 3, '4');
+  dsnn_put_i64(buf, 8, 2);     // nl = 2
+  dsnn_put_i64(buf, 16, 1);    // ns = 1
+  dsnn_put_i64(buf, 24, 1024); // hlr
+  dsnn_put_i64(buf, 32, 2);    // dim[0] = 2
+  dsnn_put_i64(buf, 40, 2);    // dim[1] = 2
+  // layer 1: 72B hdr (48..120) + 4*8=32B w (120..152) + 2*8=16B b (152..168)
+  // skip 0 (168..200): fl=999, tl=1000, sscale=65536, has_p=1
+  dsnn_put_i64(buf, 168, 999);
+  dsnn_put_i64(buf, 176, 1000);
+  dsnn_put_i64(buf, 184, 65536);
+  dsnn_put_i64(buf, 192, 1);
+  let csum = dsnn_fnv64(buf, 0, 240);
+  dsnn_put_i64(buf, 240, csum);
+  fs_write_bytes(path, buf, 248);
+  mem_free(buf);
+
+  let m = dsnn_load(path);
+  fs_remove(path);
+  if m != 0 { dsnn_free(m); return 401; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, mem } {
+  let r1 = make_and_test_oob_snq4();
+  if r1 != 0 { return r1; }
+  let r2 = make_and_test_bad_skip_snq4();
+  if r2 != 0 { return r2; }
+  let r3 = make_and_test_oob_sns4();
+  if r3 != 0 { return r3; }
+  let r4 = make_and_test_bad_skip_sns4();
+  if r4 != 0 { return r4; }
+  print_i64(7777);
+  return 0;
+}

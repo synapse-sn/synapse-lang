@@ -1,15 +1,19 @@
 //! `#[cfg(...)]` 조건부 컴파일 전처리기 (줄 번호 100% 보존)
 //! 브라우저 WASM 샌드박스 환경: `vm = true`, `engine = "vm"`, `target_os = "wasm"`, `target_arch = "wasm32"`
 
-pub fn expand_cfg(source: &str) -> String {
+use crate::ast::Diagnostic;
+use crate::config::{ERR_PARSE, MAX_PARSE_DEPTH};
+
+pub fn expand_cfg(source: &str) -> Result<String, Diagnostic> {
     if !source.contains("#[cfg(") {
-        return source.to_string();
+        return Ok(source.to_string());
     }
 
     let bytes = source.as_bytes();
     let n = bytes.len();
     let mut out = String::with_capacity(n);
     let mut i = 0usize;
+    let mut line = 1usize;
 
     while i < n {
         let ch = bytes[i];
@@ -17,7 +21,13 @@ pub fn expand_cfg(source: &str) -> String {
             let start = i;
             i += 1;
             while i < n && bytes[i] != b'"' {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
                 if bytes[i] == b'\\' && i + 1 < n {
+                    if bytes[i + 1] == b'\n' {
+                        line += 1;
+                    }
                     i += 2;
                 } else {
                     i += 1;
@@ -41,6 +51,9 @@ pub fn expand_cfg(source: &str) -> String {
             let start = i;
             i += 2;
             while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
                 i += 1;
             }
             if i + 1 < n {
@@ -53,11 +66,12 @@ pub fn expand_cfg(source: &str) -> String {
             if let Some(br_end) = skip_balanced(bytes, i + 1, b'[', b']') {
                 let inner = source[i + 6..br_end.saturating_sub(1)].trim();
                 let pred = inner.strip_suffix(')').unwrap_or(inner).trim();
-                let active = eval_pred(pred);
+                let active = eval_pred(pred, 0, line)?;
 
                 for &b in &bytes[i..br_end] {
                     if b == b'\n' {
                         out.push('\n');
+                        line += 1;
                     }
                 }
                 if active {
@@ -67,6 +81,7 @@ pub fn expand_cfg(source: &str) -> String {
                     for &b in &bytes[br_end..item_end] {
                         if b == b'\n' {
                             out.push('\n');
+                            line += 1;
                         }
                     }
                     i = item_end;
@@ -75,6 +90,9 @@ pub fn expand_cfg(source: &str) -> String {
             }
         }
         if let Some(c) = source[i..].chars().next() {
+            if c == '\n' {
+                line += 1;
+            }
             out.push(c);
             i += c.len_utf8();
         } else {
@@ -82,38 +100,61 @@ pub fn expand_cfg(source: &str) -> String {
         }
     }
 
-    out
+    Ok(out)
 }
 
-fn eval_pred(raw: &str) -> bool {
+fn eval_pred(raw: &str, depth: usize, line: usize) -> Result<bool, Diagnostic> {
+    if depth >= MAX_PARSE_DEPTH {
+        return Err(Diagnostic {
+            code: ERR_PARSE.to_string(),
+            id: "E_CFG_DEPTH_EXCEEDED".to_string(),
+            line,
+            col: 1,
+            message: format!(
+                "`#[cfg(...)]` 조건식 중첩 깊이가 안전 상한({})을 초과했습니다.",
+                MAX_PARSE_DEPTH
+            ),
+            fix: "과도하게 중첩된 `not(...)`/`all(...)`/`any(...)` 조건식을 단순화하세요.".to_string(),
+        });
+    }
     let s = raw.trim();
     if let Some(inner) = strip_call(s, "not") {
-        return !eval_pred(inner);
+        return Ok(!eval_pred(inner, depth + 1, line)?);
     }
     if let Some(inner) = strip_call(s, "all") {
-        return split_args(inner).into_iter().all(eval_pred);
+        for arg in split_args(inner) {
+            if !eval_pred(arg, depth + 1, line)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
     }
     if let Some(inner) = strip_call(s, "any") {
-        return split_args(inner).into_iter().any(eval_pred);
+        for arg in split_args(inner) {
+            if eval_pred(arg, depth + 1, line)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
     if s == "vm" {
-        return true;
+        return Ok(true);
     }
     if s == "aot" {
-        return false;
+        return Ok(false);
     }
     if let Some((k, v)) = s.split_once('=') {
         let key = k.trim();
         let val = v.trim().trim_matches('"');
-        return match key {
+        return Ok(match key {
             "engine" => val == "vm",
             "target_os" => val == "wasm" || val == "wasi",
             "target_arch" => val == "wasm32",
             "target_env" => val == "wasm",
             _ => false,
-        };
+        });
     }
-    false
+    Ok(false)
 }
 
 fn strip_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {

@@ -13,7 +13,8 @@ pub mod vm;
 
 use std::cell::RefCell;
 
-use config::{DEFAULT_MAX_STEPS, MAX_ALLOWED_STEPS};
+use ast::Diagnostic;
+use config::{DEFAULT_MAX_STEPS, ERR_PARSE, MAX_ALLOWED_STEPS, MAX_SOURCE_BYTES};
 use json::serialize_response;
 use lexer::tokenize;
 use parser::Parser;
@@ -31,7 +32,24 @@ pub fn execute_source(source: &str, mode: u32, flags: u32, max_steps: u64) -> St
     let leak_fail = (flags & 2) != 0;
     let mode_label = if mode == 1 { "verify" } else { "run" };
 
-    let expanded = expand_cfg(source);
+    if source.len() > MAX_SOURCE_BYTES {
+        let diag = Diagnostic {
+            code: ERR_PARSE.to_string(),
+            id: "E_SOURCE_TOO_LARGE".to_string(),
+            line: 1,
+            col: 1,
+            message: format!("소스 크기({}B)가 플레이그라운드 허용 상한({}B)을 초과했습니다.", source.len(), MAX_SOURCE_BYTES),
+            fix: "코드 크기를 줄이거나 로컬 CLI(snc)에서 실행하세요.".to_string(),
+        };
+        return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, 0);
+    }
+
+    let expanded = match expand_cfg(source) {
+        Ok(s) => s,
+        Err(diag) => {
+            return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, 0);
+        }
+    };
     let tokens = match tokenize(&expanded) {
         Ok(t) => t,
         Err(diag) => {
@@ -234,5 +252,538 @@ pub fn main() -> i64 effects { io, mem } {
         let out = execute_source(src, 0, 3, 100_000);
         assert!(out.contains("\"ok\":true"), "out={out}");
         assert!(out.contains("\"stdout\":\"123\\n\""), "out={out}");
+    }
+
+    #[test]
+    fn test_closure_forbid_unsafe_blocked() {
+        let src = r#"
+pub fn main() -> i64 effects { pure } {
+  let f = |x| {
+    unsafe {
+      return x + 1;
+    }
+  };
+  return f(41);
+}
+"#;
+        let out = execute_source(src, 1, 1, 0);
+        assert!(out.contains("\"ok\":false"), "out={out}");
+        assert!(out.contains("\"code\":\"E86\""), "out={out}");
+
+        // 중첩 클로저 내부의 unsafe 블록도 차단되어야 한다.
+        let nested = r#"
+pub fn main() -> i64 effects { pure } {
+  let f = || {
+    let g = || {
+      unsafe { return 7; }
+    };
+    return g();
+  };
+  return f();
+}
+"#;
+        let out2 = execute_source(nested, 1, 1, 0);
+        assert!(out2.contains("\"ok\":false"), "out2={out2}");
+        assert!(out2.contains("\"code\":\"E86\""), "out2={out2}");
+    }
+
+    #[test]
+    fn test_closure_secret_tainted_effect_frozen_blocked() {
+        // 1) 캡처된 Secret 출력 유출 차단 (E82)
+        let secret_cap = r#"
+fn leak(token: Secret<i64>) -> i64 effects { io } {
+  let f = || { print_i64(token); };
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(99); }
+"#;
+        let out1 = execute_source(secret_cap, 1, 1, 0);
+        assert!(out1.contains("\"code\":\"E82\""), "out1={out1}");
+
+        // 2) 클로저 타입 명시 Secret 파라미터 유출 차단 (E82)
+        let secret_param = r#"
+pub fn main() -> i64 effects { io } {
+  let f = |tok: Secret<i64>| { print_i64(tok); };
+  return 0;
+}
+"#;
+        let out2 = execute_source(secret_param, 1, 1, 0);
+        assert!(out2.contains("\"code\":\"E82\""), "out2={out2}");
+
+        // 3) 클로저 인자 전달 및 반환 경유 Secret 유출 차단 (E82)
+        let secret_call = r#"
+fn leak(token: Secret<i64>) -> i64 effects { io } {
+  let f = |x| { print_i64(x); };
+  f(token);
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(7); }
+"#;
+        let out3 = execute_source(secret_call, 1, 1, 0);
+        assert!(out3.contains("\"code\":\"E82\""), "out3={out3}");
+
+        let secret_ret = r#"
+fn leak(token: Secret<i64>) -> i64 effects { io } {
+  let f = || token;
+  print_i64(f());
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(7); }
+"#;
+        let out4 = execute_source(secret_ret, 1, 1, 0);
+        assert!(out4.contains("\"code\":\"E82\""), "out4={out4}");
+
+        // 3b) 즉시 호출 클로저(IIFE) 및 항등 클로저 경유 Secret 유출 차단 (E82)
+        let secret_iife = r#"
+fn leak(token: Secret<i64>) -> i64 effects { io } {
+  (|x| print_i64(x))(token);
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(7); }
+"#;
+        let out4b = execute_source(secret_iife, 1, 1, 0);
+        assert!(out4b.contains("\"code\":\"E82\""), "out4b={out4b}");
+
+        let secret_id = r#"
+fn leak(token: Secret<i64>) -> i64 effects { io } {
+  let id = |x| x;
+  print_i64(id(token));
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(7); }
+"#;
+        let out4c = execute_source(secret_id, 1, 1, 0);
+        assert!(out4c.contains("\"code\":\"E82\""), "out4c={out4c}");
+
+        // 4) 클로저 내부 Tainted 싱크 및 Trusted 대입 차단 (E81)
+        let taint_cap = r#"
+fn bad(raw: Tainted<i64>) -> i64 effects { mem } {
+  let f = || { return mem_alloc(raw); };
+  return f();
+}
+pub fn main() -> i64 effects { mem } { return bad(16); }
+"#;
+        let out5 = execute_source(taint_cap, 1, 1, 0);
+        assert!(out5.contains("\"code\":\"E81\""), "out5={out5}");
+
+        let taint_param = r#"
+pub fn main() -> i64 effects { pure } {
+  let f = |raw: Tainted<i64>| {
+    let ok: Trusted<i64> = raw;
+    return ok;
+  };
+  return 0;
+}
+"#;
+        let out6 = execute_source(taint_param, 1, 1, 0);
+        assert!(out6.contains("\"code\":\"E81\""), "out6={out6}");
+
+        // 5) 클로저 내부 이펙트 위반 차단 (E47, E92)
+        let eff_io = r#"
+pub fn main() -> i64 effects { pure } {
+  let f = || { print_i64(1); };
+  return 0;
+}
+"#;
+        let out7 = execute_source(eff_io, 1, 1, 0);
+        assert!(out7.contains("\"code\":\"E47\""), "out7={out7}");
+
+        let eff_gc = r#"
+pub fn main() -> i64 effects { mem } {
+  let f = || { return cslab_new(8, 16); };
+  return 0;
+}
+"#;
+        let out8 = execute_source(eff_gc, 1, 1, 0);
+        assert!(out8.contains("\"code\":\"E92\""), "out8={out8}");
+
+        // 6) 클로저 내부 동결 아일랜드 변조 차단 (E91 — 정의 전 동결 및 호출 전 동결 모두)
+        let frozen_before = r#"
+pub fn main() -> i64 effects { mem } {
+  let isl = island_new(4096);
+  freeze(isl);
+  let f = || { return island_alloc(isl, 16); };
+  return 0;
+}
+"#;
+        let out9 = execute_source(frozen_before, 1, 1, 0);
+        assert!(out9.contains("\"code\":\"E91\""), "out9={out9}");
+
+        let frozen_after = r#"
+pub fn main() -> i64 effects { mem } {
+  let isl = island_new(4096);
+  let f = || { return island_alloc(isl, 16); };
+  freeze(isl);
+  return f();
+}
+"#;
+        let out10 = execute_source(frozen_after, 1, 1, 0);
+        assert!(out10.contains("\"code\":\"E91\""), "out10={out10}");
+    }
+
+    #[test]
+    fn test_if_expr_forbid_unsafe_and_enum_exhaustive_blocked() {
+        let unsafe_if = r#"
+pub fn main() -> i64 effects { pure } {
+  let v = if true { unsafe { 1 } } else { 0 };
+  return v;
+}
+"#;
+        let out1 = execute_source(unsafe_if, 1, 1, 0);
+        assert!(out1.contains("\"ok\":false"), "out1={out1}");
+        assert!(out1.contains("\"code\":\"E86\""), "out1={out1}");
+
+        let non_exhaustive_if = r#"
+enum Mode { Fast, Safe }
+pub fn main() -> i64 effects { pure } {
+  let v = if true {
+    match Mode::Fast {
+      Mode::Fast => { 1 }
+    }
+    1
+  } else {
+    0
+  };
+  return v;
+}
+"#;
+        let out2 = execute_source(non_exhaustive_if, 1, 1, 0);
+        assert!(out2.contains("\"ok\":false"), "out2={out2}");
+        assert!(out2.contains("\"code\":\"E83\""), "out2={out2}");
+
+        let secret_if = r#"
+fn leak(tok: Secret<i64>) -> i64 effects { io } {
+  let v = if true { tok } else { 0 };
+  print_i64(v);
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(5); }
+"#;
+        let out3 = execute_source(secret_if, 1, 1, 0);
+        assert!(out3.contains("\"code\":\"E82\""), "out3={out3}");
+    }
+
+    #[test]
+    fn test_vm_resolve_slot_cross_slot_and_wraparound_blocked() {
+        // 1) 정방향 1 MiB 타 슬롯 교차 읽기 차단
+        let cross_fwd = r#"
+pub fn main() -> i64 effects { mem } {
+  let p0 = mem_alloc(16);
+  let p1 = mem_alloc(16);
+  mem_set_i64(p1, 0, 777);
+  let stolen = mem_get_i64(p0, 131072);
+  mem_free(p0);
+  mem_free(p1);
+  return stolen;
+}
+"#;
+        let out1 = execute_source(cross_fwd, 0, 3, 100_000);
+        assert!(out1.contains("\"exitCode\":109"), "out1={out1}");
+        assert!(out1.contains("E_VM_OOB"), "out1={out1}");
+
+        // 2) 역방향 1 MiB 타 슬롯 교차 쓰기 차단
+        let cross_bwd = r#"
+pub fn main() -> i64 effects { mem } {
+  let p0 = mem_alloc(16);
+  let p1 = mem_alloc(16);
+  mem_set_i64(p1, -131072, 999);
+  mem_free(p0);
+  mem_free(p1);
+  return 0;
+}
+"#;
+        let out2 = execute_source(cross_bwd, 0, 3, 100_000);
+        assert!(out2.contains("\"exitCode\":109"), "out2={out2}");
+        assert!(out2.contains("E_VM_OOB"), "out2={out2}");
+
+        // 3) 인덱스 * 8 오버플로 차단
+        let scale_ovf = r#"
+pub fn main() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  let v = mem_get_i64(p, 0x2000000000000000);
+  mem_free(p);
+  return v;
+}
+"#;
+        let out3 = execute_source(scale_ovf, 0, 3, 100_000);
+        assert!(out3.contains("\"exitCode\":109"), "out3={out3}");
+        assert!(out3.contains("E_VM_OOB"), "out3={out3}");
+
+        // 4) addr + byte_off 오버플로 차단
+        let add_ovf = r#"
+pub fn main() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  let v = mem_get_u8(p, 0x7fffffffffffffff);
+  mem_free(p);
+  return v;
+}
+"#;
+        let out4 = execute_source(add_ovf, 0, 3, 100_000);
+        assert!(out4.contains("\"exitCode\":109"), "out4={out4}");
+        assert!(out4.contains("E_VM_OOB"), "out4={out4}");
+
+        // 5) wasm32 32비트 슬롯 랩어라운드 주소(HEAP_BASE_ADDR + (1<<32)*1MiB) 차단
+        let wrap32 = r#"
+pub fn main() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  let forged = 0x0010000010000000;
+  let v = mem_get_u8(forged, 0);
+  mem_free(p);
+  return v;
+}
+"#;
+        let out5 = execute_source(wrap32, 0, 3, 100_000);
+        assert!(out5.contains("\"exitCode\":109"), "out5={out5}");
+        assert!(out5.contains("E_VM_OOB"), "out5={out5}");
+
+        // 6) 동일 슬롯 내부 정상 포인터 오프셋 연산은 계속 허용되어야 한다.
+        let valid_in_slot = r#"
+pub fn main() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  let p2 = p + 8;
+  mem_set_i64(p2, 0, 1234);
+  let v = mem_get_i64(p, 1);
+  assert(v == 1234);
+  mem_free(p);
+  return 0;
+}
+"#;
+        let out6 = execute_source(valid_in_slot, 0, 3, 100_000);
+        assert!(out6.contains("\"ok\":true"), "out6={out6}");
+    }
+
+    #[test]
+    fn test_vm_frozen_island_mem_set_denied() {
+        let write_i64 = r#"
+pub fn main() -> i64 effects { mem } {
+  let isl = island_new(4096);
+  let p = island_alloc(isl, 16);
+  mem_set_i64(p, 0, 42);
+  freeze(isl);
+  mem_set_i64(p, 0, 99);
+  return 0;
+}
+"#;
+        let out1 = execute_source(write_i64, 0, 3, 100_000);
+        assert!(out1.contains("\"exitCode\":113"), "out1={out1}");
+        assert!(out1.contains("E_VM_FROZEN_WRITE"), "out1={out1}");
+
+        let write_u8 = r#"
+pub fn main() -> i64 effects { mem } {
+  let isl = island_new(4096);
+  let p = island_alloc(isl, 16);
+  freeze(isl);
+  mem_set_u8(p, 0, 1);
+  return 0;
+}
+"#;
+        let out2 = execute_source(write_u8, 0, 3, 100_000);
+        assert!(out2.contains("\"exitCode\":113"), "out2={out2}");
+        assert!(out2.contains("E_VM_FROZEN_WRITE"), "out2={out2}");
+
+        let write_f64 = r#"
+pub fn main() -> i64 effects { mem } {
+  let isl = island_new(4096);
+  let p = island_alloc(isl, 16);
+  freeze(isl);
+  mem_set_f64(p, 0, 3.14);
+  return 0;
+}
+"#;
+        let out3 = execute_source(write_f64, 0, 3, 100_000);
+        assert!(out3.contains("\"exitCode\":113"), "out3={out3}");
+        assert!(out3.contains("E_VM_FROZEN_WRITE"), "out3={out3}");
+    }
+
+    #[test]
+    fn test_vm_oom_array_closure_and_cslab_budget() {
+        // 1) Value::Array 지수 복제 차단 (E_VM_OOM)
+        let exp_arr = r#"
+pub fn main() -> i64 effects { pure } {
+  let mut a = [1, 2, 3, 4];
+  let mut i = 0;
+  while i < 25 {
+    a = [a, a];
+    i = i + 1;
+  }
+  return 0;
+}
+"#;
+        let out1 = execute_source(exp_arr, 0, 3, 200_000);
+        assert!(out1.contains("\"exitCode\":110"), "out1={out1}");
+        assert!(out1.contains("E_VM_OOM"), "out1={out1}");
+
+        // 2) Value::Closure 캡처 환경 지수 복제 차단 (E_VM_OOM)
+        let exp_closure = r#"
+pub fn main() -> i64 effects { pure } {
+  let mut f = || 0;
+  let mut i = 0;
+  while i < 25 {
+    let g = f;
+    f = || {
+      let _x = g;
+      return f();
+    };
+    i = i + 1;
+  }
+  return 0;
+}
+"#;
+        let out2 = execute_source(exp_closure, 0, 3, 200_000);
+        assert!(out2.contains("\"exitCode\":110"), "out2={out2}");
+        assert!(out2.contains("E_VM_OOM"), "out2={out2}");
+
+        // 3) cslab_new 메타데이터 누적 8MB 초과 차단 (E_VM_OOM)
+        let cslab_oom = r#"
+pub fn main() -> i64 effects { gc } {
+  let mut i = 0;
+  while i < 200 {
+    let _s = cslab_new(4096, 8);
+    i = i + 1;
+  }
+  return 0;
+}
+"#;
+        let out3 = execute_source(cslab_oom, 0, 3, 200_000);
+        assert!(out3.contains("\"exitCode\":110"), "out3={out3}");
+        assert!(out3.contains("E_VM_OOM"), "out3={out3}");
+
+        // 4) cslab_new + cslab_free 정상 해제는 예산을 회수해 계속 동작해야 한다.
+        let cslab_ok = r#"
+pub fn main() -> i64 effects { gc } {
+  let mut i = 0;
+  while i < 120 {
+    let s = cslab_new(4096, 8);
+    cslab_free(s);
+    i = i + 1;
+  }
+  return 0;
+}
+"#;
+        let out4 = execute_source(cslab_ok, 0, 3, 200_000);
+        assert!(out4.contains("\"ok\":true"), "out4={out4}");
+
+        // 5) 배열 자기 중첩(`a[0] = a`) 지수/깊이 폭증 차단 (E_VM_OOM)
+        let self_nest_arr = r#"
+pub fn main() -> i64 effects { pure } {
+  let mut a = [1, 2];
+  let mut i = 0;
+  while i < 200 {
+    a[0] = a;
+    i = i + 1;
+  }
+  return 0;
+}
+"#;
+        let out5 = execute_source(self_nest_arr, 0, 3, 200_000);
+        assert!(out5.contains("\"exitCode\":110"), "out5={out5}");
+        assert!(out5.contains("E_VM_OOM"), "out5={out5}");
+    }
+
+    #[test]
+    fn test_closure_and_if_expr_defer_and_let_own_cleanup() {
+        // 클로저(return 및 trailing expr)와 if-표현식 블록 모두 defer(LIFO)와 let own 해제가 누락 없이 실행되어야 한다.
+        let src = r#"
+pub fn main() -> i64 effects { io, mem } {
+  let c1 = |v| {
+    let own p = mem_alloc(16);
+    mem_set_i64(p, 0, v);
+    defer { print_i64(1); }
+    defer { print_i64(2); }
+    return mem_get_i64(p, 0) + 1;
+  };
+  let r1 = c1(10);
+  assert(r1 == 11);
+
+  let c2 = |v| {
+    let own p = mem_alloc(16);
+    mem_set_i64(p, 0, v);
+    defer { print_i64(3); }
+    mem_get_i64(p, 0) * 2
+  };
+  let r2 = c2(21);
+  assert(r2 == 42);
+
+  let r3 = if true {
+    let own p = mem_alloc(16);
+    mem_set_i64(p, 0, 77);
+    defer { print_i64(4); }
+    defer { print_i64(5); }
+    mem_get_i64(p, 0)
+  } else {
+    0
+  };
+  assert(r3 == 77);
+
+  let r4 = if true {
+    let own p = mem_alloc(16);
+    defer { print_i64(6); }
+    return 88;
+  } else {
+    0
+  };
+  assert(r4 == 88);
+  return 0;
+}
+"#;
+        // flags = 3 (forbid_unsafe + leak_fail): let own 누락 시 E_VM_LEAK(111)로 즉시 실패함
+        let out = execute_source(src, 0, 3, 100_000);
+        assert!(out.contains("\"ok\":true"), "out={out}");
+        assert!(out.contains("\"stdout\":\"2\\n1\\n3\\n5\\n4\\n6\\n\""), "out={out}");
+        assert!(out.contains("\"liveBlocks\":0"), "out={out}");
+    }
+
+    #[test]
+    fn test_deep_cfg_pred_and_else_if_chains_rejected() {
+        // 1) 깊은 #[cfg(not(not(...)))] 및 #[cfg(all(vm, all(...)))] 재귀 차단
+        let depth = config::MAX_PARSE_DEPTH + 64;
+        let deep_cfg = format!(
+            "#[cfg({}vm{})]\npub fn main() -> i64 effects {{ pure }} {{ return 0; }}\n",
+            "not(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let out_cfg = execute_source(&deep_cfg, 1, 1, 0);
+        assert!(out_cfg.contains("\"ok\":false"), "out_cfg={out_cfg}");
+        assert!(out_cfg.contains("E_CFG_DEPTH_EXCEEDED"), "out_cfg={out_cfg}");
+
+        let deep_all_cfg = format!(
+            "#[cfg({}vm{})]\npub fn main() -> i64 effects {{ pure }} {{ return 0; }}\n",
+            "all(vm, ".repeat(depth),
+            ")".repeat(depth)
+        );
+        let out_all_cfg = execute_source(&deep_all_cfg, 1, 1, 0);
+        assert!(out_all_cfg.contains("\"ok\":false"), "out_all_cfg={out_all_cfg}");
+        assert!(out_all_cfg.contains("E_CFG_DEPTH_EXCEEDED"), "out_all_cfg={out_all_cfg}");
+
+        // 2) 깊은 문장 `else if` 체인 차단
+        let mut deep_stmt_if = String::from("pub fn main() -> i64 effects { pure } {\n  if false { return 1; }");
+        for _ in 0..depth {
+            deep_stmt_if.push_str(" else if false { return 1; }");
+        }
+        deep_stmt_if.push_str(" else { return 0; }\n}\n");
+        let out_stmt = execute_source(&deep_stmt_if, 1, 1, 0);
+        assert!(out_stmt.contains("\"ok\":false"), "out_stmt={out_stmt}");
+        assert!(out_stmt.contains("\"code\":\"E20\""), "out_stmt={out_stmt}");
+
+        // 3) 깊은 표현식 `else if` 체인 차단
+        let mut deep_expr_if = String::from("pub fn main() -> i64 effects { pure } {\n  let v = if false { 1 }");
+        for _ in 0..depth {
+            deep_expr_if.push_str(" else if false { 1 }");
+        }
+        deep_expr_if.push_str(" else { 0 };\n  return v;\n}\n");
+        let out_expr = execute_source(&deep_expr_if, 1, 1, 0);
+        assert!(out_expr.contains("\"ok\":false"), "out_expr={out_expr}");
+        assert!(out_expr.contains("\"code\":\"E20\""), "out_expr={out_expr}");
+
+        // 4) 정상 깊이의 #[cfg(not(not(vm)))] 및 else if 체인은 통과해야 한다.
+        let ok_src = r#"
+#[cfg(not(not(vm)))]
+pub fn main() -> i64 effects { pure } {
+  let x = if false { 1 } else if false { 2 } else if true { 3 } else { 4 };
+  if x == 1 { return 10; } else if x == 2 { return 20; } else if x == 3 { return 0; } else { return 40; }
+}
+"#;
+        let out_ok = execute_source(ok_src, 0, 3, 100_000);
+        assert!(out_ok.contains("\"ok\":true"), "out_ok={out_ok}");
     }
 }

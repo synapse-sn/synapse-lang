@@ -1297,6 +1297,76 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 92, 0);
     return 0;
   }
+  // 106: simd_i8_dot(a_i8, b_i8, n) -> AVX2 16-lane signed i8*i8->i32->i64 정확 내적 (SSE2/스칼라 0-VEX 폴백)
+  if bid == 106 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c); expect_sym(c, ')');
+    e_mov_rr(c, 8, 0);      // r8  = n
+    e_mov_rm_rbp(c, 2, d1); // rdx = b_i8
+    e_mov_rm_rbp(c, 1, d0); // rcx = a_i8
+    cset(c, 28, cget(c, 28) - 2);
+    let lfb = new_lbl(c);
+    let lloop16 = new_lbl(c);
+    let lvu = new_lbl(c);
+    let ltail = new_lbl(c);
+    let ldone = new_lbl(c);
+    let lzero = new_lbl(c);
+    let lend = new_lbl(c);
+    e3(c, 0x4D, 0x31, 0xDB);             // xor r11, r11 (scalar acc)
+    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9   (i = 0)
+    e3(c, 0x4D, 0x85, 0xC0);             // test r8, r8
+    e_jcc(c, 0xE, lzero);                // jle lzero
+    if cget(c, 214) != 1 {
+      // n > 1,000,000 시 i32 누적 오버플로우 원천 차단용 스칼라 가드
+      e3(c, 0x49, 0x81, 0xF8); e_u32(c, 1000000); // cmp r8, 1000000
+      e_jcc(c, 0xF, lfb);                         // jg lfb
+      emit_check_feat_keep_rax(c, 10, lfb);       // AVX(2)+AVX2(8)
+      e4(c, 0xC5, 0xFD, 0xEF, 0xC0);              // vpxor ymm0, ymm0, ymm0 (8x i32 acc)
+      bind_lbl(c, lloop16);
+      e4(c, 0x4D, 0x8D, 0x51, 16);                // lea r10, [r9 + 16]
+      e3(c, 0x4D, 0x39, 0xC2);                    // cmp r10, r8
+      e_jcc(c, 0xF, lvu);                         // jg lvu
+      e4(c, 0xC4, 0xA2, 0x7D, 0x20); e2(c, 0x0C, 0x09); // vpmovsxbw ymm1, [rcx + r9]
+      e4(c, 0xC4, 0xA2, 0x7D, 0x20); e2(c, 0x14, 0x0A); // vpmovsxbw ymm2, [rdx + r9]
+      e4(c, 0xC5, 0xF5, 0xF5, 0xCA);                    // vpmaddwd ymm1, ymm1, ymm2
+      e4(c, 0xC5, 0xFD, 0xFE, 0xC1);                    // vpaddd ymm0, ymm0, ymm1
+      e4(c, 0x49, 0x83, 0xC1, 16);                      // add r9, 16
+      e_jmp(c, lloop16);
+      bind_lbl(c, lvu);
+      // 8x i32 -> 4x i64 + 4x i64 -> 정확 i64 수평 합산
+      e4(c, 0xC4, 0xE3, 0x7D, 0x39); e2(c, 0xC1, 1);    // vextracti128 xmm1, ymm0, 1
+      e4(c, 0xC4, 0xE2, 0x7D, 0x25); e1(c, 0xC0);       // vpmovsxdq ymm0, xmm0
+      e4(c, 0xC4, 0xE2, 0x7D, 0x25); e1(c, 0xC9);       // vpmovsxdq ymm1, xmm1
+      e4(c, 0xC5, 0xFD, 0xD4, 0xC1);                    // vpaddq ymm0, ymm0, ymm1
+      e4(c, 0xC4, 0xE3, 0x7D, 0x39); e2(c, 0xC1, 1);    // vextracti128 xmm1, ymm0, 1
+      e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
+      e4(c, 0xC5, 0xF1, 0x73, 0xD8); e1(c, 8);          // vpsrldq xmm1, xmm0, 8
+      e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
+      e4(c, 0xC4, 0xE1, 0xF9, 0x7E); e1(c, 0xC0);       // vmovq rax, xmm0
+      e3(c, 0x49, 0x01, 0xC3);                          // add r11, rax
+      e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
+    }
+    bind_lbl(c, lfb);
+    bind_lbl(c, ltail);
+    e3(c, 0x4D, 0x39, 0xC1);                          // cmp r9, r8
+    e_jcc(c, 0xD, ldone);                             // jge ldone
+    e4(c, 0x4E, 0x0F, 0xBE, 0x14); e1(c, 0x09);       // movsx r10, byte ptr [rcx + r9]
+    e4(c, 0x4A, 0x0F, 0xBE, 0x04); e1(c, 0x0A);       // movsx rax, byte ptr [rdx + r9]
+    e4(c, 0x4C, 0x0F, 0xAF, 0xD0);                    // imul r10, rax
+    e3(c, 0x4D, 0x01, 0xD3);                          // add r11, r10
+    e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
+    e_jmp(c, ltail);
+    bind_lbl(c, ldone);
+    e3(c, 0x4C, 0x89, 0xD8);                          // mov rax, r11
+    e_jmp(c, lend);
+    bind_lbl(c, lzero);
+    e_xor_rr(c, 0, 0);
+    bind_lbl(c, lend);
+    cset(c, 92, 0);
+    return 0;
+  }
   return 0;
 }
 
@@ -1325,6 +1395,7 @@ pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } 
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'u', '3', '2') { return 76; }
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '6', '4') { return 90; }
     if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '6', '4') { return 91; }
+    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq2(s, p + 5, 2, 'i', '8') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'd', 'o', 't') { return 106; }
     return 0;
   }
   if l == 12 {

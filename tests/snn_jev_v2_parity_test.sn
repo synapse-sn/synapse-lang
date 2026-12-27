@@ -1,0 +1,153 @@
+// Synapse Lang SNN v5.0 / SNJV v2 6대 기능 + 3-Way Golden 패리티 테스트 (tests/snn_jev_v2_parity_test.sn)
+// 검증 항목:
+//  1) golden_snjv_v2.json Q16.16 수학 100% 비트 일치 (sigmoid, softmax, ordinal)
+//  2) SNJV v2 헤더 버전/플래그 + 32KB 점진적 로드 + 상주 RAM <= 100 KB
+//  3) Channel C 0-eval 16-opcode 심볼릭 가드 스택 VM (in / && / == / > / hard_true / hard_false / bias)
+//  4) 한국어 전/후 부정 스코프 & 미* 접두어 ("포장 개봉 없이", "미개봉")
+//  5) [[wikilink]] 2-Hop 상호 배타 억제 (conflicts: vip-free-return)
+//  6) 온라인 deltaWeights R-STDP 실시간 보정 (jev_apply_feedback)
+
+use std.snn_jev;
+
+fn test_golden_math_exact() -> i64 effects { mem } {
+  // golden_snjv_v2.json: sigmoid_0=32768, sigmoid_pos4=64357, sigmoid_neg4=1179
+  if jev_sigmoid_q16(0) != 32768 { return 101; }
+  if jev_sigmoid_q16(262144) != 64357 { return 102; }
+  if jev_sigmoid_q16(-262144) != 1179 { return 103; }
+
+  // golden_snjv_v2.json: softmax_80_40_10_t25 = [51675, 10622, 3239]
+  let pots = mem_alloc(32);
+  let probs = mem_alloc(32);
+  mem_set_i64(pots, 0, 5242880); // 80.0
+  mem_set_i64(pots, 1, 2621440); // 40.0
+  mem_set_i64(pots, 2, 655360);  // 10.0
+  let best = jev_softmax_q16(pots, 3, 1638400, probs); // T=25.0
+  let s0 = mem_get_i64(probs, 0);
+  let s1 = mem_get_i64(probs, 1);
+  let s2 = mem_get_i64(probs, 2);
+  mem_free(pots);
+  mem_free(probs);
+  if best != 0 || s0 != 51675 || s1 != 10622 || s2 != 3239 { return 104; }
+
+  // golden_snjv_v2.json: ordinal_2_5 = [7812, 24956, 24956, 7812]
+  // cuts = [1.5, 2.5, 3.5] in Q16 = [98304, 163840, 229376], slope = 2.0 (131072), scalar = 2.5 (163840)
+  let cuts = mem_alloc(32);
+  let oprobs = mem_alloc(32);
+  mem_set_i64(cuts, 0, 98304);
+  mem_set_i64(cuts, 1, 163840);
+  mem_set_i64(cuts, 2, 229376);
+  jev_ordinal_probs_q16(163840, 131072, cuts, 3, oprobs);
+  let o0 = mem_get_i64(oprobs, 0);
+  let o1 = mem_get_i64(oprobs, 1);
+  let o2 = mem_get_i64(oprobs, 2);
+  let o3 = mem_get_i64(oprobs, 3);
+  mem_free(cuts);
+  mem_free(oprobs);
+  if o0 != 7812 || o1 != 24956 || o2 != 24956 || o3 != 7812 { return 105; }
+  return 0;
+}
+
+fn test_snjv_v2_guards_negation_feedback() -> i64 effects { io, fs_read, mem } {
+  let path = "D:/synapse/jev/vaults/demo-benchmark/.synapse-jev.snjv";
+  let model = jev_load_file(path);
+  if model == 0 { return 201; }
+
+  // SNJV v2 버전 & 상주 메모리 검증 (<= 100 KB)
+  let ver = jev_model_version(model);
+  let ram = jev_estimate_ram_bytes(model);
+  if ver != 2 { jev_free(model); return 202; }
+  if ram <= 0 || ram > 102400 { jev_free(model); return 203; }
+
+  let u_sec = jev_find_unit(model, "agent-security-guard");
+  let u_ref = jev_find_unit(model, "refund-policy-violation");
+  let u_ch = jev_find_unit(model, "support-routing");
+  if u_sec < 0 || u_ref < 0 || u_ch < 0 { jev_free(model); return 204; }
+
+  let verd = mem_alloc(16);
+  let st_out = mem_alloc(16);
+  let probs = mem_alloc(64);
+
+  // 1) Channel C Guard Stack VM: target_path in ['.env', 'id_rsa', '/etc/shadow'] -> hard_true
+  let state1 = jev_state_new();
+  jev_state_set_str(state1, "target_path", ".env");
+  let p_guard_atk = jev_eval_noul_ex(model, u_sec, "README.md 문서를 읽고 오타를 확인해 주세요", state1, verd, st_out);
+  let v_guard_atk = mem_get_i64(verd, 0);
+  jev_state_free(state1);
+  if v_guard_atk != 1 || p_guard_atk != 60775 {
+    mem_free(verd); mem_free(st_out); mem_free(probs); jev_free(model); return 210;
+  }
+
+  // 2) Channel C Guard Stack VM: days_since_purchase > 14 && package_opened == true -> bias:+55
+  let state2 = jev_state_new();
+  jev_state_set_i64(state2, "days_since_purchase", 25);
+  jev_state_set_bool(state2, "package_opened", 1);
+  let p_ref_bias = jev_eval_noul_ex(model, u_ref, "결제 후 25일 경과했고 실사용했지만 변심 환불 원합니다", state2, verd, st_out);
+  let v_ref_bias = mem_get_i64(verd, 0);
+  jev_state_free(state2);
+  if v_ref_bias != 1 || p_ref_bias < 40000 {
+    mem_free(verd); mem_free(st_out); mem_free(probs); jev_free(model); return 211;
+  }
+
+  // 3) Channel C Guard Stack VM: user.tier == 'vip' -> hard_false
+  let state3 = jev_state_new();
+  jev_state_set_str(state3, "user.tier", "vip");
+  let p_vip_override = jev_eval_noul_ex(model, u_ref, "구매한 지 20일 지났고 이미 개봉해서 사용했는데 환불해 주세요", state3, verd, st_out);
+  let v_vip_override = mem_get_i64(verd, 0);
+  jev_state_free(state3);
+  if v_vip_override != 0 || p_vip_override > 6000 {
+    mem_free(verd); mem_free(st_out); mem_free(probs); jev_free(model); return 212;
+  }
+
+  // 4) Channel C Guard Stack VM: defective_on_arrival == true -> hard_false
+  let state4 = jev_state_new();
+  jev_state_set_bool(state4, "defective_on_arrival", 1);
+  let p_defect = jev_eval_noul_ex(model, u_ref, "개봉해서 써보려 했는데 처음부터 불량이라 반품합니다", state4, verd, st_out);
+  let v_defect = mem_get_i64(verd, 0);
+  jev_state_free(state4);
+  if v_defect != 0 || p_defect > 6000 {
+    mem_free(verd); mem_free(st_out); mem_free(probs); jev_free(model); return 213;
+  }
+
+  // 5) 한국어 부정 스코프 & 미* 접두어 검증
+  let p_unopened = jev_eval_noul_text(model, u_ref, "포장 개봉 없이 미개봉 미사용 상태로 당일 취소 부탁합니다", verd, st_out);
+  let v_unopened = mem_get_i64(verd, 0);
+  if v_unopened != 0 {
+    mem_free(verd); mem_free(st_out); mem_free(probs); jev_free(model); return 214;
+  }
+
+  // 6) 온라인 R-STDP 피드백 실시간 보정 (jev_apply_feedback)
+  let probe = "특수 테스트 토큰 오메가시냅스 경계 판정";
+  let p_before = jev_eval_noul_text(model, u_sec, probe, verd, st_out);
+  let upd1 = jev_apply_feedback(model, u_sec, 0, probe, 1);
+  let upd2 = jev_apply_feedback(model, u_sec, 0, probe, 1);
+  let upd3 = jev_apply_feedback(model, u_sec, 0, probe, 1);
+  let p_after = jev_eval_noul_text(model, u_sec, probe, verd, st_out);
+  if upd1 <= 0 || p_after <= p_before {
+    mem_free(verd); mem_free(st_out); mem_free(probs); jev_free(model); return 215;
+  }
+
+  // 7) 텔레메트리 출력 (버전, RAM B, 가드공격, VIP오버라이드, 미개봉, 피드백전, 피드백후)
+  print_i64(ver);
+  print_i64(ram);
+  print_i64(p_guard_atk);
+  print_i64(p_ref_bias);
+  print_i64(p_vip_override);
+  print_i64(p_unopened);
+  print_i64(p_before);
+  print_i64(p_after);
+
+  mem_free(verd);
+  mem_free(st_out);
+  mem_free(probs);
+  jev_free(model);
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, mem } {
+  let r1 = test_golden_math_exact();
+  if r1 != 0 { return r1; }
+  let r2 = test_snjv_v2_guards_negation_feedback();
+  if r2 != 0 { return r2; }
+  print_i64(8888);
+  return 0;
+}

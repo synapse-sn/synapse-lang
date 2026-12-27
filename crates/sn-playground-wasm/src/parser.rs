@@ -7,11 +7,28 @@ use crate::lexer::{Token, TokenKind};
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self { tokens, pos: 0, depth: 0 }
+    }
+
+    fn enter_depth(&mut self, span: Span) -> Result<(), Diagnostic> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(self.err(
+                span,
+                format!("구문 중첩 깊이가 안전 상한({})을 초과했습니다.", MAX_PARSE_DEPTH),
+                "과도하게 중첩된 괄호·블록·단항식을 분리하세요.",
+            ));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> &Token {
@@ -237,6 +254,14 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeRef, Diagnostic> {
+        let span = self.peek().span;
+        self.enter_depth(span)?;
+        let res = self.parse_type_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_type_inner(&mut self) -> Result<TypeRef, Diagnostic> {
         let (base, _) = self.expect_ident()?;
         let mut security = SecurityTag::Plain;
         let mut name = base.clone();
@@ -355,6 +380,14 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
+        let span = self.peek().span;
+        self.enter_depth(span)?;
+        let res = self.parse_block_inner();
+        self.leave_depth();
+        res
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Vec<Stmt>, Diagnostic> {
         self.expect(&TokenKind::LBrace, "{")?;
         let mut stmts = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -384,18 +417,7 @@ impl Parser {
         }
 
         if self.eat(&TokenKind::If) {
-            let cond = self.parse_expr()?;
-            let then_body = self.parse_block()?;
-            let else_body = if self.eat(&TokenKind::Else) {
-                if self.check(&TokenKind::If) {
-                    vec![self.parse_stmt()?]
-                } else {
-                    self.parse_block()?
-                }
-            } else {
-                Vec::new()
-            };
-            return Ok(Stmt::If { cond, then_body, else_body, span });
+            return self.parse_if_stmt(span);
         }
 
         if self.eat(&TokenKind::While) {
@@ -522,6 +544,120 @@ impl Parser {
         Ok(Stmt::ExprStmt { expr, span })
     }
 
+    /// 문장 `if / else if / else` 체인을 O(1) 스택 프레임으로 반복 파싱하면서 `MAX_PARSE_DEPTH` 상한을 강제한다.
+    fn parse_if_stmt(&mut self, first_span: Span) -> Result<Stmt, Diagnostic> {
+        let mut entered = 0usize;
+        let res = self.parse_if_stmt_inner(first_span, &mut entered);
+        self.depth = self.depth.saturating_sub(entered);
+        res
+    }
+
+    fn parse_if_stmt_inner(
+        &mut self,
+        first_span: Span,
+        entered: &mut usize,
+    ) -> Result<Stmt, Diagnostic> {
+        let mut branches: Vec<(Expr, Vec<Stmt>, Span)> = Vec::new();
+        let mut cur_span = first_span;
+
+        loop {
+            let cond = self.parse_expr()?;
+            let then_body = self.parse_block()?;
+            branches.push((cond, then_body, cur_span));
+
+            if self.eat(&TokenKind::Else) {
+                if self.eat(&TokenKind::If) {
+                    cur_span = self.peek().span;
+                    self.enter_depth(cur_span)?;
+                    *entered += 1;
+                    continue;
+                }
+                let mut else_body = self.parse_block()?;
+                while let Some((c, t, sp)) = branches.pop() {
+                    else_body = vec![Stmt::If {
+                        cond: c,
+                        then_body: t,
+                        else_body,
+                        span: sp,
+                    }];
+                }
+                return Ok(else_body.pop().unwrap());
+            }
+
+            let mut else_body = Vec::new();
+            while let Some((c, t, sp)) = branches.pop() {
+                else_body = vec![Stmt::If {
+                    cond: c,
+                    then_body: t,
+                    else_body,
+                    span: sp,
+                }];
+            }
+            return Ok(else_body.pop().unwrap());
+        }
+    }
+
+    /// 표현식 `if / else if / else` 체인을 O(1) 스택 프레임으로 반복 파싱하면서 `MAX_PARSE_DEPTH` 상한을 강제한다.
+    fn parse_if_expr(&mut self, first_span: Span) -> Result<Expr, Diagnostic> {
+        let mut entered = 0usize;
+        let res = self.parse_if_expr_inner(first_span, &mut entered);
+        self.depth = self.depth.saturating_sub(entered);
+        res
+    }
+
+    fn parse_if_expr_inner(
+        &mut self,
+        first_span: Span,
+        entered: &mut usize,
+    ) -> Result<Expr, Diagnostic> {
+        let mut branches: Vec<(Expr, Vec<Stmt>, Span)> = Vec::new();
+        let mut cur_span = first_span;
+
+        loop {
+            let cond = self.parse_expr()?;
+            let then_branch = self.parse_block()?;
+            branches.push((cond, then_branch, cur_span));
+
+            if self.eat(&TokenKind::Else) {
+                if self.eat(&TokenKind::If) {
+                    cur_span = self.peek().span;
+                    self.enter_depth(cur_span)?;
+                    *entered += 1;
+                    continue;
+                }
+                let mut else_branch = self.parse_block()?;
+                while let Some((c, t, sp)) = branches.pop() {
+                    let e = Expr::IfExpr {
+                        cond: Box::new(c),
+                        then_branch: t,
+                        else_branch,
+                        span: sp,
+                    };
+                    if branches.is_empty() {
+                        return Ok(e);
+                    }
+                    else_branch = vec![Stmt::ExprStmt { expr: e, span: sp }];
+                }
+                unreachable!();
+            }
+
+            let mut else_branch = Vec::new();
+            while let Some((c, t, sp)) = branches.pop() {
+                let e = Expr::IfExpr {
+                    cond: Box::new(c),
+                    then_branch: t,
+                    else_branch,
+                    span: sp,
+                };
+                if branches.is_empty() {
+                    return Ok(e);
+                }
+                else_branch = vec![Stmt::ExprStmt { expr: e, span: sp }];
+            }
+            unreachable!();
+        }
+    }
+
     fn parse_match_pattern(&mut self) -> Result<MatchPattern, Diagnostic> {
         if let TokenKind::Int(v) = self.peek().kind {
             self.advance();
@@ -558,7 +694,11 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
-        self.parse_or()
+        let span = self.peek().span;
+        self.enter_depth(span)?;
+        let res = self.parse_or();
+        self.leave_depth();
+        res
     }
 
     fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
@@ -705,11 +845,17 @@ impl Parser {
     fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
         let span = self.peek().span;
         if self.eat(&TokenKind::Minus) {
-            let operand = self.parse_unary()?;
+            self.enter_depth(span)?;
+            let res = self.parse_unary();
+            self.leave_depth();
+            let operand = res?;
             return Ok(Expr::Unary { op: UnaryOp::Neg, operand: Box::new(operand), span });
         }
         if self.eat(&TokenKind::Bang) {
-            let operand = self.parse_unary()?;
+            self.enter_depth(span)?;
+            let res = self.parse_unary();
+            self.leave_depth();
+            let operand = res?;
             return Ok(Expr::Unary { op: UnaryOp::Not, operand: Box::new(operand), span });
         }
         self.parse_postfix()
@@ -794,37 +940,24 @@ impl Parser {
             }
             TokenKind::If => {
                 self.advance();
-                let cond = self.parse_expr()?;
-                let then_branch = self.parse_block()?;
-                let else_branch = if self.eat(&TokenKind::Else) {
-                    if self.check(&TokenKind::If) {
-                        let nested = self.parse_primary()?;
-                        vec![Stmt::ExprStmt { expr: nested, span: t.span }]
-                    } else {
-                        self.parse_block()?
-                    }
-                } else {
-                    Vec::new()
-                };
-                Ok(Expr::IfExpr {
-                    cond: Box::new(cond),
-                    then_branch,
-                    else_branch,
-                    span: t.span,
-                })
+                self.parse_if_expr(t.span)
             }
             TokenKind::Pipe | TokenKind::PipePipe => {
                 let mut params = Vec::new();
+                let mut param_types = Vec::new();
                 if self.eat(&TokenKind::PipePipe) {
                     // 0-param closure `|| expr`
                 } else {
                     self.advance();
                     while !self.check(&TokenKind::Pipe) && !self.check(&TokenKind::Eof) {
                         let (pname, _) = self.expect_ident()?;
-                        if self.eat(&TokenKind::Colon) {
-                            let _ = self.parse_type()?;
-                        }
+                        let pty = if self.eat(&TokenKind::Colon) {
+                            Some(self.parse_type()?)
+                        } else {
+                            None
+                        };
                         params.push(pname);
+                        param_types.push(pty);
                         if !self.eat(&TokenKind::Comma) {
                             break;
                         }
@@ -837,7 +970,7 @@ impl Parser {
                     let e = self.parse_expr()?;
                     vec![Stmt::Return { value: Some(e), span: t.span }]
                 };
-                Ok(Expr::Closure { params, body, span: t.span })
+                Ok(Expr::Closure { params, param_types, body, span: t.span })
             }
             TokenKind::Ident(name) => {
                 self.advance();

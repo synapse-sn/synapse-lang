@@ -56,6 +56,123 @@ impl Value {
             _ => true,
         }
     }
+
+    /// 값이 점유하는 힙 메모리 크기(바이트)를 추정한다.
+    /// 예산 상한(`HEAP_BUDGET`) 또는 중첩 깊이 상한(`MAX_VALUE_DEPTH`) 초과 시 즉시 상한 초과 값을 반환한다.
+    pub fn heap_bytes(&self) -> usize {
+        self.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 0)
+    }
+
+    fn heap_bytes_capped(&self, cap: usize, depth: usize) -> usize {
+        if depth > MAX_VALUE_DEPTH {
+            return cap;
+        }
+        match self {
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => 0,
+            Value::Str(s) => VALUE_SLOT_BYTES.saturating_add(s.len()).min(cap),
+            Value::FnRef(name) => VALUE_SLOT_BYTES.saturating_add(name.len()).min(cap),
+            Value::Array(items) => {
+                let mut total = VALUE_SLOT_BYTES
+                    .saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES));
+                if total >= cap {
+                    return cap;
+                }
+                for it in items {
+                    total = total.saturating_add(it.heap_bytes_capped(cap - total, depth + 1));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+                total
+            }
+            Value::Struct { name, fields } => {
+                let mut total = VALUE_SLOT_BYTES
+                    .saturating_add(name.len())
+                    .saturating_add(fields.len().saturating_mul(MAP_ENTRY_BYTES));
+                if total >= cap {
+                    return cap;
+                }
+                for (k, v) in fields {
+                    total = total
+                        .saturating_add(k.len())
+                        .saturating_add(v.heap_bytes_capped(cap - total, depth + 1));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+                total
+            }
+            Value::Enum { enum_name, variant, fields } => {
+                let mut total = VALUE_SLOT_BYTES
+                    .saturating_add(enum_name.len())
+                    .saturating_add(variant.len())
+                    .saturating_add(fields.len().saturating_mul(VALUE_SLOT_BYTES));
+                if total >= cap {
+                    return cap;
+                }
+                for f in fields {
+                    total = total.saturating_add(f.heap_bytes_capped(cap - total, depth + 1));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+                total
+            }
+            Value::Closure { params, body, captures } => {
+                let mut total = VALUE_SLOT_BYTES
+                    .saturating_add(params.len().saturating_mul(MAP_ENTRY_BYTES))
+                    .saturating_add(body.len().saturating_mul(VALUE_SLOT_BYTES))
+                    .saturating_add(captures.len().saturating_mul(MAP_ENTRY_BYTES));
+                if total >= cap {
+                    return cap;
+                }
+                for p in params {
+                    total = total.saturating_add(p.len());
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+                for (k, v) in captures {
+                    total = total
+                        .saturating_add(k.len())
+                        .saturating_add(v.heap_bytes_capped(cap - total, depth + 1));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
+                total
+            }
+        }
+    }
+}
+
+struct EnvFrame {
+    vars: HashMap<String, Value>,
+    bytes: usize,
+}
+
+impl EnvFrame {
+    fn empty() -> Self {
+        Self {
+            vars: HashMap::new(),
+            bytes: 0,
+        }
+    }
+}
+
+fn map_env_bytes(map: &HashMap<String, Value>) -> usize {
+    let cap = HEAP_BUDGET.saturating_add(1);
+    let mut total = 0usize;
+    for (k, v) in map {
+        total = total
+            .saturating_add(MAP_ENTRY_BYTES)
+            .saturating_add(k.len())
+            .saturating_add(v.heap_bytes_capped(cap.saturating_sub(total), 1));
+        if total >= cap {
+            return cap;
+        }
+    }
+    total
 }
 
 #[derive(Debug, Clone)]
@@ -75,12 +192,14 @@ struct IslandState {
     refcount: i64,
     dropped: bool,
     bytes_used: usize,
+    meta_bytes: usize,
     blocks: Vec<usize>,
 }
 
 #[derive(Debug, Clone)]
 struct CslabState {
     obj_size: usize,
+    meta_bytes: usize,
     slots: Vec<Option<usize>>, // heap slot index
     pins: Vec<u32>,
     freed: bool,
@@ -119,10 +238,15 @@ enum Flow {
     Continue,
 }
 
+type DeferEntry = (Vec<Stmt>, usize);
+type OwnedEntry = (String, usize, usize);
+type TailCallArgs = (Vec<Value>, Vec<usize>, usize);
+
 pub struct SandboxVm<'a> {
     functions: HashMap<String, &'a FnDecl>,
     externs: HashSet<String>,
     consts: HashMap<String, Value>,
+    consts_bytes: usize,
     heap: Vec<HeapBlock>,
     islands: HashMap<i64, IslandState>,
     cslabs: HashMap<i64, CslabState>,
@@ -149,6 +273,7 @@ impl<'a> SandboxVm<'a> {
             functions,
             externs,
             consts: HashMap::new(),
+            consts_bytes: 0,
             heap: Vec::new(),
             islands: HashMap::new(),
             cslabs: HashMap::new(),
@@ -166,11 +291,18 @@ impl<'a> SandboxVm<'a> {
     }
 
     pub fn run(mut self, prog: &'a Program, leak_fail: bool) -> VmOutcome {
-        // Evaluate top-level constants
-        let empty_env = HashMap::new();
+        // 최상위 상수 평가 및 예산 회계 반영
+        let empty_env = EnvFrame::empty();
         for c in &prog.consts {
             match self.eval_expr(&c.value, &empty_env) {
                 Ok(v) => {
+                    let b = MAP_ENTRY_BYTES
+                        .saturating_add(c.name.len())
+                        .saturating_add(v.heap_bytes());
+                    if let Err(t) = self.reserve_mem(b, c.span.line) {
+                        return self.finish(0, Some(t));
+                    }
+                    self.consts_bytes = self.consts_bytes.saturating_add(b);
                     self.consts.insert(c.name.clone(), v);
                 }
                 Err(t) => return self.finish(0, Some(t)),
@@ -189,7 +321,7 @@ impl<'a> SandboxVm<'a> {
             );
         }
 
-        match self.call_function("main", Vec::new(), 1) {
+        match self.call_function("main", Vec::new(), Vec::new(), 0, 1) {
             Ok(ret) => {
                 let leak_info = if leak_fail {
                     let live_plain: Vec<(usize, usize)> = self
@@ -247,6 +379,68 @@ impl<'a> SandboxVm<'a> {
         }
     }
 
+    fn oom_trap(&self, line: usize) -> VmTrap {
+        VmTrap {
+            exit_code: TRAP_OOM,
+            code: "E_VM_OOM",
+            line,
+            message: format!(
+                "샌드박스 메모리 예산({} MB)을 초과했습니다.",
+                HEAP_BUDGET / (1024 * 1024)
+            ),
+        }
+    }
+
+    fn check_mem_available(&self, additional: usize, line: usize) -> Result<(), VmTrap> {
+        match self.live_bytes.checked_add(additional) {
+            Some(n) if n <= HEAP_BUDGET => Ok(()),
+            _ => Err(self.oom_trap(line)),
+        }
+    }
+
+    fn reserve_mem(&mut self, bytes: usize, line: usize) -> Result<(), VmTrap> {
+        let next = self
+            .live_bytes
+            .checked_add(bytes)
+            .filter(|&n| n <= HEAP_BUDGET)
+            .ok_or_else(|| self.oom_trap(line))?;
+        self.live_bytes = next;
+        Ok(())
+    }
+
+    fn release_mem(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_sub(bytes);
+    }
+
+    fn env_set(
+        &mut self,
+        env: &mut EnvFrame,
+        name: String,
+        val: Value,
+        line: usize,
+    ) -> Result<(), VmTrap> {
+        let new_val_b = val.heap_bytes();
+        if new_val_b > HEAP_BUDGET {
+            return Err(self.oom_trap(line));
+        }
+        let (old_b, entry_extra) = match env.vars.get(&name) {
+            Some(old) => (old.heap_bytes(), 0usize),
+            None => (0usize, MAP_ENTRY_BYTES.saturating_add(name.len())),
+        };
+        let new_b = new_val_b.saturating_add(entry_extra);
+        if new_b > old_b {
+            let delta = new_b - old_b;
+            self.reserve_mem(delta, line)?;
+            env.bytes = env.bytes.saturating_add(delta);
+        } else if old_b > new_b {
+            let delta = old_b - new_b;
+            self.release_mem(delta);
+            env.bytes = env.bytes.saturating_sub(delta);
+        }
+        env.vars.insert(name, val);
+        Ok(())
+    }
+
     fn tick(&mut self, line: usize) -> Result<(), VmTrap> {
         self.steps += 1;
         if self.steps > self.max_steps {
@@ -280,19 +474,9 @@ impl<'a> SandboxVm<'a> {
     }
 
     fn heap_alloc(&mut self, size: usize, line: usize, island_id: Option<i64>) -> Result<i64, VmTrap> {
-        if self.heap.len() >= MAX_ALLOC_SLOTS || self.live_bytes + size > DEFAULT_MAX_MEM_BYTES {
-            return Err(VmTrap {
-                exit_code: TRAP_OOM,
-                code: "E_VM_OOM",
-                line,
-                message: format!(
-                    "샌드박스 힙 메모리 상한({} MB)을 초과했습니다.",
-                    DEFAULT_MAX_MEM_BYTES / (1024 * 1024)
-                ),
-            });
-        }
-        let alloc_sz = size.max(8);
-        if alloc_sz as i64 >= HEAP_SLOT_STRIDE {
+        let alloc_sz = size.max(MIN_HEAP_BLOCK_BYTES);
+        let stride_usize = usize::try_from(HEAP_SLOT_STRIDE).unwrap_or(usize::MAX);
+        if alloc_sz >= stride_usize {
             return Err(VmTrap {
                 exit_code: TRAP_OOM,
                 code: "E_VM_OOM",
@@ -300,8 +484,16 @@ impl<'a> SandboxVm<'a> {
                 message: "단일 블록 최대 할당 크기(1 MB)를 초과했습니다.".to_string(),
             });
         }
+        if self.heap.len() >= MAX_ALLOC_SLOTS {
+            return Err(self.oom_trap(line));
+        }
+        self.reserve_mem(alloc_sz, line)?;
         let slot_idx = self.heap.len();
-        let base = HEAP_BASE_ADDR + (slot_idx as i64) * HEAP_SLOT_STRIDE;
+        let slot_i64 = i64::try_from(slot_idx).map_err(|_| self.oom_trap(line))?;
+        let base = slot_i64
+            .checked_mul(HEAP_SLOT_STRIDE)
+            .and_then(|off| HEAP_BASE_ADDR.checked_add(off))
+            .ok_or_else(|| self.oom_trap(line))?;
         self.heap.push(HeapBlock {
             base,
             data: vec![0u8; alloc_sz],
@@ -310,24 +502,104 @@ impl<'a> SandboxVm<'a> {
             free_line: 0,
             island_id,
         });
-        self.live_bytes += alloc_sz;
         self.allocs += 1;
         Ok(base)
     }
 
-    fn resolve_slot(&self, addr: i64, byte_off: i64, width: usize, line: usize) -> Result<(usize, usize), VmTrap> {
-        let eff_addr = addr.wrapping_add(byte_off);
-        if eff_addr < HEAP_BASE_ADDR {
+    fn checked_scaled_offset(&self, index: i64, scale: i64, line: usize) -> Result<i64, VmTrap> {
+        index.checked_mul(scale).ok_or_else(|| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!(
+                "인덱스 오프셋 계산 오버플로가 감지되었습니다 (index={}, stride={}).",
+                index, scale
+            ),
+        })
+    }
+
+    /// 베이스 주소와 실효 주소가 반드시 동일 슬롯에 속하도록 강제하고,
+    /// 오버플로·wasm32 32비트 랩어라운드·UAF·동결 아일랜드 쓰기·경계 초과를 검증한다.
+    fn resolve_slot(
+        &self,
+        addr: i64,
+        byte_off: i64,
+        width: usize,
+        writable: bool,
+        line: usize,
+    ) -> Result<(usize, usize), VmTrap> {
+        let base_rel = addr.checked_sub(HEAP_BASE_ADDR).ok_or_else(|| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!("유효하지 않은 베이스 포인터 주소(0x{:X}) 접근이 차단되었습니다.", addr),
+        })?;
+        if base_rel < 0 {
             return Err(VmTrap {
                 exit_code: TRAP_OOB,
                 code: "E_VM_OOB",
                 line,
-                message: format!("유효하지 않은 포인터 주소(0x{:X}) 접근이 차단되었습니다.", eff_addr),
+                message: format!("유효하지 않은 베이스 포인터 주소(0x{:X}) 접근이 차단되었습니다.", addr),
             });
         }
-        let rel = eff_addr - HEAP_BASE_ADDR;
-        let slot_idx = (rel / HEAP_SLOT_STRIDE) as usize;
-        let inner_off = (rel % HEAP_SLOT_STRIDE) as usize;
+        let eff_addr = addr.checked_add(byte_off).ok_or_else(|| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!(
+                "포인터 오프셋 연산 오버플로가 감지되었습니다 (base=0x{:X}, offset={}).",
+                addr, byte_off
+            ),
+        })?;
+        let eff_rel = eff_addr.checked_sub(HEAP_BASE_ADDR).ok_or_else(|| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!("유효하지 않은 실효 포인터 주소(0x{:X}) 접근이 차단되었습니다.", eff_addr),
+        })?;
+        if eff_rel < 0 {
+            return Err(VmTrap {
+                exit_code: TRAP_OOB,
+                code: "E_VM_OOB",
+                line,
+                message: format!("유효하지 않은 실효 포인터 주소(0x{:X}) 접근이 차단되었습니다.", eff_addr),
+            });
+        }
+        let base_slot_i64 = base_rel / HEAP_SLOT_STRIDE;
+        let eff_slot_i64 = eff_rel / HEAP_SLOT_STRIDE;
+        if base_slot_i64 != eff_slot_i64 {
+            return Err(VmTrap {
+                exit_code: TRAP_OOB,
+                code: "E_VM_OOB",
+                line,
+                message: format!(
+                    "슬롯 경계 교차 접근 차단: 베이스 슬롯({})과 실효 슬롯({})이 일치하지 않습니다.",
+                    base_slot_i64, eff_slot_i64
+                ),
+            });
+        }
+        if u32::try_from(base_slot_i64).is_err() {
+            return Err(VmTrap {
+                exit_code: TRAP_OOB,
+                code: "E_VM_OOB",
+                line,
+                message: format!("힙 슬롯 인덱스({})가 32비트 안전 범위를 초과했습니다.", base_slot_i64),
+            });
+        }
+        let slot_idx = usize::try_from(base_slot_i64).map_err(|_| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!("힙 슬롯 인덱스({}) 변환에 실패했습니다.", base_slot_i64),
+        })?;
+        let inner_off_i64 = eff_rel % HEAP_SLOT_STRIDE;
+        let inner_off = usize::try_from(inner_off_i64).map_err(|_| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!("슬롯 내부 오프셋({}) 변환에 실패했습니다.", inner_off_i64),
+        })?;
+
         let block = self.heap.get(slot_idx).ok_or_else(|| VmTrap {
             exit_code: TRAP_OOB,
             code: "E_VM_OOB",
@@ -345,7 +617,30 @@ impl<'a> SandboxVm<'a> {
                 ),
             });
         }
-        if inner_off + width > block.data.len() {
+        if writable {
+            if let Some(isl_id) = block.island_id {
+                if let Some(isl) = self.islands.get(&isl_id) {
+                    if isl.frozen {
+                        return Err(VmTrap {
+                            exit_code: TRAP_FROZEN_WRITE,
+                            code: "E_VM_FROZEN_WRITE",
+                            line,
+                            message: format!(
+                                "동결(Frozen)된 아일랜드(#{}) 메모리에 대한 쓰기 연산이 거부되었습니다.",
+                                isl_id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        let end_off = inner_off.checked_add(width).ok_or_else(|| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: "버퍼 접근 범위 계산 중 오버플로가 발생했습니다.".to_string(),
+        })?;
+        if end_off > block.data.len() {
             return Err(VmTrap {
                 exit_code: TRAP_OOB,
                 code: "E_VM_OOB",
@@ -354,7 +649,7 @@ impl<'a> SandboxVm<'a> {
                     "버퍼 경계 초과(OOB): 할당 크기 {}B, 접근 범위 [{}..{})",
                     block.data.len(),
                     inner_off,
-                    inner_off + width
+                    end_off
                 ),
             });
         }
@@ -365,7 +660,13 @@ impl<'a> SandboxVm<'a> {
         if addr == 0 {
             return Ok(());
         }
-        if addr < HEAP_BASE_ADDR || (addr - HEAP_BASE_ADDR) % HEAP_SLOT_STRIDE != 0 {
+        let rel = addr.checked_sub(HEAP_BASE_ADDR).ok_or_else(|| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: format!("유효하지 않은 힙 베이스 포인터(0x{:X}) 해제 시도입니다.", addr),
+        })?;
+        if rel < 0 || rel % HEAP_SLOT_STRIDE != 0 {
             return Err(VmTrap {
                 exit_code: TRAP_OOB,
                 code: "E_VM_OOB",
@@ -373,7 +674,46 @@ impl<'a> SandboxVm<'a> {
                 message: format!("유효하지 않은 힙 베이스 포인터(0x{:X}) 해제 시도입니다.", addr),
             });
         }
-        let slot_idx = ((addr - HEAP_BASE_ADDR) / HEAP_SLOT_STRIDE) as usize;
+        let slot_i64 = rel / HEAP_SLOT_STRIDE;
+        if u32::try_from(slot_i64).is_err() {
+            return Err(VmTrap {
+                exit_code: TRAP_OOB,
+                code: "E_VM_OOB",
+                line,
+                message: "존재하지 않는 힙 슬롯 해제 시도입니다.".to_string(),
+            });
+        }
+        let slot_idx = usize::try_from(slot_i64).map_err(|_| VmTrap {
+            exit_code: TRAP_OOB,
+            code: "E_VM_OOB",
+            line,
+            message: "존재하지 않는 힙 슬롯 해제 시도입니다.".to_string(),
+        })?;
+        let island_id = self
+            .heap
+            .get(slot_idx)
+            .ok_or_else(|| VmTrap {
+                exit_code: TRAP_OOB,
+                code: "E_VM_OOB",
+                line,
+                message: "존재하지 않는 힙 슬롯 해제 시도입니다.".to_string(),
+            })?
+            .island_id;
+        if let Some(isl_id) = island_id {
+            if let Some(isl) = self.islands.get(&isl_id) {
+                if isl.frozen {
+                    return Err(VmTrap {
+                        exit_code: TRAP_FROZEN_WRITE,
+                        code: "E_VM_FROZEN_WRITE",
+                        line,
+                        message: format!(
+                            "동결(Frozen)된 아일랜드(#{}) 블록은 `mem_free`로 직접 해제할 수 없습니다.",
+                            isl_id
+                        ),
+                    });
+                }
+            }
+        }
         let block = self.heap.get_mut(slot_idx).ok_or_else(|| VmTrap {
             exit_code: TRAP_OOB,
             code: "E_VM_OOB",
@@ -391,15 +731,89 @@ impl<'a> SandboxVm<'a> {
                 ),
             });
         }
+        let freed_len = block.data.len();
         block.freed = true;
         block.free_line = line;
-        self.live_bytes = self.live_bytes.saturating_sub(block.data.len());
+        self.release_mem(freed_len);
         self.frees += 1;
         Ok(())
     }
 
-    fn call_function(&mut self, name: &str, mut args: Vec<Value>, call_line: usize) -> Result<Value, VmTrap> {
+    /// 스코프 종료 시 `defer`(LIFO) 및 `let own` RAII 해제를 누락 없이 실행한다.
+    fn run_scope_cleanup(
+        &mut self,
+        env: &mut EnvFrame,
+        defers: Vec<DeferEntry>,
+        owned_ptrs: Vec<OwnedEntry>,
+    ) -> Result<(), VmTrap> {
+        let mut defer_err: Option<VmTrap> = None;
+        for (d, d_bytes) in defers.into_iter().rev() {
+            self.release_mem(d_bytes);
+            if defer_err.is_none() {
+                let mut inner_defers = Vec::new();
+                let mut inner_owned = Vec::new();
+                let exec_res = self.exec_block(&d, env, &mut inner_defers, &mut inner_owned);
+                let nested_res = self.run_scope_cleanup(env, inner_defers, inner_owned);
+                if let Err(t) = exec_res {
+                    defer_err = Some(t);
+                } else if let Err(t) = nested_res {
+                    defer_err = Some(t);
+                }
+            }
+        }
+        for (oname, oline, o_bytes) in owned_ptrs.into_iter().rev() {
+            self.release_mem(o_bytes);
+            if let Some(Value::Int(ptr)) = env.vars.get(&oname).cloned() {
+                if ptr >= HEAP_BASE_ADDR {
+                    let _ = self.heap_free_ptr(ptr, oline);
+                }
+            }
+        }
+        if let Some(t) = defer_err {
+            return Err(t);
+        }
+        Ok(())
+    }
+
+    fn eval_args(
+        &mut self,
+        args: &[Expr],
+        env: &EnvFrame,
+        line: usize,
+    ) -> Result<TailCallArgs, VmTrap> {
+        let mut evaluated = Vec::with_capacity(args.len());
+        let mut per_arg_bytes = Vec::with_capacity(args.len());
+        let mut total_bytes = 0usize;
+        for a in args {
+            let v = match self.eval_expr(a, env) {
+                Ok(v) => v,
+                Err(t) => {
+                    self.release_mem(total_bytes);
+                    return Err(t);
+                }
+            };
+            let vb = v.heap_bytes();
+            if let Err(t) = self.reserve_mem(vb, line) {
+                self.release_mem(total_bytes);
+                return Err(t);
+            }
+            total_bytes = total_bytes.saturating_add(vb);
+            per_arg_bytes.push(vb);
+            evaluated.push(v);
+        }
+        Ok((evaluated, per_arg_bytes, total_bytes))
+    }
+
+    fn call_function(
+        &mut self,
+        name: &str,
+        mut args: Vec<Value>,
+        mut arg_bytes: Vec<usize>,
+        mut total_arg_bytes: usize,
+        call_line: usize,
+    ) -> Result<Value, VmTrap> {
         if self.call_depth >= MAX_CALL_DEPTH {
+            self.release_mem(total_arg_bytes);
             return Err(VmTrap {
                 exit_code: TRAP_STACK_OVERFLOW,
                 code: "E_VM_STACK_OVERFLOW",
@@ -407,96 +821,158 @@ impl<'a> SandboxVm<'a> {
                 message: format!("호출 스택 깊이 한도({})를 초과했습니다.", MAX_CALL_DEPTH),
             });
         }
-        let func = *self.functions.get(name).ok_or_else(|| VmTrap {
-            exit_code: 1,
-            code: "E_VM_UNKNOWN_FN",
-            line: call_line,
-            message: format!("정의되지 않은 함수 `{}` 호출입니다.", name),
-        })?;
+        let func = match self.functions.get(name) {
+            Some(&f) => f,
+            None => {
+                self.release_mem(total_arg_bytes);
+                return Err(VmTrap {
+                    exit_code: 1,
+                    code: "E_VM_UNKNOWN_FN",
+                    line: call_line,
+                    message: format!("정의되지 않은 함수 `{}` 호출입니다.", name),
+                });
+            }
+        };
 
         self.call_depth += 1;
 
         // O(1) self-tail-call optimization loop
         let final_result = loop {
-            self.tick(func.span.line)?;
-            let mut env = self.consts.clone();
-            for (idx, param) in func.params.iter().enumerate() {
-                let val = args.get(idx).cloned().unwrap_or(Value::Int(0));
-                env.insert(param.name.clone(), val);
+            if let Err(t) = self.tick(func.span.line) {
+                self.release_mem(total_arg_bytes);
+                break Err(t);
+            }
+            if let Err(t) = self.reserve_mem(self.consts_bytes, func.span.line) {
+                self.release_mem(total_arg_bytes);
+                break Err(t);
+            }
+            let mut env = EnvFrame {
+                vars: self.consts.clone(),
+                bytes: self.consts_bytes,
+            };
+
+            let mut arg_iter = args.into_iter().zip(arg_bytes.into_iter());
+            let mut remaining_arg_bytes = total_arg_bytes;
+            let mut bind_err: Option<VmTrap> = None;
+            for param in &func.params {
+                let (val, vb) = arg_iter.next().unwrap_or((Value::Int(0), 0));
+                if vb > 0 {
+                    self.release_mem(vb);
+                    remaining_arg_bytes = remaining_arg_bytes.saturating_sub(vb);
+                }
+                if let Err(t) = self.env_set(&mut env, param.name.clone(), val, func.span.line) {
+                    bind_err = Some(t);
+                    break;
+                }
+            }
+            drop(arg_iter);
+            if remaining_arg_bytes > 0 {
+                self.release_mem(remaining_arg_bytes);
+            }
+            if let Some(t) = bind_err {
+                self.release_mem(env.bytes);
+                break Err(t);
             }
 
             // Runtime `requires` contract check
+            let mut req_err: Option<VmTrap> = None;
             for req in &func.requires {
-                let ok = self.eval_expr(req, &env)?.as_bool();
-                if !ok {
-                    self.call_depth -= 1;
-                    return Err(VmTrap {
-                        exit_code: TRAP_CONTRACT,
-                        code: "E_VM_CONTRACT_REQ",
-                        line: req.span().line,
-                        message: format!("함수 `{}`의 `requires` 사전조건 계약이 위반되었습니다.", func.name),
-                    });
+                match self.eval_expr(req, &env) {
+                    Ok(v) if v.as_bool() => {}
+                    Ok(_) => {
+                        req_err = Some(VmTrap {
+                            exit_code: TRAP_CONTRACT,
+                            code: "E_VM_CONTRACT_REQ",
+                            line: req.span().line,
+                            message: format!("함수 `{}`의 `requires` 사전조건 계약이 위반되었습니다.", func.name),
+                        });
+                        break;
+                    }
+                    Err(t) => {
+                        req_err = Some(t);
+                        break;
+                    }
                 }
             }
+            if let Some(t) = req_err {
+                self.release_mem(env.bytes);
+                break Err(t);
+            }
 
-            let mut defers: Vec<Vec<Stmt>> = Vec::new();
-            let mut owned_ptrs: Vec<(String, usize)> = Vec::new();
-            let mut tail_next: Option<Vec<Value>> = None;
+            let mut defers: Vec<DeferEntry> = Vec::new();
+            let mut owned_ptrs: Vec<OwnedEntry> = Vec::new();
+            let mut tail_next: Option<TailCallArgs> = None;
             let mut ret_val = Value::Int(0);
 
-            // Detect direct self tail-call in the last executed return
-            match self.exec_block_with_tco(
+            let exec_res = self.exec_block_with_tco(
                 &func.body,
                 &func.name,
                 &mut env,
                 &mut defers,
                 &mut owned_ptrs,
                 &mut tail_next,
-            ) {
+            );
+            let cleanup_res = self.run_scope_cleanup(&mut env, defers, owned_ptrs);
+
+            match exec_res {
                 Ok(Flow::Return(v)) => ret_val = v,
                 Ok(_) => {}
                 Err(t) => {
-                    self.call_depth -= 1;
-                    return Err(t);
-                }
-            }
-
-            // Run defers (LIFO) & `let own` RAII cleanup
-            for d in defers.into_iter().rev() {
-                let mut dummy_d = Vec::new();
-                let mut dummy_o = Vec::new();
-                let _ = self.exec_block(&d, &mut env, &mut dummy_d, &mut dummy_o)?;
-            }
-            for (oname, oline) in owned_ptrs.into_iter().rev() {
-                if let Some(Value::Int(ptr)) = env.get(&oname).cloned() {
-                    if ptr >= HEAP_BASE_ADDR {
-                        let _ = self.heap_free_ptr(ptr, oline);
+                    if let Some((_, _, tb)) = tail_next {
+                        self.release_mem(tb);
                     }
+                    self.release_mem(env.bytes);
+                    break Err(t);
                 }
             }
+            if let Err(t) = cleanup_res {
+                if let Some((_, _, tb)) = tail_next {
+                    self.release_mem(tb);
+                }
+                self.release_mem(env.bytes);
+                break Err(t);
+            }
 
-            if let Some(next_args) = tail_next {
+            if let Some((next_args, next_arg_bytes, next_total_bytes)) = tail_next {
+                self.release_mem(env.bytes);
                 args = next_args;
+                arg_bytes = next_arg_bytes;
+                total_arg_bytes = next_total_bytes;
                 continue;
             }
 
             // Runtime `ensures` contract check (`result` bound to return value)
             if !func.ensures.is_empty() {
-                env.insert("result".to_string(), ret_val.clone());
+                if let Err(t) = self.env_set(&mut env, "result".to_string(), ret_val.clone(), func.span.line) {
+                    self.release_mem(env.bytes);
+                    break Err(t);
+                }
+                let mut ens_err: Option<VmTrap> = None;
                 for ens in &func.ensures {
-                    let ok = self.eval_expr(ens, &env)?.as_bool();
-                    if !ok {
-                        self.call_depth -= 1;
-                        return Err(VmTrap {
-                            exit_code: TRAP_CONTRACT,
-                            code: "E_VM_CONTRACT_ENS",
-                            line: ens.span().line,
-                            message: format!("함수 `{}`의 `ensures` 사후조건 계약이 위반되었습니다.", func.name),
-                        });
+                    match self.eval_expr(ens, &env) {
+                        Ok(v) if v.as_bool() => {}
+                        Ok(_) => {
+                            ens_err = Some(VmTrap {
+                                exit_code: TRAP_CONTRACT,
+                                code: "E_VM_CONTRACT_ENS",
+                                line: ens.span().line,
+                                message: format!("함수 `{}`의 `ensures` 사후조건 계약이 위반되었습니다.", func.name),
+                            });
+                            break;
+                        }
+                        Err(t) => {
+                            ens_err = Some(t);
+                            break;
+                        }
                     }
+                }
+                if let Some(t) = ens_err {
+                    self.release_mem(env.bytes);
+                    break Err(t);
                 }
             }
 
+            self.release_mem(env.bytes);
             break Ok(ret_val);
         };
 
@@ -508,20 +984,17 @@ impl<'a> SandboxVm<'a> {
         &mut self,
         stmts: &[Stmt],
         self_fn: &str,
-        env: &mut HashMap<String, Value>,
-        defers: &mut Vec<Vec<Stmt>>,
-        owned_ptrs: &mut Vec<(String, usize)>,
-        tail_next: &mut Option<Vec<Value>>,
+        env: &mut EnvFrame,
+        defers: &mut Vec<DeferEntry>,
+        owned_ptrs: &mut Vec<OwnedEntry>,
+        tail_next: &mut Option<TailCallArgs>,
     ) -> Result<Flow, VmTrap> {
         for stmt in stmts {
             // Check direct tail recursion: `return self_fn(a, b, ...);`
             if defers.is_empty() && owned_ptrs.is_empty() {
-                if let Stmt::Return { value: Some(Expr::Call { callee, args, .. }), .. } = stmt {
+                if let Stmt::Return { value: Some(Expr::Call { callee, args, span }), .. } = stmt {
                     if callee == self_fn {
-                        let mut evaluated = Vec::with_capacity(args.len());
-                        for a in args {
-                            evaluated.push(self.eval_expr(a, env)?);
-                        }
+                        let evaluated = self.eval_args(args, env, span.line)?;
                         *tail_next = Some(evaluated);
                         return Ok(Flow::Return(Value::Int(0)));
                     }
@@ -538,9 +1011,9 @@ impl<'a> SandboxVm<'a> {
     fn exec_block(
         &mut self,
         stmts: &[Stmt],
-        env: &mut HashMap<String, Value>,
-        defers: &mut Vec<Vec<Stmt>>,
-        owned_ptrs: &mut Vec<(String, usize)>,
+        env: &mut EnvFrame,
+        defers: &mut Vec<DeferEntry>,
+        owned_ptrs: &mut Vec<OwnedEntry>,
     ) -> Result<Flow, VmTrap> {
         for stmt in stmts {
             let flow = self.exec_stmt(stmt, env, defers, owned_ptrs)?;
@@ -554,31 +1027,58 @@ impl<'a> SandboxVm<'a> {
     fn exec_stmt(
         &mut self,
         stmt: &Stmt,
-        env: &mut HashMap<String, Value>,
-        defers: &mut Vec<Vec<Stmt>>,
-        owned_ptrs: &mut Vec<(String, usize)>,
+        env: &mut EnvFrame,
+        defers: &mut Vec<DeferEntry>,
+        owned_ptrs: &mut Vec<OwnedEntry>,
     ) -> Result<Flow, VmTrap> {
         match stmt {
             Stmt::Let { name, owned, value, span, .. } => {
                 self.tick(span.line)?;
                 let val = self.eval_expr(value, env)?;
-                env.insert(name.clone(), val);
+                self.env_set(env, name.clone(), val, span.line)?;
                 if *owned {
-                    owned_ptrs.push((name.clone(), span.line));
+                    let ob = OWNED_ENTRY_BYTES.saturating_add(name.len());
+                    self.reserve_mem(ob, span.line)?;
+                    owned_ptrs.push((name.clone(), span.line, ob));
                 }
                 Ok(Flow::None)
             }
             Stmt::Assign { name, value, span } => {
                 self.tick(span.line)?;
                 let val = self.eval_expr(value, env)?;
-                env.insert(name.clone(), val);
+                self.env_set(env, name.clone(), val, span.line)?;
                 Ok(Flow::None)
             }
             Stmt::FieldAssign { obj, field, value, span } => {
                 self.tick(span.line)?;
                 let val = self.eval_expr(value, env)?;
-                if let Some(Value::Struct { fields, .. }) = env.get_mut(obj) {
-                    fields.insert(field.clone(), val);
+                let new_val_b = val.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1);
+                if new_val_b > HEAP_BUDGET {
+                    return Err(self.oom_trap(span.line));
+                }
+                let field_delta = match env.vars.get(obj) {
+                    Some(Value::Struct { fields, .. }) => {
+                        let (old_b, extra) = match fields.get(field) {
+                            Some(old) => (old.heap_bytes(), 0usize),
+                            None => (0usize, MAP_ENTRY_BYTES.saturating_add(field.len())),
+                        };
+                        Some((old_b, new_val_b.saturating_add(extra)))
+                    }
+                    _ => None,
+                };
+                if let Some((old_b, new_b)) = field_delta {
+                    if new_b > old_b {
+                        let delta = new_b - old_b;
+                        self.reserve_mem(delta, span.line)?;
+                        env.bytes = env.bytes.saturating_add(delta);
+                    } else if old_b > new_b {
+                        let delta = old_b - new_b;
+                        self.release_mem(delta);
+                        env.bytes = env.bytes.saturating_sub(delta);
+                    }
+                    if let Some(Value::Struct { fields, .. }) = env.vars.get_mut(obj) {
+                        fields.insert(field.clone(), val);
+                    }
                 }
                 Ok(Flow::None)
             }
@@ -586,16 +1086,36 @@ impl<'a> SandboxVm<'a> {
                 self.tick(span.line)?;
                 let idx = self.eval_expr(index, env)?.as_i64();
                 let val = self.eval_expr(value, env)?;
-                if let Some(Value::Array(arr)) = env.get_mut(obj) {
-                    if idx >= 0 && (idx as usize) < arr.len() {
-                        arr[idx as usize] = val;
-                    } else {
-                        return Err(VmTrap {
-                            exit_code: TRAP_OOB,
-                            code: "E_VM_OOB",
-                            line: span.line,
-                            message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, arr.len()),
-                        });
+                let new_val_b = val.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1);
+                if new_val_b > HEAP_BUDGET {
+                    return Err(self.oom_trap(span.line));
+                }
+                let arr_len = match env.vars.get(obj) {
+                    Some(Value::Array(arr)) => Some(arr.len()),
+                    _ => None,
+                };
+                if let Some(len) = arr_len {
+                    let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
+                        exit_code: TRAP_OOB,
+                        code: "E_VM_OOB",
+                        line: span.line,
+                        message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, len),
+                    })?;
+                    let old_val_b = match env.vars.get(obj) {
+                        Some(Value::Array(arr)) => arr[u].heap_bytes(),
+                        _ => 0,
+                    };
+                    if new_val_b > old_val_b {
+                        let delta = new_val_b - old_val_b;
+                        self.reserve_mem(delta, span.line)?;
+                        env.bytes = env.bytes.saturating_add(delta);
+                    } else if old_val_b > new_val_b {
+                        let delta = old_val_b - new_val_b;
+                        self.release_mem(delta);
+                        env.bytes = env.bytes.saturating_sub(delta);
+                    }
+                    if let Some(Value::Array(arr)) = env.vars.get_mut(obj) {
+                        arr[u] = val;
                     }
                 }
                 Ok(Flow::None)
@@ -658,7 +1178,11 @@ impl<'a> SandboxVm<'a> {
                             if name_ok && variant == sv {
                                 for (idx, b) in bindings.iter().enumerate() {
                                     if let Some(fv) = fields.get(idx) {
-                                        env.insert(b.clone(), fv.clone());
+                                        let fb = fv.heap_bytes();
+                                        if fb > 0 {
+                                            self.check_mem_available(fb, span.line)?;
+                                        }
+                                        self.env_set(env, b.clone(), fv.clone(), span.line)?;
                                     }
                                 }
                                 true
@@ -674,27 +1198,22 @@ impl<'a> SandboxVm<'a> {
                 }
                 Ok(Flow::None)
             }
-            Stmt::Defer { body, .. } => {
-                defers.push(body.clone());
+            Stmt::Defer { body, span } => {
+                let db = DEFER_ENTRY_BYTES.saturating_add(body.len().saturating_mul(VALUE_SLOT_BYTES));
+                self.reserve_mem(db, span.line)?;
+                defers.push((body.clone(), db));
                 Ok(Flow::None)
             }
             Stmt::Region { body, .. } | Stmt::Unsafe { body, .. } => {
                 let mut inner_defers = Vec::new();
                 let mut inner_owned = Vec::new();
-                let flow = self.exec_block(body, env, &mut inner_defers, &mut inner_owned)?;
-                for d in inner_defers.into_iter().rev() {
-                    let mut dd = Vec::new();
-                    let mut do_ = Vec::new();
-                    let _ = self.exec_block(&d, env, &mut dd, &mut do_)?;
+                let flow_res = self.exec_block(body, env, &mut inner_defers, &mut inner_owned);
+                let cleanup_res = self.run_scope_cleanup(env, inner_defers, inner_owned);
+                match (flow_res, cleanup_res) {
+                    (Ok(flow), Ok(())) => Ok(flow),
+                    (Err(t), _) => Err(t),
+                    (Ok(_), Err(t)) => Err(t),
                 }
-                for (oname, oline) in inner_owned.into_iter().rev() {
-                    if let Some(Value::Int(ptr)) = env.get(&oname).cloned() {
-                        if ptr >= HEAP_BASE_ADDR {
-                            let _ = self.heap_free_ptr(ptr, oline);
-                        }
-                    }
-                }
-                Ok(flow)
             }
             Stmt::Break { .. } => Ok(Flow::Break),
             Stmt::Continue { .. } => Ok(Flow::Continue),
@@ -714,17 +1233,28 @@ impl<'a> SandboxVm<'a> {
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &HashMap<String, Value>) -> Result<Value, VmTrap> {
+    fn eval_expr(&mut self, expr: &Expr, env: &EnvFrame) -> Result<Value, VmTrap> {
         match expr {
             Expr::Int { value, .. } => Ok(Value::Int(*value)),
             Expr::Float { value, .. } => Ok(Value::Float(*value)),
             Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
-            Expr::Str { value, .. } => Ok(Value::Str(value.clone())),
+            Expr::Str { value, span } => {
+                self.check_mem_available(VALUE_SLOT_BYTES.saturating_add(value.len()), span.line)?;
+                Ok(Value::Str(value.clone()))
+            }
             Expr::Ident { name, span } => {
-                if let Some(v) = env.get(name) {
+                if let Some(v) = env.vars.get(name) {
+                    let b = v.heap_bytes();
+                    if b > 0 {
+                        self.check_mem_available(b, span.line)?;
+                    }
                     return Ok(v.clone());
                 }
                 if let Some(v) = self.consts.get(name) {
+                    let b = v.heap_bytes();
+                    if b > 0 {
+                        self.check_mem_available(b, span.line)?;
+                    }
                     return Ok(v.clone());
                 }
                 if self.functions.contains_key(name) {
@@ -826,20 +1356,23 @@ impl<'a> SandboxVm<'a> {
             }
             Expr::Call { callee, args, span } => {
                 // Closure variable invocation
-                if let Some(val) = env.get(callee).cloned() {
-                    if let Value::Closure { params, body, captures } = val {
-                        let mut evaluated = Vec::with_capacity(args.len());
-                        for a in args {
-                            evaluated.push(self.eval_expr(a, env)?);
-                        }
-                        return self.call_closure(&params, &body, &captures, evaluated, span.line);
-                    }
+                if let Some(Value::Closure { params, body, captures }) = env.vars.get(callee) {
+                    let (evaluated, per_arg_bytes, total_arg_bytes) =
+                        self.eval_args(args, env, span.line)?;
+                    return self.call_closure(
+                        params,
+                        body,
+                        captures,
+                        evaluated,
+                        per_arg_bytes,
+                        total_arg_bytes,
+                        span.line,
+                    );
                 }
-                let mut evaluated = Vec::with_capacity(args.len());
-                for a in args {
-                    evaluated.push(self.eval_expr(a, env)?);
-                }
+                let (evaluated, per_arg_bytes, total_arg_bytes) =
+                    self.eval_args(args, env, span.line)?;
                 if self.externs.contains(callee) {
+                    self.release_mem(total_arg_bytes);
                     return Err(VmTrap {
                         exit_code: TRAP_EFFECT_DENIED,
                         code: "E_VM_EFFECT_DENIED",
@@ -851,34 +1384,65 @@ impl<'a> SandboxVm<'a> {
                     });
                 }
                 if self.functions.contains_key(callee) {
-                    return self.call_function(callee, evaluated, span.line);
+                    return self.call_function(
+                        callee,
+                        evaluated,
+                        per_arg_bytes,
+                        total_arg_bytes,
+                        span.line,
+                    );
                 }
-                self.call_builtin(callee, evaluated, span.line)
+                let res = self.call_builtin(callee, evaluated, span.line);
+                self.release_mem(total_arg_bytes);
+                res
             }
             Expr::CallExpr { callee, args, span } => {
                 let cv = self.eval_expr(callee, env)?;
-                let mut evaluated = Vec::with_capacity(args.len());
-                for a in args {
-                    evaluated.push(self.eval_expr(a, env)?);
-                }
-                match cv {
-                    Value::Closure { params, body, captures } => {
-                        self.call_closure(&params, &body, &captures, evaluated, span.line)
+                let cv_bytes = cv.heap_bytes();
+                self.reserve_mem(cv_bytes, span.line)?;
+                let (evaluated, per_arg_bytes, total_arg_bytes) =
+                    match self.eval_args(args, env, span.line) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            self.release_mem(cv_bytes);
+                            return Err(t);
+                        }
+                    };
+                let res = match cv {
+                    Value::Closure { params, body, captures } => self.call_closure(
+                        &params,
+                        &body,
+                        &captures,
+                        evaluated,
+                        per_arg_bytes,
+                        total_arg_bytes,
+                        span.line,
+                    ),
+                    Value::FnRef(fname) => self.call_function(
+                        &fname,
+                        evaluated,
+                        per_arg_bytes,
+                        total_arg_bytes,
+                        span.line,
+                    ),
+                    _ => {
+                        self.release_mem(total_arg_bytes);
+                        Err(VmTrap {
+                            exit_code: 1,
+                            code: "E_VM_NOT_CALLABLE",
+                            line: span.line,
+                            message: "호출 가능한 함수 또는 클로저가 아닙니다.".to_string(),
+                        })
                     }
-                    Value::FnRef(fname) => self.call_function(&fname, evaluated, span.line),
-                    _ => Err(VmTrap {
-                        exit_code: 1,
-                        code: "E_VM_NOT_CALLABLE",
-                        line: span.line,
-                        message: "호출 가능한 함수 또는 클로저가 아닙니다.".to_string(),
-                    }),
-                }
+                };
+                self.release_mem(cv_bytes);
+                res
             }
             Expr::Field { obj, field, .. } => {
                 let ov = self.eval_expr(obj, env)?;
                 match ov {
-                    Value::Struct { fields, .. } => {
-                        Ok(fields.get(field).cloned().unwrap_or(Value::Int(0)))
+                    Value::Struct { mut fields, .. } => {
+                        Ok(fields.remove(field).unwrap_or(Value::Int(0)))
                     }
                     _ => Ok(Value::Int(0)),
                 }
@@ -887,88 +1451,194 @@ impl<'a> SandboxVm<'a> {
                 let ov = self.eval_expr(obj, env)?;
                 let idx = self.eval_expr(index, env)?.as_i64();
                 match ov {
-                    Value::Array(items) => {
-                        if idx >= 0 && (idx as usize) < items.len() {
-                            Ok(items[idx as usize].clone())
-                        } else {
-                            Err(VmTrap {
-                                exit_code: TRAP_OOB,
-                                code: "E_VM_OOB",
-                                line: span.line,
-                                message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, items.len()),
-                            })
-                        }
+                    Value::Array(mut items) => {
+                        let len = items.len();
+                        let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
+                            exit_code: TRAP_OOB,
+                            code: "E_VM_OOB",
+                            line: span.line,
+                            message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, len),
+                        })?;
+                        Ok(items.swap_remove(u))
                     }
                     _ => Ok(Value::Int(0)),
                 }
             }
-            Expr::ArrayLit { items, .. } => {
+            Expr::ArrayLit { items, span } => {
+                let header_b = VALUE_SLOT_BYTES
+                    .saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES));
+                self.reserve_mem(header_b, span.line)?;
+                let mut reserved = header_b;
                 let mut out = Vec::with_capacity(items.len());
                 for it in items {
-                    out.push(self.eval_expr(it, env)?);
+                    let v = match self.eval_expr(it, env) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            self.release_mem(reserved);
+                            return Err(t);
+                        }
+                    };
+                    let vb = v.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1);
+                    if let Err(t) = self.reserve_mem(vb, span.line) {
+                        self.release_mem(reserved);
+                        return Err(t);
+                    }
+                    reserved = reserved.saturating_add(vb);
+                    out.push(v);
                 }
+                self.release_mem(reserved);
                 Ok(Value::Array(out))
             }
-            Expr::StructLit { name, fields, .. } => {
-                let mut map = HashMap::new();
+            Expr::StructLit { name, fields, span } => {
+                let header_b = VALUE_SLOT_BYTES
+                    .saturating_add(name.len())
+                    .saturating_add(fields.len().saturating_mul(MAP_ENTRY_BYTES));
+                self.reserve_mem(header_b, span.line)?;
+                let mut reserved = header_b;
+                let mut map = HashMap::with_capacity(fields.len());
                 for (k, v) in fields {
-                    map.insert(k.clone(), self.eval_expr(v, env)?);
+                    let val = match self.eval_expr(v, env) {
+                        Ok(val) => val,
+                        Err(t) => {
+                            self.release_mem(reserved);
+                            return Err(t);
+                        }
+                    };
+                    let vb = k
+                        .len()
+                        .saturating_add(val.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1));
+                    if let Err(t) = self.reserve_mem(vb, span.line) {
+                        self.release_mem(reserved);
+                        return Err(t);
+                    }
+                    reserved = reserved.saturating_add(vb);
+                    map.insert(k.clone(), val);
                 }
+                self.release_mem(reserved);
                 Ok(Value::Struct { name: name.clone(), fields: map })
             }
-            Expr::EnumLit { enum_name, variant, args, .. } => {
+            Expr::EnumLit { enum_name, variant, args, span } => {
+                let header_b = VALUE_SLOT_BYTES
+                    .saturating_add(enum_name.len())
+                    .saturating_add(variant.len())
+                    .saturating_add(args.len().saturating_mul(VALUE_SLOT_BYTES));
+                self.reserve_mem(header_b, span.line)?;
+                let mut reserved = header_b;
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.eval_expr(a, env)?);
+                    let v = match self.eval_expr(a, env) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            self.release_mem(reserved);
+                            return Err(t);
+                        }
+                    };
+                    let vb = v.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1);
+                    if let Err(t) = self.reserve_mem(vb, span.line) {
+                        self.release_mem(reserved);
+                        return Err(t);
+                    }
+                    reserved = reserved.saturating_add(vb);
+                    vals.push(v);
                 }
+                self.release_mem(reserved);
                 Ok(Value::Enum {
                     enum_name: enum_name.clone(),
                     variant: variant.clone(),
                     fields: vals,
                 })
             }
-            Expr::IfExpr { cond, then_branch, else_branch, .. } => {
+            Expr::IfExpr { cond, then_branch, else_branch, span } => {
                 let branch = if self.eval_expr(cond, env)?.as_bool() {
                     then_branch
                 } else {
                     else_branch
                 };
-                self.eval_block_as_expr(branch, env)
+                self.eval_block_as_expr(branch, env, span.line)
             }
-            Expr::Closure { params, body, .. } => Ok(Value::Closure {
-                params: params.clone(),
-                body: body.clone(),
-                captures: env.clone(),
-            }),
+            Expr::Closure { params, body, span, .. } => {
+                // 캡처 환경 복제 전 메모리 예산 및 중첩 깊이 상한을 사전 검증해 OOM을 차단한다.
+                let params_b = params
+                    .iter()
+                    .fold(params.len().saturating_mul(MAP_ENTRY_BYTES), |acc, p| {
+                        acc.saturating_add(p.len())
+                    });
+                let body_b = body.len().saturating_mul(VALUE_SLOT_BYTES);
+                let capture_b = map_env_bytes(&env.vars);
+                let total_b = VALUE_SLOT_BYTES
+                    .saturating_add(params_b)
+                    .saturating_add(body_b)
+                    .saturating_add(capture_b);
+                self.check_mem_available(total_b, span.line)?;
+                Ok(Value::Closure {
+                    params: params.clone(),
+                    body: body.clone(),
+                    captures: env.vars.clone(),
+                })
+            }
         }
     }
 
-    fn eval_block_as_expr(&mut self, stmts: &[Stmt], env: &HashMap<String, Value>) -> Result<Value, VmTrap> {
-        let mut local_env = env.clone();
+    fn eval_block_as_expr(
+        &mut self,
+        stmts: &[Stmt],
+        env: &EnvFrame,
+        line: usize,
+    ) -> Result<Value, VmTrap> {
+        self.reserve_mem(env.bytes, line)?;
+        let mut local_env = EnvFrame {
+            vars: env.vars.clone(),
+            bytes: env.bytes,
+        };
         let mut defers = Vec::new();
         let mut owned = Vec::new();
+        let mut result: Result<Value, VmTrap> = Ok(Value::Int(0));
+
         for (idx, s) in stmts.iter().enumerate() {
             if idx + 1 == stmts.len() {
-                if let Stmt::ExprStmt { expr, .. } = s {
-                    return self.eval_expr(expr, &local_env);
+                if let Stmt::ExprStmt { expr, span } = s {
+                    result = self.tick(span.line).and_then(|_| self.eval_expr(expr, &local_env));
+                    break;
                 }
             }
-            if let Flow::Return(v) = self.exec_stmt(s, &mut local_env, &mut defers, &mut owned)? {
-                return Ok(v);
+            match self.exec_stmt(s, &mut local_env, &mut defers, &mut owned) {
+                Ok(Flow::Return(v)) => {
+                    result = Ok(v);
+                    break;
+                }
+                Ok(Flow::None) => {}
+                Ok(Flow::Break | Flow::Continue) => break,
+                Err(t) => {
+                    result = Err(t);
+                    break;
+                }
             }
         }
-        Ok(Value::Int(0))
+
+        // `if`-표현식 블록 종료 시 `defer`(LIFO) 및 `let own` 해제를 누락 없이 실행한다.
+        let cleanup_res = self.run_scope_cleanup(&mut local_env, defers, owned);
+        self.release_mem(local_env.bytes);
+
+        match (result, cleanup_res) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(t), _) => Err(t),
+            (Ok(_), Err(t)) => Err(t),
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn call_closure(
         &mut self,
         params: &[String],
         body: &[Stmt],
         captures: &HashMap<String, Value>,
         args: Vec<Value>,
+        arg_bytes: Vec<usize>,
+        total_arg_bytes: usize,
         line: usize,
     ) -> Result<Value, VmTrap> {
         if self.call_depth >= MAX_CALL_DEPTH {
+            self.release_mem(total_arg_bytes);
             return Err(VmTrap {
                 exit_code: TRAP_STACK_OVERFLOW,
                 code: "E_VM_STACK_OVERFLOW",
@@ -976,20 +1646,75 @@ impl<'a> SandboxVm<'a> {
                 message: "클로저 호출 스택 깊이 한도를 초과했습니다.".to_string(),
             });
         }
-        self.call_depth += 1;
-        let mut env = captures.clone();
-        for (idx, p) in params.iter().enumerate() {
-            env.insert(p.clone(), args.get(idx).cloned().unwrap_or(Value::Int(0)));
+        let captures_bytes = map_env_bytes(captures);
+        if let Err(t) = self.reserve_mem(captures_bytes, line) {
+            self.release_mem(total_arg_bytes);
+            return Err(t);
         }
+        self.call_depth += 1;
+        let mut env = EnvFrame {
+            vars: captures.clone(),
+            bytes: captures_bytes,
+        };
+
+        let mut arg_iter = args.into_iter().zip(arg_bytes.into_iter());
+        let mut remaining_arg_bytes = total_arg_bytes;
+        for p in params {
+            let (val, vb) = arg_iter.next().unwrap_or((Value::Int(0), 0));
+            if vb > 0 {
+                self.release_mem(vb);
+                remaining_arg_bytes = remaining_arg_bytes.saturating_sub(vb);
+            }
+            if let Err(t) = self.env_set(&mut env, p.clone(), val, line) {
+                drop(arg_iter);
+                if remaining_arg_bytes > 0 {
+                    self.release_mem(remaining_arg_bytes);
+                }
+                self.release_mem(env.bytes);
+                self.call_depth -= 1;
+                return Err(t);
+            }
+        }
+        drop(arg_iter);
+        if remaining_arg_bytes > 0 {
+            self.release_mem(remaining_arg_bytes);
+        }
+
         let mut defers = Vec::new();
         let mut owned = Vec::new();
-        let res = match self.exec_block(body, &mut env, &mut defers, &mut owned) {
-            Ok(Flow::Return(v)) => Ok(v),
-            Ok(_) => Ok(Value::Int(0)),
-            Err(t) => Err(t),
-        };
+        let mut result: Result<Value, VmTrap> = Ok(Value::Int(0));
+
+        for (idx, s) in body.iter().enumerate() {
+            if idx + 1 == body.len() {
+                if let Stmt::ExprStmt { expr, span } = s {
+                    result = self.tick(span.line).and_then(|_| self.eval_expr(expr, &env));
+                    break;
+                }
+            }
+            match self.exec_stmt(s, &mut env, &mut defers, &mut owned) {
+                Ok(Flow::Return(v)) => {
+                    result = Ok(v);
+                    break;
+                }
+                Ok(Flow::None) => {}
+                Ok(Flow::Break | Flow::Continue) => break,
+                Err(t) => {
+                    result = Err(t);
+                    break;
+                }
+            }
+        }
+
+        // 클로저 블록 종료 시 `defer`(LIFO) 및 `let own` 해제를 누락 없이 실행한다.
+        let cleanup_res = self.run_scope_cleanup(&mut env, defers, owned);
+        self.release_mem(env.bytes);
         self.call_depth -= 1;
-        res
+
+        match (result, cleanup_res) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(t), _) => Err(t),
+            (Ok(_), Err(t)) => Err(t),
+        }
     }
 
     fn call_builtin(&mut self, name: &str, args: Vec<Value>, line: usize) -> Result<Value, VmTrap> {
@@ -1078,7 +1803,11 @@ impl<'a> SandboxVm<'a> {
             }
             // Generational Quarantined Heap
             "mem_alloc" => {
-                let sz = a0.max(0) as usize;
+                let sz = if a0 <= 0 {
+                    0usize
+                } else {
+                    usize::try_from(a0).map_err(|_| self.oom_trap(line))?
+                };
                 let ptr = self.heap_alloc(sz, line, None)?;
                 Ok(Value::Int(ptr))
             }
@@ -1087,39 +1816,47 @@ impl<'a> SandboxVm<'a> {
                 Ok(Value::Int(0))
             }
             "mem_set_i64" => {
-                let (slot, off) = self.resolve_slot(a0, a1.wrapping_mul(8), 8, line)?;
+                let byte_off = self.checked_scaled_offset(a1, 8, line)?;
+                let (slot, off) = self.resolve_slot(a0, byte_off, 8, true, line)?;
                 self.heap[slot].data[off..off + 8].copy_from_slice(&a2.to_le_bytes());
                 Ok(Value::Int(0))
             }
             "mem_get_i64" => {
-                let (slot, off) = self.resolve_slot(a0, a1.wrapping_mul(8), 8, line)?;
+                let byte_off = self.checked_scaled_offset(a1, 8, line)?;
+                let (slot, off) = self.resolve_slot(a0, byte_off, 8, false, line)?;
                 let mut buf = [0u8; 8];
                 buf.copy_from_slice(&self.heap[slot].data[off..off + 8]);
                 Ok(Value::Int(i64::from_le_bytes(buf)))
             }
             "mem_set_u8" => {
-                let (slot, off) = self.resolve_slot(a0, a1, 1, line)?;
+                let (slot, off) = self.resolve_slot(a0, a1, 1, true, line)?;
                 self.heap[slot].data[off] = (a2 & 0xFF) as u8;
                 Ok(Value::Int(0))
             }
             "mem_get_u8" => {
-                let (slot, off) = self.resolve_slot(a0, a1, 1, line)?;
+                let (slot, off) = self.resolve_slot(a0, a1, 1, false, line)?;
                 Ok(Value::Int(self.heap[slot].data[off] as i64))
             }
             "mem_set_f64" => {
-                let (slot, off) = self.resolve_slot(a0, a1.wrapping_mul(8), 8, line)?;
+                let byte_off = self.checked_scaled_offset(a1, 8, line)?;
+                let (slot, off) = self.resolve_slot(a0, byte_off, 8, true, line)?;
                 let bits = args.get(2).map(Value::as_f64).unwrap_or(0.0).to_bits();
                 self.heap[slot].data[off..off + 8].copy_from_slice(&bits.to_le_bytes());
                 Ok(Value::Int(0))
             }
             "mem_get_f64" => {
-                let (slot, off) = self.resolve_slot(a0, a1.wrapping_mul(8), 8, line)?;
+                let byte_off = self.checked_scaled_offset(a1, 8, line)?;
+                let (slot, off) = self.resolve_slot(a0, byte_off, 8, false, line)?;
                 let mut buf = [0u8; 8];
                 buf.copy_from_slice(&self.heap[slot].data[off..off + 8]);
                 Ok(Value::Float(f64::from_bits(u64::from_le_bytes(buf))))
             }
             // OWN-ISLAND Tier 2 + Tier 4
             "island_new" => {
+                if self.islands.len() >= MAX_ALLOC_SLOTS {
+                    return Err(self.oom_trap(line));
+                }
+                self.reserve_mem(ISLAND_META_BYTES, line)?;
                 let id = self.next_island_id;
                 self.next_island_id += 1;
                 self.islands.insert(
@@ -1130,13 +1867,18 @@ impl<'a> SandboxVm<'a> {
                         refcount: 1,
                         dropped: false,
                         bytes_used: 0,
+                        meta_bytes: ISLAND_META_BYTES,
                         blocks: Vec::new(),
                     },
                 );
                 Ok(Value::Int(id))
             }
             "island_alloc" => {
-                let sz = a1.max(8) as usize;
+                let sz = if a1 <= MIN_HEAP_BLOCK_BYTES as i64 {
+                    MIN_HEAP_BLOCK_BYTES
+                } else {
+                    usize::try_from(a1).map_err(|_| self.oom_trap(line))?
+                };
                 let (frozen, dropped) = match self.islands.get(&a0) {
                     Some(isl) => (isl.frozen, isl.dropped),
                     None => return Ok(Value::Int(0)),
@@ -1145,11 +1887,12 @@ impl<'a> SandboxVm<'a> {
                     return Ok(Value::Int(0));
                 }
                 let ptr = self.heap_alloc(sz, line, Some(a0))?;
-                let slot_idx = ((ptr - HEAP_BASE_ADDR) / HEAP_SLOT_STRIDE) as usize;
+                let slot_idx = usize::try_from((ptr - HEAP_BASE_ADDR) / HEAP_SLOT_STRIDE)
+                    .map_err(|_| self.oom_trap(line))?;
                 if let Some(isl) = self.islands.get_mut(&a0) {
-                    isl.bytes_used += sz;
+                    isl.bytes_used = isl.bytes_used.saturating_add(sz);
                     isl.blocks.push(slot_idx);
-                    self.island_bytes_total += sz;
+                    self.island_bytes_total = self.island_bytes_total.saturating_add(sz);
                 }
                 Ok(Value::Int(ptr))
             }
@@ -1170,6 +1913,7 @@ impl<'a> SandboxVm<'a> {
             }
             "island_share_release" | "island_drop" => {
                 let mut to_free = Vec::new();
+                let mut meta_to_release = 0usize;
                 let mut remaining_rc = 0i64;
                 if let Some(isl) = self.islands.get_mut(&a0) {
                     if !isl.dropped {
@@ -1181,16 +1925,20 @@ impl<'a> SandboxVm<'a> {
                         remaining_rc = isl.refcount.max(0);
                         if isl.refcount <= 0 {
                             isl.dropped = true;
+                            meta_to_release = isl.meta_bytes;
+                            isl.meta_bytes = 0;
                             to_free = std::mem::take(&mut isl.blocks);
                         }
                     }
                 }
+                self.release_mem(meta_to_release);
                 for slot in to_free {
                     if let Some(blk) = self.heap.get_mut(slot) {
                         if !blk.freed {
+                            let freed_len = blk.data.len();
                             blk.freed = true;
                             blk.free_line = line;
-                            self.live_bytes = self.live_bytes.saturating_sub(blk.data.len());
+                            self.release_mem(freed_len);
                             self.frees += 1;
                         }
                     }
@@ -1202,14 +1950,23 @@ impl<'a> SandboxVm<'a> {
             }
             // OWN-ISLAND Tier 3 Side-Bitmap Micro-GC (`cslab_*`)
             "cslab_new" => {
-                let cap = a0.clamp(1, 4096) as usize;
-                let obj_size = a1.clamp(8, 4096) as usize;
+                if self.cslabs.len() >= MAX_ALLOC_SLOTS {
+                    return Err(self.oom_trap(line));
+                }
+                let cap = usize::try_from(a0.clamp(1, MAX_CSLAB_CAP))
+                    .map_err(|_| self.oom_trap(line))?;
+                let obj_size = usize::try_from(a1.clamp(MIN_CSLAB_OBJ_SIZE, MAX_CSLAB_OBJ_SIZE))
+                    .map_err(|_| self.oom_trap(line))?;
+                let meta_bytes =
+                    CSLAB_BASE_BYTES.saturating_add(cap.saturating_mul(CSLAB_SLOT_META_BYTES));
+                self.reserve_mem(meta_bytes, line)?;
                 let id = self.next_cslab_id;
                 self.next_cslab_id += 1;
                 self.cslabs.insert(
                     id,
                     CslabState {
                         obj_size,
+                        meta_bytes,
                         slots: vec![None; cap],
                         pins: vec![0; cap],
                         freed: false,
@@ -1229,7 +1986,8 @@ impl<'a> SandboxVm<'a> {
                     return Ok(Value::Int(-1));
                 };
                 let ptr = self.heap_alloc(obj_size, line, Some(-a0))?;
-                let heap_slot = ((ptr - HEAP_BASE_ADDR) / HEAP_SLOT_STRIDE) as usize;
+                let heap_slot = usize::try_from((ptr - HEAP_BASE_ADDR) / HEAP_SLOT_STRIDE)
+                    .map_err(|_| self.oom_trap(line))?;
                 if let Some(sl) = self.cslabs.get_mut(&a0) {
                     sl.slots[idx] = Some(heap_slot);
                     sl.pins[idx] = 0;
@@ -1237,18 +1995,22 @@ impl<'a> SandboxVm<'a> {
                 Ok(Value::Int(idx as i64))
             }
             "cslab_pin" => {
+                let Ok(idx) = usize::try_from(a1) else {
+                    return Ok(Value::Int(0));
+                };
                 if let Some(sl) = self.cslabs.get_mut(&a0) {
-                    let idx = a1 as usize;
                     if idx < sl.pins.len() && sl.slots[idx].is_some() {
-                        sl.pins[idx] += 1;
+                        sl.pins[idx] = sl.pins[idx].saturating_add(1);
                         return Ok(Value::Int(sl.pins[idx] as i64));
                     }
                 }
                 Ok(Value::Int(0))
             }
             "cslab_unpin" => {
+                let Ok(idx) = usize::try_from(a1) else {
+                    return Ok(Value::Int(0));
+                };
                 if let Some(sl) = self.cslabs.get_mut(&a0) {
-                    let idx = a1 as usize;
                     if idx < sl.pins.len() && sl.pins[idx] > 0 {
                         sl.pins[idx] -= 1;
                         return Ok(Value::Int(sl.pins[idx] as i64));
@@ -1257,8 +2019,10 @@ impl<'a> SandboxVm<'a> {
                 Ok(Value::Int(0))
             }
             "cslab_get_ptr" => {
+                let Ok(idx) = usize::try_from(a1) else {
+                    return Ok(Value::Int(0));
+                };
                 if let Some(sl) = self.cslabs.get(&a0) {
-                    let idx = a1 as usize;
                     if let Some(Some(heap_slot)) = sl.slots.get(idx) {
                         if let Some(blk) = self.heap.get(*heap_slot) {
                             if !blk.freed {
@@ -1285,9 +2049,10 @@ impl<'a> SandboxVm<'a> {
                 for hs in to_free {
                     if let Some(blk) = self.heap.get_mut(hs) {
                         if !blk.freed {
+                            let freed_len = blk.data.len();
                             blk.freed = true;
                             blk.free_line = line;
-                            self.live_bytes = self.live_bytes.saturating_sub(blk.data.len());
+                            self.release_mem(freed_len);
                             self.frees += 1;
                         }
                     }
@@ -1303,20 +2068,31 @@ impl<'a> SandboxVm<'a> {
             }
             "cslab_free" => {
                 let mut to_free = Vec::new();
+                let mut meta_to_release = 0usize;
                 if let Some(sl) = self.cslabs.get_mut(&a0) {
-                    sl.freed = true;
-                    for s in &mut sl.slots {
-                        if let Some(hs) = s.take() {
-                            to_free.push(hs);
+                    if !sl.freed {
+                        sl.freed = true;
+                        meta_to_release = sl.meta_bytes;
+                        sl.meta_bytes = 0;
+                        for s in &mut sl.slots {
+                            if let Some(hs) = s.take() {
+                                to_free.push(hs);
+                            }
                         }
+                        sl.slots.clear();
+                        sl.slots.shrink_to_fit();
+                        sl.pins.clear();
+                        sl.pins.shrink_to_fit();
                     }
                 }
+                self.release_mem(meta_to_release);
                 for hs in to_free {
                     if let Some(blk) = self.heap.get_mut(hs) {
                         if !blk.freed {
+                            let freed_len = blk.data.len();
                             blk.freed = true;
                             blk.free_line = line;
-                            self.live_bytes = self.live_bytes.saturating_sub(blk.data.len());
+                            self.release_mem(freed_len);
                             self.frees += 1;
                         }
                     }
@@ -1330,11 +2106,24 @@ impl<'a> SandboxVm<'a> {
                 let mut it = args.into_iter();
                 let target = it.next().unwrap_or(Value::Int(0));
                 let call_args: Vec<Value> = it.collect();
+                let per_arg_bytes = vec![0usize; call_args.len()];
                 match target {
-                    Value::FnRef(fname) => self.call_function(&fname, call_args, line),
-                    Value::Closure { params, body, captures } => {
-                        self.call_closure(&params, &body, &captures, call_args, line)
-                    }
+                    Value::FnRef(fname) => self.call_function(
+                        &fname,
+                        call_args,
+                        per_arg_bytes,
+                        0,
+                        line,
+                    ),
+                    Value::Closure { params, body, captures } => self.call_closure(
+                        &params,
+                        &body,
+                        &captures,
+                        call_args,
+                        per_arg_bytes,
+                        0,
+                        line,
+                    ),
                     _ => Err(VmTrap {
                         exit_code: TRAP_EFFECT_DENIED,
                         code: "E_VM_EFFECT_DENIED",

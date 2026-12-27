@@ -12,6 +12,10 @@ fn dsnn_q16_one() -> i64 effects { pure } { return 65536; }
 fn dsnn_max_layers() -> i64 effects { pure } { return 8; }
 fn dsnn_max_skips() -> i64 effects { pure } { return 16; }
 fn dsnn_max_dim() -> i64 effects { pure } { return 4096; }
+fn dsnn_max_file_bytes() -> i64 effects { pure } { return 16777216; }
+fn dsnn_max_layer_synapses() -> i64 effects { pure } { return 4194304; }
+fn dsnn_max_total_synapses() -> i64 effects { pure } { return 8388608; }
+fn dsnn_max_skip_synapses() -> i64 effects { pure } { return 1048576; }
 fn dsnn_w_clamp() -> i64 effects { pure } { return 196608; }
 fn dsnn_b_clamp() -> i64 effects { pure } { return 98304; }
 fn dsnn_surr_floor() -> i64 effects { pure } { return 2048; }
@@ -38,6 +42,10 @@ fn dsnn_q16_axpy(dst: i64, src: i64, scale_q16: i64, n: i64) -> i64 effects { me
 
 fn dsnn_q16_dot(a: i64, b: i64, n: i64) -> i64 effects { mem } {
   return simd_i64_q16_dot(a, b, n);
+}
+
+fn dsnn_i8_dot(a_i8: i64, b_i8: i64, n: i64) -> i64 effects { mem } {
+  return simd_i8_dot(a_i8, b_i8, n);
 }
 
 fn dsnn_zero_i64(buf: i64, n: i64) -> i64 effects { mem } {
@@ -216,12 +224,60 @@ fn dsnn_layer_new(n_prev: i64, n_cur: i64, is_first: i64) -> i64 effects { mem }
   return lay;
 }
 
+// v5.0 추론 전용 초경량 INT8 레이어 (w/gw/mw/bp/ss/sn/zp/zr 할당 0B -> 시냅스당 1B!)
+fn dsnn_layer_new_infer(n_prev: i64, n_cur: i64, is_first: i64) -> i64 effects { mem } {
+  let lay = mem_alloc(352);
+  if lay == 0 { return 0; }
+  dsnn_zero_i64(lay, 44);
+  mem_set_i64(lay, 0, n_prev);
+  mem_set_i64(lay, 1, n_cur);
+  let b = mem_alloc(n_cur * 8);
+  let v = mem_alloc(n_cur * 8);
+  let cur = mem_alloc(n_cur * 8);
+  let spk = mem_alloc(n_cur * 8);
+  let aidx = mem_alloc(n_cur * 8);
+  let rf = mem_alloc(n_cur * 8);
+  let ad = mem_alloc(n_cur * 8);
+  let sc = mem_alloc(n_cur * 8);
+  let vs = mem_alloc(n_cur * 8);
+  let pa = mem_alloc(n_cur * 8);
+  let mut ic = 0;
+  if is_first != 0 { ic = mem_alloc(n_cur * 8); }
+
+  mem_set_i64(lay, 3, b);
+  mem_set_i64(lay, 8, v); mem_set_i64(lay, 9, cur);
+  mem_set_i64(lay, 10, spk); mem_set_i64(lay, 11, aidx);
+  mem_set_i64(lay, 13, rf); mem_set_i64(lay, 14, ad);
+  mem_set_i64(lay, 15, sc); mem_set_i64(lay, 16, vs);
+  mem_set_i64(lay, 20, 57344);
+  mem_set_i64(lay, 21, 65536);
+  mem_set_i64(lay, 22, 1);
+  mem_set_i64(lay, 23, 4096);
+  mem_set_i64(lay, 24, 61440);
+  mem_set_i64(lay, 25, 1);
+  mem_set_i64(lay, 27, 1); // infer-only: frozen
+  mem_set_i64(lay, 41, ic);
+  mem_set_i64(lay, 42, pa);
+
+  if b == 0 || v == 0 || cur == 0 || spk == 0 || aidx == 0 || rf == 0 || ad == 0
+    || sc == 0 || vs == 0 || pa == 0 || (is_first != 0 && ic == 0) {
+    dsnn_layer_free(lay);
+    return 0;
+  }
+  dsnn_zero_i64(b, n_cur); dsnn_zero_i64(v, n_cur); dsnn_zero_i64(cur, n_cur);
+  dsnn_zero_i64(spk, n_cur); dsnn_zero_i64(aidx, n_cur);
+  dsnn_zero_i64(rf, n_cur); dsnn_zero_i64(ad, n_cur);
+  dsnn_zero_i64(sc, n_cur); dsnn_zero_i64(vs, n_cur); dsnn_zero_i64(pa, n_cur);
+  if ic != 0 { dsnn_zero_i64(ic, n_cur); }
+  return lay;
+}
+
 // ===================== 심층 네트워크 핸들 (20 * 8 = 160B) =====================
 //  0: n_layers      1: dims[L]         2: layers[L]       3: in_buf[dims[0]]
 //  4: n_skips       5: skip_from[16]   6: skip_to[16]     7: skip_w[16]
 //  8: skip_scale[16] 9: batch_count   10: total_spikes   11: total_events
 // 12: cfg_homeo_lo 13: cfg_homeo_hi   14: cfg_homeo_lr   15: opt_step_cnt
-// 16: quant_flag
+// 16: quant_flag (0=Q16, 1=i8-row, 2=i8-SIMD-infer)  17: infer_only  18: in_i8_buf
 
 pub fn dsnn_free(net: i64) -> i64 effects { mem } {
   if net == 0 { return 0; }
@@ -251,8 +307,58 @@ pub fn dsnn_free(net: i64) -> i64 effects { mem } {
   let p5 = mem_get_i64(net, 5); if p5 != 0 { mem_free(p5); }
   let p6 = mem_get_i64(net, 6); if p6 != 0 { mem_free(p6); }
   let p8 = mem_get_i64(net, 8); if p8 != 0 { mem_free(p8); }
+  let p18 = mem_get_i64(net, 18); if p18 != 0 { mem_free(p18); }
   mem_free(net);
   return 0;
+}
+
+// 네트워크 현재 상주 힙 메모리(바이트) 실측 산출 (Q16 학습형 vs v5.0 INT8 추론 전용 비교용)
+pub fn dsnn_estimate_ram_bytes(net: i64) -> i64 effects { mem } {
+  if net == 0 { return 0; }
+  let nl = mem_get_i64(net, 0);
+  let dims = mem_get_i64(net, 1);
+  let layers = mem_get_i64(net, 2);
+  let mut tot = 160 + nl * 16 + mem_get_i64(dims, 0) * 8 + dsnn_max_skips() * 32;
+  if mem_get_i64(net, 18) != 0 { tot = tot + mem_get_i64(dims, 0); }
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let wn = np * nc;
+    tot = tot + 352;
+    if mem_get_i64(lay, 2) != 0 { tot = tot + wn * 8; }
+    if mem_get_i64(lay, 3) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 4) != 0 { tot = tot + wn * 8; }
+    if mem_get_i64(lay, 5) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 6) != 0 { tot = tot + wn * 8; }
+    if mem_get_i64(lay, 7) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 8) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 9) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 10) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 11) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 13) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 14) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 15) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 16) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 17) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 18) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 19) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 29) != 0 { tot = tot + nc * nc * 8; }
+    if mem_get_i64(lay, 30) != 0 { tot = tot + nc * nc * 8; }
+    if mem_get_i64(lay, 31) != 0 { tot = tot + np * 8; }
+    if mem_get_i64(lay, 32) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 33) != 0 { tot = tot + wn * 8; }
+    if mem_get_i64(lay, 34) != 0 { tot = tot + nc * nc * 8; }
+    if mem_get_i64(lay, 35) != 0 { tot = tot + wn * 8; }
+    if mem_get_i64(lay, 36) != 0 { tot = tot + nc * nc * 8; }
+    if mem_get_i64(lay, 37) != 0 { tot = tot + wn; }
+    if mem_get_i64(lay, 39) != 0 { tot = tot + nc * nc; }
+    if mem_get_i64(lay, 41) != 0 { tot = tot + nc * 8; }
+    if mem_get_i64(lay, 42) != 0 { tot = tot + nc * 8; }
+    l = l + 1;
+  }
+  return tot;
 }
 
 // He-Q16 영평균 균형 초기화 (깊은 층에서도 15~30% 적정 발화율 확보)
@@ -775,9 +881,12 @@ fn dsnn_run_single_tick(net: i64, use_input_cache: i64, record_surr: i64) -> i64
           let row_b = src_i * nc;
           let mut j = 0;
           while j < nc {
-            let mut qb = mem_get_u8(qw, row_b + j);
-            if qb >= 128 { qb = qb - 256; }
-            mem_set_i64(cur, j, mem_get_i64(cur, j) + sar(qb * qs, 7));
+            let ub = mem_get_u8(qw, row_b + j);
+            if ub != 0 {
+              let mut qb = ub;
+              if qb >= 128 { qb = qb - 256; }
+              mem_set_i64(cur, j, mem_get_i64(cur, j) + (qb * qs) / 127);
+            }
             j = j + 1;
           }
         } else {
@@ -801,9 +910,12 @@ fn dsnn_run_single_tick(net: i64, use_input_cache: i64, record_surr: i64) -> i64
           let row_r = rh * nc;
           let mut j = 0;
           while j < nc {
-            let mut qb = mem_get_u8(qwr, row_r + j);
-            if qb >= 128 { qb = qb - 256; }
-            mem_set_i64(cur, j, mem_get_i64(cur, j) + sar(qb * qrs, 7));
+            let ub = mem_get_u8(qwr, row_r + j);
+            if ub != 0 {
+              let mut qb = ub;
+              if qb >= 128 { qb = qb - 256; }
+              mem_set_i64(cur, j, mem_get_i64(cur, j) + (qb * qrs) / 127);
+            }
             j = j + 1;
           }
         } else {
@@ -873,7 +985,7 @@ fn dsnn_run_single_tick(net: i64, use_input_cache: i64, record_surr: i64) -> i64
   return tick_spikes;
 }
 
-// 1층 상수 입력 전류 사전 계산 (다수 틱 재사용으로 입력 투영 T배 가속!)
+// 1층 상수 입력 전류 사전 계산 (다수 틱 재사용 + v5.0 INT8 AVX2 16-lane simd_i8_dot 직접 추론!)
 fn dsnn_precompute_l1(net: i64) -> i64 effects { mem } {
   let lay = mem_get_i64(mem_get_i64(net, 2), 1);
   let np = mem_get_i64(lay, 0);
@@ -884,19 +996,62 @@ fn dsnn_precompute_l1(net: i64) -> i64 effects { mem } {
   let w = mem_get_i64(lay, 2);
   let qf = mem_get_i64(net, 16);
   dsnn_copy_i64(ic, b, nc);
+
+  // v5.0 INT8 추론 전용 모드 (qf == 2): L1 가중치가 [j * np + i] 전치 저장 -> AVX2 16-lane simd_i8_dot 직접 실행!
+  if qf == 2 {
+    let qw_t = mem_get_i64(lay, 37);
+    let qs = mem_get_i64(lay, 38);
+    let in_i8 = mem_get_i64(net, 18);
+    if qw_t != 0 && in_i8 != 0 {
+      let mut in_max = 0;
+      let mut i = 0;
+      while i < np {
+        let mut av = mem_get_i64(in_b, i);
+        if av < 0 { av = 0 - av; }
+        if av > in_max { in_max = av; }
+        i = i + 1;
+      }
+      if in_max > 0 {
+        let half_in = shr(in_max, 1);
+        i = 0;
+        while i < np {
+          let iv = mem_get_i64(in_b, i);
+          let mut qv = 0;
+          if iv >= 0 { qv = (iv * 127 + half_in) / in_max; }
+          else { qv = (iv * 127 - half_in) / in_max; }
+          qv = dsnn_clamp(qv, -127, 127);
+          mem_set_u8(in_i8, i, bit_and(qv, 255));
+          i = i + 1;
+        }
+        let mut j = 0;
+        while j < nc {
+          let dot = dsnn_i8_dot(in_i8, qw_t + j * np, np);
+          let t1 = (dot * in_max) / 127;
+          let delta_q16 = sar(t1 * qs, 16) / 127;
+          mem_set_i64(ic, j, mem_get_i64(ic, j) + delta_q16);
+          j = j + 1;
+        }
+      }
+      return 0;
+    }
+  }
+
   let mut i = 0;
   while i < np {
     let iv = mem_get_i64(in_b, i);
     if iv != 0 {
-      if qf != 0 {
+      if qf == 1 {
         let qw = mem_get_i64(lay, 37);
         let qs = mem_get_i64(lay, 38);
         let row_b = i * nc;
         let mut j = 0;
         while j < nc {
-          let mut qb = mem_get_u8(qw, row_b + j);
-          if qb >= 128 { qb = qb - 256; }
-          mem_set_i64(ic, j, mem_get_i64(ic, j) + sar(iv * sar(qb * qs, 7), 16));
+          let ub = mem_get_u8(qw, row_b + j);
+          if ub != 0 {
+            let mut qb = ub;
+            if qb >= 128 { qb = qb - 256; }
+            mem_set_i64(ic, j, mem_get_i64(ic, j) + sar(iv * ((qb * qs) / 127), 16));
+          }
           j = j + 1;
         }
       } else if iv == 65536 {
@@ -944,6 +1099,49 @@ pub fn dsnn_step_infer(net: i64, ticks: i64) -> i64 effects { mem } {
   if ticks <= 0 { return 0; }
   dsnn_reset_state(net);
   return dsnn_step_stream(net, ticks, 0);
+}
+
+// v5.0 동적 조기 종료 추론 (Early-Exit Confidence Gate): min_ticks 이후 1위-2위 점수 격차 >= margin_q16 시 즉시 중단!
+pub fn dsnn_step_infer_early_exit(net: i64, max_ticks: i64, min_ticks: i64, margin_q16: i64, out_ticks_ptr: i64) -> i64 effects { mem } {
+  if net == 0 || max_ticks <= 0 { return -1; }
+  dsnn_reset_state(net);
+  let nl = mem_get_i64(net, 0);
+  let layers = mem_get_i64(net, 2);
+  let out_lay = mem_get_i64(layers, nl - 1);
+  let n_out = mem_get_i64(out_lay, 1);
+  let mut tot_neurons = 0;
+  let mut l = 1;
+  while l < nl {
+    tot_neurons = tot_neurons + mem_get_i64(mem_get_i64(layers, l), 1);
+    l = l + 1;
+  }
+  dsnn_precompute_l1(net);
+  let mut tot_sp = 0;
+  let mut t = 0;
+  while t < max_ticks {
+    tot_sp = tot_sp + dsnn_run_single_tick(net, 1, 0);
+    t = t + 1;
+    if t >= min_ticks && n_out >= 2 && margin_q16 > 0 {
+      let mut top1 = -2147483647;
+      let mut top2 = -2147483647;
+      let mut o = 0;
+      while o < n_out {
+        let sc = dsnn_get_out_score(net, o);
+        if sc >= top1 {
+          top2 = top1;
+          top1 = sc;
+        } else if sc > top2 {
+          top2 = sc;
+        }
+        o = o + 1;
+      }
+      if top1 - top2 >= margin_q16 { break; }
+    }
+  }
+  mem_set_i64(net, 10, tot_sp);
+  mem_set_i64(net, 11, tot_neurons * t);
+  if out_ticks_ptr != 0 { mem_set_i64(out_ticks_ptr, 0, t); }
+  return dsnn_predict_class(net);
 }
 
 // 미니배치 추론: in_batch[b * n_in ..] -> out_preds[b]
@@ -1563,28 +1761,33 @@ pub fn dsnn_save(net: i64, path: i64) -> i64 effects { fs_write, mem } {
 
 pub fn dsnn_load(path: i64) -> i64 effects { fs_read, mem } {
   if path == 0 { return 0; }
-  let cap = 16777216;
+  // 최대 파일 크기(16 MB) 한도 도달 시 잘림(truncation) Fail-Closed 거부 (VM 16MB 한도 호환)
+  let cap = dsnn_max_file_bytes();
   let buf = mem_alloc(cap);
   if buf == 0 { return 0; }
   let n = fs_read_bytes(path, buf, cap);
-  if n < 48 { mem_free(buf); return 0; }
+  if n < 48 || n >= cap { mem_free(buf); return 0; }
   if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'S' || mem_get_u8(buf, 3) != '4' {
     mem_free(buf);
     return 0;
   }
-  let saved_sum = dsnn_get_i64(buf, n - 8);
-  if dsnn_fnv64(buf, 0, n - 8) != saved_sum { mem_free(buf); return 0; }
+  let payload_end = n - 8;
+  let saved_sum = dsnn_get_i64(buf, payload_end);
+  if dsnn_fnv64(buf, 0, payload_end) != saved_sum { mem_free(buf); return 0; }
 
   let nl = dsnn_get_i64(buf, 8);
   let ns = dsnn_get_i64(buf, 16);
   let hlr = dsnn_get_i64(buf, 24);
   if nl < 2 || nl > dsnn_max_layers() || ns < 0 || ns > dsnn_max_skips() { mem_free(buf); return 0; }
+  if 32 + nl * 8 > payload_end { mem_free(buf); return 0; }
   let dims_tmp = mem_alloc(nl * 8);
   if dims_tmp == 0 { mem_free(buf); return 0; }
   let mut p = 32;
   let mut l = 0;
   while l < nl {
-    mem_set_i64(dims_tmp, l, dsnn_get_i64(buf, p));
+    let dv = dsnn_get_i64(buf, p);
+    if dv <= 0 || dv > dsnn_max_dim() { mem_free(dims_tmp); mem_free(buf); return 0; }
+    mem_set_i64(dims_tmp, l, dv);
     p = p + 8;
     l = l + 1;
   }
@@ -1595,11 +1798,18 @@ pub fn dsnn_load(path: i64) -> i64 effects { fs_read, mem } {
 
   let layers = mem_get_i64(net, 2);
   let dims = mem_get_i64(net, 1);
+  let mut total_syn = 0;
   l = 1;
   while l < nl {
+    if p + 72 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
     let lay = mem_get_i64(layers, l);
     let np = mem_get_i64(lay, 0);
     let nc = mem_get_i64(lay, 1);
+    let wn = np * nc;
+    if wn <= 0 || wn > dsnn_max_layer_synapses() || total_syn + wn > dsnn_max_total_synapses() {
+      dsnn_free(net); mem_free(buf); return 0;
+    }
+    total_syn = total_syn + wn;
     mem_set_i64(lay, 20, dsnn_get_i64(buf, p)); p = p + 8;
     mem_set_i64(lay, 21, dsnn_get_i64(buf, p)); p = p + 8;
     mem_set_i64(lay, 22, dsnn_get_i64(buf, p)); p = p + 8;
@@ -1609,17 +1819,21 @@ pub fn dsnn_load(path: i64) -> i64 effects { fs_read, mem } {
     mem_set_i64(lay, 26, dsnn_get_i64(buf, p)); p = p + 8;
     mem_set_i64(lay, 27, dsnn_get_i64(buf, p)); p = p + 8;
     let hrec = dsnn_get_i64(buf, p); p = p + 8;
+    if p + wn * 8 + nc * 8 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
     let w = mem_get_i64(lay, 2);
     let b = mem_get_i64(lay, 3);
-    let wn = np * nc;
     let mut i = 0;
     while i < wn { mem_set_i64(w, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
     i = 0;
     while i < nc { mem_set_i64(b, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
     if hrec != 0 {
+      let rn = nc * nc;
+      if rn <= 0 || rn > dsnn_max_layer_synapses() || total_syn + rn > dsnn_max_total_synapses() || p + rn * 8 > payload_end {
+        dsnn_free(net); mem_free(buf); return 0;
+      }
+      total_syn = total_syn + rn;
       if dsnn_enable_recurrent(net, l, 1, 16384) == 0 { dsnn_free(net); mem_free(buf); return 0; }
       let wr = mem_get_i64(lay, 29);
-      let rn = nc * nc;
       i = 0;
       while i < rn { mem_set_i64(wr, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
     }
@@ -1627,14 +1841,19 @@ pub fn dsnn_load(path: i64) -> i64 effects { fs_read, mem } {
   }
   let mut sk = 0;
   while sk < ns {
+    if p + 32 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
     let fl = dsnn_get_i64(buf, p); p = p + 8;
     let tl = dsnn_get_i64(buf, p); p = p + 8;
     let sscale = dsnn_get_i64(buf, p); p = p + 8;
     let has_p = dsnn_get_i64(buf, p); p = p + 8;
-    dsnn_add_skip(net, fl, tl, sscale);
+    if dsnn_add_skip(net, fl, tl, sscale) == 0 { dsnn_free(net); mem_free(buf); return 0; }
     if has_p != 0 {
       let proj = mem_get_i64(mem_get_i64(net, 7), sk);
       let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      if proj == 0 || tot <= 0 || tot > dsnn_max_skip_synapses() || total_syn + tot > dsnn_max_total_synapses() || p + tot * 8 > payload_end {
+        dsnn_free(net); mem_free(buf); return 0;
+      }
+      total_syn = total_syn + tot;
       let mut i = 0;
       while i < tot { mem_set_i64(proj, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
     }
@@ -1642,6 +1861,361 @@ pub fn dsnn_load(path: i64) -> i64 effects { fs_read, mem } {
   }
   mem_free(buf);
   return net;
+}
+
+// v5.0 추론 전용 초경량 INT8 로더 ("SNQ4" -> 시냅스당 1B, 학습 버퍼 0B -> RAM ~25배 절감 + L1 AVX2 simd_i8_dot!)
+pub fn dsnn_load_quant_i8_infer(path: i64) -> i64 effects { fs_read, mem } {
+  if path == 0 { return 0; }
+  // 최대 파일 크기(16 MB) 한도 도달 시 잘림(truncation) Fail-Closed 거부 (VM 16MB 한도 호환)
+  let cap = dsnn_max_file_bytes();
+  let buf = mem_alloc(cap);
+  if buf == 0 { return 0; }
+  let n = fs_read_bytes(path, buf, cap);
+  if n < 40 || n >= cap { mem_free(buf); return 0; }
+  let is_dense = mem_get_u8(buf, 0) == 'S' && mem_get_u8(buf, 1) == 'N' && mem_get_u8(buf, 2) == 'Q' && mem_get_u8(buf, 3) == '4';
+  let is_sparse = mem_get_u8(buf, 0) == 'S' && mem_get_u8(buf, 1) == 'N' && mem_get_u8(buf, 2) == 'Q' && mem_get_u8(buf, 3) == 'S';
+  if !is_dense && !is_sparse { mem_free(buf); return 0; }
+  let payload_end = n - 8;
+  let saved_sum = dsnn_get_i64(buf, payload_end);
+  if dsnn_fnv64(buf, 0, payload_end) != saved_sum { mem_free(buf); return 0; }
+
+  let nl = dsnn_get_i64(buf, 8);
+  let ns = dsnn_get_i64(buf, 16);
+  if nl < 2 || nl > dsnn_max_layers() || ns < 0 || ns > dsnn_max_skips() { mem_free(buf); return 0; }
+  if 24 + nl * 8 > payload_end { mem_free(buf); return 0; }
+
+  let net = mem_alloc(160);
+  if net == 0 { mem_free(buf); return 0; }
+  dsnn_zero_i64(net, 20);
+  let dims = mem_alloc(nl * 8);
+  let layers = mem_alloc(nl * 8);
+  let sf = mem_alloc(dsnn_max_skips() * 8);
+  let st_arr = mem_alloc(dsnn_max_skips() * 8);
+  let sw = mem_alloc(dsnn_max_skips() * 8);
+  let ss = mem_alloc(dsnn_max_skips() * 8);
+  if dims == 0 || layers == 0 || sf == 0 || st_arr == 0 || sw == 0 || ss == 0 {
+    if dims != 0 { mem_free(dims); }
+    if layers != 0 { mem_free(layers); }
+    if sf != 0 { mem_free(sf); }
+    if st_arr != 0 { mem_free(st_arr); }
+    if sw != 0 { mem_free(sw); }
+    if ss != 0 { mem_free(ss); }
+    mem_free(net); mem_free(buf);
+    return 0;
+  }
+  dsnn_zero_i64(layers, nl);
+  dsnn_zero_i64(sw, dsnn_max_skips());
+  mem_set_i64(net, 0, nl);
+  mem_set_i64(net, 1, dims);
+  mem_set_i64(net, 2, layers);
+  mem_set_i64(net, 5, sf);
+  mem_set_i64(net, 6, st_arr);
+  mem_set_i64(net, 7, sw);
+  mem_set_i64(net, 8, ss);
+  mem_set_i64(net, 16, 2); // quant_flag = 2 (INT8 AVX2 simd_i8_dot infer-only)
+  mem_set_i64(net, 17, 1); // infer_only = 1
+
+  let mut p = 24;
+  let mut l = 0;
+  while l < nl {
+    let d = dsnn_get_i64(buf, p);
+    if d <= 0 || d > dsnn_max_dim() { dsnn_free(net); mem_free(buf); return 0; }
+    mem_set_i64(dims, l, d);
+    p = p + 8;
+    l = l + 1;
+  }
+  let n_in = mem_get_i64(dims, 0);
+  let in_b = mem_alloc(n_in * 8);
+  let in_i8 = mem_alloc(n_in + 16);
+  if in_b == 0 || in_i8 == 0 {
+    if in_b != 0 { mem_free(in_b); }
+    if in_i8 != 0 { mem_free(in_i8); }
+    dsnn_free(net); mem_free(buf);
+    return 0;
+  }
+  dsnn_zero_i64(in_b, n_in);
+  mem_set_i64(net, 3, in_b);
+  mem_set_i64(net, 18, in_i8);
+
+  let mut total_syn = 0;
+  l = 1;
+  while l < nl {
+    if p + 80 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+    let np = mem_get_i64(dims, l - 1);
+    let nc = mem_get_i64(dims, l);
+    let wn = np * nc;
+    if wn <= 0 || wn > dsnn_max_layer_synapses() || total_syn + wn > dsnn_max_total_synapses() { dsnn_free(net); mem_free(buf); return 0; }
+    total_syn = total_syn + wn;
+    let mut is_first = 0;
+    if l == 1 { is_first = 1; }
+    let lay = dsnn_layer_new_infer(np, nc, is_first);
+    if lay == 0 { dsnn_free(net); mem_free(buf); return 0; }
+    mem_set_i64(layers, l, lay);
+
+    mem_set_i64(lay, 20, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 21, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 22, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 23, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 24, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 25, dsnn_get_i64(buf, p)); p = p + 8;
+    mem_set_i64(lay, 26, dsnn_get_i64(buf, p)); p = p + 8;
+    let hrec = dsnn_get_i64(buf, p); p = p + 8;
+    let mx = dsnn_get_i64(buf, p); p = p + 8;
+    p = p + 8; // reserved
+
+    let qw = mem_alloc(wn + 16);
+    if qw == 0 { dsnn_free(net); mem_free(buf); return 0; }
+    let mut zi = 0;
+    while zi < wn { mem_set_u8(qw, zi, 0); zi = zi + 1; }
+    mem_set_i64(lay, 37, qw);
+    mem_set_i64(lay, 38, mx);
+
+    if is_dense {
+      if p + wn > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+      if l == 1 {
+        // L1은 [j * np + i] 전치 저장 -> AVX2 16-lane simd_i8_dot 연속 스트리밍!
+        let mut ii = 0;
+        while ii < np {
+          let mut jj = 0;
+          while jj < nc {
+            mem_set_u8(qw, jj * np + ii, mem_get_u8(buf, p));
+            p = p + 1;
+            jj = jj + 1;
+          }
+          ii = ii + 1;
+        }
+      } else {
+        let mut i = 0;
+        while i < wn {
+          mem_set_u8(qw, i, mem_get_u8(buf, p));
+          p = p + 1;
+          i = i + 1;
+        }
+      }
+    } else {
+      // "SNQS" 비트마스크 희소 INT8 포맷: ceil(wn/8) 비트마스크 + 1인 위치의 i8 가중치만 패킹 (50% 희소 시 0.625B/시냅스!)
+      let bm_bytes = shr(wn + 7, 3);
+      if p + bm_bytes > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+      let bm_off = p;
+      p = p + bm_bytes;
+      let mut idx = 0;
+      while idx < wn {
+        let bit = bit_and(shr(mem_get_u8(buf, bm_off + shr(idx, 3)), bit_and(idx, 7)), 1);
+        if bit != 0 {
+          if p >= payload_end { dsnn_free(net); mem_free(buf); return 0; }
+          let ub = mem_get_u8(buf, p);
+          p = p + 1;
+          if l == 1 {
+            let mut safe_nc = nc;
+            if safe_nc < 1 { safe_nc = 1; } else { }
+            let ii = idx / safe_nc;
+            let jj = idx - ii * safe_nc;
+            mem_set_u8(qw, jj * np + ii, ub);
+          } else {
+            mem_set_u8(qw, idx, ub);
+          }
+        }
+        idx = idx + 1;
+      }
+    }
+
+    if p + nc * 8 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+    let b = mem_get_i64(lay, 3);
+    let mut bi = 0;
+    while bi < nc { mem_set_i64(b, bi, dsnn_get_i64(buf, p)); p = p + 8; bi = bi + 1; }
+
+    if hrec != 0 {
+      let rn = nc * nc;
+      if rn <= 0 || rn > dsnn_max_layer_synapses() || total_syn + rn > dsnn_max_total_synapses() || p + 8 + rn > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+      total_syn = total_syn + rn;
+      mem_set_i64(lay, 28, 1);
+      let rmx = dsnn_get_i64(buf, p); p = p + 8;
+      let qwr = mem_alloc(rn + 16);
+      if qwr == 0 { dsnn_free(net); mem_free(buf); return 0; }
+      mem_set_i64(lay, 39, qwr);
+      mem_set_i64(lay, 40, rmx);
+      let mut ri = 0;
+      while ri < rn { mem_set_u8(qwr, ri, mem_get_u8(buf, p)); p = p + 1; ri = ri + 1; }
+    }
+    l = l + 1;
+  }
+
+  let mut sk = 0;
+  while sk < ns {
+    if p + 32 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+    let fl = dsnn_get_i64(buf, p); p = p + 8;
+    let tl = dsnn_get_i64(buf, p); p = p + 8;
+    let sscale = dsnn_get_i64(buf, p); p = p + 8;
+    let has_p = dsnn_get_i64(buf, p); p = p + 8;
+    if dsnn_add_skip(net, fl, tl, sscale) == 0 { dsnn_free(net); mem_free(buf); return 0; }
+    if has_p != 0 {
+      let proj = mem_get_i64(mem_get_i64(net, 7), sk);
+      let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      if proj == 0 || tot <= 0 || tot > dsnn_max_skip_synapses() || total_syn + tot > dsnn_max_total_synapses() || p + tot * 8 > payload_end {
+        dsnn_free(net); mem_free(buf); return 0;
+      }
+      total_syn = total_syn + tot;
+      let mut i = 0;
+      while i < tot { mem_set_i64(proj, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
+    }
+    sk = sk + 1;
+  }
+  mem_free(buf);
+  return net;
+}
+
+// v5.0 희소 프루닝 INT8 저장 포맷 ("SNQS"): |q| <= prune_abs 가중치를 제거해 초압축 배포!
+pub fn dsnn_save_quant_i8_sparse(net: i64, path: i64, prune_abs: i64) -> i64 effects { fs_write, mem } {
+  if net == 0 || path == 0 { return -1; }
+  let nl = mem_get_i64(net, 0);
+  let dims = mem_get_i64(net, 1);
+  let layers = mem_get_i64(net, 2);
+  let ns = mem_get_i64(net, 4);
+  let sf = mem_get_i64(net, 5);
+  let st = mem_get_i64(net, 6);
+  let sw = mem_get_i64(net, 7);
+  let ss = mem_get_i64(net, 8);
+
+  let mut est = 4096;
+  let mut l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let wn = np * nc;
+    est = est + 128 + shr(wn + 7, 3) + wn + nc * 8;
+    if mem_get_i64(lay, 28) != 0 { est = est + 16 + nc * nc; }
+    l = l + 1;
+  }
+  let mut sk = 0;
+  while sk < ns {
+    est = est + 64;
+    if mem_get_i64(sw, sk) != 0 {
+      est = est + mem_get_i64(dims, mem_get_i64(sf, sk)) * mem_get_i64(dims, mem_get_i64(st, sk)) * 8;
+    }
+    sk = sk + 1;
+  }
+
+  let buf = mem_alloc(est);
+  if buf == 0 { return -1; }
+  mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'Q'); mem_set_u8(buf, 3, 'S');
+  mem_set_u8(buf, 4, 0); mem_set_u8(buf, 5, 0); mem_set_u8(buf, 6, 0); mem_set_u8(buf, 7, 0);
+  let mut p = 8;
+  p = dsnn_put_i64(buf, p, nl);
+  p = dsnn_put_i64(buf, p, ns);
+  l = 0;
+  while l < nl { p = dsnn_put_i64(buf, p, mem_get_i64(dims, l)); l = l + 1; }
+
+  l = 1;
+  while l < nl {
+    let lay = mem_get_i64(layers, l);
+    let np = mem_get_i64(lay, 0);
+    let nc = mem_get_i64(lay, 1);
+    let w = mem_get_i64(lay, 2);
+    let b = mem_get_i64(lay, 3);
+    let wn = np * nc;
+    let mut mx = 1;
+    let mut i = 0;
+    while i < wn {
+      let mut av = mem_get_i64(w, i);
+      if av < 0 { av = 0 - av; }
+      if av > mx { mx = av; }
+      i = i + 1;
+    }
+    if mx < 1 { mx = 1; } else { }
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 20));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 21));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 22));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 23));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 24));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 25));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 26));
+    p = dsnn_put_i64(buf, p, mem_get_i64(lay, 28));
+    p = dsnn_put_i64(buf, p, mx);
+    p = dsnn_put_i64(buf, p, 0);
+
+    // 비트마스크 희소 패킹: ceil(wn/8) 바이트 마스크 + 비영(|q| > prune_abs) i8 값만 연속 저장
+    let bm_bytes = shr(wn + 7, 3);
+    let bm_off = p;
+    let mut bi0 = 0;
+    while bi0 < bm_bytes {
+      mem_set_u8(buf, bm_off + bi0, 0);
+      bi0 = bi0 + 1;
+    }
+    p = p + bm_bytes;
+    let half_mx = shr(mx, 1);
+    i = 0;
+    while i < wn {
+      let wv = mem_get_i64(w, i);
+      let mut qv = 0;
+      if wv >= 0 { qv = (wv * 127 + half_mx) / mx; }
+      else { qv = (wv * 127 - half_mx) / mx; }
+      qv = dsnn_clamp(qv, -127, 127);
+      let mut aqv = qv;
+      if aqv < 0 { aqv = 0 - aqv; }
+      if aqv > prune_abs {
+        let byte_idx = bm_off + shr(i, 3);
+        let cur_m = mem_get_u8(buf, byte_idx);
+        mem_set_u8(buf, byte_idx, bit_or(cur_m, shl(1, bit_and(i, 7))));
+        mem_set_u8(buf, p, bit_and(qv, 255));
+        p = p + 1;
+      }
+      i = i + 1;
+    }
+    i = 0;
+    while i < nc { p = dsnn_put_i64(buf, p, mem_get_i64(b, i)); i = i + 1; }
+    if mem_get_i64(lay, 28) != 0 {
+      let wr = mem_get_i64(lay, 29);
+      let rn = nc * nc;
+      let mut rmx = 1;
+      i = 0;
+      while i < rn {
+        let mut av = mem_get_i64(wr, i);
+        if av < 0 { av = 0 - av; }
+        if av > rmx { rmx = av; }
+        i = i + 1;
+      }
+      if rmx < 1 { rmx = 1; } else { }
+      p = dsnn_put_i64(buf, p, rmx);
+      let half_rmx = shr(rmx, 1);
+      i = 0;
+      while i < rn {
+        let wv = mem_get_i64(wr, i);
+        let mut qv = 0;
+        if wv >= 0 { qv = (wv * 127 + half_rmx) / rmx; }
+        else { qv = (wv * 127 - half_rmx) / rmx; }
+        qv = dsnn_clamp(qv, -127, 127);
+        mem_set_u8(buf, p, bit_and(qv, 255));
+        p = p + 1;
+        i = i + 1;
+      }
+    }
+    l = l + 1;
+  }
+
+  sk = 0;
+  while sk < ns {
+    let fl = mem_get_i64(sf, sk);
+    let tl = mem_get_i64(st, sk);
+    let proj = mem_get_i64(sw, sk);
+    let mut has_p = 0;
+    if proj != 0 { has_p = 1; }
+    p = dsnn_put_i64(buf, p, fl);
+    p = dsnn_put_i64(buf, p, tl);
+    p = dsnn_put_i64(buf, p, mem_get_i64(ss, sk));
+    p = dsnn_put_i64(buf, p, has_p);
+    if has_p != 0 {
+      let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      let mut i = 0;
+      while i < tot { p = dsnn_put_i64(buf, p, mem_get_i64(proj, i)); i = i + 1; }
+    }
+    sk = sk + 1;
+  }
+  let csum = dsnn_fnv64(buf, 0, p);
+  p = dsnn_put_i64(buf, p, csum);
+  let wr_n = fs_write_bytes(path, buf, p);
+  mem_free(buf);
+  return wr_n;
 }
 
 // 초경량 INT8 대칭 양자화 배포 포맷 ("SNS4Q"): 가중치 8B -> 1B (~8배 파일 축소!)
@@ -1783,27 +2357,32 @@ pub fn dsnn_save_quant_i8(net: i64, path: i64) -> i64 effects { fs_write, mem } 
 // INT8 양자화 모델("SNQ4") 로드 -> 역양자화 가중치 + INT8 버퍼 동시 적재 (AVX2 초고속 추론 가능!)
 pub fn dsnn_load_quant_i8(path: i64) -> i64 effects { fs_read, mem } {
   if path == 0 { return 0; }
-  let cap = 8388608;
+  // 최대 파일 크기(16 MB) 한도 도달 시 잘림(truncation) Fail-Closed 거부 (VM 16MB 한도 호환)
+  let cap = dsnn_max_file_bytes();
   let buf = mem_alloc(cap);
   if buf == 0 { return 0; }
   let n = fs_read_bytes(path, buf, cap);
-  if n < 40 { mem_free(buf); return 0; }
+  if n < 40 || n >= cap { mem_free(buf); return 0; }
   if mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'Q' || mem_get_u8(buf, 3) != '4' {
     mem_free(buf);
     return 0;
   }
-  let saved_sum = dsnn_get_i64(buf, n - 8);
-  if dsnn_fnv64(buf, 0, n - 8) != saved_sum { mem_free(buf); return 0; }
+  let payload_end = n - 8;
+  let saved_sum = dsnn_get_i64(buf, payload_end);
+  if dsnn_fnv64(buf, 0, payload_end) != saved_sum { mem_free(buf); return 0; }
 
   let nl = dsnn_get_i64(buf, 8);
   let ns = dsnn_get_i64(buf, 16);
   if nl < 2 || nl > dsnn_max_layers() || ns < 0 || ns > dsnn_max_skips() { mem_free(buf); return 0; }
+  if 24 + nl * 8 > payload_end { mem_free(buf); return 0; }
   let dims_tmp = mem_alloc(nl * 8);
   if dims_tmp == 0 { mem_free(buf); return 0; }
   let mut p = 24;
   let mut l = 0;
   while l < nl {
-    mem_set_i64(dims_tmp, l, dsnn_get_i64(buf, p));
+    let dv = dsnn_get_i64(buf, p);
+    if dv <= 0 || dv > dsnn_max_dim() { mem_free(dims_tmp); mem_free(buf); return 0; }
+    mem_set_i64(dims_tmp, l, dv);
     p = p + 8;
     l = l + 1;
   }
@@ -1813,8 +2392,10 @@ pub fn dsnn_load_quant_i8(path: i64) -> i64 effects { fs_read, mem } {
 
   let layers = mem_get_i64(net, 2);
   let dims = mem_get_i64(net, 1);
+  let mut total_syn = 0;
   l = 1;
   while l < nl {
+    if p + 80 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
     let lay = mem_get_i64(layers, l);
     let np = mem_get_i64(lay, 0);
     let nc = mem_get_i64(lay, 1);
@@ -1831,6 +2412,8 @@ pub fn dsnn_load_quant_i8(path: i64) -> i64 effects { fs_read, mem } {
     let w = mem_get_i64(lay, 2);
     let b = mem_get_i64(lay, 3);
     let wn = np * nc;
+    if wn <= 0 || wn > dsnn_max_layer_synapses() || total_syn + wn > dsnn_max_total_synapses() || p + wn + nc * 8 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+    total_syn = total_syn + wn;
     let qw = mem_alloc(wn);
     if qw == 0 { dsnn_free(net); mem_free(buf); return 0; }
     mem_set_i64(lay, 37, qw);
@@ -1848,10 +2431,12 @@ pub fn dsnn_load_quant_i8(path: i64) -> i64 effects { fs_read, mem } {
     i = 0;
     while i < nc { mem_set_i64(b, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
     if hrec != 0 {
+      let rn = nc * nc;
+      if rn <= 0 || rn > dsnn_max_layer_synapses() || total_syn + rn > dsnn_max_total_synapses() || p + 8 + rn > payload_end { dsnn_free(net); mem_free(buf); return 0; }
+      total_syn = total_syn + rn;
       if dsnn_enable_recurrent(net, l, 1, 16384) == 0 { dsnn_free(net); mem_free(buf); return 0; }
       let rmx = dsnn_get_i64(buf, p); p = p + 8;
       let wr = mem_get_i64(lay, 29);
-      let rn = nc * nc;
       let qwr = mem_alloc(rn);
       if qwr == 0 { dsnn_free(net); mem_free(buf); return 0; }
       mem_set_i64(lay, 39, qwr);
@@ -1871,14 +2456,19 @@ pub fn dsnn_load_quant_i8(path: i64) -> i64 effects { fs_read, mem } {
   }
   let mut sk = 0;
   while sk < ns {
+    if p + 32 > payload_end { dsnn_free(net); mem_free(buf); return 0; }
     let fl = dsnn_get_i64(buf, p); p = p + 8;
     let tl = dsnn_get_i64(buf, p); p = p + 8;
     let sscale = dsnn_get_i64(buf, p); p = p + 8;
     let has_p = dsnn_get_i64(buf, p); p = p + 8;
-    dsnn_add_skip(net, fl, tl, sscale);
+    if dsnn_add_skip(net, fl, tl, sscale) == 0 { dsnn_free(net); mem_free(buf); return 0; }
     if has_p != 0 {
       let proj = mem_get_i64(mem_get_i64(net, 7), sk);
       let tot = mem_get_i64(dims, fl) * mem_get_i64(dims, tl);
+      if proj == 0 || tot <= 0 || tot > dsnn_max_skip_synapses() || total_syn + tot > dsnn_max_total_synapses() || p + tot * 8 > payload_end {
+        dsnn_free(net); mem_free(buf); return 0;
+      }
+      total_syn = total_syn + tot;
       let mut i = 0;
       while i < tot { mem_set_i64(proj, i, dsnn_get_i64(buf, p)); p = p + 8; i = i + 1; }
     }

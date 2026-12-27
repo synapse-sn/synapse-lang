@@ -1,0 +1,117 @@
+name: SNN v5.0 & MDW v2 Verification CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    paths:
+      - "selfhost/snc_snn.sn"
+      - "selfhost/snc_ed25519.sn"
+      - "selfhost/snc_simd.sn"
+      - "std/snn_*.sn"
+      - "tests/snn_*.sn"
+      - ".github/workflows/snn-v5-ci.yml"
+  pull_request:
+    paths:
+      - "selfhost/snc_snn.sn"
+      - "selfhost/snc_ed25519.sn"
+      - "selfhost/snc_simd.sn"
+      - "std/snn_*.sn"
+      - "tests/snn_*.sn"
+  workflow_dispatch:
+
+env:
+  # 공급망 무결성(SLSA): 비신뢰 PR 체크아웃의 bin\snc.exe를 실행하지 않고 고정 공식 릴리즈 시드 바이너리만 신뢰
+  SNC_SEED_VERSION: "v5.3.1"
+  SNC_SEED_SHA256: "508941824c16f2d6f65e58e23bc5b8e6364802cd5700342552264f259b3095bd"
+
+jobs:
+  snn-v5-windows:
+    name: Windows x64 Fixed-Point Bootstrap & SNN v5 Regression
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download & Verify Pinned Release Seed Compiler (Fail-Closed)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          $seedUrl = "https://github.com/synapse-sn/synapse-lang/releases/download/$($env:SNC_SEED_VERSION)/snc.exe"
+          $seedPath = "build\seed_snc.exe"
+          Invoke-WebRequest -Uri $seedUrl -OutFile $seedPath
+          $actualHash = (Get-FileHash $seedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $expectedHash = $env:SNC_SEED_SHA256.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            Remove-Item -Force $seedPath -ErrorAction SilentlyContinue
+            throw "시드 컴파일러 SHA-256 검증 실패: actual=$actualHash expected=$expectedHash"
+          }
+          .\build\seed_snc.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: 3-stage fixed-point bootstrap from verified seed (Stage2 == Stage3)
+        shell: pwsh
+        run: |
+          .\build\seed_snc.exe build selfhost\snc_self.sn -o build\snc_s1.exe --release --icon assets\synapse.ico
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\snc_s1.exe build selfhost\snc_self.sn -o build\snc_s2.exe --release --icon assets\synapse.ico
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\snc_s2.exe build selfhost\snc_self.sn -o build\snc_s3.exe --release --icon assets\synapse.ico
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $h2 = (Get-FileHash build\snc_s2.exe -Algorithm SHA256).Hash
+          $h3 = (Get-FileHash build\snc_s3.exe -Algorithm SHA256).Hash
+          if ($h2 -ne $h3) { throw "3단계 고정점 해시 불일치: $h2 != $h3" }
+
+      - name: Strict static verification (--strict --forbid-unsafe)
+        shell: pwsh
+        run: |
+          $snc = ".\build\snc_s3.exe"
+          $targets = @(
+            "selfhost\snc_self.sn",
+            "std\snn_deep.sn",
+            "std\snn_jev.sn",
+            "std\snn_md.sn"
+          )
+          foreach ($f in $targets) {
+            & $snc verify $f --strict --forbid-unsafe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: SNN v5 AOT, VM & Ed25519 CLI Verification
+        shell: pwsh
+        run: |
+          $snc = ".\build\snc_s3.exe"
+          $tests = @(
+            "tests\v4_3_0_snn_v2_test.sn",
+            "tests\snn_v3_convergence_test.sn",
+            "tests\snn_v4_simd_test.sn",
+            "tests\snn_v4_deep_rsnn_test.sn",
+            "tests\snn_v5_int8_simd_test.sn",
+            "tests\snn_md_compile_test.sn",
+            "tests\snn_deep_sec_bounds_test.sn",
+            "tests\snn_sec_hardening_test.sn"
+          )
+          foreach ($t in $tests) {
+            if (Test-Path $t) {
+              & $snc run $t --release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+          & $snc run tests\snn_md_compile_test.sn --vm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $snc snn status
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $snc snn bench
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $snc snn keygen build\ci_key
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $snc snn export-md build\ci_policy.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $snc snn inspect build\ci_policy.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $snc build std\snn_jev.sn --target wasm -o build\snn_jev.wasm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
