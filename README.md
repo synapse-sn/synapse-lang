@@ -105,19 +105,47 @@ snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 
 ---
 
-## 📊 Verified Benchmarks vs `rustc -C opt-level=3`
+## 📊 Verified 8-Language & VM Benchmarks
 
-Same-machine Windows x86-64 verification on [`examples/bench_vs_rust.sn`](./examples/bench_vs_rust.sn) (all 4 checksums bit-identical):
+Same-machine Windows x86-64 verification (5-run median; bit-identical output checksums across all 8 languages):
 
-| Workload | Synapse `v4.3.0` | **Synapse `v4.5.0` (`--release`)** | Rust (`rustc -C opt-level=3`) | Result |
-| :--- | :---: | :---: | :---: | :---: |
-| **`bench_tight_loop(200M)`** | 15 – 16 ms | **15 – 16 ms** (AVX2 8-lane) | 30.3 ms | **2.0× faster** |
-| **`fib(38)`** | 93 – 94 ms | **93 – 94 ms** (2-level leaf inline) | 92.9 – 93.3 ms | **Tied (1.00×)** |
-| **`bench_cgo_loop(100M, 7)`** | 94 – 109 ms | **94 – 109 ms** (Reg-resident Magic Mul) | 118.8 – 121.5 ms | **1.26× faster** |
-| **`tail_sum(100M)`** | 0 ms | **0 ms** (SCEV / TCO) | 0.0 ms | **Tied** |
-| **Total (Best of 3 runs)** | 203 ms | **203 ms** | 242.3 ms | **1.19× faster overall** |
-| **Self-Compile (`snc_self.sn`)** | 5,173 ms (`2.09 MB`) | **5,407 ms (`1.84 MB`, -11.9% smaller)** | — | **SSA-O3 `OP_STR` + 8K tables** |
-| **SNN v2.0 (`16→16→4, T=8`, 10k)** | 110 ms | **94 ms** (`9.4 µs`/infer, **106k/s!**) | — | **4-way unroll + AVX2 zero/copy** |
+### 1. Benchmarks Game — 8-Language Head-to-Head (`--release`)
+
+| Language / Runtime | `binary-trees` (N=18) | `fannkuch-redux` (N=10) | `n-body` (5M steps) | Binary Size | Build Time |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Synapse (`snc --release`)** | **282.3 ms** (#2 · OWN-ISLAND) | **173.5 ms** (#2) | **204.2 ms** (#2 · min 199.9 ms) | **5.5 – 8.0 KB** | **24 – 31 ms** |
+| C (`gcc -O3`) | 130.6 ms (#1 · Arena) | 180.4 ms (#4) | 206.7 ms (#3) | 64 – 67 KB | 245 – 314 ms |
+| Rust (`rustc -C opt-level=3`) | 334.8 ms (#3 · Arena) | 155.9 ms (#1) | 181.6 ms (#1) | 130 – 134 KB | 226 – 430 ms |
+| Go `1.25` | 1,872.7 ms (#7 · GC) | 175.6 ms (#3) | 298.5 ms (#4) | 2,288 KB | 526 – 610 ms |
+| Java `21` (HotSpot JIT) | 519.9 ms (#4) | 400.1 ms (#7) | 388.3 ms (#5) | JIT | — |
+| Bun `1.4` (JSC JIT) | 575.8 ms (#5) | 267.9 ms (#5) | 446.5 ms (#6) | JIT | — |
+| Node.js `24` (V8 JIT) | 812.7 ms (#6) | 269.3 ms (#6) | 669.1 ms (#7) | JIT | — |
+| Python `3.14` (CPython) | 9,769.8 ms (#8) | 10,157.3 ms (#8) | 48,061.5 ms (#8) | Interpreter | — |
+
+> Checksums (bit-exact across all languages): `binary-trees` `1048575 | 66759344 | 524287`, `fannkuch-redux` `73196 | 38`, `n-body` `-169075163 | -169083133`.  
+> Synapse beats **Rust `-O3` Arena** on `binary-trees` (`1.19×` faster, `16×` smaller), beats **C `gcc -O3` & Go 1.25** on `fannkuch-redux`, and beats **C `gcc -O3`** on `n-body` (with 6/6 hardware FMA3 memory-operand folding and `0-VEX` `--cpu sse2` fallback).
+
+### 2. Production Bytecode VM (`--vm`) vs CPython & JITs
+
+Same 4-kernel suite (`2M loop + 500K array R/W + fib(25) + 500K tail sum`, bit-exact checksum `1999999000000 / 374999750000 / 75025 / 125000250000`):
+
+| Engine | Median Time | Min Time | Notes |
+| :--- | :---: | :---: | :--- |
+| **Synapse AOT (`--release`)** | **19.0 ms** | 18.7 ms | Native PE32+ (`5.5 KB`) |
+| Node.js `24` (V8 JIT) | 28.5 ms | — | JIT compiled |
+| Bun `1.4` (JSC JIT) | 47.5 ms | — | JIT compiled |
+| **Synapse Production VM (`--vm`)** | **186.8 ms** | **184.5 ms** | **0-JIT bytecode VM + superinstructions + MRU guard (`1.63×` faster than CPython 3.14)** |
+| Python `3.14` (CPython) | 304.8 ms | 299.1 ms | C bytecode interpreter |
+
+### 3. Compiler Footprint & Micro-Benchmarks vs `rustc -C opt-level=3`
+
+| Workload | **Synapse (`snc --release`)** | Rust (`rustc -C opt-level=3`) | Notes |
+| :--- | :---: | :---: | :--- |
+| **`bench_tight_loop(200M)`** | **15.5 ms** (AVX2 8-lane AutoVec) | 30.3 ms | **2.0× faster** |
+| **`fib(38)`** | **93.0 ms** (2-level leaf inline) | 92.9 ms | **Tied (1.00×)** |
+| **`bench_cgo_loop(100M, 7)`** | **94.0 ms** (Reg-resident Magic Mul) | 118.8 ms | **1.26× faster** |
+| **Self-Compile (`snc_self.sn --release`)** | **562 – 583 ms** (`2,054,656 B` / `1.96 MiB`) | — | **Stage2 == Stage3 SHA-256 fixed point · `19×+` faster than initial** |
+| **SNN (`16→16→4, T=8`, 10k)** | **94 ms** (`9.4 µs`/infer, **106k/s**) | — | **Zero-alloc 48kHz audio callback** |
 
 ---
 
