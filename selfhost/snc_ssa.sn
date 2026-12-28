@@ -1192,7 +1192,7 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         let mut sz_al = -1;
         if ssa_is_const_i(sc, sz_v) != 0 {
           let csz = ssa_const_i_val(sc, sz_v);
-          if csz > 0 {
+          if csz > 0 && csz <= 67108864 {
             let mut al = shl(shr(csz + 7, 3), 3);
             if csz <= 8 { al = 8; }
             sz_al = ssa_emit_const_i(sc, al);
@@ -1204,31 +1204,34 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
           ssa_emit_br(sc, ok_isl, bb_chk, bb_slow);
         } else {
           let bb_sz = ssa_new_bb(sc, d_i, lh_i);
+          let bb_sz2 = ssa_new_bb(sc, d_i, lh_i);
           ssa_emit_br(sc, ok_isl, bb_sz, bb_slow);
           ssa_seal_bb(sc, bb_sz);
           mem_set_i64(sc, 18, bb_sz);
           let ok_sz = ssa_emit(sc, 30, 0, sz_v, c0, 0xF, 0); // sz > 0
+          ssa_emit_br(sc, ok_sz, bb_sz2, bb_slow);
+          ssa_seal_bb(sc, bb_sz2);
+          mem_set_i64(sc, 18, bb_sz2);
+          let cmax_sz = ssa_emit_const_i(sc, 67108864);
+          let ok_sz2 = ssa_emit(sc, 30, 0, sz_v, cmax_sz, 0xE, 0); // sz <= 64MB (오버플로 차단)
           let c7 = ssa_emit_const_i(sc, 7);
           let cm8 = ssa_emit_const_i(sc, -8);
           sz_al = ssa_emit(sc, 16, 0, ssa_emit(sc, 10, 0, sz_v, c7, 0, 0), cm8, 0, 0);
-          ssa_emit_br(sc, ok_sz, bb_chk, bb_slow);
+          ssa_emit_br(sc, ok_sz2, bb_chk, bb_slow);
         }
         ssa_seal_bb(sc, bb_chk);
         mem_set_i64(sc, 18, bb_chk);
-        let c1 = ssa_emit_const_i(sc, 1);
         let c2 = ssa_emit_const_i(sc, 2);
-        let cur_ch = ssa_emit(sc, 40, 0, isl_v, c1, 0, 0);   // cur = isl[1]
-        let used_b = ssa_emit(sc, 40, 0, cur_ch, c2, 0, 0);  // used = cur[2]
-        let cap_b = ssa_emit(sc, 40, 0, cur_ch, c1, 0, 0);   // eff_cap = cur[1] (OOM+Frozen 클램핑 포함!)
-        let nused = ssa_emit(sc, 10, 0, used_b, sz_al, 0, 0);
-        let ok_fit = ssa_emit(sc, 30, 0, nused, cap_b, 0xE, 0); // nused <= eff_cap
+        let c3 = ssa_emit_const_i(sc, 3);
+        let fp_v = ssa_emit(sc, 40, 0, isl_v, c2, 0, 0);     // fast_ptr = isl[2] ([isl+16])
+        let fe_v = ssa_emit(sc, 40, 0, isl_v, c3, 0, 0);     // fast_end = isl[3] ([isl+24], 동결 시 0!)
+        let nfp_v = ssa_emit(sc, 10, 0, fp_v, sz_al, 0, 0);  // nptr = fast_ptr + sz_al
+        let ok_fit = ssa_emit(sc, 30, 0, nfp_v, fe_v, 0xE, 0); // nptr <= fast_end
         ssa_emit_br(sc, ok_fit, bb_fast, bb_slow);
 
         ssa_seal_bb(sc, bb_fast);
         mem_set_i64(sc, 18, bb_fast);
-        ssa_emit(sc, 41, 0, cur_ch, c2, nused, 0);           // cur[2] = nused
-        let c32 = ssa_emit_const_i(sc, 32);
-        let ptr_fast = ssa_emit(sc, 10, 0, ssa_emit(sc, 10, 0, cur_ch, c32, 0, 0), used_b, 0, 0);
+        ssa_emit(sc, 41, 0, isl_v, c2, nfp_v, 0);            // isl[2] = nptr
         ssa_emit_jmp(sc, bb_mrg);
 
         ssa_seal_bb(sc, bb_slow);
@@ -1249,7 +1252,7 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         let phi_r = ssa_alloc_inst(sc, 4, 0, -1, 0, 0, 0);
         if phi_r < 0 { mem_free(avals); return -1; }
         ssa_prepend_inst_to_bb(sc, bb_mrg, phi_r);
-        ssa_add_phi_arg(sc, phi_r, bb_fast, ptr_fast);
+        ssa_add_phi_arg(sc, phi_r, bb_fast, fp_v);
         ssa_add_phi_arg(sc, phi_r, bb_slow, ptr_slow);
         mem_free(avals);
         return phi_r;

@@ -145,11 +145,11 @@ pub fn fbip_stats_reuses(p: i64) -> i64 effects { mem } {
 // ===================== Tier 2 & Tier 4: Owned Island + Frozen Island (v2.0) =====================
 // 청크 헤더 (32B = 4*i64): [0]=next_chunk, [1]=eff_cap(OOM 클램핑), [2]=used_bytes, [3]=raw_cap, [4..]=payload
 // 섬 헤더 (16*8 = 128B):
-//  0: head_chunk      1: cur_chunk        2: default_chunk_cap
-//  3: reserved        4: committed_prev   5: chunk_cnt
+//  0: head_chunk      1: cur_chunk        2: fast_ptr (cur+32+used)
+//  3: fast_end (0=동결) 4: committed_prev 5: chunk_cnt
 //  6: frozen (0|1)    7: frozen_refcnt    8: max_total_bytes (OOM 상한)
 //  9: fin_arr (지연) 10: fin_cnt         11: fin_cap
-// 12: peak_bytes     13: reset_cnt       14: fin_ran_cnt        15: reserved
+// 12: peak_bytes     13: reset_cnt       14: fin_ran_cnt        15: default_chunk_cap
 
 fn isl_chunk_new(cap_bytes: i64) -> i64 effects { mem } {
   let mut c = cap_bytes;
@@ -182,26 +182,32 @@ pub fn island_new(initial_chunk_bytes: i64) -> i64 effects { mem } {
   let ch = isl_chunk_new(c);
   if ch == 0 { mem_free(isl); return 0; }
   let lim = isl_default_oom_limit();
-  mem_set_i64(ch, 1, isl_clamp_cap(c, 0, lim));
+  let ec = isl_clamp_cap(c, 0, lim);
+  mem_set_i64(ch, 1, ec);
   mem_set_i64(isl, 0, ch);
   mem_set_i64(isl, 1, ch);
-  mem_set_i64(isl, 2, c);
+  mem_set_i64(isl, 2, ch + 32);
+  mem_set_i64(isl, 3, ch + 32 + ec);
   mem_set_i64(isl, 5, 1);
   mem_set_i64(isl, 7, 1);
   mem_set_i64(isl, 8, lim);
+  mem_set_i64(isl, 15, c);
   return isl;
 }
 
-// OOM 안전 상한 설정: 현재 청크의 eff_cap을 즉시 클램핑하여 핫 패스 추가 분기 0회 달성!
+// OOM 안전 상한 설정: 현재 청크의 eff_cap 및 fast_end를 즉시 클램핑하여 핫 패스 추가 분기 0회 달성!
 pub fn island_set_limit(isl: i64, max_bytes: i64) -> i64 effects { mem } {
   if isl == 0 || max_bytes <= 0 { return 0; }
   mem_set_i64(isl, 8, max_bytes);
   let cur = mem_get_i64(isl, 1);
   if cur != 0 {
+    let used = mem_get_i64(isl, 2) - (cur + 32);
+    mem_set_i64(cur, 2, used);
     let mut ec = isl_clamp_cap(mem_get_i64(cur, 3), mem_get_i64(isl, 4), max_bytes);
-    let used = mem_get_i64(cur, 2);
     if ec < used { ec = used; }
     mem_set_i64(cur, 1, ec);
+    if mem_get_i64(isl, 6) == 0 { mem_set_i64(isl, 3, cur + 32 + ec); }
+    else { mem_set_i64(isl, 3, 0); }
   }
   return 1;
 }
@@ -249,7 +255,8 @@ pub fn island_pop_finalizer(isl: i64, out_pair2: i64) -> i64 effects { mem } {
 // Slow path: OOM 예산 검증 + 다음 청크 재사용(island_reset 후) 또는 2배 확장 체이닝 (콜드 경로 분리)
 fn island_alloc_slow(isl: i64, sz: i64) -> i64 effects { mem } {
   let cur = mem_get_i64(isl, 1);
-  let used = mem_get_i64(cur, 2);
+  let used = mem_get_i64(isl, 2) - (cur + 32);
+  mem_set_i64(cur, 2, used);
   let committed = mem_get_i64(isl, 4) + used;
   let limit = mem_get_i64(isl, 8);
   if limit > 0 && committed + sz > limit { return 0; }
@@ -262,6 +269,8 @@ fn island_alloc_slow(isl: i64, sz: i64) -> i64 effects { mem } {
     mem_set_i64(nxt, 1, eff);
     mem_set_i64(nxt, 2, sz);
     mem_set_i64(isl, 1, nxt);
+    mem_set_i64(isl, 2, nxt + 32 + sz);
+    mem_set_i64(isl, 3, nxt + 32 + eff);
     mem_set_i64(isl, 4, committed);
     return nxt + 32;
   }
@@ -277,22 +286,24 @@ fn island_alloc_slow(isl: i64, sz: i64) -> i64 effects { mem } {
   mem_set_i64(nch, 2, sz);
   mem_set_i64(cur, 0, nch);
   mem_set_i64(isl, 1, nch);
+  mem_set_i64(isl, 2, nch + 32 + sz);
+  mem_set_i64(isl, 3, nch + 32 + neff);
   mem_set_i64(isl, 4, committed);
   mem_set_i64(isl, 5, mem_get_i64(isl, 5) + 1);
   return nch + 32;
 }
 
-// O(1) 초고속 범프 할당 (핫 패스 분리 -> SSA/레거시/VM 호출 시 초경량 인라이닝 + 분기 최소화)
+// O(1) 초고속 직접 범프 할당 (단일 캐시라인 isl[2..3] 직결 + 포인터 체이싱 0회)
 pub fn island_alloc(isl: i64, size: i64) -> i64 effects { mem } {
   if isl == 0 || size <= 0 { return 0; }
   if mem_get_i64(isl, 6) != 0 { return 0; } // Frozen 섬에는 가변 할당 차단
   let mut sz = shl(shr(size + 7, 3), 3);
   if size <= 8 { sz = 8; }
-  let cur = mem_get_i64(isl, 1);
-  let used = mem_get_i64(cur, 2);
-  if used + sz <= mem_get_i64(cur, 1) {
-    mem_set_i64(cur, 2, used + sz);
-    return cur + 32 + used;
+  let fp = mem_get_i64(isl, 2);
+  let nfp = fp + sz;
+  if nfp >= fp && nfp <= mem_get_i64(isl, 3) {
+    mem_set_i64(isl, 2, nfp);
+    return fp;
   }
   return island_alloc_slow(isl, sz);
 }
@@ -301,7 +312,7 @@ pub fn island_stats_bytes(isl: i64) -> i64 effects { mem } {
   if isl == 0 { return 0; }
   let cur = mem_get_i64(isl, 1);
   if cur == 0 { return 0; }
-  return mem_get_i64(isl, 4) + mem_get_i64(cur, 2);
+  return mem_get_i64(isl, 4) + (mem_get_i64(isl, 2) - (cur + 32));
 }
 
 pub fn island_stats_chunks(isl: i64) -> i64 effects { mem } {
@@ -405,7 +416,13 @@ pub fn island_reset(isl: i64) -> i64 effects { mem } {
     ch = mem_get_i64(ch, 0);
   }
   if head != 0 {
-    mem_set_i64(head, 1, isl_clamp_cap(mem_get_i64(head, 3), 0, mem_get_i64(isl, 8)));
+    let ec = isl_clamp_cap(mem_get_i64(head, 3), 0, mem_get_i64(isl, 8));
+    mem_set_i64(head, 1, ec);
+    mem_set_i64(isl, 2, head + 32);
+    mem_set_i64(isl, 3, head + 32 + ec);
+  } else {
+    mem_set_i64(isl, 2, 0);
+    mem_set_i64(isl, 3, 0);
   }
   mem_set_i64(isl, 1, head);
   mem_set_i64(isl, 4, 0);
@@ -429,11 +446,16 @@ pub fn island_drop(isl: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// Tier 4: Frozen Island (동결 시 현재 청크 eff_cap=used로 클램핑하여 인라인 fast-path도 즉시 slow-path 차단!)
+// Tier 4: Frozen Island (동결 시 fast_end=0 클램핑하여 인라인 fast-path도 즉시 slow-path 차단!)
 pub fn island_freeze(isl: i64) -> i64 effects { mem } {
   if isl == 0 { return 0; }
   let cur = mem_get_i64(isl, 1);
-  if cur != 0 { mem_set_i64(cur, 1, mem_get_i64(cur, 2)); }
+  if cur != 0 {
+    let used = mem_get_i64(isl, 2) - (cur + 32);
+    mem_set_i64(cur, 2, used);
+    mem_set_i64(cur, 1, used);
+  }
+  mem_set_i64(isl, 3, 0);
   atomic_store(isl + 56, 1);
   atomic_store(isl + 48, 1);
   return 1;

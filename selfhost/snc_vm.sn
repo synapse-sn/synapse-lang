@@ -1830,6 +1830,7 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
 // op=58 ADD_LOC_LOC_STORE: LOAD_LOC x; LOAD_LOC y; ADD; STORE_LOC x|y -> locs[bp+dst] += locs[bp+src]; pc += 3
 // op=59 ADD_LOC_IMM_PUSH: LOAD_LOC x; PUSH_I64 k; ADD/SUB -> push(locs[bp+x] + (±k)); pc += 2
 // op=60 MEM_GET_LOC2: LOAD_LOC x; LOAD_LOC y; CALL_INT(15|90) -> push(mem_get_i64(locs[bp+x], locs[bp+y])); pc += 2
+// op=61 ADD_LOC_IMM_JMP: LOAD_LOC x; PUSH_I64 k; ADD/SUB; STORE_LOC x; JMP dst -> locs[bp+x] += (±k); pc = dst
 pub fn vp_fuse_superinstructions(vp: i64) -> i64 effects { mem } {
   let bc_meta = mem_get_i64(vp, 0);
   let bc_imm = mem_get_i64(vp, 1);
@@ -1875,6 +1876,20 @@ pub fn vp_fuse_superinstructions(vp: i64) -> i64 effects { mem } {
               if op2 == 10 || k_raw != -9223372036854775807 - 1 {
                 let mut k = k_raw;
                 if op2 == 11 { k = 0 - k_raw; }
+                // 직후 JMP(37) 융합: 루프 카운터 증감 + 백에지 점프를 1디스패치(op=61)로 압축!
+                if i + 4 < bcnt && mem_get_u8(is_tgt, i + 4) == 0 {
+                  let m4 = mem_get_i64(bc_meta, i + 4);
+                  if bit_and(m4, 255) == 37 {
+                    let dst4 = mem_get_i64(bc_imm, i + 4);
+                    if dst4 >= 0 && dst4 <= bcnt {
+                      mem_set_i64(bc_meta, i, bit_or(61, bit_or(shl(x, 8), shl(ln0, 24))));
+                      mem_set_i64(bc_imm, i, k);
+                      fused = fused + 1;
+                      i = i + 5;
+                      continue;
+                    }
+                  }
+                }
                 mem_set_i64(bc_meta, i, bit_or(48, bit_or(shl(x, 8), shl(ln0, 24))));
                 mem_set_i64(bc_imm, i, k);
                 fused = fused + 1;
@@ -2172,8 +2187,21 @@ pub fn vp_load_snb(path: i64, expect_h1: i64, expect_h2: i64) -> i64 effects { f
     if bop == 57 && bit_and(shr(bm, 8), 65535) == 1 && i + 1 >= bcnt { bad_snb = 1; }
     if bop == 59 && (i + 2 >= bcnt || bit_and(shr(bm, 8), 65535) >= 4096) { bad_snb = 1; }
     if bop == 60 && i + 2 >= bcnt { bad_snb = 1; }
+    if bop == 61 && (i + 4 >= bcnt || bit_and(shr(bm, 8), 65535) >= 4096) { bad_snb = 1; }
     mem_set_i64(mem_get_i64(vp, 0), i, bm);
     mem_set_i64(mem_get_i64(vp, 1), i, bi);
+    i = i + 1;
+  }
+  i = 0;
+  while i < bcnt && bad_snb == 0 {
+    let bop_v = bit_and(mem_get_i64(mem_get_i64(vp, 0), i), 255);
+    if bop_v == 55 {
+      let d55 = mem_get_i64(mem_get_i64(vp, 1), i + 3);
+      if d55 < 0 || d55 > bcnt { bad_snb = 1; }
+    } else if bop_v == 61 {
+      let d61 = mem_get_i64(mem_get_i64(vp, 1), i + 4);
+      if d61 < 0 || d61 > bcnt { bad_snb = 1; }
+    }
     i = i + 1;
   }
   if bcnt >= 0 && bcnt < 262140 {
@@ -3459,15 +3487,18 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
       if op >= 48 {
         if op >= 54 {
           if op >= 58 {
-            if op == 58 { // ADD_LOC_LOC_STORE (v5.2 로컬 누적 슈퍼인스트럭션)
+            if op == 61 { // ADD_LOC_IMM_JMP (v5.4 루프 카운터 증감 + 백에지 점프 1디스패치 융합)
+              let li = bp + bit_and(shr(meta, 8), 65535);
+              mem_set_i64(locs, li, mem_get_i64(locs, li) + mem_get_i64(bc_imm, pc - 1));
+              pc = mem_get_i64(bc_imm, pc + 3);
+            } else if op == 58 { // ADD_LOC_LOC_STORE (v5.2 로컬 누적 슈퍼인스트럭션)
               let li1 = bp + bit_and(shr(meta, 8), 65535);
               let li2 = bp + mem_get_i64(bc_imm, pc - 1);
-              if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { trap_code = 101; break; }
               mem_set_i64(locs, li1, mem_get_i64(locs, li1) + mem_get_i64(locs, li2));
               pc = pc + 3;
             } else if op == 59 { // ADD_LOC_IMM_PUSH (v5.3 로컬+상수 푸시 슈퍼인스트럭션)
               let li = bp + bit_and(shr(meta, 8), 65535);
-              if sp >= 32760 || li < 0 || li >= 131072 { trap_code = 101; break; }
+              if sp >= 32760 { trap_code = 101; break; }
               mem_set_i64(st, sp, mem_get_i64(locs, li) + mem_get_i64(bc_imm, pc - 1));
               sp = sp + 1;
               pc = pc + 2;
@@ -3475,7 +3506,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
               let aux = bit_and(shr(meta, 8), 65535);
               let li1 = bp + bit_and(aux, 255);
               let li2 = bp + shr(aux, 8);
-              if sp >= 32760 || li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { trap_code = 101; break; }
+              if sp >= 32760 { trap_code = 101; break; }
               if allow_mem == 0 {
                 vm_eff_check(vm, 64, shr(meta, 24), cur_fn);
                 break;
@@ -3499,9 +3530,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
           } else if op == 55 { // BLT/BLE_LOC_IMM_JZ (v5.2 상수 비교-분기 슈퍼인스트럭션)
             let aux = bit_and(shr(meta, 8), 65535);
             let li = bp + bit_and(aux, 4095);
-            if li < 0 || li >= 131072 || pc + 2 >= bcnt { trap_code = 101; break; }
             let dst = mem_get_i64(bc_imm, pc + 2);
-            if dst < 0 || dst > bcnt { trap_code = 101; break; }
             let lv = mem_get_i64(locs, li);
             let kv = mem_get_i64(bc_imm, pc - 1);
             if bit_and(aux, 8192) == 0 {
@@ -3560,7 +3589,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
             let imm = mem_get_i64(bc_imm, pc - 1);
             let aux = bit_and(shr(meta, 8), 65535);
             if imm < 0 || imm >= mem_get_i64(vp, 11) || sp < aux { trap_code = 101; break; }
-            if bp + mem_get_i64(mem_get_i64(vp, 7), imm) + 8 >= 131000 { trap_code = 101; break; }
+            if bp + 4096 >= 131000 { trap_code = 101; break; }
             if aux == 2 {
               sp = sp - 2;
               mem_set_i64(locs, bp + 1, mem_get_i64(st, sp + 1));
@@ -3582,27 +3611,22 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
         } else {
           if op == 48 { // ADD_LOC_IMM (v5.0 슈퍼인스트럭션)
             let li = bp + bit_and(shr(meta, 8), 65535);
-            if li < 0 || li >= 131072 { trap_code = 101; break; }
             mem_set_i64(locs, li, mem_get_i64(locs, li) + mem_get_i64(bc_imm, pc - 1));
             pc = pc + 3;
           } else if op == 50 { // BLT_LOC_LOC_JZ (v5.1 비교-분기 슈퍼인스트럭션)
             let aux = bit_and(shr(meta, 8), 65535);
-            let imm = mem_get_i64(bc_imm, pc - 1);
             let li1 = bp + bit_and(aux, 255);
             let li2 = bp + shr(aux, 8);
-            if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 || imm < 0 || imm > bcnt { trap_code = 101; break; }
-            if mem_get_i64(locs, li1) < mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = imm; }
+            if mem_get_i64(locs, li1) < mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = mem_get_i64(bc_imm, pc - 1); }
           } else if op == 51 { // BLE_LOC_LOC_JZ (v5.1 비교-분기 슈퍼인스트럭션)
             let aux = bit_and(shr(meta, 8), 65535);
-            let imm = mem_get_i64(bc_imm, pc - 1);
             let li1 = bp + bit_and(aux, 255);
             let li2 = bp + shr(aux, 8);
-            if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 || imm < 0 || imm > bcnt { trap_code = 101; break; }
-            if mem_get_i64(locs, li1) <= mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = imm; }
+            if mem_get_i64(locs, li1) <= mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = mem_get_i64(bc_imm, pc - 1); }
           } else if op == 49 { // ADD_LOC_LOC (v5.0 슈퍼인스트럭션)
             let li1 = bp + bit_and(shr(meta, 8), 65535);
             let li2 = bp + mem_get_i64(bc_imm, pc - 1);
-            if sp >= 32760 || li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { trap_code = 101; break; }
+            if sp >= 32760 { trap_code = 101; break; }
             mem_set_i64(st, sp, mem_get_i64(locs, li1) + mem_get_i64(locs, li2));
             sp = sp + 1;
             pc = pc + 2;
@@ -3646,7 +3670,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
             if ccap > 0 && vm_heap_check(vm, cl_ptr, 0, (1 + ccap) * 8, ln, cur_fn) != 0 { break; }
             let fn_locs_c = mem_get_i64(vp, 7);
             let nbp_c = bp + mem_get_i64(fn_locs_c, cur_fn) + 2;
-            if nbp_c + mem_get_i64(fn_locs_c, cfid) + 8 >= 131000 { trap_code = 101; break; }
+            if nbp_c + 4096 >= 131000 { trap_code = 101; break; }
             mem_set_i64(mem_get_i64(vm, 3), fp, pc);
             mem_set_i64(mem_get_i64(vm, 4), fp, bp);
             mem_set_i64(mem_get_i64(vm, 5), fp, cur_fn);
@@ -3668,17 +3692,15 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
         }
       } else if op < 10 {
         if op == 5 { // LOAD_LOC
-          let li = bp + mem_get_i64(bc_imm, pc - 1);
-          if sp >= 32760 || li < 0 || li >= 131072 { trap_code = 101; break; }
-          mem_set_i64(st, sp, mem_get_i64(locs, li)); sp = sp + 1;
+          if sp >= 32760 { trap_code = 101; break; }
+          mem_set_i64(st, sp, mem_get_i64(locs, bp + mem_get_i64(bc_imm, pc - 1))); sp = sp + 1;
         } else if op == 1 { // PUSH_I64
           if sp >= 32760 { trap_code = 101; break; }
           mem_set_i64(st, sp, mem_get_i64(bc_imm, pc - 1)); sp = sp + 1;
         } else if op == 6 { // STORE_LOC
-          let li = bp + mem_get_i64(bc_imm, pc - 1);
-          if sp < 1 || li < 0 || li >= 131072 { trap_code = 101; break; }
+          if sp < 1 { trap_code = 101; break; }
           sp = sp - 1;
-          mem_set_i64(locs, li, mem_get_i64(st, sp));
+          mem_set_i64(locs, bp + mem_get_i64(bc_imm, pc - 1), mem_get_i64(st, sp));
         } else if op == 3 { // POP
           if sp > 0 { sp = sp - 1; }
         } else if op == 4 { // DUP
@@ -3692,20 +3714,17 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
       } else if op >= 36 {
         if op < 42 {
           if op == 37 { // JMP
-            let imm = mem_get_i64(bc_imm, pc - 1);
-            if imm < 0 || imm > bcnt { trap_code = 101; break; }
-            pc = imm;
+            pc = mem_get_i64(bc_imm, pc - 1);
           } else if op == 38 { // JZ
-            let imm = mem_get_i64(bc_imm, pc - 1);
-            if sp < 1 || imm < 0 || imm > bcnt { trap_code = 101; break; }
-            sp = sp - 1; if mem_get_i64(st, sp) == 0 { pc = imm; }
+            if sp < 1 { trap_code = 101; break; }
+            sp = sp - 1; if mem_get_i64(st, sp) == 0 { pc = mem_get_i64(bc_imm, pc - 1); }
           } else if op == 40 { // CALL
             let imm = mem_get_i64(bc_imm, pc - 1);
             let aux = bit_and(shr(meta, 8), 65535);
             if fp >= 1020 || imm < 0 || imm >= mem_get_i64(vp, 11) || sp < aux { trap_code = 101; break; }
             let fn_locs_v = mem_get_i64(vp, 7);
             let nbp = bp + mem_get_i64(fn_locs_v, cur_fn) + 2;
-            if nbp + mem_get_i64(fn_locs_v, imm) + 8 >= 131000 { trap_code = 101; break; }
+            if nbp + 4096 >= 131000 { trap_code = 101; break; }
             mem_set_i64(mem_get_i64(vm, 3), fp, pc);
             mem_set_i64(mem_get_i64(vm, 4), fp, bp);
             mem_set_i64(mem_get_i64(vm, 5), fp, cur_fn);
@@ -3768,7 +3787,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
               if fp >= 1020 || tfid < 0 || tfid >= mem_get_i64(vp, 11) { trap_code = 101; break; }
               let fn_locs_i = mem_get_i64(vp, 7);
               let nbp_i = bp + mem_get_i64(fn_locs_i, cur_fn) + 2;
-              if nbp_i + mem_get_i64(fn_locs_i, tfid) + 8 >= 131000 { trap_code = 101; break; }
+              if nbp_i + 4096 >= 131000 { trap_code = 101; break; }
               mem_set_i64(mem_get_i64(vm, 3), fp, pc);
               mem_set_i64(mem_get_i64(vm, 4), fp, bp);
               mem_set_i64(mem_get_i64(vm, 5), fp, cur_fn);
@@ -3800,9 +3819,8 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
             if vm_heap_check_rw(vm, ptr, 0, 8, 1, shr(meta, 24), cur_fn) != 0 { break; }
             mem_set_i64(ptr, 0, val);
           } else if op == 47 { // ADDR_LOC (&x)
-            let li = bp + mem_get_i64(bc_imm, pc - 1);
-            if sp >= 32760 || li < 0 || li >= 131072 { trap_code = 101; break; }
-            mem_set_i64(st, sp, locs + li * 8); sp = sp + 1;
+            if sp >= 32760 { trap_code = 101; break; }
+            mem_set_i64(st, sp, locs + (bp + mem_get_i64(bc_imm, pc - 1)) * 8); sp = sp + 1;
           } else if op == 43 { // ASSERT_REQ
             if sp < 1 { trap_code = 101; break; }
             sp = sp - 1;
