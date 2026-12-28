@@ -1,0 +1,109 @@
+// 보안 하드닝 회귀 테스트 (SEC-01 ~ SEC-07 악성 페이로드 방어 검증)
+// AOT(-O1, --release) + VM(--sandbox --leak-fail) 누수 0B 및 OOB 0건 보장
+
+use std.provide;
+use std.prop;
+use std.snn_mx;
+use std.algebra;
+use std.snn_stream;
+
+#[derive(Cli)]
+struct SecCliOpt {
+  port: i64,
+  workers: i64
+}
+
+// SEC-01: memfs_write 정수 오버플로우·NULL 버퍼 노출·초대형 경로 거부 + strict_sandbox OS 폴백 차단
+pub fn test_sec01_provide_memfs_hardening() -> i32 effects { fs_read, fs_write, mem } {
+  let fs = memfs_new();
+  if memfs_write(fs, "/nullbuf", 0, 32) != -1 { memfs_free(fs); return 1; }
+  if memfs_write(fs, "/ovf", 0, 9223372036854775807) != -1 { memfs_free(fs); return 2; }
+  if memfs_write(fs, "/huge", "ok", 16777217) != -1 { memfs_free(fs); return 3; }
+  if memfs_write(fs, "", "ok", 2) != -1 { memfs_free(fs); return 4; }
+  if memfs_count(fs) != 0 { memfs_free(fs); return 5; }
+  memfs_free(fs);
+
+  // strict_sandbox 활성화 시 MemFs 미주입 상태에서 호스트 FS 접근 Fail-Closed(-403 / 0) 차단
+  let p = prov_new();
+  prov_set_strict_sandbox(p, 1);
+  let buf = mem_alloc(32);
+  let r_rd = svc_fs_read(p, "README.md", buf, 16);
+  let r_wr = svc_fs_write(p, "_should_not_exist.tmp", "x", 1);
+  let r_ex = svc_fs_exists(p, "README.md");
+  mem_free(buf);
+  prov_drop(p);
+  if r_rd != -403 || r_wr != -403 || r_ex != 0 { return 6; }
+  return 0;
+}
+
+// SEC-02 & SEC-04: prop_print_cegar_report 512B OOB 방어 + i64::MIN 출력 + 대형 구간 오버플로우 샘플링
+pub fn test_sec02_04_prop_oob_and_overflow() -> i32 effects { io, mem } {
+  let big = mem_alloc(700);
+  let mut i = 0;
+  while i < 650 { mem_set_u8(big, i, 'A'); i = i + 1; }
+  mem_set_u8(big, 650, 0);
+  let mn = -9223372036854775807 - 1;
+  let rc = prop_print_cegar_report(big, 0, mn, mn, 0, 1);
+  mem_free(big);
+  if rc != 0 { return 1; }
+
+  let t = prop_tape_new(123);
+  let lo = -5000000000000000000;
+  let hi = 5000000000000000000;
+  let a = prop_i64(t, lo, hi);
+  let b = prop_i64(t, lo, hi);
+  let c = prop_i64(t, lo, hi);
+  prop_tape_free(t);
+  if a < lo || a > hi || b < lo || b > hi || c < lo || c > hi { return 2; }
+  if a == lo && b == lo && c == lo { return 3; }
+  return 0;
+}
+
+// SEC-03: causal_store_load 유효 체크섬 + 변조 도메인 파라미터 Fail-Closed 거부
+pub fn test_sec03_causal_store_tamper_rejected() -> i32 effects { fs_read, fs_write, mem } {
+  let path = "_tmp_sec03_tamper.sncr";
+  let det = snn_stream_new(100, 2, 0, 4);
+  mem_set_i64(det, 5, 99);           // 비정상 drift_shift > 15
+  mem_set_i64(det, 11, 1000000000);  // 비정상 sigma_mult > 64
+  causal_store_save(det, path);
+  snn_stream_free(det);
+
+  let loaded = causal_store_load(path);
+  fs_remove(path);
+  if loaded != 0 {
+    snn_stream_free(loaded);
+    return 1;
+  }
+  return 0;
+}
+
+// SEC-05: #[derive(Cli)] NULL 포인터 & 음수 길이 & 숫자 오버플로우 방어
+pub fn test_sec05_derive_cli_null_safe() -> i32 effects { mem } {
+  let o1 = SecCliOpt_from_cli_str(0, 10);
+  let ok1 = (o1.port == 0 && o1.workers == 0);
+  mem_free(o1);
+  if !ok1 { return 1; }
+
+  let o2 = SecCliOpt_from_cli_str("--port 99999999999999999999999999", 33);
+  let ok2 = (o2.port > 0);
+  mem_free(o2);
+  if !ok2 { return 2; }
+  return 0;
+}
+
+// SEC-06 & SEC-07: snn_mx NULL 패킹 + algebra 32-bit 오버플로우 & 트로피컬 NULL/음수 차원 가드
+pub fn test_sec06_07_mx_and_algebra_bounds() -> i32 effects { mem } {
+  if mx_block_pack(0, 0, 0) != 0 { return 1; }
+  let al = mx_alif_new(-5, -3, -1, 99);
+  mx_alif_free(al);
+
+  // 32비트 초과 사영 유리수는 무음 절단 대신 부정형([0:0])으로 안전 실패
+  let huge_r = proj_new(5000000000, 1);
+  if proj_is_indet(huge_r) == 0 { return 2; }
+
+  // 트로피컬 NULL/음수/초과 차원 거부
+  if trop_mat_mul(0, 0, 0, 4) != -1 { return 3; }
+  if trop_shortest_paths(0, 0, 0) != -1 { return 4; }
+  if trop_shortest_paths(1, 1, 2000) != -1 { return 5; }
+  return 0;
+}

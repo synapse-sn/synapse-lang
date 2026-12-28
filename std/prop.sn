@@ -6,6 +6,9 @@
 // ===================== 상수 설정 (하드코딩 방지) =====================
 fn prop_default_cases() -> i64 effects { pure } { return 100; }
 fn prop_max_shrink_steps() -> i64 effects { pure } { return 64; }
+fn prop_report_cap() -> i64 effects { pure } { return 512; }
+fn prop_i64_max() -> i64 effects { pure } { return 9223372036854775807; }
+fn prop_i64_min() -> i64 effects { pure } { return -9223372036854775807 - 1; }
 fn prop_sm64_inc() -> i64 effects { pure } { return -7046029254386353131; }   // 0x9E3779B97F4A7C15
 fn prop_sm64_m1() -> i64 effects { pure } { return -4658895280553007687; }    // 0xBF58476D1CE4E5B9
 fn prop_sm64_m2() -> i64 effects { pure } { return -7723592293110705685; }    // 0x94D049BB133111EB
@@ -75,9 +78,22 @@ pub fn prop_i64(t: i64, lo: i64, hi: i64) -> i64 effects { mem } {
   }
   let mut val = lo;
   if hi > lo {
-    let span = hi - lo + 1;
-    let pos = bit_and(r, 9223372036854775807);
-    if span > 0 { val = lo + (pos % span); }
+    let pos = bit_and(r, prop_i64_max());
+    // 부호 정수 오버플로우 방어: hi - lo + 1이 i64::MAX를 넘을 수 있는 대형 구간은 절반 분할 샘플링
+    let ovf = (lo < 0 && hi > 0 && hi > prop_i64_max() + lo - 1);
+    if ovf != 0 {
+      let hspan = (hi / 2) - (lo / 2);
+      if hspan > 0 {
+        let half_step = pos % hspan;
+        let lsb = bit_and(shr(r, 62), 1);
+        val = lo + half_step * 2 + lsb;
+        if val > hi { val = hi; }
+        if val < lo { val = lo; }
+      }
+    } else {
+      let span = hi - lo + 1;
+      if span > 0 { val = lo + (pos % span); }
+    }
   }
   if didx == 0 {
     mem_set_i64(t, 5, val);
@@ -96,12 +112,13 @@ pub fn prop_bool(t: i64) -> i64 effects { mem } {
   return prop_i64(t, 0, 1);
 }
 
-// ===================== CEGAR 반례 리포트 출력 헬퍼 =====================
+// ===================== CEGAR 반례 리포트 출력 헬퍼 (경계 안전 + i64::MIN 안전) =====================
 
-fn prop_buf_cstr(buf: i64, pos: i64, s: i64) -> i64 effects { mem } {
+fn prop_buf_cstr(buf: i64, pos: i64, cap: i64, s: i64) -> i64 effects { mem } {
+  if buf == 0 || s == 0 { return pos; }
   let mut p = pos;
   let mut i = 0;
-  while mem_get_u8(s, i) != 0 {
+  while p + 1 < cap && mem_get_u8(s, i) != 0 {
     mem_set_u8(buf, p, mem_get_u8(s, i));
     p = p + 1;
     i = i + 1;
@@ -109,7 +126,11 @@ fn prop_buf_cstr(buf: i64, pos: i64, s: i64) -> i64 effects { mem } {
   return p;
 }
 
-fn prop_buf_i64(buf: i64, pos: i64, v_in: i64) -> i64 effects { mem } {
+fn prop_buf_i64(buf: i64, pos: i64, cap: i64, v_in: i64) -> i64 effects { mem } {
+  if buf == 0 || pos + 1 >= cap { return pos; }
+  if v_in == prop_i64_min() {
+    return prop_buf_cstr(buf, pos, cap, "-9223372036854775808");
+  }
   let mut p = pos;
   let mut v = v_in;
   if v == 0 {
@@ -122,6 +143,7 @@ fn prop_buf_i64(buf: i64, pos: i64, v_in: i64) -> i64 effects { mem } {
     v = 0 - v;
   }
   let tmp = mem_alloc(32);
+  if tmp == 0 { return p; }
   let mut n = 0;
   while v > 0 && n < 24 {
     mem_set_u8(tmp, n, '0' + (v % 10));
@@ -129,7 +151,7 @@ fn prop_buf_i64(buf: i64, pos: i64, v_in: i64) -> i64 effects { mem } {
     n = n + 1;
   }
   let mut k = n - 1;
-  while k >= 0 {
+  while k >= 0 && p + 1 < cap {
     mem_set_u8(buf, p, mem_get_u8(tmp, k));
     p = p + 1;
     k = k - 1;
@@ -139,26 +161,35 @@ fn prop_buf_i64(buf: i64, pos: i64, v_in: i64) -> i64 effects { mem } {
 }
 
 pub fn prop_print_cegar_report(name: i64, seed: i64, raw_fail: i64, min_fail: i64, near_pass: i64, has_pass: i64) -> i64 effects { io, mem } {
-  let buf = mem_alloc(512);
-  let mut p = prop_buf_cstr(buf, 0, "[snc prop] FAIL ");
-  if name != 0 { p = prop_buf_cstr(buf, p, name); }
-  p = prop_buf_cstr(buf, p, " | seed=");
-  p = prop_buf_i64(buf, p, seed);
-  p = prop_buf_cstr(buf, p, " | shrunk: ");
-  p = prop_buf_i64(buf, p, raw_fail);
-  p = prop_buf_cstr(buf, p, " -> ");
-  p = prop_buf_i64(buf, p, min_fail);
-  if has_pass != 0 {
-    p = prop_buf_cstr(buf, p, " | cegar_hint: boundary(pass=");
-    p = prop_buf_i64(buf, p, near_pass);
-    p = prop_buf_cstr(buf, p, ", fail=");
-    p = prop_buf_i64(buf, p, min_fail);
-    p = prop_buf_cstr(buf, p, ")");
+  let cap = prop_report_cap();
+  let buf = mem_alloc(cap);
+  if buf == 0 { return -1; }
+  let mut p = prop_buf_cstr(buf, 0, cap, "[snc prop] FAIL ");
+  if name != 0 {
+    // 긴 테스트 이름이어도 뒤쪽 반례·CEGAR 정보를 보존하기 위해 이름 출력 상한(128B) 적용
+    let mut name_lim = p + 128;
+    if name_lim > cap - 1 { name_lim = cap - 1; }
+    p = prop_buf_cstr(buf, p, name_lim, name);
   }
-  p = prop_buf_cstr(buf, p, " | replay: --replay ");
-  p = prop_buf_i64(buf, p, seed);
-  mem_set_u8(buf, p, '\n');
-  p = p + 1;
+  p = prop_buf_cstr(buf, p, cap, " | seed=");
+  p = prop_buf_i64(buf, p, cap, seed);
+  p = prop_buf_cstr(buf, p, cap, " | shrunk: ");
+  p = prop_buf_i64(buf, p, cap, raw_fail);
+  p = prop_buf_cstr(buf, p, cap, " -> ");
+  p = prop_buf_i64(buf, p, cap, min_fail);
+  if has_pass != 0 {
+    p = prop_buf_cstr(buf, p, cap, " | cegar_hint: boundary(pass=");
+    p = prop_buf_i64(buf, p, cap, near_pass);
+    p = prop_buf_cstr(buf, p, cap, ", fail=");
+    p = prop_buf_i64(buf, p, cap, min_fail);
+    p = prop_buf_cstr(buf, p, cap, ")");
+  }
+  p = prop_buf_cstr(buf, p, cap, " | replay: --replay ");
+  p = prop_buf_i64(buf, p, cap, seed);
+  if p < cap {
+    mem_set_u8(buf, p, '\n');
+    p = p + 1;
+  }
   sys_write_buf(buf, p);
   mem_free(buf);
   return 0;

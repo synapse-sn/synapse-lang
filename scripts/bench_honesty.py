@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import random
+import shlex
 import statistics
 import subprocess
 import sys
@@ -124,10 +125,15 @@ def main() -> int:
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
 
+    if args.pairs < 1:
+        raise SystemExit("[HONESTY GATE FAIL] --pairs 는 1 이상이어야 합니다.")
+    if args.warmup < 0:
+        raise SystemExit("[HONESTY GATE FAIL] --warmup 은 0 이상이어야 합니다.")
+    posix_split = os.name != "nt"
     res = duel(
         args.name,
-        args.synapse_cmd.split(),
-        args.rival_cmd.split(),
+        shlex.split(args.synapse_cmd, posix=posix_split),
+        shlex.split(args.rival_cmd, posix=posix_split),
         args.pairs,
         args.warmup,
         args.synapse_bin,

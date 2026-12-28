@@ -13,6 +13,13 @@ fn stream_decay_shift() -> i64 effects { pure } { return 2; }   // ALIF 막전�
 fn stream_fnv_offset() -> i64 effects { pure } { return -3750763034362895579; } // 0xCBF29CE484222325
 fn stream_fnv_prime() -> i64 effects { pure } { return 1099511628211; }
 fn stream_frame_bytes() -> i64 effects { pure } { return 120; } // 15 x 8B
+fn stream_shift_min() -> i64 effects { pure } { return 1; }
+fn stream_shift_max() -> i64 effects { pure } { return 15; }
+fn stream_sigma_min() -> i64 effects { pure } { return 2; }
+fn stream_sigma_max() -> i64 effects { pure } { return 64; }
+fn stream_stdp_w_min() -> i64 effects { pure } { return 128; }
+fn stream_stdp_w_max() -> i64 effects { pure } { return 512; }
+fn stream_max_dev_q8() -> i64 effects { pure } { return 1073741824; } // 4M * Q8 상한 (dev * sigma 오버플로우 차단)
 
 fn stream_arshift(v: i64, sh: i64) -> i64 effects { pure } {
   if sh <= 0 { return v; }
@@ -75,8 +82,12 @@ pub fn snn_stream_new(init_baseline: i64, init_dev: i64, warmup_samples: i64, si
   if d == 0 { return 0; }
   let mut dv = init_dev;
   if dv < 1 { dv = 1; }
+  if dv > 4194304 { dv = 4194304; }
   let mut sm = sigma_mult;
-  if sm < 2 { sm = 4; }
+  if sm < stream_sigma_min() { sm = 4; }
+  if sm > stream_sigma_max() { sm = stream_sigma_max(); }
+  let mut wm = warmup_samples;
+  if wm < 0 { wm = 0; }
   mem_set_i64(d, 0, shl(init_baseline, stream_q_shift()));
   mem_set_i64(d, 1, shl(dv, stream_q_shift()));
   mem_set_i64(d, 2, 0);
@@ -84,7 +95,7 @@ pub fn snn_stream_new(init_baseline: i64, init_dev: i64, warmup_samples: i64, si
   mem_set_i64(d, 4, stream_q_one());
   mem_set_i64(d, 5, stream_drift_shift());
   mem_set_i64(d, 6, stream_decay_shift());
-  mem_set_i64(d, 7, warmup_samples);
+  mem_set_i64(d, 7, wm);
   mem_set_i64(d, 8, 0);
   mem_set_i64(d, 9, 0);
   mem_set_i64(d, 10, 0);
@@ -242,6 +253,28 @@ pub fn causal_store_load(path: i64) -> i64 effects { fs_read, mem } {
   }
   let expect_csum = causal_fnv64_words(frame, 14);
   if mem_get_i64(frame, 14) != expect_csum {
+    mem_free(frame);
+    return 0;
+  }
+  // 도메인 불변식 Fail-Closed 검증 (체크섬 통과 변조 파일의 탐지 우회·시프트/곱셈 오버플로우 차단)
+  let dev_q = mem_get_i64(frame, 3);
+  let mem_v = mem_get_i64(frame, 4);
+  let ath = mem_get_i64(frame, 5);
+  let stdp_w = mem_get_i64(frame, 6);
+  let dr_sh = mem_get_i64(frame, 7);
+  let dc_sh = mem_get_i64(frame, 8);
+  let warm = mem_get_i64(frame, 9);
+  let seen = mem_get_i64(frame, 10);
+  let anom = mem_get_i64(frame, 11);
+  let sm = mem_get_i64(frame, 13);
+  let bad = (dev_q < 1 || dev_q > stream_max_dev_q8())
+    || (mem_v < 0 || ath < 0)
+    || (stdp_w < stream_stdp_w_min() || stdp_w > stream_stdp_w_max())
+    || (dr_sh < stream_shift_min() || dr_sh > stream_shift_max())
+    || (dc_sh < stream_shift_min() || dc_sh > stream_shift_max())
+    || (warm < 0 || seen < 0 || anom < 0)
+    || (sm < stream_sigma_min() || sm > stream_sigma_max());
+  if bad != 0 {
     mem_free(frame);
     return 0;
   }

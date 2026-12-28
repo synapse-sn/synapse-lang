@@ -8,11 +8,14 @@ fn prov_max_files() -> i64 effects { pure } { return 128; }
 fn prov_max_routes() -> i64 effects { pure } { return 64; }
 fn prov_max_custom_slots() -> i64 effects { pure } { return 4; }
 fn prov_header_bytes() -> i64 effects { pure } { return 96; } // 12 * 8B
+fn prov_max_file_bytes() -> i64 effects { pure } { return 16777216; } // 16MB 파일 크기 상한 (DoS/오버플로우 방어)
+fn prov_max_path_bytes() -> i64 effects { pure } { return 1024; }     // 1KB 경로 길이 상한
 
 fn prov_cstr_len(p: i64) -> i64 effects { mem } {
   if p == 0 { return 0; }
+  let lim = prov_max_path_bytes() + 1;
   let mut i = 0;
-  while mem_get_u8(p, i) != 0 { i = i + 1; }
+  while i < lim && mem_get_u8(p, i) != 0 { i = i + 1; }
   return i;
 }
 
@@ -104,36 +107,45 @@ fn memfs_find_slot(fs: i64, path: i64) -> i64 effects { mem } {
 }
 
 pub fn memfs_write(fs: i64, path: i64, buf: i64, len: i64) -> i64 effects { mem } {
-  if fs == 0 || path == 0 || len < 0 { return -1; }
+  if fs == 0 || path == 0 || len < 0 || len > prov_max_file_bytes() { return -1; }
+  if len > 0 && buf == 0 { return -1; }
+  let plen = prov_cstr_len(path);
+  if plen <= 0 || plen > prov_max_path_bytes() { return -1; }
   let cap = mem_get_i64(fs, 0);
   let pa = mem_get_i64(fs, 2);
   let da = mem_get_i64(fs, 3);
   let la = mem_get_i64(fs, 4);
   let mut idx = memfs_find_slot(fs, path);
-  if idx < 0 {
+  let is_new = idx < 0;
+  if is_new {
     let mut i = 0;
     while i < cap && idx < 0 {
       if mem_get_i64(pa, i) == 0 { idx = i; }
       i = i + 1;
     }
     if idx < 0 { return -1; }
-    let plen = prov_cstr_len(path);
+  }
+  // 원자적 할당: 데이터 버퍼와 경로 버퍼를 모두 확보한 후에만 슬롯 상태 갱신 (OOM 시 고아 엔트리 0)
+  let mut alloc_n = len + 1;
+  if alloc_n < 8 { alloc_n = 8; }
+  let dcopy = mem_alloc(alloc_n);
+  if dcopy == 0 { return -1; }
+  if len > 0 { prov_copy_bytes(dcopy, buf, len); }
+  mem_set_u8(dcopy, len, 0);
+  if is_new {
     let pcopy = mem_alloc(plen + 1);
-    if pcopy == 0 { return -1; }
+    if pcopy == 0 {
+      mem_free(dcopy);
+      return -1;
+    }
     prov_copy_bytes(pcopy, path, plen);
     mem_set_u8(pcopy, plen, 0);
     mem_set_i64(pa, idx, pcopy);
     mem_set_i64(fs, 1, mem_get_i64(fs, 1) + 1);
   } else {
     let old_d = mem_get_i64(da, idx);
-    if old_d != 0 { mem_free(old_d); mem_set_i64(da, idx, 0); }
+    if old_d != 0 { mem_free(old_d); }
   }
-  let mut alloc_n = len + 1;
-  if alloc_n < 8 { alloc_n = 8; }
-  let dcopy = mem_alloc(alloc_n);
-  if dcopy == 0 { return -1; }
-  if buf != 0 && len > 0 { prov_copy_bytes(dcopy, buf, len); }
-  mem_set_u8(dcopy, len, 0);
   mem_set_i64(da, idx, dcopy);
   mem_set_i64(la, idx, len);
   return len;
@@ -290,6 +302,7 @@ pub fn loopback_register(lb: i64, path: i64, handler_fn: i64) -> i64 effects { m
   let cnt = mem_get_i64(lb, 1);
   if cnt >= cap { return 0; }
   let plen = prov_cstr_len(path);
+  if plen <= 0 || plen > prov_max_path_bytes() { return 0; }
   let pcopy = mem_alloc(plen + 1);
   if pcopy == 0 { return 0; }
   prov_copy_bytes(pcopy, path, plen);
@@ -309,7 +322,9 @@ pub fn loopback_call(lb: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effe
   while i < cnt {
     let p = mem_get_i64(pa, i);
     if p != 0 && prov_cstr_eq(p, path) != 0 {
-      return dll_call3(mem_get_i64(ha, i), path, out_buf, out_cap);
+      let r = dll_call3(mem_get_i64(ha, i), path, out_buf, out_cap);
+      if r > out_cap { return out_cap; }
+      return r;
     }
     i = i + 1;
   }
@@ -436,7 +451,26 @@ pub fn prov_drop(p: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// ===================== 5) 통합 서비스 진입점 (모킹 시 0-OS, 미지정 시 실제 OS) =====================
+pub fn prov_set_strict_sandbox(p: i64, on: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let om = mem_get_i64(p, 4);
+  if on != 0 { mem_set_i64(p, 4, bit_or(om, 8)); }
+  else { mem_set_i64(p, 4, bit_and(om, -9)); }
+  return 1;
+}
+
+fn prov_is_strict_sandbox(p: i64) -> i64 effects { mem } {
+  let mut cur = p;
+  let mut hop = 0;
+  while cur != 0 && hop < 16 {
+    if bit_and(mem_get_i64(cur, 4), 8) != 0 { return 1; }
+    cur = mem_get_i64(cur, 0);
+    hop = hop + 1;
+  }
+  return 0;
+}
+
+// ===================== 5) 통합 서비스 진입점 (모킹 시 0-OS, strict 시 OS 폴백 차단) =====================
 
 pub fn svc_fs_read(p: i64, path: i64, out_buf: i64, max_len: i64) -> i64 effects { fs_read, mem } {
   let fs = prov_get_memfs(p);
@@ -444,6 +478,7 @@ pub fn svc_fs_read(p: i64, path: i64, out_buf: i64, max_len: i64) -> i64 effects
     if p != 0 { mem_set_i64(p, 5, mem_get_i64(p, 5) + 1); }
     return memfs_read(fs, path, out_buf, max_len);
   }
+  if prov_is_strict_sandbox(p) != 0 { return -403; }
   return fs_read_bytes(path, out_buf, max_len);
 }
 
@@ -453,12 +488,14 @@ pub fn svc_fs_write(p: i64, path: i64, buf: i64, len: i64) -> i64 effects { fs_w
     if p != 0 { mem_set_i64(p, 5, mem_get_i64(p, 5) + 1); }
     return memfs_write(fs, path, buf, len);
   }
+  if prov_is_strict_sandbox(p) != 0 { return -403; }
   return fs_write_bytes(path, buf, len);
 }
 
 pub fn svc_fs_exists(p: i64, path: i64) -> i64 effects { fs_read, mem } {
   let fs = prov_get_memfs(p);
   if fs != 0 { return memfs_exists(fs, path); }
+  if prov_is_strict_sandbox(p) != 0 { return 0; }
   let probe = mem_alloc(16);
   let r = fs_read_bytes(path, probe, 8);
   mem_free(probe);

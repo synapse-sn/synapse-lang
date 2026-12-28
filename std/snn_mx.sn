@@ -85,6 +85,7 @@ pub fn mx_unpack4_u8(packed: i64, lane: i64) -> i64 effects { pure } {
 //   [56..63] : decay_shift (0..15)
 
 pub fn mx_block_pack(weights16: i64, shift_exp: i64, decay_shift: i64) -> i64 effects { mem } {
+  if weights16 == 0 { return 0; }
   let mut se = shift_exp;
   if se < mx_exp_min() { se = mx_exp_min(); }
   if se > mx_exp_max() { se = mx_exp_max(); }
@@ -175,12 +176,22 @@ pub fn mx_alif_new(base_thresh: i64, decay_shift: i64, adapt_inc: i64, adapt_dec
     mem_set_i64(a, i, 0);
     i = i + 1;
   }
+  let mut bth = base_thresh;
+  if bth < 1 { bth = 1; }
+  let mut dsh = decay_shift;
+  if dsh < 0 { dsh = 0; }
+  if dsh > 15 { dsh = 15; }
+  let mut adec = adapt_decay;
+  if adec < 0 { adec = 0; }
+  if adec > 15 { adec = 15; }
+  let mut ainc = adapt_inc;
+  if ainc < 0 { ainc = 0; }
   mem_set_i64(l, 0, v);
   mem_set_i64(l, 1, a);
-  mem_set_i64(l, 2, base_thresh);
-  mem_set_i64(l, 3, decay_shift);
-  mem_set_i64(l, 4, adapt_inc);
-  mem_set_i64(l, 5, adapt_decay);
+  mem_set_i64(l, 2, bth);
+  mem_set_i64(l, 3, dsh);
+  mem_set_i64(l, 4, ainc);
+  mem_set_i64(l, 5, adec);
   mem_set_i64(l, 6, 0);
   mem_set_i64(l, 7, 0);
   return l;
@@ -269,13 +280,29 @@ pub fn mx_moe_new(n_experts: i64, base_thresh: i64, decay_shift: i64, adapt_inc:
     if m != 0 { mem_free(m); }
     return 0;
   }
+  let mut oom = 0;
   let mut i = 0;
   while i < mx_max_experts() {
     mem_set_i64(g, i, 0);
     mem_set_i64(e, i, 0);
-    if i < ne { mem_set_i64(ls, i, mx_alif_new(base_thresh, decay_shift, adapt_inc, adapt_decay)); }
-    else { mem_set_i64(ls, i, 0); }
+    if i < ne {
+      let li = mx_alif_new(base_thresh, decay_shift, adapt_inc, adapt_decay);
+      if li == 0 { oom = 1; }
+      mem_set_i64(ls, i, li);
+    } else {
+      mem_set_i64(ls, i, 0);
+    }
     i = i + 1;
+  }
+  if oom != 0 {
+    let mut ci = 0;
+    while ci < ne {
+      let li = mem_get_i64(ls, ci);
+      if li != 0 { mx_alif_free(li); }
+      ci = ci + 1;
+    }
+    mem_free(g); mem_free(e); mem_free(ls); mem_free(m);
+    return 0;
   }
   mem_set_i64(m, 0, ne);
   mem_set_i64(m, 1, g);
