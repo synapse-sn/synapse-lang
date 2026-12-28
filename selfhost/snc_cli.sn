@@ -824,6 +824,23 @@ fn cmd_init() -> i64 effects { io, fs_write, mem } {
   return 0;
 }
 
+fn cli_b5_cache_path(tpath: i64, out_p: i64) -> i64 effects { fs_write, mem } {
+  fs_mkdir(".snc_cache");
+  let mut h = 2166136261;
+  let mut i = 0;
+  while mem_get_u8(tpath, i) != 0 && i < 1024 {
+    let mut ch = mem_get_u8(tpath, i);
+    if ch == '\\' { ch = '/'; }
+    h = bit_and(bit_xor(h, ch) * 16777619, 4294967295);
+    i = i + 1;
+  }
+  let mut p = b_append_cstr(out_p, 0, ".snc_cache/test_b5_");
+  p = b_append_u64(out_p, p, h);
+  p = b_append_cstr(out_p, p, ".cache");
+  mem_set_u8(out_p, p, 0);
+  return p;
+}
+
 fn cli_parse_i64(s: i64) -> i64 effects { mem } {
   let mut i = 0;
   let mut neg = 0;
@@ -920,10 +937,13 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
     return 4;
   }
 
-  // b5: 인과 의존 지문 기반 증분 테스트 스킵 (--incremental 지정 시 전이적 use + 플래그 SHA-256 일치하면 0ms CACHED PASS)
+  // b5: 인과 의존 지문 기반 멀티-테스트 증분 스킵 (.snc_cache/test_b5_<path_hash>.cache)
   let tcache_key = mem_alloc(2048);
+  let tcache_path = mem_alloc(256);
+  mem_set_u8(tcache_path, 0, 0);
   let mut tcache_len = 0;
   if use_inc_t != 0 && no_cache_t == 0 && has_replay == 0 {
+    cli_b5_cache_path(tpath, tcache_path);
     let hc = ctx_new();
     cset(hc, 56, host_default_target());
     let hsrc = cget(hc, 0);
@@ -946,7 +966,7 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
     tcache_len = kp;
     mem_free(fh);
     let cb = mem_alloc(4096);
-    let cn = fs_read_bytes(".sn_test.cache", cb, 4000);
+    let cn = fs_read_bytes(tcache_path, cb, 4000);
     let mut cache_hit = 0;
     if cn == kp {
       let mut ceq = 1;
@@ -960,6 +980,7 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
     mem_free(cb);
     if cache_hit != 0 {
       mem_free(tcache_key);
+      mem_free(tcache_path);
       let cmsg = mem_alloc(128);
       let mut cp2 = b_append_cstr(cmsg, 0, "[snc test] CACHED PASS (b5) | ");
       cp2 = b_append_u64(cmsg, cp2, sys_time_ms() - t0);
@@ -1089,9 +1110,10 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   fs_remove(tmp_src);
   fs_remove(tmp_exe);
   if fail_cnt == 0 && tcache_len > 0 {
-    fs_write_bytes(".sn_test.cache", tcache_key, tcache_len);
+    fs_write_bytes(tcache_path, tcache_key, tcache_len);
   }
   mem_free(tcache_key);
+  mem_free(tcache_path);
   let dt = sys_time_ms() - t0;
 
   let msg = mem_alloc(256);

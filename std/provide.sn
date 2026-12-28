@@ -313,6 +313,22 @@ pub fn loopback_register(lb: i64, path: i64, handler_fn: i64) -> i64 effects { m
   return 1;
 }
 
+pub fn loopback_register_method(lb: i64, method: i64, path: i64, handler_fn: i64) -> i64 effects { mem } {
+  if lb == 0 || method == 0 || path == 0 || handler_fn == 0 { return 0; }
+  let ml = prov_cstr_len(method);
+  let pl = prov_cstr_len(path);
+  if ml <= 0 || pl <= 0 || ml + pl + 2 > prov_max_path_bytes() { return 0; }
+  let key = mem_alloc(ml + pl + 2);
+  if key == 0 { return 0; }
+  prov_copy_bytes(key, method, ml);
+  mem_set_u8(key, ml, ':');
+  prov_copy_bytes(key + ml + 1, path, pl);
+  mem_set_u8(key, ml + 1 + pl, 0);
+  let rc = loopback_register(lb, key, handler_fn);
+  mem_free(key);
+  return rc;
+}
+
 pub fn loopback_call(lb: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem, ffi } {
   if lb == 0 || path == 0 || out_buf == 0 || out_cap <= 0 { return -1; }
   let cnt = mem_get_i64(lb, 1);
@@ -512,13 +528,66 @@ pub fn svc_time_ms(p: i64) -> i64 effects { io, mem } {
   return sys_time_ms();
 }
 
+// Live HTTP 폴백 훅 주입 (Custom 슬롯 3에 fn(path, out_buf, out_cap)->i64 등록, 순환 의존 0)
+pub fn prov_set_http_live_hook(p: i64, live_fn: i64) -> i64 effects { mem } {
+  return prov_set_custom(p, 3, live_fn);
+}
+
 pub fn svc_http_get(p: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem, ffi } {
   let lb = prov_get_http(p);
   if lb != 0 {
     if p != 0 { mem_set_i64(p, 7, mem_get_i64(p, 7) + 1); }
-    return loopback_call(lb, path, out_buf, out_cap);
+    let r = loopback_call(lb, path, out_buf, out_cap);
+    if r != -404 { return r; }
+    // "GET:<path>" 메서드 키 폴백 조회
+    let pl = prov_cstr_len(path);
+    if pl > 0 && pl + 5 <= prov_max_path_bytes() {
+      let gk = mem_alloc(pl + 5);
+      if gk != 0 {
+        mem_set_u8(gk, 0, 'G'); mem_set_u8(gk, 1, 'E'); mem_set_u8(gk, 2, 'T'); mem_set_u8(gk, 3, ':');
+        prov_copy_bytes(gk + 4, path, pl); mem_set_u8(gk, 4 + pl, 0);
+        let r2 = loopback_call(lb, gk, out_buf, out_cap);
+        mem_free(gk);
+        return r2;
+      }
+    }
+    return -404;
+  }
+  let live = prov_get_custom(p, 3);
+  if live != 0 && path != 0 && out_buf != 0 && out_cap > 0 {
+    let lr = dll_call3(live, path, out_buf, out_cap);
+    if lr > out_cap { return out_cap; }
+    return lr;
   }
   return -503; // Live 네트워크 핸들러 미주입 시 명시적 오류 반환
+}
+
+// POST 요청 루프백 (핸들러 시그니처: fn(body: i64, out_buf: i64, out_cap: i64) -> i64)
+pub fn svc_http_post(p: i64, path: i64, body: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem, ffi } {
+  let lb = prov_get_http(p);
+  if lb == 0 || path == 0 || out_buf == 0 || out_cap <= 0 { return -503; }
+  if p != 0 { mem_set_i64(p, 7, mem_get_i64(p, 7) + 1); }
+  let pl = prov_cstr_len(path);
+  if pl <= 0 || pl + 6 > prov_max_path_bytes() { return -1; }
+  let pk = mem_alloc(pl + 6);
+  if pk == 0 { return -1; }
+  mem_set_u8(pk, 0, 'P'); mem_set_u8(pk, 1, 'O'); mem_set_u8(pk, 2, 'S'); mem_set_u8(pk, 3, 'T'); mem_set_u8(pk, 4, ':');
+  prov_copy_bytes(pk + 5, path, pl); mem_set_u8(pk, 5 + pl, 0);
+  let cnt = mem_get_i64(lb, 1);
+  let pa = mem_get_i64(lb, 2);
+  let ha = mem_get_i64(lb, 3);
+  let mut hit = -1;
+  let mut i = 0;
+  while i < cnt && hit < 0 {
+    let ep = mem_get_i64(pa, i);
+    if ep != 0 && prov_cstr_eq(ep, pk) != 0 { hit = i; }
+    i = i + 1;
+  }
+  mem_free(pk);
+  if hit < 0 { return -404; }
+  let r = dll_call3(mem_get_i64(ha, hit), body, out_buf, out_cap);
+  if r > out_cap { return out_cap; }
+  return r;
 }
 
 pub fn prov_stats_fs_calls(p: i64) -> i64 effects { mem } {

@@ -346,3 +346,128 @@ pub fn padic_ultrametric_holds(x: i64, y: i64, z: i64) -> i64 effects { pure } {
   if dxz >= mn { return 1; }
   return 0;
 }
+
+// ===================== 6) 이원수 DualQ16 (0-alloc 1-Word 전방향 1차 자동미분: a + b*eps, eps^2 = 0) =====================
+
+pub fn dual_new(val_q16: i64, deriv_q16: i64) -> i64 effects { pure } {
+  return alg_pack_i32x2(val_q16, deriv_q16);
+}
+
+pub fn dual_val(d: i64) -> i64 effects { pure } { return alg_unpack_lo_i32(d); }
+pub fn dual_deriv(d: i64) -> i64 effects { pure } { return alg_unpack_hi_i32(d); }
+
+pub fn dual_add(a: i64, b: i64) -> i64 effects { pure } {
+  return dual_new(dual_val(a) + dual_val(b), dual_deriv(a) + dual_deriv(b));
+}
+
+pub fn dual_sub(a: i64, b: i64) -> i64 effects { pure } {
+  return dual_new(dual_val(a) - dual_val(b), dual_deriv(a) - dual_deriv(b));
+}
+
+// (u + u'e)(v + v'e) = uv + (u'v + uv')e
+pub fn dual_mul(a: i64, b: i64) -> i64 effects { pure } {
+  let u = dual_val(a); let du = dual_deriv(a);
+  let v = dual_val(b); let dv = dual_deriv(b);
+  let val = alg_arshift16(u * v);
+  let der = alg_arshift16(du * v + u * dv);
+  return dual_new(val, der);
+}
+
+// (u + u'e)/(v + v'e) = (u/v) + ((u'v - uv') / v^2)e (v==0 안전 폴백 0)
+pub fn dual_div(a: i64, b: i64) -> i64 effects { pure } {
+  let u = dual_val(a); let du = dual_deriv(a);
+  let v = dual_val(b); let dv = dual_deriv(b);
+  if v == 0 { return dual_new(0, 0); }
+  let val = (u * cx_q16_one()) / v;
+  let v2 = alg_arshift16(v * v);
+  if v2 == 0 { return dual_new(val, 0); }
+  let der = (du * v - u * dv) / v2;
+  return dual_new(val, der);
+}
+
+// ===================== 7) 구간 대수 IvQ16 (0-alloc 1-Word [lo, hi] 오차 경계 보증) =====================
+
+pub fn iv_new(lo_q16: i64, hi_q16: i64) -> i64 effects { pure } {
+  if lo_q16 <= hi_q16 { return alg_pack_i32x2(lo_q16, hi_q16); }
+  return alg_pack_i32x2(hi_q16, lo_q16);
+}
+
+pub fn iv_lo(iv: i64) -> i64 effects { pure } { return alg_unpack_lo_i32(iv); }
+pub fn iv_hi(iv: i64) -> i64 effects { pure } { return alg_unpack_hi_i32(iv); }
+
+pub fn iv_add(a: i64, b: i64) -> i64 effects { pure } {
+  return iv_new(iv_lo(a) + iv_lo(b), iv_hi(a) + iv_hi(b));
+}
+
+pub fn iv_sub(a: i64, b: i64) -> i64 effects { pure } {
+  return iv_new(iv_lo(a) - iv_hi(b), iv_hi(a) - iv_lo(b));
+}
+
+pub fn iv_mul(a: i64, b: i64) -> i64 effects { pure } {
+  let a0 = iv_lo(a); let a1 = iv_hi(a);
+  let b0 = iv_lo(b); let b1 = iv_hi(b);
+  let p0 = alg_arshift16(a0 * b0);
+  let p1 = alg_arshift16(a0 * b1);
+  let p2 = alg_arshift16(a1 * b0);
+  let p3 = alg_arshift16(a1 * b1);
+  let mut mn = p0;
+  if p1 < mn { mn = p1; }
+  if p2 < mn { mn = p2; }
+  if p3 < mn { mn = p3; }
+  let mut mx = p0;
+  if p1 > mx { mx = p1; }
+  if p2 > mx { mx = p2; }
+  if p3 > mx { mx = p3; }
+  return iv_new(mn, mx);
+}
+
+pub fn iv_contains(iv: i64, x_q16: i64) -> i64 effects { pure } {
+  if x_q16 >= iv_lo(iv) && x_q16 <= iv_hi(iv) { return 1; }
+  return 0;
+}
+
+pub fn iv_width(iv: i64) -> i64 effects { pure } {
+  return iv_hi(iv) - iv_lo(iv);
+}
+
+// ===================== 8) 유한체 GF(2^8) (AES/Reed-Solomon 기약 다항식 x^8+x^4+x^3+x+1 = 0x11B) =====================
+
+fn gf256_poly() -> i64 effects { pure } { return 283; } // 0x11B
+
+pub fn gf256_add(a: i64, b: i64) -> i64 effects { pure } {
+  return bit_and(bit_xor(a, b), 255);
+}
+
+pub fn gf256_mul(a_in: i64, b_in: i64) -> i64 effects { pure } {
+  let mut a = bit_and(a_in, 255);
+  let mut b = bit_and(b_in, 255);
+  let mut p = 0;
+  let mut i = 0;
+  while i < 8 {
+    if bit_and(b, 1) != 0 { p = bit_xor(p, a); }
+    let hi = bit_and(a, 128);
+    a = bit_and(shl(a, 1), 255);
+    if hi != 0 { a = bit_xor(a, bit_and(gf256_poly(), 255)); }
+    b = shr(b, 1);
+    i = i + 1;
+  }
+  return bit_and(p, 255);
+}
+
+pub fn gf256_pow(base: i64, exp: i64) -> i64 effects { pure } {
+  let mut r = 1;
+  let mut b = bit_and(base, 255);
+  let mut e = exp;
+  while e > 0 {
+    if bit_and(e, 1) != 0 { r = gf256_mul(r, b); }
+    b = gf256_mul(b, b);
+    e = shr(e, 1);
+  }
+  return r;
+}
+
+// 페르마 소정리: GF(2^8)에서 a^(-1) = a^254 (a==0이면 0 반환)
+pub fn gf256_inv(a: i64) -> i64 effects { pure } {
+  if bit_and(a, 255) == 0 { return 0; }
+  return gf256_pow(a, 254);
+}

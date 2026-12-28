@@ -4093,7 +4093,8 @@ pub fn vm_parse_i64_str(s: i64, start: i64, len: i64) -> i64 effects { mem } {
 
 // run --vm / test --vm 공용 옵션 구조체 opt (16 * 8 = 128B):
 // 0: is_vm, 1: sandbox, 2: allow_eff, 3: max_steps, 4: max_mem,
-// 5: deterministic, 6: leak_fail, 7: json_out, 8: no_cache, 9: strict, 10: entry_buf
+// 5: deterministic, 6: leak_fail, 7: json_out, 8: no_cache, 9: strict, 10: entry_buf,
+// 11: prop_seed, 12: prop_cases, 13: incremental, 14: has_mock_time, 15: mock_time_ms
 pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
   let opt = mem_alloc(128);
   let entry = mem_alloc(1024);
@@ -4109,6 +4110,11 @@ pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
   mem_set_i64(opt, 8, 0);
   mem_set_i64(opt, 9, 0);
   mem_set_i64(opt, 10, entry);
+  mem_set_i64(opt, 11, 0);
+  mem_set_i64(opt, 12, 100);
+  mem_set_i64(opt, 13, 0);
+  mem_set_i64(opt, 14, 0);
+  mem_set_i64(opt, 15, 0);
 
   let mut has_eff = 0;
   let mut has_steps = 0;
@@ -4133,6 +4139,37 @@ pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
       mem_set_i64(opt, 8, 1);
     } else if al == 8 && ch_at(arg, 0) == '-' && eq6(arg, 2, 6, 's', 't', 'r', 'i', 'c', 't') {
       mem_set_i64(opt, 9, 1);
+    } else if al == 13 && ch_at(arg, 0) == '-' && eq4(arg, 2, 4, 'i', 'n', 'c', 'r') && eq7(arg, 6, 7, 'e', 'm', 'e', 'n', 't', 'a', 'l') {
+      mem_set_i64(opt, 13, 1);
+    } else if al == 6 && ch_at(arg, 0) == '-' && eq4(arg, 2, 4, 's', 'e', 'e', 'd') {
+      idx = idx + 1;
+      let vl = cli_arg_copy(idx, arg, 1020);
+      if vl > 0 { mem_set_i64(opt, 11, vm_parse_i64_str(arg, 0, vl)); }
+    } else if al == 7 && ch_at(arg, 0) == '-' && eq5(arg, 2, 5, 'c', 'a', 's', 'e', 's') {
+      idx = idx + 1;
+      let vl = cli_arg_copy(idx, arg, 1020);
+      if vl > 0 {
+        let mut cc = vm_parse_i64_str(arg, 0, vl);
+        if cc < 1 { cc = 1; }
+        mem_set_i64(opt, 12, cc);
+      }
+    } else if al == 8 && ch_at(arg, 0) == '-' && eq6(arg, 2, 6, 'r', 'e', 'p', 'l', 'a', 'y') {
+      idx = idx + 1;
+      let vl = cli_arg_copy(idx, arg, 1020);
+      if vl > 0 {
+        mem_set_i64(opt, 11, vm_parse_i64_str(arg, 0, vl));
+        mem_set_i64(opt, 12, 1);
+      }
+    } else if al == 11 && ch_at(arg, 0) == '-' && eq4(arg, 2, 4, 'm', 'o', 'c', 'k') && ch_at(arg, 6) == '-' && eq4(arg, 7, 4, 't', 'i', 'm', 'e') {
+      idx = idx + 1;
+      let vl = cli_arg_copy(idx, arg, 1020);
+      if vl > 0 {
+        mem_set_i64(opt, 14, 1);
+        mem_set_i64(opt, 15, vm_parse_i64_str(arg, 0, vl));
+      }
+    } else if al > 12 && ch_at(arg, 0) == '-' && eq4(arg, 2, 4, 'm', 'o', 'c', 'k') && ch_at(arg, 6) == '-' && eq4(arg, 7, 4, 't', 'i', 'm', 'e') && ch_at(arg, 11) == '=' {
+      mem_set_i64(opt, 14, 1);
+      mem_set_i64(opt, 15, vm_parse_i64_str(arg, 12, al));
     } else if al >= 16 && ch_at(arg, 0) == '-' && eq5(arg, 2, 5, 'a', 'l', 'l', 'o', 'w') && ch_at(arg, 15) == '=' {
       mem_set_i64(opt, 0, 1);
       mem_set_i64(opt, 1, 1);
@@ -4163,6 +4200,10 @@ pub fn vm_apply_opts(vm: i64, opt: i64) -> i64 effects { mem } {
   mem_set_i64(vm, 9, mem_get_i64(opt, 3));
   mem_set_i64(vm, 11, mem_get_i64(opt, 4));
   mem_set_i64(vm, 14, mem_get_i64(opt, 5));
+  if mem_get_i64(opt, 14) != 0 {
+    mem_set_i64(vm, 14, 1);
+    mem_set_i64(vm, 15, mem_get_i64(opt, 15));
+  }
   mem_set_i64(vm, 16, mem_get_i64(opt, 6));
   mem_set_i64(vm, 17, mem_get_i64(opt, 7));
   if mem_get_i64(opt, 1) != 0 || mem_get_i64(opt, 6) != 0 {
@@ -4233,8 +4274,78 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
     b_append_cstr(entry, 0, "tests/stdlib_test.sn");
   }
   let json_out = mem_get_i64(opt, 7);
+  let use_inc = mem_get_i64(opt, 13);
+  let prop_seed = mem_get_i64(opt, 11);
+  let prop_cases = mem_get_i64(opt, 12);
+
+  // b5: VM 증분 테스트 캐시 (.snc_cache/test_b5_vm_<path_hash>.cache)
+  let vcache_key = mem_alloc(2048);
+  let vcache_path = mem_alloc(256);
+  let mut vcache_len = 0;
+  if use_inc != 0 && mem_get_i64(opt, 8) == 0 && json_out == 0 {
+    fs_mkdir(".snc_cache");
+    let mut vh = 2166136261;
+    let mut vi = 0;
+    while mem_get_u8(entry, vi) != 0 && vi < 1024 {
+      let mut vc = mem_get_u8(entry, vi);
+      if vc == '\\' { vc = '/'; }
+      vh = bit_and(bit_xor(vh, vc) * 16777619, 4294967295);
+      vi = vi + 1;
+    }
+    let mut vp_p = b_append_cstr(vcache_path, 0, ".snc_cache/test_b5_vm_");
+    vp_p = b_append_u64(vcache_path, vp_p, vh);
+    vp_p = b_append_cstr(vcache_path, vp_p, ".cache");
+    mem_set_u8(vcache_path, vp_p, 0);
+
+    let hc = ctx_new();
+    cset(hc, 56, host_default_target());
+    let hn = fs_read_bytes(entry, cget(hc, 0), 8380000);
+    if hn > 0 {
+      cset(hc, 1, hn);
+      load_uses(hc, entry);
+      let fh = mem_alloc(128);
+      sha256_hex_buf(cget(hc, 0), cget(hc, 1), fh);
+      let mut kp = b_append_cstr(vcache_key, 0, "b5vm:");
+      kp = b_append_slice(vcache_key, kp, fh, 0, 64);
+      kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, mem_get_i64(opt, 1));
+      kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, mem_get_i64(opt, 6));
+      kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, prop_seed);
+      kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, prop_cases);
+      kp = b_ch(vcache_key, kp, ':'); kp = b_append_cstr(vcache_key, kp, entry);
+      mem_set_u8(vcache_key, kp, 0);
+      vcache_len = kp;
+      mem_free(fh);
+    }
+    ctx_free(hc);
+    if vcache_len > 0 {
+      let cb = mem_alloc(4096);
+      let cn = fs_read_bytes(vcache_path, cb, 4000);
+      let mut chit = 0;
+      if cn == vcache_len {
+        let mut ceq = 1;
+        let mut ci2 = 0;
+        while ci2 < vcache_len && ceq != 0 {
+          if mem_get_u8(cb, ci2) != mem_get_u8(vcache_key, ci2) { ceq = 0; }
+          ci2 = ci2 + 1;
+        }
+        if ceq != 0 { chit = 1; }
+      }
+      mem_free(cb);
+      if chit != 0 {
+        mem_free(vcache_key); mem_free(vcache_path);
+        let cmsg = mem_alloc(128);
+        let mut cp2 = b_append_cstr(cmsg, 0, "[snc test --vm] CACHED PASS (b5) | ");
+        cp2 = b_append_u64(cmsg, cp2, sys_time_ms() - t0);
+        cp2 = b_append_cstr(cmsg, cp2, "ms\n");
+        say_buf(cmsg, cp2);
+        mem_free(cmsg);
+        return 0;
+      }
+    }
+  }
+
   let vp = vm_build_or_load(entry, 1 - mem_get_i64(opt, 8), mem_get_i64(opt, 9), json_out);
-  if vp == 0 { return 7; }
+  if vp == 0 { mem_free(vcache_key); mem_free(vcache_path); return 7; }
 
   let fcnt = mem_get_i64(vp, 11);
   let vm = vm_new(vp);
@@ -4244,11 +4355,12 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
   let ss = ss_load();
   let fids = mem_alloc(2048);
   let scores = mem_alloc(2048);
-  let total = ss_rank_vm_tests(ss, vp, fids, scores);
+  let mut total = ss_rank_vm_tests(ss, vp, fids, scores);
 
   let pool = mem_get_i64(vp, 13);
   let foff = mem_get_i64(vp, 3);
   let flen = mem_get_i64(vp, 4);
+  let farity = mem_get_i64(vp, 6);
   let ev_box = mem_alloc(64);
 
   let mut passed = 0;
@@ -4288,6 +4400,56 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
     ss_learn_outcome(ss, fn_ptr, fn_l, ri, 1 - t_ok, rfl);
     ri = ri + 1;
   }
+
+  // A1: `fn prop_<name>(tape: i64)` VM 자동 스캔 및 `prop_run_tape_fn` 실행 (AOT 100% 대칭)
+  let mut runner_fid = -1;
+  let mut pfi = 0;
+  while pfi < fcnt && runner_fid < 0 {
+    let pn = pool + mem_get_i64(foff, pfi);
+    let pl = mem_get_i64(flen, pfi);
+    if pl == 16 && eq5(pn, 0, 5, 'p', 'r', 'o', 'p', '_') && eq4(pn, 5, 4, 'r', 'u', 'n', '_') && eq7(pn, 9, 7, 't', 'a', 'p', 'e', '_', 'f', 'n') {
+      runner_fid = pfi;
+    }
+    pfi = pfi + 1;
+  }
+  if runner_fid >= 0 {
+    let pargs = mem_alloc(32);
+    let mut fi = 0;
+    while fi < fcnt {
+      let pn = pool + mem_get_i64(foff, fi);
+      let pl = mem_get_i64(flen, fi);
+      if fi != runner_fid && pl > 5 && mem_get_i64(farity, fi) == 1 && eq5(pn, 0, 5, 'p', 'r', 'o', 'p', '_') {
+        let is_std_prop = eq4(pn, 5, 4, 't', 'a', 'p', 'e') || eq4(pn, 5, 4, 'n', 'e', 'x', 't') || eq4(pn, 5, 4, 'b', 'o', 'o', 'l');
+        if !is_std_prop {
+          let nm_vm = vm_heap_alloc(vm, pl + 1, 0, 0);
+          if nm_vm != 0 {
+            let mut ni = 0;
+            while ni < pl { mem_set_u8(nm_vm, ni, mem_get_u8(pn, ni)); ni = ni + 1; }
+            mem_set_u8(nm_vm, pl, 0);
+            mem_set_i64(pargs, 0, bit_or(shl(1, 61), fi));
+            mem_set_i64(pargs, 1, nm_vm);
+            mem_set_i64(pargs, 2, prop_seed);
+            mem_set_i64(pargs, 3, prop_cases);
+            mem_set_i64(vm, 18, 0);
+            mem_set_i64(vm, 23, 0);
+            let ec = vm_exec_fn(vm, runner_fid, 4, pargs);
+            let rv = mem_get_i64(vm, 23);
+            vm_heap_free(vm, nm_vm, 0, 0);
+            total = total + 1;
+            if ec == 0 && rv == 0 {
+              passed = passed + 1;
+            } else {
+              failed = failed + 1;
+              if first_err == 0 && ec != 0 { first_err = ec; }
+            }
+          }
+        }
+      }
+      fi = fi + 1;
+    }
+    mem_free(pargs);
+  }
+
   ss_save(ss);
   ss_free(ss);
   mem_free(fids);
@@ -4297,6 +4459,11 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
   let leaks = vm_heap_audit_and_cleanup(vm);
   if mem_get_i64(vm, 18) != 0 && first_err == 0 { first_err = mem_get_i64(vm, 18); }
   if first_err != 0 { mem_set_i64(vm, 18, first_err); }
+  if failed == 0 && first_err == 0 && vcache_len > 0 {
+    fs_write_bytes(vcache_path, vcache_key, vcache_len);
+  }
+  mem_free(vcache_key);
+  mem_free(vcache_path);
   let dt = sys_time_ms() - t0;
 
   if json_out != 0 {

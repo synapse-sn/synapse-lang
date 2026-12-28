@@ -1,0 +1,203 @@
+// Wave A + Wave B 미구현 완결 통합 회귀 테스트 (tests/gap_completion_test.sn)
+// 검증: bool/str #[derive(Json,Cli,SqlRow)], async fn 내부 비블로킹 race/timeout, RAII scope,
+//       rt_tick, prop_bytes/prop_cegar_hint, DualQ16/IvQ16/GF(2^8), 텍스트 인과 규칙, HTTP POST & Live 훅
+
+use std.json;
+use std.async_rt;
+use std.prop;
+use std.algebra;
+use std.snn_stream;
+use std.provide;
+
+#[derive(Default, Json, Cli, SqlRow)]
+pub struct FullOpt {
+  name: str,
+  port: i64,
+  tls: bool,
+  rate: f64
+}
+
+fn cstr_eq_g(a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while 1 != 0 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 1) A5: bool + str 포함 #[derive(Json, Cli, SqlRow)]
+pub fn test_derive_bool_and_str() -> i32 effects { mem } {
+  let cmd = "--name synapse --port 443 --tls --rate 1.5";
+  let mut clen = 0;
+  while mem_get_u8(cmd, clen) != 0 { clen = clen + 1; }
+  let opt = FullOpt_from_cli_str(cmd, clen);
+  let ok_cli = (cstr_eq_g(opt.name, "synapse") != 0) && (opt.port == 443) && (opt.tls != 0) && (f64_to_i64(opt.rate * 10.0 + 0.5) == 15);
+
+  let jbuf = mem_alloc(512);
+  let jlen = FullOpt_to_json(opt, jbuf, 512);
+  let back = FullOpt_from_json(jbuf, jlen);
+  mem_free(jbuf);
+  let ok_json = (cstr_eq_g(back.name, "synapse") != 0) && (back.port == 443) && (back.tls != 0);
+
+  let row = mem_alloc(64);
+  let n_cols = FullOpt_to_row(opt, row);
+  let from_r = FullOpt_from_row(row);
+  mem_free(row);
+  let ok_sql = (n_cols == 4) && (cstr_eq_g(from_r.name, "synapse") != 0) && (from_r.tls != 0);
+
+  mem_free(from_r);
+  mem_free(back.name);
+  mem_free(back);
+  mem_free(opt.name);
+  mem_free(opt);
+  if !ok_cli || !ok_json || !ok_sql { return 1; }
+  return 0;
+}
+
+// 2) A6 + B2: async fn 내부 비블로킹 race/timeout + RAII scope + rt_tick 단일 틱 전진
+async fn slow_val(ticks: i64, v: i64) -> i64 effects { mem, ffi } {
+  let x = fut_yield_n(ticks, v).await;
+  return x;
+}
+
+async fn nonblocking_race_and_timeout() -> i64 effects { mem, ffi } {
+  let a = race { slow_val(10, 100), slow_val(1, 25) };
+  let b = timeout(2, 7) { slow_val(12, 999) };
+  return a + b;
+}
+
+fn scope_early_return_helper(early: i64) -> i64 effects { mem, ffi } {
+  scope sc {
+    fut_scope_spawn(sc, slow_val(10, 100));
+    fut_scope_spawn(sc, slow_val(1, 42));
+    if early != 0 {
+      return 77; // 조기 리턴 시 sc 자동 fut_scope_free (0-leak!)
+    }
+    return fut_scope_race(sc);
+  }
+  return 0;
+}
+
+pub fn test_async_sugar_scope_and_rt_tick() -> i32 effects { mem, ffi } {
+  // async fn 내부 비블로킹 race(25) + timeout(7) = 32
+  let r1 = block_on(nonblocking_race_and_timeout());
+  if r1 != 32 { return 1; }
+
+  // RAII scope 정상 + 조기 리턴 (0-leak)
+  if scope_early_return_helper(1) != 77 { return 2; }
+  if scope_early_return_helper(0) != 42 { return 3; }
+
+  // rt_tick 수동 단일 틱 전진 검증
+  let rt = rt_new_deterministic(8);
+  rt_spawn(rt, fut_yield_n(2, 10));
+  rt_spawn(rt, fut_yield_n(1, 20));
+  let rem1 = rt_tick(rt); // 틱 1: 둘 다 Pending (rem=2)
+  let rem2 = rt_tick(rt); // 틱 2: 20 완료, 10 Pending (rem=1)
+  let rem3 = rt_tick(rt); // 틱 3: 모두 완료 (rem=0)
+  let vt = rt_virtual_ticks(rt);
+  let sum = rt_run_all_sum(rt);
+  rt_free(rt);
+  if rem1 != 2 || rem2 != 1 || rem3 != 0 || vt != 3 || sum != 30 { return 4; }
+  return 0;
+}
+
+// 3) B1: prop_bytes + prop_cegar_hint
+pub fn test_prop_bytes_and_cegar_hint() -> i32 effects { mem } {
+  let t = prop_tape_new(77);
+  let buf = mem_alloc(64);
+  let n = prop_bytes(t, buf, 8, 32);
+  prop_tape_free(t);
+  mem_free(buf);
+  if n < 8 || n > 32 { return 1; }
+
+  let hbuf = mem_alloc(128);
+  let hlen = prop_cegar_hint(0, 1, 1, hbuf, 128);
+  let ok_h = (hlen > 10) && (cstr_eq_g(hbuf, "requires { x <= 0 }") != 0);
+  mem_free(hbuf);
+  if !ok_h { return 2; }
+  return 0;
+}
+
+// 4) B3: 8대 수 체계 신규 3종 (DualQ16 자동미분, IvQ16 구간 대수, GF(2^8) 유한체)
+pub fn test_algebra_dual_interval_gf256() -> i32 effects { pure } {
+  // DualQ16: f(x) = x^2 at x = 3.0 -> val = 9.0, f'(3.0) = 6.0!
+  let x = dual_new(cx_q16_one() * 3, cx_q16_one());
+  let x2 = dual_mul(x, x);
+  if dual_val(x2) != cx_q16_one() * 9 { return 1; }
+  if dual_deriv(x2) != cx_q16_one() * 6 { return 2; }
+
+  // IvQ16: [2, 3] * [-1, 4] = [-3, 12]
+  let a = iv_new(cx_q16_one() * 2, cx_q16_one() * 3);
+  let b = iv_new(0 - cx_q16_one(), cx_q16_one() * 4);
+  let p = iv_mul(a, b);
+  if iv_lo(p) != 0 - cx_q16_one() * 3 || iv_hi(p) != cx_q16_one() * 12 { return 3; }
+  if iv_contains(p, cx_q16_one() * 5) == 0 { return 4; }
+
+  // GF(2^8): 0x57 * 0x83 == 0xC1 (AES 표준 테스트 벡터!), a * inv(a) == 1
+  if gf256_mul(87, 131) != 193 { return 5; }
+  let inv = gf256_inv(87);
+  if gf256_mul(87, inv) != 1 { return 6; }
+  return 0;
+}
+
+// 5) B4 + B5: 텍스트 인과 규칙 내보내기 + HTTP POST 루프백 & Live 폴백 훅
+fn post_echo_handler(body: i64, out: i64, cap: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 1 < cap && mem_get_u8(body, i) != 0 {
+    mem_set_u8(out, i, mem_get_u8(body, i));
+    i = i + 1;
+  }
+  mem_set_u8(out, i, 0);
+  return i;
+}
+
+fn live_fallback_handler(path: i64, out: i64, cap: i64) -> i64 effects { mem } {
+  if cap < 5 { return -1; }
+  mem_set_u8(out, 0, 'L'); mem_set_u8(out, 1, 'I'); mem_set_u8(out, 2, 'V'); mem_set_u8(out, 3, 'E'); mem_set_u8(out, 4, 0);
+  return 4;
+}
+
+pub fn test_stream_text_export_and_http_post() -> i32 effects { mem, ffi } {
+  let det = snn_stream_new(100, 2, 4, 4);
+  snn_stream_step(det, 100);
+  let tbuf = mem_alloc(512);
+  let tlen = causal_store_export_text(det, tbuf, 512);
+  let ok_txt = (tlen > 60) && (mem_get_u8(tbuf, 0) == '#');
+  mem_free(tbuf);
+  snn_stream_free(det);
+  if !ok_txt { return 1; }
+
+  let lb = loopback_new();
+  loopback_register_method(lb, "POST", "/echo", fn_addr(post_echo_handler));
+  let ob = mem_alloc(64);
+  provide env { HttpLoopback(lb) } {
+    let n = svc_http_post(env, "/echo", "ping!", ob, 64);
+    if n != 5 || cstr_eq_g(ob, "ping!") == 0 {
+      mem_free(ob);
+      loopback_free(lb);
+      return 2;
+    }
+  }
+  loopback_free(lb);
+
+  // Live 폴백 훅 동작 검증
+  let lp = prov_new();
+  prov_set_http_live_hook(lp, fn_addr(live_fallback_handler));
+  let ln = svc_http_get(lp, "/any", ob, 64);
+  let ok_live = (ln == 4) && (cstr_eq_g(ob, "LIVE") != 0);
+  mem_free(ob);
+  prov_drop(lp);
+  if !ok_live { return 3; }
+  return 0;
+}
+
+// 6) A1 VM prop_* 대칭성 검증용 속성 테스트
+pub fn prop_gf256_inv_identity(tape: i64) -> i32 effects { mem } {
+  let a = prop_i64(tape, 1, 255);
+  if gf256_mul(a, gf256_inv(a)) != 1 { return 1; }
+  return 0;
+}

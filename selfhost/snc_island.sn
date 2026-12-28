@@ -80,6 +80,10 @@ pub fn island_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
       let j = tr_skip_ws(s, n, i + 7);
       if j < n && tr_is_id_ch(mem_get_u8(s, j)) != 0 { return 1; }
     }
+    if ch == 's' && tr_match_kw(s, n, i, "scope") != 0 {
+      let j = tr_skip_ws(s, n, i + 5);
+      if j < n && tr_is_id_ch(mem_get_u8(s, j)) != 0 { return 1; }
+    }
     i = i + 1;
   }
   return 0;
@@ -440,12 +444,13 @@ fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 
         op = b_append_cstr(out, op, "); ");
         op = b_append_slice(out, op, s, dp, dl);
         op = b_append_cstr(out, op, " = 0; } ");
-      } else if kd == 3 {
+      } else if kd == 3 || kd == 4 {
         let dp = mem_get_i64(stk_p, di);
         let dl = mem_get_i64(stk_l, di);
         op = b_append_cstr(out, op, "if ");
         op = b_append_slice(out, op, s, dp, dl);
-        op = b_append_cstr(out, op, " != 0 { prov_drop(");
+        if kd == 3 { op = b_append_cstr(out, op, " != 0 { prov_drop("); }
+        else { op = b_append_cstr(out, op, " != 0 { fut_scope_free("); }
         op = b_append_slice(out, op, s, dp, dl);
         op = b_append_cstr(out, op, "); ");
         op = b_append_slice(out, op, s, dp, dl);
@@ -788,6 +793,37 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
             i = bend;
             continue;
           }
+        }
+      }
+    }
+
+    // 3d) scope sc { body } -> 구조적 동시성 RAII 스코프 (조기 return 포함 0-leak 자동 해제)
+    if ch == 's' && tr_match_kw(s, end, i, "scope") != 0 && stk_d < 16 && op < 8300000 {
+      let j = tr_skip_ws(s, end, i + 5);
+      let j2 = tr_read_id(s, end, j, pbox, lbox);
+      let snp = mem_get_i64(pbox, 0);
+      let snl = mem_get_i64(lbox, 0);
+      if snl > 0 {
+        let kb = tr_skip_ws(s, end, j2);
+        if kb < end && mem_get_u8(s, kb) == '{' {
+          let bend = tr_skip_balanced(s, end, kb, '{', '}');
+          op = b_append_cstr(out, op, "if 1 != 0 { let mut ");
+          op = b_append_slice(out, op, s, snp, snl);
+          op = b_append_cstr(out, op, " = fut_scope_new(); ");
+          mem_set_i64(stk_p, stk_d, snp);
+          mem_set_i64(stk_l, stk_d, snl);
+          mem_set_i64(stk_k, stk_d, 4);
+          mem_set_i64(stk_u, stk_d, 0);
+          op = isl_rewrite_range(ic, kb + 1, bend - 1, stk_d + 1, op);
+          op = b_append_cstr(out, op, " if ");
+          op = b_append_slice(out, op, s, snp, snl);
+          op = b_append_cstr(out, op, " != 0 { fut_scope_free(");
+          op = b_append_slice(out, op, s, snp, snl);
+          op = b_append_cstr(out, op, "); ");
+          op = b_append_slice(out, op, s, snp, snl);
+          op = b_append_cstr(out, op, " = 0; } }");
+          i = bend;
+          continue;
         }
       }
     }

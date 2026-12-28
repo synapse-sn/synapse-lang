@@ -2,6 +2,16 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [5.5.0] - 2026-12-28
+
+### Added
+- Bundled `snc v5.5.0` binaries with full AOT + VM parity (`prop_*` auto-discovery, `--seed`/`--cases`/`--replay`/`--incremental` multi-file `b5:` cache, `--mock-time` deterministic clock bridge, `smtWitness` JSON verdicts).
+- `#[derive(Json, Cli, SqlRow)]` extended to `i64`/`f64`/`bool`/`str` fields; non-blocking `.await` for `race`/`timeout`; RAII `scope sc { ... }` structured concurrency (`fut_scope_free` on early return).
+- Completed 100% stdlib gaps (`std.prop`: `prop_bytes`/`prop_cegar_hint`; `std.async_rt`: `rt_tick`; `std.algebra`: `DualQ16`/`IvQ16`/`GF(2^8)`; `std.snn_stream`: text causal export; `std.provide`: `loopback_register_method`/`svc_http_post`/`prov_set_http_live_hook`).
+
+### Security
+- Full SEC-01..SEC-09 hardening across stdlib, `derive(Cli)`, SMT witness reporting, and sandboxed VM bounds checks (`--strict --forbid-unsafe` 941 fns `smt=0`).
+
 ## [5.4.0] - 2026-12-27
 
 ### Added

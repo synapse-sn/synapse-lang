@@ -112,6 +112,45 @@ pub fn prop_bool(t: i64) -> i64 effects { mem } {
   return prop_i64(t, 0, 1);
 }
 
+// 결정론적 바이트 시퀀스 생성기: [min_len, max_len] 길이의 랜덤 바이트를 out_buf에 채우고 실제 길이 반환
+pub fn prop_bytes(t: i64, out_buf: i64, min_len: i64, max_len: i64) -> i64 effects { mem } {
+  if t == 0 || out_buf == 0 || max_len <= 0 { return 0; }
+  let mut lo = min_len;
+  let mut hi = max_len;
+  if lo < 0 { lo = 0; }
+  if hi < lo { hi = lo; }
+  if hi > 65536 { hi = 65536; }
+  let len = prop_i64(t, lo, hi);
+  let mut i = 0;
+  while i < len {
+    let r = prop_next_u64(t);
+    mem_set_u8(out_buf, i, bit_and(r, 255));
+    i = i + 1;
+  }
+  return len;
+}
+
+// CEGAR 경계 쌍(near_pass, min_fail)으로부터 `requires` 후보 제약 문자열을 out_buf에 생성하고 길이 반환
+pub fn prop_cegar_hint(near_pass: i64, min_fail: i64, has_pass: i64, out_buf: i64, cap: i64) -> i64 effects { mem } {
+  if out_buf == 0 || cap < 8 { return 0; }
+  let mut p = 0;
+  if has_pass == 0 {
+    p = prop_buf_cstr(out_buf, p, cap, "requires { x != ");
+    p = prop_buf_i64(out_buf, p, cap, min_fail);
+    p = prop_buf_cstr(out_buf, p, cap, " }");
+  } else if min_fail > near_pass {
+    p = prop_buf_cstr(out_buf, p, cap, "requires { x <= ");
+    p = prop_buf_i64(out_buf, p, cap, near_pass);
+    p = prop_buf_cstr(out_buf, p, cap, " }");
+  } else {
+    p = prop_buf_cstr(out_buf, p, cap, "requires { x >= ");
+    p = prop_buf_i64(out_buf, p, cap, near_pass);
+    p = prop_buf_cstr(out_buf, p, cap, " }");
+  }
+  if p < cap { mem_set_u8(out_buf, p, 0); }
+  return p;
+}
+
 // ===================== CEGAR 반례 리포트 출력 헬퍼 (경계 안전 + i64::MIN 안전) =====================
 
 fn prop_buf_cstr(buf: i64, pos: i64, cap: i64, s: i64) -> i64 effects { mem } {

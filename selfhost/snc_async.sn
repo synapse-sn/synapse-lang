@@ -641,8 +641,11 @@ fn async_expand_sugar_pass(c: i64) -> i64 effects { mem } {
   let out = mem_alloc(8388608);
   let mut op = 0;
   let mut changed = 0;
+  let mut in_afn = 0;
+  let mut afn_end = -1;
   let mut i = 0;
   while i < n && op < 8300000 {
+    if in_afn != 0 && i >= afn_end { in_afn = 0; afn_end = -1; }
     let ch = mem_get_u8(s, i);
     if ch == '"' {
       op = b_ch(out, op, ch); i = i + 1;
@@ -670,6 +673,23 @@ fn async_expand_sugar_pass(c: i64) -> i64 effects { mem } {
       }
       if i + 1 < n { op = b_ch(out, op, '*'); op = b_ch(out, op, '/'); i = i + 2; }
       continue;
+    }
+    // async fn 본문 범위 추적: async fn 내부의 race/timeout은 비블로킹 .await로 전개!
+    if ch == 'a' && tr_match_kw(s, n, i, "async") != 0 {
+      let j_fn = tr_skip_ws(s, n, i + 5);
+      if tr_match_kw(s, n, j_fn, "fn") != 0 {
+        let mut kb = j_fn + 2;
+        while kb < n && mem_get_u8(s, kb) != '{' {
+          if tr_match_kw(s, n, kb, "effects") != 0 || tr_match_kw(s, n, kb, "requires") != 0 || tr_match_kw(s, n, kb, "ensures") != 0 {
+            while kb < n && mem_get_u8(s, kb) != '{' { kb = kb + 1; }
+            if kb < n { kb = tr_skip_balanced(s, n, kb, '{', '}'); }
+          } else { kb = kb + 1; }
+        }
+        if kb < n && mem_get_u8(s, kb) == '{' {
+          in_afn = 1;
+          afn_end = tr_skip_balanced(s, n, kb, '{', '}');
+        }
+      }
     }
 
     // 1) `race { a, b [, ...] }`
@@ -718,7 +738,7 @@ fn async_expand_sugar_pass(c: i64) -> i64 effects { mem } {
           let mut ni = i;
           while ni < be { if mem_get_u8(s, ni) == '\n' { orig_nl = orig_nl + 1; } ni = ni + 1; }
           let op0 = op;
-          op = b_append_cstr(out, op, "block_on(");
+          if in_afn == 0 { op = b_append_cstr(out, op, "block_on("); }
           let mut ri = 0;
           while ri + 1 < rcnt {
             op = b_append_cstr(out, op, "fut_select2(");
@@ -731,7 +751,8 @@ fn async_expand_sugar_pass(c: i64) -> i64 effects { mem } {
           op = b_append_slice(out, op, s, sl, mem_get_i64(re_arr, rcnt - 1) - sl);
           let mut ci = 0;
           while ci + 1 < rcnt { op = b_ch(out, op, ')'); ci = ci + 1; }
-          op = b_ch(out, op, ')');
+          if in_afn != 0 { op = b_append_cstr(out, op, ".await"); }
+          else { op = b_ch(out, op, ')'); }
           let mut emit_nl = 0;
           let mut oi = op0;
           while oi < op { if mem_get_u8(out, oi) == '\n' { emit_nl = emit_nl + 1; } oi = oi + 1; }
@@ -772,7 +793,8 @@ fn async_expand_sugar_pass(c: i64) -> i64 effects { mem } {
             let mut ni = i;
             while ni < be { if mem_get_u8(s, ni) == '\n' { orig_nl = orig_nl + 1; } ni = ni + 1; }
             let op0 = op;
-            op = b_append_cstr(out, op, "block_on(fut_timeout_ticks(");
+            if in_afn != 0 { op = b_append_cstr(out, op, "fut_timeout_ticks("); }
+            else { op = b_append_cstr(out, op, "block_on(fut_timeout_ticks("); }
             op = b_append_slice(out, op, s, es, ee - es);
             op = b_append_cstr(out, op, ", ");
             if comma_pos >= 0 {
@@ -789,7 +811,8 @@ fn async_expand_sugar_pass(c: i64) -> i64 effects { mem } {
               op = b_append_slice(out, op, s, tks, tke - tks);
               op = b_append_cstr(out, op, ", -1");
             }
-            op = b_append_cstr(out, op, "))");
+            if in_afn != 0 { op = b_append_cstr(out, op, ").await"); }
+            else { op = b_append_cstr(out, op, "))"); }
             let mut emit_nl = 0;
             let mut oi = op0;
             while oi < op { if mem_get_u8(out, oi) == '\n' { emit_nl = emit_nl + 1; } oi = oi + 1; }

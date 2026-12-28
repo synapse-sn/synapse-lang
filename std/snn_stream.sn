@@ -291,3 +291,60 @@ pub fn causal_store_load(path: i64) -> i64 effects { fs_read, mem } {
   mem_free(frame);
   return det;
 }
+
+fn stream_txt_cstr(buf: i64, pos: i64, cap: i64, s: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut i = 0;
+  while p + 1 < cap && mem_get_u8(s, i) != 0 {
+    mem_set_u8(buf, p, mem_get_u8(s, i));
+    p = p + 1;
+    i = i + 1;
+  }
+  return p;
+}
+
+fn stream_txt_i64(buf: i64, pos: i64, cap: i64, v_in: i64) -> i64 effects { mem } {
+  if pos + 1 >= cap { return pos; }
+  if v_in == -9223372036854775807 - 1 { return stream_txt_cstr(buf, pos, cap, "-9223372036854775808"); }
+  let mut p = pos;
+  let mut v = v_in;
+  if v == 0 { mem_set_u8(buf, p, '0'); return p + 1; }
+  if v < 0 { mem_set_u8(buf, p, '-'); p = p + 1; v = 0 - v; }
+  let tmp = mem_alloc(32);
+  if tmp == 0 { return p; }
+  let mut n = 0;
+  while v > 0 && n < 24 { mem_set_u8(tmp, n, '0' + (v % 10)); v = v / 10; n = n + 1; }
+  let mut k = n - 1;
+  while k >= 0 && p + 1 < cap { mem_set_u8(buf, p, mem_get_u8(tmp, k)); p = p + 1; k = k - 1; }
+  mem_free(tmp);
+  return p;
+}
+
+// 사람이 감사·리뷰 가능한 Markdown/텍스트 인과 규칙 카드 직렬화 (경계 안전)
+pub fn causal_store_export_text(det: i64, out_buf: i64, cap: i64) -> i64 effects { mem } {
+  if det == 0 || out_buf == 0 || cap < 32 { return 0; }
+  let mut p = 0;
+  p = stream_txt_cstr(out_buf, p, cap, "# Synapse Causal Stream Rule\n");
+  p = stream_txt_cstr(out_buf, p, cap, "baseline_q8: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 0));
+  p = stream_txt_cstr(out_buf, p, cap, "\ndev_q8: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 1));
+  p = stream_txt_cstr(out_buf, p, cap, "\nstdp_weight_q8: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 4));
+  p = stream_txt_cstr(out_buf, p, cap, "\ndrift_shift: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 5));
+  p = stream_txt_cstr(out_buf, p, cap, "\ndecay_shift: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 6));
+  p = stream_txt_cstr(out_buf, p, cap, "\nsigma_mult: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 11));
+  p = stream_txt_cstr(out_buf, p, cap, "\nsamples_seen: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 8));
+  p = stream_txt_cstr(out_buf, p, cap, "\nanomalies: "); p = stream_txt_i64(out_buf, p, cap, mem_get_i64(det, 9));
+  p = stream_txt_cstr(out_buf, p, cap, "\n");
+  if p < cap { mem_set_u8(out_buf, p, 0); }
+  return p;
+}
+
+pub fn causal_store_save_text(det: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if det == 0 || path == 0 { return -1; }
+  let buf = mem_alloc(1024);
+  if buf == 0 { return -1; }
+  let len = causal_store_export_text(det, buf, 1024);
+  let wr = fs_write_bytes(path, buf, len);
+  mem_free(buf);
+  if wr < 0 { return -1; }
+  return len;
+}
