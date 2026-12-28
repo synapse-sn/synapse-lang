@@ -83,6 +83,19 @@ pub fn ra_e_sib(c: i64, reg_f: i64, base: i64, idx: i64, scale_bits: i64) -> i64
   return e1(c, sib);
 }
 
+pub fn ra_e_sib_disp(c: i64, reg_f: i64, base: i64, idx: i64, scale_bits: i64, disp: i64) -> i64 effects { mem } {
+  if disp == 0 { return ra_e_sib(c, reg_f, base, idx, scale_bits); }
+  let sib = shl(scale_bits, 6) + shl(bit_and(idx, 7), 3) + bit_and(base, 7);
+  if disp >= -128 && disp <= 127 {
+    e1(c, modrm(1, reg_f, 4));
+    e1(c, sib);
+    return e1(c, disp);
+  }
+  e1(c, modrm(2, reg_f, 4));
+  e1(c, sib);
+  return e_u32(c, disp);
+}
+
 pub fn ra_e_base_disp(c: i64, reg_f: i64, base: i64, disp: i64) -> i64 effects { mem } {
   let b7 = bit_and(base, 7);
   if disp == 0 && b7 != 5 {
@@ -148,20 +161,24 @@ pub fn ra_e_vmovsd_base(c: i64, op: i64, x: i64, base: i64, disp: i64) -> i64 ef
   return ra_e_base_disp(c, x, base, disp);
 }
 
-pub fn ra_e_vmovsd_sib(c: i64, op: i64, x: i64, base: i64, idx: i64, scale_bits: i64) -> i64 effects { mem } {
+pub fn ra_e_vmovsd_sib_disp(c: i64, op: i64, x: i64, base: i64, idx: i64, scale_bits: i64, disp: i64) -> i64 effects { mem } {
   if cget(c, 214) == 1 {
     e1(c, 0xF2);
     let rex = 0x40 + shr(x, 3) * 4 + shr(idx, 3) * 2 + shr(base, 3);
     if rex != 0x40 { e1(c, rex); }
     e2(c, 0x0F, op);
-    return ra_e_sib(c, x, base, idx, scale_bits);
+    return ra_e_sib_disp(c, x, base, idx, scale_bits, disp);
   }
   let r_inv = 1 - shr(x, 3);
   let x_inv = 1 - shr(idx, 3);
   let b_inv = 1 - shr(base, 3);
   let b1 = shl(r_inv, 7) + shl(x_inv, 6) + shl(b_inv, 5) + 1;
   e4(c, 0xC4, b1, 0x7B, op);
-  return ra_e_sib(c, x, base, idx, scale_bits);
+  return ra_e_sib_disp(c, x, base, idx, scale_bits, disp);
+}
+
+pub fn ra_e_vmovsd_sib(c: i64, op: i64, x: i64, base: i64, idx: i64, scale_bits: i64) -> i64 effects { mem } {
+  return ra_e_vmovsd_sib_disp(c, op, x, base, idx, scale_bits, 0);
 }
 
 pub fn ra_e_movsd_xmm_rbp(c: i64, x: i64, disp: i64) -> i64 effects { mem } {
@@ -275,6 +292,42 @@ pub fn ra_e_vex_sd3(c: i64, op: i64, dst: i64, src1: i64, src2: i64) -> i64 effe
   return e1(c, modrm(3, dst, src2));
 }
 
+// VEX 3-오퍼랜드 스칼라 f64 + 메모리 오퍼랜드 융합 ([base + disp] / [base + idx*scale + disp], --cpu sse2 시 0-VEX 순수 SSE2!)
+pub fn ra_e_vex_sd3_base_disp(c: i64, op: i64, dst: i64, src1: i64, base: i64, disp: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    if dst != src1 { ra_e_vmovapd(c, dst, src1); }
+    e1(c, 0xF2);
+    let rex = 0x40 + shr(dst, 3) * 4 + shr(base, 3);
+    if rex != 0x40 { e1(c, rex); }
+    e2(c, 0x0F, op);
+    return ra_e_base_disp(c, dst, base, disp);
+  }
+  let r_inv = 1 - shr(dst, 3);
+  let b_inv = 1 - shr(base, 3);
+  let b1 = shl(r_inv, 7) + 64 + shl(b_inv, 5) + 1;
+  let b2 = shl(15 - src1, 3) + 3;
+  e4(c, 0xC4, b1, b2, op);
+  return ra_e_base_disp(c, dst, base, disp);
+}
+
+pub fn ra_e_vex_sd3_sib_disp(c: i64, op: i64, dst: i64, src1: i64, base: i64, idx: i64, scale_bits: i64, disp: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    if dst != src1 { ra_e_vmovapd(c, dst, src1); }
+    e1(c, 0xF2);
+    let rex = 0x40 + shr(dst, 3) * 4 + shr(idx, 3) * 2 + shr(base, 3);
+    if rex != 0x40 { e1(c, rex); }
+    e2(c, 0x0F, op);
+    return ra_e_sib_disp(c, dst, base, idx, scale_bits, disp);
+  }
+  let r_inv = 1 - shr(dst, 3);
+  let x_inv = 1 - shr(idx, 3);
+  let b_inv = 1 - shr(base, 3);
+  let b1 = shl(r_inv, 7) + shl(x_inv, 6) + shl(b_inv, 5) + 1;
+  let b2 = shl(15 - src1, 3) + 3;
+  e4(c, 0xC4, b1, b2, op);
+  return ra_e_sib_disp(c, dst, base, idx, scale_bits, disp);
+}
+
 // VEX FMA3 스칼라 f64: 0xA9=vfmadd213sd(src1*dst+src2), 0xB9=vfmadd231sd(src1*src2+dst), 0xBD=vfnmadd231sd(dst-src1*src2)
 pub fn ra_e_vex_fma3(c: i64, op: i64, dst: i64, src1: i64, src2: i64) -> i64 effects { mem } {
   let r_inv = 1 - shr(dst, 3);
@@ -329,6 +382,8 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
   let bb_start = mem_alloc(nbb * 8 + 64);
   let bb_end = mem_alloc(nbb * 8 + 64);
   let use_cnt = mem_alloc(ninst * 8 + 64);
+  let use_wt = mem_alloc(ninst * 8 + 64);
+  let bb_depth = mem_get_i64(sc, 15);
   let call_pos = mem_alloc(2048 * 8);
   let div_pos = mem_alloc(2048 * 8);
   let vsh_pos = mem_alloc(2048 * 8);
@@ -345,6 +400,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
     mem_set_i64(li_cross, i, 0);
     mem_set_i64(inst_pos, i, -1);
     mem_set_i64(use_cnt, i, 0);
+    mem_set_i64(use_wt, i, 0);
     i = i + 1;
   }
 
@@ -379,10 +435,17 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
     ri = ri + 1;
   }
 
-  // 2) 사용 횟수 및 생애 구간 끝 확장 (RPO 도달 가능 블록만)
+  // 2) 사용 횟수, 루프 깊이 가중치(use_wt) 및 생애 구간 끝 확장 (RPO 도달 가능 블록만)
   ri = 0;
   while ri < nrpo {
     let bb = mem_get_i64(rpo_order, ri);
+    let d_w = mem_get_i64(bb_depth, bb);
+    let mut w_u = 1;
+    if d_w > 0 {
+      let mut sh_w = d_w * 3;
+      if sh_w > 12 { sh_w = 12; }
+      w_u = shl(1, sh_w);
+    }
     let mut id = mem_get_i64(heads, bb);
     while id >= 0 {
       if bit_and(mem_get_i64(flags, id), 1) == 0 {
@@ -395,6 +458,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
             let pv = mem_get_i64(pval_arr, cur);
             if pv >= 0 && pb >= 0 && mem_get_i64(bb_rpo, pb) >= 0 {
               mem_set_i64(use_cnt, pv, mem_get_i64(use_cnt, pv) + 1);
+              mem_set_i64(use_wt, pv, mem_get_i64(use_wt, pv) + w_u);
               ra_extend_end(li_end, pv, mem_get_i64(bb_end, pb) - 1);
             }
             cur = mem_get_i64(pnext, cur);
@@ -403,27 +467,28 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
           let oa = mem_get_i64(a_arr, id);
           if oa >= 0 {
             mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1);
+            mem_set_i64(use_wt, oa, mem_get_i64(use_wt, oa) + w_u);
             ra_extend_end(li_end, oa, p);
           }
         } else if (op >= 10 && op <= 24) || op == 30 || op == 31 || op == 34 || op == 35 || op == 39 || op == 40 || op == 42 || op == 44 || op == 47 || op == 48 {
           let oa = mem_get_i64(a_arr, id);
           let ob = mem_get_i64(b_arr, id);
-          if oa >= 0 { mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1); ra_extend_end(li_end, oa, p); }
-          if ob >= 0 { mem_set_i64(use_cnt, ob, mem_get_i64(use_cnt, ob) + 1); ra_extend_end(li_end, ob, p); }
+          if oa >= 0 { mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1); mem_set_i64(use_wt, oa, mem_get_i64(use_wt, oa) + w_u); ra_extend_end(li_end, oa, p); }
+          if ob >= 0 { mem_set_i64(use_cnt, ob, mem_get_i64(use_cnt, ob) + 1); mem_set_i64(use_wt, ob, mem_get_i64(use_wt, ob) + w_u); ra_extend_end(li_end, ob, p); }
         } else if op == 32 || op == 41 || op == 43 || op == 45 || op == 49 || op == 52 || op == 53 {
           let oa = mem_get_i64(a_arr, id);
           let ob = mem_get_i64(b_arr, id);
           let oc = mem_get_i64(cop_arr, id);
-          if oa >= 0 { mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1); ra_extend_end(li_end, oa, p); }
-          if ob >= 0 { mem_set_i64(use_cnt, ob, mem_get_i64(use_cnt, ob) + 1); ra_extend_end(li_end, ob, p); }
-          if oc >= 0 { mem_set_i64(use_cnt, oc, mem_get_i64(use_cnt, oc) + 1); ra_extend_end(li_end, oc, p); }
+          if oa >= 0 { mem_set_i64(use_cnt, oa, mem_get_i64(use_cnt, oa) + 1); mem_set_i64(use_wt, oa, mem_get_i64(use_wt, oa) + w_u); ra_extend_end(li_end, oa, p); }
+          if ob >= 0 { mem_set_i64(use_cnt, ob, mem_get_i64(use_cnt, ob) + 1); mem_set_i64(use_wt, ob, mem_get_i64(use_wt, ob) + w_u); ra_extend_end(li_end, ob, p); }
+          if oc >= 0 { mem_set_i64(use_cnt, oc, mem_get_i64(use_cnt, oc) + 1); mem_set_i64(use_wt, oc, mem_get_i64(use_wt, oc) + w_u); ra_extend_end(li_end, oc, p); }
         } else if op == 50 || op == 51 {
           let st = mem_get_i64(b_arr, id);
           let cnt = mem_get_i64(cop_arr, id);
           let mut k = 0;
           while k < cnt {
             let av = mem_get_i64(cargs, st + k);
-            if av >= 0 { mem_set_i64(use_cnt, av, mem_get_i64(use_cnt, av) + 1); ra_extend_end(li_end, av, p); }
+            if av >= 0 { mem_set_i64(use_cnt, av, mem_get_i64(use_cnt, av) + 1); mem_set_i64(use_wt, av, mem_get_i64(use_wt, av) + w_u); ra_extend_end(li_end, av, p); }
             k = k + 1;
           }
         }
@@ -433,11 +498,90 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
     ri = ri + 1;
   }
 
-  // 3) Fused CMP/FCMP + BR 감지 (단일 사용 + 바로 직전 명령어가 BR인 경우 -> 레지스터 소비 0!)
+  // 3) Fused CMP/FCMP + BR 및 Fused SIB 인덱스 (`arr[idx ± c]` -> `[base + idx*scale + disp8]`) 감지
   let terms = mem_get_i64(sc, 61);
   ri = 0;
   while ri < nrpo {
     let bb = mem_get_i64(rpo_order, ri);
+    let mut sid_l = mem_get_i64(heads, bb);
+    while sid_l >= 0 {
+      if bit_and(mem_get_i64(flags, sid_l), 1) == 0 {
+        let sop = mem_get_i64(ops, sid_l);
+        if sop == 40 || sop == 41 || sop == 42 || sop == 43 || sop == 44 || sop == 45 || sop == 48 || sop == 49 {
+          let idx_id = mem_get_i64(b_arr, sid_l);
+          if idx_id >= 0 && bit_and(mem_get_i64(flags, idx_id), 1) == 0 && mem_get_i64(use_cnt, idx_id) == 1 && mem_get_i64(bb_of, idx_id) == bb {
+            let iop = mem_get_i64(ops, idx_id);
+            if (iop == 10 || iop == 11) && ssa_is_const_i(sc, mem_get_i64(b_arr, idx_id)) != 0 {
+              let orig_i = mem_get_i64(a_arr, idx_id);
+              if orig_i >= 0 && mem_get_i64(ops, orig_i) != 1 {
+                let mut sm = 1;
+                if sop == 40 || sop == 41 || sop == 48 || sop == 49 { sm = 8; }
+                else if sop == 44 || sop == 45 { sm = 4; }
+                let mut kv_s = ssa_const_i_val(sc, mem_get_i64(b_arr, idx_id));
+                if iop == 11 { kv_s = 0 - kv_s; }
+                let disp_s = kv_s * sm;
+                if disp_s >= -128 && disp_s <= 127 && disp_s != 0 {
+                  mem_set_i64(flags, idx_id, bit_or(mem_get_i64(flags, idx_id), 32)); // FUSED_SIB_IDX
+                  ra_extend_end(li_end, orig_i, mem_get_i64(inst_pos, sid_l));
+                }
+              }
+            }
+          }
+        } else if sop == 32 && mem_get_i64(tys, sid_l) == 0 {
+          // Fused CMP + SELECT: `cmp; cmovcc` 2명령어 직결 (bool 물질화 제거!)
+          let scond = mem_get_i64(cop_arr, sid_l);
+          if scond >= 0 && bit_and(mem_get_i64(flags, scond), 1) == 0 && bit_and(mem_get_i64(flags, scond), 16) == 0
+            && mem_get_i64(ops, scond) == 30 && mem_get_i64(use_cnt, scond) == 1 && mem_get_i64(bb_of, scond) == bb
+            && mem_get_i64(a_arr, sid_l) != scond && mem_get_i64(b_arr, sid_l) != scond
+          {
+            mem_set_i64(flags, scond, bit_or(mem_get_i64(flags, scond), 16));
+            let sp_s = mem_get_i64(inst_pos, sid_l);
+            ra_extend_end(li_end, mem_get_i64(a_arr, scond), sp_s);
+            ra_extend_end(li_end, mem_get_i64(b_arr, scond), sp_s);
+          }
+        } else if sop >= 21 && sop <= 24 {
+          // Fused LOAD_F64 + FADD/FSUB/FMUL/FDIV -> 1명령어 메모리 오퍼랜드 (`vsubsd dst, src1, [base+idx*8+disp]`)
+          let mut fcand = mem_get_i64(b_arr, sid_l);
+          let mut fok = 0;
+          let mut ftry = 0;
+          while ftry < 2 && fok == 0 {
+            if ftry == 1 {
+              if sop == 21 || sop == 23 { fcand = mem_get_i64(a_arr, sid_l); } else { fcand = -1; }
+            }
+            if fcand >= 0 && bit_and(mem_get_i64(flags, fcand), 1) == 0 && bit_and(mem_get_i64(flags, fcand), 64) == 0
+              && mem_get_i64(ops, fcand) == 48 && mem_get_i64(use_cnt, fcand) == 1 && mem_get_i64(bb_of, fcand) == bb
+            {
+              // 로드와 연산 사이에 메모리 쓰기/호출이 없는지 보수적 검증
+              let mut clean_m = 1;
+              let mut mid_m = mem_get_i64(inext, fcand);
+              while mid_m >= 0 && mid_m != sid_l && clean_m != 0 {
+                if bit_and(mem_get_i64(flags, mid_m), 1) == 0 {
+                  let mop_m = mem_get_i64(ops, mid_m);
+                  if mop_m == 41 || mop_m == 43 || mop_m == 45 || mop_m == 47 || mop_m == 49 || mop_m == 50 || mop_m == 51 {
+                    clean_m = 0;
+                  }
+                }
+                mid_m = mem_get_i64(inext, mid_m);
+              }
+              if mid_m == sid_l && clean_m != 0 {
+                mem_set_i64(flags, fcand, bit_or(mem_get_i64(flags, fcand), 64)); // FUSED_MEM_OP
+                let fp_m = mem_get_i64(inst_pos, sid_l);
+                ra_extend_end(li_end, mem_get_i64(a_arr, fcand), fp_m);
+                let lix_m = mem_get_i64(b_arr, fcand);
+                if lix_m >= 0 && bit_and(mem_get_i64(flags, lix_m), 32) != 0 {
+                  ra_extend_end(li_end, mem_get_i64(a_arr, lix_m), fp_m);
+                } else {
+                  ra_extend_end(li_end, lix_m, fp_m);
+                }
+                fok = 1;
+              }
+            }
+            ftry = ftry + 1;
+          }
+        }
+      }
+      sid_l = mem_get_i64(inext, sid_l);
+    }
     let tm = mem_get_i64(terms, bb);
     if tm >= 0 && bit_and(mem_get_i64(flags, tm), 1) == 0 && mem_get_i64(ops, tm) == 61 {
       let cond = mem_get_i64(a_arr, tm);
@@ -649,7 +793,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
     let mut id = mem_get_i64(heads, bb);
     while id >= 0 {
       let flg = mem_get_i64(flags, id);
-      if bit_and(flg, 1) == 0 && bit_and(flg, 16) == 0 && mem_get_i64(coal_into, id) < 0 {
+      if bit_and(flg, 1) == 0 && bit_and(flg, 16) == 0 && bit_and(flg, 32) == 0 && bit_and(flg, 64) == 0 && mem_get_i64(coal_into, id) < 0 {
         let op = mem_get_i64(ops, id);
         let produces = op != 1 && op != 5 && op != 41 && op != 43 && op != 45 && op != 47 && op != 49 && op != 60 && op != 61 && op != 62;
         if produces != 0 {
@@ -757,10 +901,10 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
         mem_set_i64(reg_of, v, phys);
         used_callee_gpr = bit_or(used_callee_gpr, ra_gpr_callee_bit(phys));
       } else {
-        // 스필: 사용 빈도(use_cnt) 역가중 + 끝점 기반 스필 후보 선택 (곱셈 비교 -> IDIV 0회, 핫 루프 변수 최우선 보존!)
+        // 스필: 루프 깊이 가중치(use_wt) 역가중 + 끝점 기반 스필 후보 선택 (핫 내부 루프 변수 최우선 보존!)
         let mut vic_r = -1;
         let mut best_end = cur_e;
-        let mut best_u = mem_get_i64(use_cnt, v) + 1;
+        let mut best_u = mem_get_i64(use_wt, v) + 1;
         if best_u < 1 { best_u = 1; }
         r = start_r;
         while r < 12 {
@@ -772,7 +916,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
           }
           if ok != 0 {
             let ow_e = mem_get_i64(li_end, ow);
-            let mut ow_u = mem_get_i64(use_cnt, ow) + 1;
+            let mut ow_u = mem_get_i64(use_wt, ow) + 1;
             if ow_u < 1 { ow_u = 1; }
             if ow_e * best_u > best_end * ow_u {
               best_end = ow_e;
@@ -858,14 +1002,23 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
         mem_set_i64(reg_of, v, 100 + phys_x);
         if phys_x >= 6 { used_callee_xmm = bit_or(used_callee_xmm, shl(1, phys_x - 6)); }
       } else {
+        // XMM 스필러도 루프 깊이 가중치(use_wt) 반영: 내부 루프 핫 f64 변수 보호!
         let mut vic_x = -1;
         let mut max_e = cur_e;
+        let mut best_xu = mem_get_i64(use_wt, v) + 1;
+        if best_xu < 1 { best_xu = 1; }
         r = start_x;
         while r < 14 {
           let ow = mem_get_i64(xmm_owner, r);
-          if ow >= 0 && mem_get_i64(li_end, ow) > max_e {
-            max_e = mem_get_i64(li_end, ow);
-            vic_x = r;
+          if ow >= 0 {
+            let ow_xe = mem_get_i64(li_end, ow);
+            let mut ow_xu = mem_get_i64(use_wt, ow) + 1;
+            if ow_xu < 1 { ow_xu = 1; }
+            if ow_xe * best_xu > max_e * ow_xu {
+              max_e = ow_xe;
+              best_xu = ow_xu;
+              vic_x = r;
+            }
           }
           r = r + 1;
         }
@@ -903,7 +1056,7 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
   mem_set_i64(out_info, 1, used_callee_xmm);
   mem_set_i64(out_info, 2, spill_cnt);
 
-  mem_free(bb_start); mem_free(bb_end); mem_free(use_cnt);
+  mem_free(bb_start); mem_free(bb_end); mem_free(use_cnt); mem_free(use_wt);
   mem_free(call_pos); mem_free(div_pos); mem_free(vsh_pos);
   mem_free(coal_into);
   mem_free(work); mem_free(gpr_owner); mem_free(xmm_owner);
@@ -921,6 +1074,26 @@ pub fn ra_load_i_to(c: i64, sc: i64, v: i64, scratch: i64, ngpr: i64) -> i64 eff
   if v < 0 { e_xor_rr(c, scratch, scratch); return scratch; }
   if mem_get_i64(mem_get_i64(sc, 2), v) == 1 {
     e_mov_imm(c, scratch, mem_get_i64(mem_get_i64(sc, 7), v));
+    return scratch;
+  }
+  let rg = mem_get_i64(mem_get_i64(sc, 52), v);
+  if rg >= 0 && rg < 16 { return rg; }
+  if rg >= 100 {
+    e_movq_r_xmm(c, scratch, rg - 100);
+    return scratch;
+  }
+  let sl = mem_get_i64(mem_get_i64(sc, 53), v);
+  e_mov_rm_rbp(c, scratch, ra_spill_disp(sl, ngpr));
+  return scratch;
+}
+
+// EFLAGS를 전혀 건드리지 않는 정수 오퍼랜드 적재 (Fused CMP+SELECT cmovcc 직전 전용)
+pub fn ra_load_i_noflags(c: i64, sc: i64, v: i64, scratch: i64, ngpr: i64) -> i64 effects { mem } {
+  if v < 0 { e_mov_ri32(c, scratch, 0); return scratch; }
+  if mem_get_i64(mem_get_i64(sc, 2), v) == 1 {
+    let kv = mem_get_i64(mem_get_i64(sc, 7), v);
+    if kv >= -2147483648 && kv <= 4294967295 { e_mov_ri32(c, scratch, kv); }
+    else { e_mov_ri64(c, scratch, kv); }
     return scratch;
   }
   let rg = mem_get_i64(mem_get_i64(sc, 52), v);
@@ -1251,7 +1424,7 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
   let bb_lbl = mem_get_i64(sc, 17);
 
   let flg = mem_get_i64(flags, id);
-  if bit_and(flg, 1) != 0 || bit_and(flg, 16) != 0 { return 0; } // DEAD or FUSED_CMP
+  if bit_and(flg, 241) != 0 { return 0; } // DEAD(1) / FUSED_CMP(16) / FUSED_SIB_IDX(32) / FUSED_MEM_OP(64) / ACCUM_TCO_SKIP(128)
 
   let op = mem_get_i64(ops, id);
   if op == 0 || op == 1 || op == 3 || op == 4 || op == 5 { return 0; }
@@ -1451,13 +1624,44 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     return ra_store_i_from(c, sc, id, safe_dst, ngpr);
   }
 
-  // f64 사칙연산: FADD(21), FSUB(22), FMUL(23), FDIV(24) — VEX 3-오퍼랜드(movsd 0회!)
+  // f64 사칙연산: FADD(21), FSUB(22), FMUL(23), FDIV(24) — VEX 3-오퍼랜드 + 메모리 오퍼랜드 융합!
   if op >= 21 && op <= 24 {
     let mut fop = 0x58;
     if op == 22 { fop = 0x5C; }
     else if op == 23 { fop = 0x59; }
     else if op == 24 { fop = 0x5E; }
     let dst_x = ra_pick_xmm(drg);
+    let mut mem_ld = -1;
+    let mut reg_op = oa;
+    if ob >= 0 && bit_and(mem_get_i64(flags, ob), 64) != 0 {
+      mem_ld = ob; reg_op = oa;
+    } else if (op == 21 || op == 23) && oa >= 0 && bit_and(mem_get_i64(flags, oa), 64) != 0 {
+      mem_ld = oa; reg_op = ob;
+    }
+    if mem_ld >= 0 {
+      let src1_x = ra_load_f_to(c, sc, reg_op, 0, ngpr);
+      let mb_id = mem_get_i64(a_arr, mem_ld);
+      let mi_id = mem_get_i64(b_arr, mem_ld);
+      let rbase_f = ra_load_i_to(c, sc, mb_id, 10, ngpr);
+      if ssa_is_const_i(sc, mi_id) != 0 {
+        let mdisp = ssa_const_i_val(sc, mi_id) * 8;
+        if ra_fits_i32(mdisp) != 0 {
+          ra_e_vex_sd3_base_disp(c, fop, dst_x, src1_x, rbase_f, mdisp);
+          return ra_store_f_from(c, sc, id, dst_x, ngpr);
+        }
+      }
+      let mut idx_fm = mi_id;
+      let mut disp_fm = 0;
+      if mi_id >= 0 && bit_and(mem_get_i64(flags, mi_id), 32) != 0 {
+        idx_fm = mem_get_i64(a_arr, mi_id);
+        let mut kv_fm = ssa_const_i_val(sc, mem_get_i64(b_arr, mi_id));
+        if mem_get_i64(ops, mi_id) == 11 { kv_fm = 0 - kv_fm; }
+        disp_fm = kv_fm * 8;
+      }
+      let ridx_f = ra_load_i_to(c, sc, idx_fm, 11, ngpr);
+      ra_e_vex_sd3_sib_disp(c, fop, dst_x, src1_x, rbase_f, ridx_f, 3, disp_fm);
+      return ra_store_f_from(c, sc, id, dst_x, ngpr);
+    }
     let xa = ra_load_f_to(c, sc, oa, 0, ngpr);
     let xb = ra_load_f_to(c, sc, ob, 1, ngpr);
     ra_e_vex_sd3(c, fop, dst_x, xa, xb);
@@ -1605,8 +1809,19 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     return ra_store_i_from(c, sc, id, dst, ngpr);
   }
 
-  // SELECT(32): branchless cmovne (a=tv, b=fv, cop=cond) — EFLAGS 안전 보장
+  // SELECT(32): Fused CMP+cmovcc 또는 branchless cmovne (a=tv, b=fv, cop=cond) — EFLAGS 안전 보장
   if op == 32 {
+    if mem_get_i64(mem_get_i64(sc, 3), id) == 0 && oc >= 0 && bit_and(mem_get_i64(flags, oc), 16) != 0 && mem_get_i64(ops, oc) == 30 {
+      ra_emit_cmp_flags(c, sc, mem_get_i64(a_arr, oc), mem_get_i64(b_arr, oc), ngpr);
+      let mut dst_s = 10;
+      if drg >= 0 && drg < 16 { dst_s = drg; }
+      let ra_s = ra_load_i_noflags(c, sc, oa, 11, ngpr);
+      if dst_s == ra_s { dst_s = 10; }
+      let rb_s = ra_load_i_noflags(c, sc, ob, dst_s, ngpr);
+      if rb_s != dst_s { e_mov_rr(c, dst_s, rb_s); }
+      ra_e_cmovcc(c, mem_get_i64(cop_arr, oc), dst_s, ra_s);
+      return ra_store_i_from(c, sc, id, dst_s, ngpr);
+    }
     let mut rc = -1;
     if oc >= 0 && mem_get_i64(ops, oc) != 1 {
       let crg = mem_get_i64(reg_of, oc);
@@ -1742,20 +1957,30 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
         return ra_store_i_from(c, sc, id, dst, ngpr);
       }
     }
-    let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
+    let mut idx_v_ld = ob;
+    let mut sib_disp_ld = 0;
+    if ob >= 0 && bit_and(mem_get_i64(flags, ob), 32) != 0 {
+      idx_v_ld = mem_get_i64(a_arr, ob);
+      let mut sm_ld = 1;
+      if op == 40 { sm_ld = 8; } else if op == 44 { sm_ld = 4; }
+      let mut kv_ld = ssa_const_i_val(sc, mem_get_i64(b_arr, ob));
+      if mem_get_i64(ops, ob) == 11 { kv_ld = 0 - kv_ld; }
+      sib_disp_ld = kv_ld * sm_ld;
+    }
+    let ridx = ra_load_i_to(c, sc, idx_v_ld, 11, ngpr);
     if op == 40 {
       e_rex(c, 1, shr(dst, 3), shr(ridx, 3), shr(rbase, 3));
       e1(c, 0x8B);
-      ra_e_sib(c, dst, rbase, ridx, 3); // scale *8
+      ra_e_sib_disp(c, dst, rbase, ridx, 3, sib_disp_ld); // scale *8 + disp8
     } else if op == 42 {
       e_rex(c, 1, shr(dst, 3), shr(ridx, 3), shr(rbase, 3));
       e2(c, 0x0F, 0xB6);
-      ra_e_sib(c, dst, rbase, ridx, 0); // scale *1
+      ra_e_sib_disp(c, dst, rbase, ridx, 0, sib_disp_ld); // scale *1 + disp8
     } else {
       let rex = 0x40 + shr(dst, 3) * 4 + shr(ridx, 3) * 2 + shr(rbase, 3);
       if rex != 0x40 { e1(c, rex); }
       e1(c, 0x8B);
-      ra_e_sib(c, dst, rbase, ridx, 2); // scale *4
+      ra_e_sib_disp(c, dst, rbase, ridx, 2, sib_disp_ld); // scale *4 + disp8
     }
     return ra_store_i_from(c, sc, id, dst, ngpr);
   }
@@ -1783,14 +2008,24 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
         return ra_e_base_disp(c, rval, rbase, disp);
       }
     }
-    let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
-    // STORE_U8 상수 1바이트 직결 패스트패스: `mov byte [rbase + ridx], imm8` (1명령어!)
+    let mut idx_v_st = ob;
+    let mut sib_disp_st = 0;
+    if ob >= 0 && bit_and(mem_get_i64(flags, ob), 32) != 0 {
+      idx_v_st = mem_get_i64(a_arr, ob);
+      let mut sm_st = 1;
+      if op == 41 { sm_st = 8; } else if op == 45 { sm_st = 4; }
+      let mut kv_st = ssa_const_i_val(sc, mem_get_i64(b_arr, ob));
+      if mem_get_i64(ops, ob) == 11 { kv_st = 0 - kv_st; }
+      sib_disp_st = kv_st * sm_st;
+    }
+    let ridx = ra_load_i_to(c, sc, idx_v_st, 11, ngpr);
+    // STORE_U8 상수 1바이트 직결 패스트패스: `mov byte [rbase + ridx + disp8], imm8` (1명령어!)
     if op == 43 && oc >= 0 && mem_get_i64(ops, oc) == 1 {
       let kv8 = bit_and(mem_get_i64(imm_arr, oc), 255);
       let rex_b = 0x40 + shr(ridx, 3) * 2 + shr(rbase, 3);
       if rex_b != 0x40 { e1(c, rex_b); }
       e1(c, 0xC6);
-      ra_e_sib(c, 0, rbase, ridx, 0);
+      ra_e_sib_disp(c, 0, rbase, ridx, 0, sib_disp_st);
       return e1(c, kv8);
     }
     // rval이 이미 GPR(0..15)에 있으면 1명령어 SIB 스토어!
@@ -1803,24 +2038,24 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
       if op == 41 {
         e_rex(c, 1, shr(rval, 3), shr(ridx, 3), shr(rbase, 3));
         e1(c, 0x89);
-        return ra_e_sib(c, rval, rbase, ridx, 3);
+        return ra_e_sib_disp(c, rval, rbase, ridx, 3, sib_disp_st);
       }
       if op == 43 {
         e_rex(c, 0, shr(rval, 3), shr(ridx, 3), shr(rbase, 3));
         e1(c, 0x88);
-        return ra_e_sib(c, rval, rbase, ridx, 0);
+        return ra_e_sib_disp(c, rval, rbase, ridx, 0, sib_disp_st);
       }
       let rex = 0x40 + shr(rval, 3) * 4 + shr(ridx, 3) * 2 + shr(rbase, 3);
       if rex != 0x40 { e1(c, rex); }
       e1(c, 0x89);
-      return ra_e_sib(c, rval, rbase, ridx, 2);
+      return ra_e_sib_disp(c, rval, rbase, ridx, 2, sib_disp_st);
     }
     // 아니면 주소를 r10에 LEA로 계산 후 r11에 val 로드 -> [r10] 저장!
     let mut sb = 0;
     if op == 41 { sb = 3; } else if op == 45 { sb = 2; }
     e_rex(c, 1, shr(10, 3), shr(ridx, 3), shr(rbase, 3));
     e1(c, 0x8D);
-    ra_e_sib(c, 10, rbase, ridx, sb);
+    ra_e_sib_disp(c, 10, rbase, ridx, sb, sib_disp_st);
     let rv2 = ra_load_i_to(c, sc, oc, 11, ngpr);
     if op == 41 { return ra_e_mov_mr_base(c, 10, 0, rv2); }
     if op == 43 {
@@ -1845,7 +2080,7 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let rval = ra_load_i_to(c, sc, ob, 11, ngpr);
     return ra_e_mov_mr_base(c, rbase, oim, rval);
   }
-  // LOAD_F64(48): VEX vmovsd xmm(dst), [rbase + ridx*8] (SSE/VEX 혼용 패널티 0!)
+  // LOAD_F64(48): VEX vmovsd xmm(dst), [rbase + ridx*8 + disp8] (SSE/VEX 혼용 패널티 0!)
   if op == 48 {
     let dst_x = ra_pick_xmm(drg);
     let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
@@ -1856,11 +2091,19 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
         return ra_store_f_from(c, sc, id, dst_x, ngpr);
       }
     }
-    let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
-    ra_e_vmovsd_sib(c, 0x10, dst_x, rbase, ridx, 3);
+    let mut idx_vf = ob;
+    let mut disp_vf = 0;
+    if ob >= 0 && bit_and(mem_get_i64(flags, ob), 32) != 0 {
+      idx_vf = mem_get_i64(a_arr, ob);
+      let mut kv_vf = ssa_const_i_val(sc, mem_get_i64(b_arr, ob));
+      if mem_get_i64(ops, ob) == 11 { kv_vf = 0 - kv_vf; }
+      disp_vf = kv_vf * 8;
+    }
+    let ridx = ra_load_i_to(c, sc, idx_vf, 11, ngpr);
+    ra_e_vmovsd_sib_disp(c, 0x10, dst_x, rbase, ridx, 3, disp_vf);
     return ra_store_f_from(c, sc, id, dst_x, ngpr);
   }
-  // STORE_F64(49): VEX vmovsd [rbase + ridx*8], xmm(val)
+  // STORE_F64(49): VEX vmovsd [rbase + ridx*8 + disp8], xmm(val)
   if op == 49 {
     let rbase = ra_load_i_to(c, sc, oa, 10, ngpr);
     let vx = ra_load_f_to(c, sc, oc, 0, ngpr);
@@ -1870,14 +2113,41 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
         return ra_e_vmovsd_base(c, 0x11, vx, rbase, disp);
       }
     }
-    let ridx = ra_load_i_to(c, sc, ob, 11, ngpr);
-    return ra_e_vmovsd_sib(c, 0x11, vx, rbase, ridx, 3);
+    let mut idx_sf = ob;
+    let mut disp_sf = 0;
+    if ob >= 0 && bit_and(mem_get_i64(flags, ob), 32) != 0 {
+      idx_sf = mem_get_i64(a_arr, ob);
+      let mut kv_sf = ssa_const_i_val(sc, mem_get_i64(b_arr, ob));
+      if mem_get_i64(ops, ob) == 11 { kv_sf = 0 - kv_sf; }
+      disp_sf = kv_sf * 8;
+    }
+    let ridx = ra_load_i_to(c, sc, idx_sf, 11, ngpr);
+    return ra_e_vmovsd_sib_disp(c, 0x11, vx, rbase, ridx, 3, disp_sf);
   }
 
   // CALL(50) / CALL_RT(51)
   if op == 50 || op == 51 {
     let cargs = mem_get_i64(sc, 31);
     let argc = oc;
+    let tco_lbl = mem_get_i64(sc, 71);
+    let r_acc = mem_get_i64(sc, 77);
+    let mut is_accum_tco = 0;
+    if op == 50 && tco_lbl >= 0 && r_acc >= 0 && oa == cget(c, 66) && argc <= 4 && mem_get_i64(sc, 42) <= 4 {
+      let inext_a = mem_get_i64(sc, 47);
+      let mut add_id = mem_get_i64(inext_a, id);
+      while add_id >= 0 && bit_and(mem_get_i64(flags, add_id), 1) != 0 { add_id = mem_get_i64(inext_a, add_id); }
+      if add_id >= 0 && bit_and(mem_get_i64(flags, add_id), 128) != 0 && mem_get_i64(ops, add_id) == 10 {
+        let mut other_v = mem_get_i64(a_arr, add_id);
+        if other_v == id { other_v = mem_get_i64(b_arr, add_id); }
+        if ssa_is_const_i(sc, other_v) != 0 && ra_fits_i32(ssa_const_i_val(sc, other_v)) != 0 {
+          e_add_ri32(c, r_acc, ssa_const_i_val(sc, other_v));
+        } else {
+          let ro_a = ra_load_i_to(c, sc, other_v, 10, ngpr);
+          e_add_rr(c, r_acc, ro_a);
+        }
+        is_accum_tco = 1;
+      }
+    }
     // 인자 4+ 스택 배치 먼저 (아직 레지스터 인자 미덮어쓰기)
     let mut ai = 4;
     while ai < argc {
@@ -1911,10 +2181,10 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
       ra_emit_parallel_copies(c, dsts, srcs, is_c, cvals, reg_cnt, ngpr);
       mem_free(dsts); mem_free(srcs); mem_free(is_c); mem_free(cvals);
     }
+    if is_accum_tco != 0 { return e_jmp(c, tco_lbl); }
     let mut target_lbl = oa;
     if op != 50 { target_lbl = cget(c, oa); }
     // Self Tail-Call Optimization (TCO): `return self_fn(a0..a3);` -> O(1) 스택 직접 JMP!
-    let tco_lbl = mem_get_i64(sc, 71);
     if op == 50 && tco_lbl >= 0 && oa == cget(c, 66) && argc <= 4 && mem_get_i64(sc, 42) <= 4 {
       let inext_t = mem_get_i64(sc, 47);
       let mut nid = mem_get_i64(inext_t, id);
@@ -1996,16 +2266,40 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
       }
     }
     if oa != next_bb {
-      return e_jmp(c, mem_get_i64(bb_lbl, oa));
+      let mut skip_j = 0;
+      if next_bb >= 0 && mem_get_i64(mem_get_i64(sc, 50), next_bb) < 0 {
+        let tm_n = mem_get_i64(mem_get_i64(sc, 61), next_bb);
+        if tm_n >= 0 && mem_get_i64(ops, tm_n) == 60 && mem_get_i64(a_arr, tm_n) == oa && ra_has_edge_phis(sc, next_bb, oa) == 0 {
+          let mut only_tm = 1;
+          let mut nid_j = mem_get_i64(mem_get_i64(sc, 45), next_bb);
+          let inext_j = mem_get_i64(sc, 47);
+          while nid_j >= 0 && only_tm != 0 {
+            if bit_and(mem_get_i64(flags, nid_j), 1) == 0 && nid_j != tm_n {
+              let nop_j = mem_get_i64(ops, nid_j);
+              if nop_j != 4 && nop_j != 1 { only_tm = 0; }
+            }
+            nid_j = mem_get_i64(inext_j, nid_j);
+          }
+          if only_tm != 0 { skip_j = 1; }
+        }
+      }
+      if skip_j == 0 { return e_jmp(c, mem_get_i64(bb_lbl, oa)); }
     }
     return 0; // Fallthrough 제거!
   }
 
-  // BR(61): Fused CMP/FCMP + JCC + Fallthrough 제거 + 크리티컬 엣지 PHI 지원!
+  // BR(61): 상수 분기 폴딩 + Fused CMP/FCMP + JCC + Fallthrough 제거 + 크리티컬 엣지 PHI 지원!
   if op == 61 {
     let cond = oa;
     let tbb = ob;
     let fbb = oc;
+    if ssa_is_const_i(sc, cond) != 0 {
+      let mut dst_b = fbb;
+      if ssa_const_i_val(sc, cond) != 0 { dst_b = tbb; }
+      if ra_has_edge_phis(sc, bb, dst_b) != 0 { ra_emit_edge_phis(c, sc, bb, dst_b, ngpr); }
+      if dst_b != next_bb { return e_jmp(c, mem_get_i64(bb_lbl, dst_b)); }
+      return 0;
+    }
     let t_has_phi = ra_has_edge_phis(sc, bb, tbb);
     let f_has_phi = ra_has_edge_phis(sc, bb, fbb);
     let mut f_lbl = mem_get_i64(bb_lbl, fbb);
@@ -2041,7 +2335,12 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
   if op == 62 {
     if oa >= 0 { ra_mov_i_into(c, sc, oa, 0, ngpr); }
     else { e_xor_rr(c, 0, 0); }
-    if epi_lbl >= 0 { return e_jmp(c, epi_lbl); }
+    let r_acc_r = mem_get_i64(sc, 77);
+    if r_acc_r >= 0 { e_add_rr(c, 0, r_acc_r); }
+    if epi_lbl >= 0 {
+      if next_bb >= 0 { return e_jmp(c, epi_lbl); }
+      return 0; // 마지막 블록이면 직후 에필로그로 무점프 Fallthrough!
+    }
     return e1(c, 0xC3); // True Leaf Frameless: 즉시 ret!
   }
 
@@ -2165,6 +2464,7 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
   }
 
   mem_set_i64(sc, 76, -1);
+  mem_set_i64(sc, 77, -1);
   if has_magic_div != 0 {
     // 미사용 Callee-Saved GPR 1개 우선 배정 (루프 내 L1 로드 완전 제거 + Frameless 유지!)
     let mut r_mag = -1;
@@ -2186,6 +2486,69 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
     }
   }
 
+  // Accumulator TCO (`return expr + self(a0..a3)` -> O(1) 루프 + 누산기 레지스터 변환!)
+  if has_call != 0 && pidx >= 1 && pidx <= 4 && mem_get_i64(sc, 43) == 0 && mem_get_i64(sc, 79) == 0 && cget(c, 66) >= 0 {
+    let r_mag_cur = mem_get_i64(sc, 76);
+    let mut r_acc_cand = -1;
+    let mut ai_c = 0;
+    while ai_c < 7 && r_acc_cand < 0 {
+      let cand = ra_gpr_from_idx(5 + ai_c);
+      if cand != r_mag_cur && bit_and(cgpr_mask, ra_gpr_callee_bit(cand)) == 0 {
+        r_acc_cand = cand;
+      }
+      ai_c = ai_c + 1;
+    }
+    if r_acc_cand >= 0 {
+      let nrpo_a = mem_get_i64(sc, 70);
+      let rpo_a = mem_get_i64(sc, 68);
+      let heads_a = mem_get_i64(sc, 45);
+      let inext_a = mem_get_i64(sc, 47);
+      let ops_a = mem_get_i64(sc, 2);
+      let tys_a = mem_get_i64(sc, 3);
+      let a_aa = mem_get_i64(sc, 4);
+      let b_aa = mem_get_i64(sc, 5);
+      let cop_aa = mem_get_i64(sc, 6);
+      let flg_a = mem_get_i64(sc, 9);
+      let self_lbl_a = cget(c, 66);
+      let mut found_atco = 0;
+      let mut ri_a = 0;
+      while ri_a < nrpo_a {
+        let bb_a = mem_get_i64(rpo_a, ri_a);
+        let mut id_a = mem_get_i64(heads_a, bb_a);
+        while id_a >= 0 {
+          if bit_and(mem_get_i64(flg_a, id_a), 1) == 0 && mem_get_i64(ops_a, id_a) == 50
+            && mem_get_i64(a_aa, id_a) == self_lbl_a && mem_get_i64(cop_aa, id_a) == pidx
+          {
+            let mut n1 = mem_get_i64(inext_a, id_a);
+            while n1 >= 0 && bit_and(mem_get_i64(flg_a, n1), 1) != 0 { n1 = mem_get_i64(inext_a, n1); }
+            if n1 >= 0 && mem_get_i64(ops_a, n1) == 10 && mem_get_i64(tys_a, n1) == 0 {
+              let na1 = mem_get_i64(a_aa, n1);
+              let nb1 = mem_get_i64(b_aa, n1);
+              if (na1 == id_a && nb1 != id_a && nb1 >= 0 && mem_get_i64(tys_a, nb1) == 0)
+                || (nb1 == id_a && na1 != id_a && na1 >= 0 && mem_get_i64(tys_a, na1) == 0)
+              {
+                let mut n2 = mem_get_i64(inext_a, n1);
+                while n2 >= 0 && bit_and(mem_get_i64(flg_a, n2), 1) != 0 { n2 = mem_get_i64(inext_a, n2); }
+                if n2 >= 0 && mem_get_i64(ops_a, n2) == 62 && mem_get_i64(a_aa, n2) == n1 {
+                  mem_set_i64(flg_a, n1, bit_or(mem_get_i64(flg_a, n1), 128));
+                  mem_set_i64(flg_a, n2, bit_or(mem_get_i64(flg_a, n2), 128));
+                  found_atco = 1;
+                }
+              }
+            }
+          }
+          id_a = mem_get_i64(inext_a, id_a);
+        }
+        ri_a = ri_a + 1;
+      }
+      if found_atco != 0 {
+        mem_set_i64(sc, 77, r_acc_cand);
+        mem_set_i64(saved_gprs, ngpr, r_acc_cand);
+        ngpr = ngpr + 1;
+      }
+    }
+  }
+
   // 프레임 모드 결정:
   // mode 0 = True Leaf Frameless (0B 프롤로그, 즉시 ret!)
   // mode 1 = Push/Pop Only Leaf Frameless (rbp/sub rsp 생략!)
@@ -2201,9 +2564,10 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
   let mut frame_sz = 0;
   let mut xmm_base = 0;
 
-  // Early-Exit Shrink-Wrap (v4.1.0): 1-인자 재귀/호출 함수의 리프 기저 조건(`if arg0 <= K { return arg0 | R; }`)을
-  // 프레임 프롤로그(push rbp / sub rsp / callee-saved 저장) 이전에 4명령어 fast-path로 즉시 반환!
-  if mode == 2 && has_call != 0 && pidx == 1 {
+  // Early-Exit Shrink-Wrap (1..4-인자 + 단일 필드 로드 리프 기저 조건 지원):
+  // `if arg_k <= K { return arg_m | R; }` 및 `if mem_get_i64(arg_k, c) == K { return R; }`를
+  // 프레임 프롤로그(push rbp / sub rsp / callee-saved 저장) 이전에 4~5명령어 fast-path로 즉시 반환!
+  if mode == 2 && has_call != 0 && pidx >= 1 && pidx <= 4 {
     let heads_e = mem_get_i64(sc, 45);
     let inext_e = mem_get_i64(sc, 47);
     let ops_e = mem_get_i64(sc, 2);
@@ -2217,20 +2581,75 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
       let cmp0 = mem_get_i64(a_e, br0);
       let tbb0 = mem_get_i64(b_e, br0);
       if cmp0 >= 0 && mem_get_i64(ops_e, cmp0) == 30 && tbb0 > 0 && ra_has_edge_phis(sc, 0, tbb0) == 0 {
-        let mut arg0_id = -1;
+        let arg_ids = mem_alloc(32);
+        let arg_sext = mem_alloc(32);
+        mem_set_i64(arg_ids, 0, -1); mem_set_i64(arg_ids, 1, -1);
+        mem_set_i64(arg_ids, 2, -1); mem_set_i64(arg_ids, 3, -1);
+        mem_set_i64(arg_sext, 0, 0); mem_set_i64(arg_sext, 1, 0);
+        mem_set_i64(arg_sext, 2, 0); mem_set_i64(arg_sext, 3, 0);
+        let mut ld0_id = -1;
+        let mut ld0_arg_i = -1;
+        let mut ld0_disp = 0;
         let mut bb0_clean = 1;
         let mut cur0 = mem_get_i64(heads_e, 0);
         while cur0 >= 0 {
           if bit_and(mem_get_i64(flg_e, cur0), 1) == 0 {
             let op0 = mem_get_i64(ops_e, cur0);
-            if op0 == 3 { arg0_id = cur0; }
-            else if op0 != 1 && cur0 != cmp0 && cur0 != br0 { bb0_clean = 0; }
+            if op0 == 3 {
+              let api = mem_get_i64(a_e, cur0);
+              if api >= 0 && api < 4 { mem_set_i64(arg_ids, api, cur0); }
+            } else if op0 == 36 {
+              let src_s = mem_get_i64(a_e, cur0);
+              let mut aks = 0;
+              let mut found_s = -1;
+              while aks < 4 && found_s < 0 {
+                if mem_get_i64(arg_ids, aks) == src_s { found_s = aks; }
+                aks = aks + 1;
+              }
+              if found_s >= 0 {
+                mem_set_i64(arg_ids, found_s, cur0);
+                mem_set_i64(arg_sext, found_s, 1);
+              } else {
+                bb0_clean = 0;
+              }
+            } else if op0 == 40 && ld0_id < 0 && ssa_is_const_i(sc, mem_get_i64(b_e, cur0)) != 0 {
+              let lbase0 = mem_get_i64(a_e, cur0);
+              let ldisp0 = ssa_const_i_val(sc, mem_get_i64(b_e, cur0)) * 8;
+              let mut ak0 = 0;
+              let mut found_ak = -1;
+              while ak0 < 4 && found_ak < 0 {
+                if mem_get_i64(arg_ids, ak0) == lbase0 && mem_get_i64(arg_sext, ak0) == 0 { found_ak = ak0; }
+                ak0 = ak0 + 1;
+              }
+              if found_ak >= 0 && ra_fits_i32(ldisp0) != 0 {
+                ld0_id = cur0;
+                ld0_arg_i = found_ak;
+                ld0_disp = ldisp0;
+              } else {
+                bb0_clean = 0;
+              }
+            } else if op0 != 1 && cur0 != cmp0 && cur0 != br0 {
+              bb0_clean = 0;
+            }
           }
           cur0 = mem_get_i64(inext_e, cur0);
         }
-        if bb0_clean != 0 && arg0_id >= 0 && mem_get_i64(a_e, cmp0) == arg0_id && ssa_is_const_i(sc, mem_get_i64(b_e, cmp0)) != 0 {
+        if bb0_clean != 0 && ssa_is_const_i(sc, mem_get_i64(b_e, cmp0)) != 0 {
+          let cmp_lhs = mem_get_i64(a_e, cmp0);
           let kv0 = ssa_const_i_val(sc, mem_get_i64(b_e, cmp0));
-          if kv0 >= -128 && kv0 <= 127 {
+          let mut cmp_kind = 0; // 1=direct arg, 2=ld0
+          let mut cmp_arg_i = -1;
+          if ld0_id >= 0 && cmp_lhs == ld0_id {
+            cmp_kind = 2;
+            cmp_arg_i = ld0_arg_i;
+          } else if ld0_id < 0 {
+            let mut ak1 = 0;
+            while ak1 < 4 && cmp_arg_i < 0 {
+              if mem_get_i64(arg_ids, ak1) == cmp_lhs { cmp_arg_i = ak1; cmp_kind = 1; }
+              ak1 = ak1 + 1;
+            }
+          }
+          if cmp_kind != 0 && kv0 >= -128 && kv0 <= 127 {
             let mut tbb_clean = 1;
             let mut ret_id0 = -1;
             let mut curt = mem_get_i64(heads_e, tbb0);
@@ -2244,19 +2663,49 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
             }
             if tbb_clean != 0 && ret_id0 >= 0 {
               let rv0 = mem_get_i64(a_e, ret_id0);
-              if rv0 == arg0_id || ssa_is_const_i(sc, rv0) != 0 {
+              let mut ret_arg_i = -1;
+              let mut ak2 = 0;
+              while ak2 < 4 && ret_arg_i < 0 {
+                if mem_get_i64(arg_ids, ak2) == rv0 { ret_arg_i = ak2; }
+                ak2 = ak2 + 1;
+              }
+              if ret_arg_i >= 0 || ssa_is_const_i(sc, rv0) != 0 {
                 let l_slow = new_lbl(c);
-                let ar0 = arg_reg_of(0);
-                e_cmp_ri(c, ar0, kv0);
+                let ar_c = arg_reg_of(cmp_arg_i);
+                if cmp_kind == 1 {
+                  let mut cmp_r = ar_c;
+                  if mem_get_i64(arg_sext, cmp_arg_i) != 0 {
+                    e_rex(c, 1, 1, 0, shr(ar_c, 3));
+                    e2(c, 0x63, modrm(3, 10, ar_c)); // movsxd r10, ar_c32
+                    cmp_r = 10;
+                  }
+                  if kv0 == 0 { e_test_rr(c, cmp_r, cmp_r); }
+                  else { e_cmp_ri(c, cmp_r, kv0); }
+                } else {
+                  ra_e_mov_rm_base(c, 10, ar_c, ld0_disp);
+                  if kv0 == 0 { e_test_rr(c, 10, 10); }
+                  else { e_cmp_ri(c, 10, kv0); }
+                }
                 e_jcc(c, ra_invert_cc(mem_get_i64(cop_e, cmp0)), l_slow);
-                if rv0 == arg0_id { e_mov_rr(c, 0, ar0); }
-                else { e_mov_imm(c, 0, ssa_const_i_val(sc, rv0)); }
+                if ret_arg_i >= 0 {
+                  let ar_r = arg_reg_of(ret_arg_i);
+                  if mem_get_i64(arg_sext, ret_arg_i) != 0 {
+                    e_rex(c, 1, 0, 0, shr(ar_r, 3));
+                    e2(c, 0x63, modrm(3, 0, ar_r)); // movsxd rax, ar_r32
+                  } else {
+                    e_mov_rr(c, 0, ar_r);
+                  }
+                } else {
+                  e_mov_imm(c, 0, ssa_const_i_val(sc, rv0));
+                }
                 e1(c, 0xC3);
                 bind_lbl(c, l_slow);
               }
             }
           }
         }
+        mem_free(arg_ids);
+        mem_free(arg_sext);
       }
     }
   }
@@ -2290,6 +2739,8 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
   }
 
   // TCO(Self Tail-Call Optimization) 진입 라벨 바인드 (프롤로그 직후, 인자 복사 직전!)
+  let r_acc_init = mem_get_i64(sc, 77);
+  if r_acc_init >= 0 { e_xor_rr(c, r_acc_init, r_acc_init); }
   let tco_entry_lbl = new_lbl(c);
   mem_set_i64(sc, 71, tco_entry_lbl);
   bind_lbl(c, tco_entry_lbl);
@@ -2353,11 +2804,37 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
   // RPO 순서대로 BB 방출 (fallthrough jmp 극대화 + 미도달 블록 자동 제거!)
   let nrpo = mem_get_i64(sc, 70);
   let rpo_order = mem_get_i64(sc, 68);
+  let bb_lhdr_a = mem_get_i64(sc, 49);
+  let terms_a = mem_get_i64(sc, 61);
+  let b_arr_a = mem_get_i64(sc, 5);
   let mut ri = 0;
   while ri < nrpo {
     let cur_bb = mem_get_i64(rpo_order, ri);
-    // 루프 헤더 16B 정렬 (I-cache / uop-cache 극대화)
-    if mem_get_i64(bb_pre, cur_bb) >= 0 { ra_e_align16(c); }
+    // 회전된 루프는 실제 백에지 타겟(body_bb)을 16B 정렬, 비회전 루프는 헤더를 16B 정렬
+    let mut need_align = 0;
+    if mem_get_i64(bb_pre, cur_bb) >= 0 {
+      let htm_a = mem_get_i64(terms_a, cur_bb);
+      let mut is_rot = 0;
+      if htm_a >= 0 && mem_get_i64(ops, htm_a) == 61 {
+        let hc_a = mem_get_i64(a_arr, htm_a);
+        if hc_a >= 0 && bit_and(mem_get_i64(flags, hc_a), 16) != 0 && mem_get_i64(ops, hc_a) == 30 {
+          is_rot = 1;
+        }
+      }
+      if is_rot == 0 { need_align = 1; }
+    } else {
+      let lh_a = mem_get_i64(bb_lhdr_a, cur_bb);
+      if lh_a >= 0 && lh_a != cur_bb && mem_get_i64(bb_pre, lh_a) >= 0 {
+        let htm_b = mem_get_i64(terms_a, lh_a);
+        if htm_b >= 0 && mem_get_i64(ops, htm_b) == 61 && mem_get_i64(b_arr_a, htm_b) == cur_bb {
+          let hc_b = mem_get_i64(a_arr, htm_b);
+          if hc_b >= 0 && bit_and(mem_get_i64(flags, hc_b), 16) != 0 && mem_get_i64(ops, hc_b) == 30 {
+            need_align = 1;
+          }
+        }
+      }
+    }
+    if need_align != 0 { ra_e_align16(c); }
     bind_lbl(c, mem_get_i64(bb_lbl, cur_bb));
     let mut next_bb = -1;
     if ri + 1 < nrpo { next_bb = mem_get_i64(rpo_order, ri + 1); }

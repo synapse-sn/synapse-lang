@@ -1819,18 +1819,24 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
   return vp;
 }
 
-// v5.1 점프 타겟 안전 피프홀 슈퍼인스트럭션 융합 패스 (점프 오프셋 불변, 동일 줄 경계 보존 -> DAP 100% 호환)
-// op=48 ADD_LOC_IMM: LOAD_LOC x; PUSH_I64 k; ADD; STORE_LOC x -> locs[bp+x] += k; pc += 3
+// v5.2 점프 타겟 안전 피프홀 슈퍼인스트럭션 융합 패스 (점프 오프셋 불변, 동일 줄 경계 보존 -> DAP 100% 호환)
+// op=48 ADD_LOC_IMM: LOAD_LOC x; PUSH_I64 k; ADD/SUB; STORE_LOC x -> locs[bp+x] += (±k); pc += 3
 // op=49 ADD_LOC_LOC: LOAD_LOC x; LOAD_LOC y; ADD -> push(locs[bp+x] + locs[bp+y]); pc += 2
 // op=50 BLT_LOC_LOC_JZ: LOAD_LOC x; LOAD_LOC y; LT(32); JZ(38) dst -> if x<y { pc+=3 } else { pc=dst }
 // op=51 BLE_LOC_LOC_JZ: LOAD_LOC x; LOAD_LOC y; LE(33); JZ(38) dst -> if x<=y { pc+=3 } else { pc=dst }
+// op=55 BLT/BLE_LOC_IMM_JZ: LOAD_LOC x; PUSH_I64 k; LT/LE; JZ dst -> if x</<=k { pc+=3 } else { pc=dst }
+// op=56 MEM_GET_I64_FAST: CALL_INT(15|90) -> MRU 인라인 가드 직결 읽기
+// op=57 MEM_SET_I64_FAST: CALL_INT(16|91)[+POP] -> MRU 인라인 가드 직결 쓰기
+// op=58 ADD_LOC_LOC_STORE: LOAD_LOC x; LOAD_LOC y; ADD; STORE_LOC x|y -> locs[bp+dst] += locs[bp+src]; pc += 3
+// op=59 ADD_LOC_IMM_PUSH: LOAD_LOC x; PUSH_I64 k; ADD/SUB -> push(locs[bp+x] + (±k)); pc += 2
+// op=60 MEM_GET_LOC2: LOAD_LOC x; LOAD_LOC y; CALL_INT(15|90) -> push(mem_get_i64(locs[bp+x], locs[bp+y])); pc += 2
 pub fn vp_fuse_superinstructions(vp: i64) -> i64 effects { mem } {
   let bc_meta = mem_get_i64(vp, 0);
   let bc_imm = mem_get_i64(vp, 1);
   let bcnt = mem_get_i64(vp, 2);
   let fn_entry = mem_get_i64(vp, 5);
   let fcnt = mem_get_i64(vp, 11);
-  if bcnt < 3 { return 0; }
+  if bcnt < 2 { return 0; }
   let is_tgt = mem_alloc(bcnt + 16);
   let mut f = 0;
   while f < fcnt {
@@ -1860,51 +1866,135 @@ pub fn vp_fuse_superinstructions(vp: i64) -> i64 effects { mem } {
           let m1 = mem_get_i64(bc_meta, i + 1);
           let m2 = mem_get_i64(bc_meta, i + 2);
           let m3 = mem_get_i64(bc_meta, i + 3);
-          if bit_and(m1, 255) == 1 && bit_and(m2, 255) == 10 && bit_and(m3, 255) == 6 && mem_get_i64(bc_imm, i + 3) == x
-            && shr(m1, 24) == ln0 && shr(m2, 24) == ln0 && shr(m3, 24) == ln0
-          {
-            let k = mem_get_i64(bc_imm, i + 1);
-            mem_set_i64(bc_meta, i, bit_or(48, bit_or(shl(x, 8), shl(ln0, 24))));
-            mem_set_i64(bc_imm, i, k);
-            fused = fused + 1;
-            i = i + 4;
-            continue;
-          }
-          // 동일 줄 비교-분기 융합: LOAD_LOC x; LOAD_LOC y; LT(32)/LE(33); JZ(38) dst
+          let op1 = bit_and(m1, 255);
           let op2 = bit_and(m2, 255);
-          if x < 256 && bit_and(m1, 255) == 5 && (op2 == 32 || op2 == 33) && bit_and(m3, 255) == 38
-            && shr(m1, 24) == ln0 && shr(m2, 24) == ln0 && shr(m3, 24) == ln0
-          {
-            let y = mem_get_i64(bc_imm, i + 1);
-            let dst = mem_get_i64(bc_imm, i + 3);
-            if y >= 0 && y < 256 && dst >= 0 && dst <= bcnt {
-              let mut fop = 50;
-              if op2 == 33 { fop = 51; }
-              let aux_xy = bit_or(x, shl(y, 8));
-              mem_set_i64(bc_meta, i, bit_or(fop, bit_or(shl(aux_xy, 8), shl(ln0, 24))));
-              mem_set_i64(bc_imm, i, dst);
-              fused = fused + 1;
-              i = i + 4;
-              continue;
+          let op3 = bit_and(m3, 255);
+          if shr(m1, 24) == ln0 && shr(m2, 24) == ln0 && shr(m3, 24) == ln0 {
+            if op1 == 1 && (op2 == 10 || op2 == 11) && op3 == 6 && mem_get_i64(bc_imm, i + 3) == x {
+              let k_raw = mem_get_i64(bc_imm, i + 1);
+              if op2 == 10 || k_raw != -9223372036854775807 - 1 {
+                let mut k = k_raw;
+                if op2 == 11 { k = 0 - k_raw; }
+                mem_set_i64(bc_meta, i, bit_or(48, bit_or(shl(x, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, k);
+                fused = fused + 1;
+                i = i + 4;
+                continue;
+              }
+            }
+            // 동일 줄 로컬 누적 융합: LOAD_LOC x; LOAD_LOC y; ADD(10); STORE_LOC x|y -> op=58
+            if op1 == 5 && op2 == 10 && op3 == 6 {
+              let y = mem_get_i64(bc_imm, i + 1);
+              let z = mem_get_i64(bc_imm, i + 3);
+              if y >= 0 && y < 4096 && (z == x || z == y) {
+                let mut src_l = y;
+                if z == y { src_l = x; }
+                mem_set_i64(bc_meta, i, bit_or(58, bit_or(shl(z, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, src_l);
+                fused = fused + 1;
+                i = i + 4;
+                continue;
+              }
+            }
+            // 동일 줄 상수 비교-분기 융합: LOAD_LOC x; PUSH_I64 k; LT(32)/LE(33); JZ(38) dst -> op=55
+            if op1 == 1 && (op2 == 32 || op2 == 33) && op3 == 38 {
+              let dst_i = mem_get_i64(bc_imm, i + 3);
+              if dst_i >= 0 && dst_i <= bcnt {
+                let k = mem_get_i64(bc_imm, i + 1);
+                let mut aux55 = x;
+                if op2 == 33 { aux55 = bit_or(x, 8192); }
+                mem_set_i64(bc_meta, i, bit_or(55, bit_or(shl(aux55, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, k);
+                fused = fused + 1;
+                i = i + 4;
+                continue;
+              }
+            }
+            // 동일 줄 비교-분기 융합: LOAD_LOC x; LOAD_LOC y; LT(32)/LE(33); JZ(38) dst
+            if x < 256 && op1 == 5 && (op2 == 32 || op2 == 33) && op3 == 38 {
+              let y = mem_get_i64(bc_imm, i + 1);
+              let dst = mem_get_i64(bc_imm, i + 3);
+              if y >= 0 && y < 256 && dst >= 0 && dst <= bcnt {
+                let mut fop = 50;
+                if op2 == 33 { fop = 51; }
+                let aux_xy = bit_or(x, shl(y, 8));
+                mem_set_i64(bc_meta, i, bit_or(fop, bit_or(shl(aux_xy, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, dst);
+                fused = fused + 1;
+                i = i + 4;
+                continue;
+              }
             }
           }
         }
         if i + 2 < bcnt && mem_get_u8(is_tgt, i + 1) == 0 && mem_get_u8(is_tgt, i + 2) == 0 {
           let m1 = mem_get_i64(bc_meta, i + 1);
           let m2 = mem_get_i64(bc_meta, i + 2);
-          if bit_and(m1, 255) == 5 && bit_and(m2, 255) == 10
-            && shr(m1, 24) == ln0 && shr(m2, 24) == ln0
-          {
-            let y = mem_get_i64(bc_imm, i + 1);
-            if y >= 0 && y < 4096 {
-              mem_set_i64(bc_meta, i, bit_or(49, bit_or(shl(x, 8), shl(ln0, 24))));
-              mem_set_i64(bc_imm, i, y);
-              fused = fused + 1;
-              i = i + 3;
-              continue;
+          let op1_3 = bit_and(m1, 255);
+          let op2_3 = bit_and(m2, 255);
+          if shr(m1, 24) == ln0 && shr(m2, 24) == ln0 {
+            if op1_3 == 5 && op2_3 == 10 {
+              let y = mem_get_i64(bc_imm, i + 1);
+              if y >= 0 && y < 4096 {
+                mem_set_i64(bc_meta, i, bit_or(49, bit_or(shl(x, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, y);
+                fused = fused + 1;
+                i = i + 3;
+                continue;
+              }
+            }
+            // LOAD_LOC x; PUSH_I64 k; ADD(10)/SUB(11) -> op=59 ADD_LOC_IMM_PUSH
+            if op1_3 == 1 && (op2_3 == 10 || op2_3 == 11) {
+              let k_raw3 = mem_get_i64(bc_imm, i + 1);
+              if op2_3 == 10 || k_raw3 != -9223372036854775807 - 1 {
+                let mut k3 = k_raw3;
+                if op2_3 == 11 { k3 = 0 - k_raw3; }
+                mem_set_i64(bc_meta, i, bit_or(59, bit_or(shl(x, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, k3);
+                fused = fused + 1;
+                i = i + 3;
+                continue;
+              }
+            }
+            // LOAD_LOC x; LOAD_LOC y; CALL_INT(15|90, aux=2) -> op=60 MEM_GET_LOC2
+            if x < 256 && op1_3 == 5 && op2_3 == 42 && bit_and(shr(m2, 8), 65535) == 2 {
+              let imm2_3 = mem_get_i64(bc_imm, i + 2);
+              let y3 = mem_get_i64(bc_imm, i + 1);
+              if (imm2_3 == 15 || imm2_3 == 90) && y3 >= 0 && y3 < 256 {
+                let aux60 = bit_or(x, shl(y3, 8));
+                mem_set_i64(bc_meta, i, bit_or(60, bit_or(shl(aux60, 8), shl(ln0, 24))));
+                mem_set_i64(bc_imm, i, 0);
+                fused = fused + 1;
+                i = i + 3;
+                continue;
+              }
             }
           }
         }
+      }
+    } else if op0 == 42 {
+      let aux0 = bit_and(shr(m0, 8), 65535);
+      let imm0 = mem_get_i64(bc_imm, i);
+      if aux0 == 2 && (imm0 == 15 || imm0 == 90) {
+        mem_set_i64(bc_meta, i, bit_or(56, shl(ln0, 24)));
+        fused = fused + 1;
+        i = i + 1;
+        continue;
+      }
+      if aux0 == 3 && (imm0 == 16 || imm0 == 91) {
+        if i + 1 < bcnt && mem_get_u8(is_tgt, i + 1) == 0 {
+          let m1 = mem_get_i64(bc_meta, i + 1);
+          if bit_and(m1, 255) == 3 && shr(m1, 24) == ln0 {
+            mem_set_i64(bc_meta, i, bit_or(57, bit_or(shl(1, 8), shl(ln0, 24))));
+            fused = fused + 1;
+            i = i + 2;
+            continue;
+          }
+        }
+        mem_set_i64(bc_meta, i, bit_or(57, shl(ln0, 24)));
+        fused = fused + 1;
+        i = i + 1;
+        continue;
       }
     }
     i = i + 1;
@@ -2076,8 +2166,12 @@ pub fn vp_load_snb(path: i64, expect_h1: i64, expect_h2: i64) -> i64 effects { f
     if bop == 52 && (bi < 0 || bi >= ecnt) { bad_snb = 1; }
     if (bop == 5 || bop == 6 || bop == 47) && (bi < 0 || bi >= 4096) { bad_snb = 1; }
     if bop == 48 && (bit_and(shr(bm, 8), 65535) >= 4096) { bad_snb = 1; }
-    if bop == 49 && (bit_and(shr(bm, 8), 65535) >= 4096 || bi < 0 || bi >= 4096) { bad_snb = 1; }
+    if (bop == 49 || bop == 58) && (bit_and(shr(bm, 8), 65535) >= 4096 || bi < 0 || bi >= 4096) { bad_snb = 1; }
     if (bop == 50 || bop == 51) && (bi < 0 || bi > bcnt) { bad_snb = 1; }
+    if bop == 55 && (i + 3 >= bcnt || bit_and(shr(bm, 8), 8191) >= 4096) { bad_snb = 1; }
+    if bop == 57 && bit_and(shr(bm, 8), 65535) == 1 && i + 1 >= bcnt { bad_snb = 1; }
+    if bop == 59 && (i + 2 >= bcnt || bit_and(shr(bm, 8), 65535) >= 4096) { bad_snb = 1; }
+    if bop == 60 && i + 2 >= bcnt { bad_snb = 1; }
     mem_set_i64(mem_get_i64(vp, 0), i, bm);
     mem_set_i64(mem_get_i64(vp, 1), i, bi);
     i = i + 1;
@@ -3279,31 +3373,18 @@ pub fn vm_exec_intrinsic(vm: i64, bid: i64, argc: i64, args: i64, line: i64, fid
   return 0;
 }
 
-// ===================== 핵심 스택 VM 실행 루프 =====================
+// ===================== 핵심 스택 VM 실행 루프 (무복제 균형 이진 디스패치 + 단일 가드 + 레지스터 압력 최소화) =====================
 
 pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let vp = mem_get_i64(vm, 0);
   let bc_meta = mem_get_i64(vp, 0);
   let bc_imm = mem_get_i64(vp, 1);
   let bcnt = mem_get_i64(vp, 2);
-  let fn_entry = mem_get_i64(vp, 5);
-  let fn_locs = mem_get_i64(vp, 7);
-  let fn_caps = mem_get_i64(vp, 57);
-  let pool = mem_get_i64(vp, 13);
-
   let st = mem_get_i64(vm, 1);
-  let f_pc = mem_get_i64(vm, 3);
-  let f_bp = mem_get_i64(vm, 4);
-  let f_fn = mem_get_i64(vm, 5);
   let locs = mem_get_i64(vm, 7);
-  let max_st = mem_get_i64(vm, 9);
   let args_tmp = mem_alloc(128);
-  let vm_fn_tag = shl(1, 61);
 
-  let fcnt_v = mem_get_i64(vp, 11);
-  let ecnt_v = mem_get_i64(vp, 44);
-  let slen_v = mem_get_i64(vp, 14);
-  if entry_fid < 0 || entry_fid >= fcnt_v {
+  if entry_fid < 0 || entry_fid >= mem_get_i64(vp, 11) {
     vm_trap(vm, 101, 0, 0, 0, entry_fid);
     mem_free(args_tmp);
     return mem_get_i64(vm, 18);
@@ -3312,7 +3393,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
   let mut fp = 1;
   let mut bp = 0;
   let mut cur_fn = entry_fid;
-  let mut pc = mem_get_i64(fn_entry, entry_fid);
+  let mut pc = mem_get_i64(mem_get_i64(vp, 5), entry_fid);
   let mut steps = mem_get_i64(vm, 8);
 
   if mem_get_i64(vm, 38) != 0 {
@@ -3324,9 +3405,9 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
     bp = mem_get_i64(vm, 43);
     cur_fn = mem_get_i64(vm, 44);
   } else {
-    mem_set_i64(f_pc, 0, -1);
-    mem_set_i64(f_bp, 0, 0);
-    mem_set_i64(f_fn, 0, entry_fid);
+    mem_set_i64(mem_get_i64(vm, 3), 0, -1);
+    mem_set_i64(mem_get_i64(vm, 4), 0, 0);
+    mem_set_i64(mem_get_i64(vm, 5), 0, entry_fid);
 
     let mut ai = 0;
     while ai < arg_cnt && ai < 32 {
@@ -3335,290 +3416,465 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
     }
   }
 
-  let dbg_m = mem_get_i64(vm, 36);
-  let dbg_bp = mem_get_i64(vm, 37);
-  let dbg_stln = mem_get_i64(vm, 45);
+  let mut has_guard = 0;
+  if mem_get_i64(vm, 36) != 0 || mem_get_i64(vm, 9) > 0 { has_guard = 1; }
+  let allow_mem = bit_and(mem_get_i64(vm, 10), 64);
+  let mut mru_base = 0;
+  let mut mru_end = 0;
+  let mut trap_code = 0;
 
-  while pc >= 0 && pc < bcnt && mem_get_i64(vm, 18) == 0 {
-    if dbg_m != 0 {
-      let cur_ln = shr(mem_get_i64(bc_meta, pc), 24);
-      if cur_ln > 0 && cur_ln != dbg_stln {
-        if dbg_m == 2 || (dbg_m == 1 && dbg_bp > 0 && cur_ln == dbg_bp) {
-          mem_set_i64(vm, 38, 1);
-          mem_set_i64(vm, 39, cur_ln);
-          mem_set_i64(vm, 40, pc);
-          mem_set_i64(vm, 41, sp);
-          mem_set_i64(vm, 42, fp);
-          mem_set_i64(vm, 43, bp);
-          mem_set_i64(vm, 44, cur_fn);
+  if mem_get_i64(vm, 18) == 0 {
+    while pc >= 0 && pc < bcnt {
+      if has_guard != 0 {
+        let dbg_m = mem_get_i64(vm, 36);
+        if dbg_m != 0 {
+          let cur_ln = shr(mem_get_i64(bc_meta, pc), 24);
+          if cur_ln > 0 && cur_ln != mem_get_i64(vm, 45) {
+            let dbg_bp = mem_get_i64(vm, 37);
+            if dbg_m == 2 || (dbg_m == 1 && dbg_bp > 0 && cur_ln == dbg_bp) {
+              mem_set_i64(vm, 38, 1);
+              mem_set_i64(vm, 39, cur_ln);
+              mem_set_i64(vm, 40, pc);
+              mem_set_i64(vm, 41, sp);
+              mem_set_i64(vm, 42, fp);
+              mem_set_i64(vm, 43, bp);
+              mem_set_i64(vm, 44, cur_fn);
+              break;
+            }
+          }
+        }
+        let max_st = mem_get_i64(vm, 9);
+        if max_st > 0 && steps + 1 > max_st {
+          steps = steps + 1;
+          pc = pc + 1;
+          trap_code = 104;
           break;
         }
       }
-    }
-    steps = steps + 1;
-    if max_st > 0 && steps > max_st {
-      vm_trap(vm, 104, shr(mem_get_i64(bc_meta, pc), 24), 0, 0, cur_fn);
-      break;
-    }
-    let meta = mem_get_i64(bc_meta, pc);
-    let imm = mem_get_i64(bc_imm, pc);
-    let op = bit_and(meta, 255);
-    let aux = bit_and(shr(meta, 8), 65535);
-    let ln = shr(meta, 24);
-    pc = pc + 1;
+      steps = steps + 1;
+      let meta = mem_get_i64(bc_meta, pc);
+      let op = bit_and(meta, 255);
+      pc = pc + 1;
 
-    if op == 1 { // PUSH_I64
-      if sp >= 32760 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, imm); sp = sp + 1;
-    } else if op == 2 { // PUSH_STR
-      if sp >= 32760 || imm < 0 || imm >= slen_v { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, pool + imm); sp = sp + 1;
-    } else if op == 3 { // POP
-      if sp > 0 { sp = sp - 1; }
-    } else if op == 4 { // DUP
-      if sp < 1 || sp >= 32760 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, mem_get_i64(st, sp - 1)); sp = sp + 1;
-    } else if op == 5 { // LOAD_LOC
-      let li = bp + imm;
-      if sp >= 32760 || li < 0 || li >= 131072 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, mem_get_i64(locs, li)); sp = sp + 1;
-    } else if op == 6 { // STORE_LOC
-      let li = bp + imm;
-      if sp < 1 || li < 0 || li >= 131072 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      sp = sp - 1;
-      mem_set_i64(locs, li, mem_get_i64(st, sp));
-    } else if op == 47 { // ADDR_LOC (&x)
-      let li = bp + imm;
-      if sp >= 32760 || li < 0 || li >= 131072 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, locs + li * 8); sp = sp + 1;
-    } else if op == 48 { // ADD_LOC_IMM (v5.0 슈퍼인스트럭션)
-      let li = bp + aux;
-      if li < 0 || li >= 131072 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(locs, li, mem_get_i64(locs, li) + imm);
-      pc = pc + 3;
-    } else if op == 49 { // ADD_LOC_LOC (v5.0 슈퍼인스트럭션)
-      let li1 = bp + aux;
-      let li2 = bp + imm;
-      if sp >= 32760 || li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, mem_get_i64(locs, li1) + mem_get_i64(locs, li2));
-      sp = sp + 1;
-      pc = pc + 2;
-    } else if op == 50 { // BLT_LOC_LOC_JZ (v5.1 비교-분기 슈퍼인스트럭션)
-      let li1 = bp + bit_and(aux, 255);
-      let li2 = bp + shr(aux, 8);
-      if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 || imm < 0 || imm > bcnt { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      if mem_get_i64(locs, li1) < mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = imm; }
-    } else if op == 51 { // BLE_LOC_LOC_JZ (v5.1 비교-분기 슈퍼인스트럭션)
-      let li1 = bp + bit_and(aux, 255);
-      let li2 = bp + shr(aux, 8);
-      if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 || imm < 0 || imm > bcnt { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      if mem_get_i64(locs, li1) <= mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = imm; }
-    } else if op >= 10 && op <= 35 {
-      if (op == 15 && sp < 1) || (op != 15 && sp < 2) { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      if op == 10 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) + mem_get_i64(st, sp)); }
-      else if op == 11 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) - mem_get_i64(st, sp)); }
-      else if op == 12 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) * mem_get_i64(st, sp)); }
-      else if op == 13 { // DIV (0 및 i64::MIN / -1 가드)
-        sp = sp - 1;
-        let d = mem_get_i64(st, sp);
-        if d == 0 { vm_trap(vm, 102, ln, 0, 0, cur_fn); break; }
-        let lhs_d = mem_get_i64(st, sp - 1);
-        if !(d == -1 && lhs_d == -9223372036854775807 - 1) { mem_set_i64(st, sp - 1, lhs_d / d); }
-      } else if op == 14 { // MOD
-        sp = sp - 1;
-        let d = mem_get_i64(st, sp);
-        if d == 0 { vm_trap(vm, 102, ln, 0, 0, cur_fn); break; }
-        let lhs_d = mem_get_i64(st, sp - 1);
-        if d == -1 && lhs_d == -9223372036854775807 - 1 { mem_set_i64(st, sp - 1, 0); }
-        else { mem_set_i64(st, sp - 1, lhs_d % d); }
-      } else if op == 15 { mem_set_i64(st, sp - 1, 0 - mem_get_i64(st, sp - 1)); }
-      else if op == 16 { sp = sp - 1; mem_set_i64(st, sp - 1, bit_and(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 17 { sp = sp - 1; mem_set_i64(st, sp - 1, bit_or(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 18 { sp = sp - 1; mem_set_i64(st, sp - 1, bit_xor(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 19 { sp = sp - 1; mem_set_i64(st, sp - 1, shl(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 20 { sp = sp - 1; mem_set_i64(st, sp - 1, shr(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 21 { sp = sp - 1; mem_set_i64(st, sp - 1, f64_add(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 22 { sp = sp - 1; mem_set_i64(st, sp - 1, f64_sub(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 23 { sp = sp - 1; mem_set_i64(st, sp - 1, f64_mul(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 24 { sp = sp - 1; mem_set_i64(st, sp - 1, f64_div(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 25 { sp = sp - 1; mem_set_i64(st, sp - 1, f64_lt(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 26 { sp = sp - 1; mem_set_i64(st, sp - 1, f64_eq(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
-      else if op == 27 { // f64 <=
-        sp = sp - 1;
-        let fa = mem_get_i64(st, sp - 1); let fb = mem_get_i64(st, sp);
-        if f64_lt(fa, fb) != 0 || f64_eq(fa, fb) != 0 { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); }
-      } else if op == 28 { // f64 >
-        sp = sp - 1;
-        mem_set_i64(st, sp - 1, f64_lt(mem_get_i64(st, sp), mem_get_i64(st, sp - 1)));
-      } else if op == 29 { // f64 >=
-        sp = sp - 1;
-        let fa = mem_get_i64(st, sp - 1); let fb = mem_get_i64(st, sp);
-        if f64_lt(fb, fa) != 0 || f64_eq(fa, fb) != 0 { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); }
-      } else if op == 30 { sp = sp - 1; if mem_get_i64(st, sp - 1) == mem_get_i64(st, sp) { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
-      else if op == 31 { sp = sp - 1; if mem_get_i64(st, sp - 1) != mem_get_i64(st, sp) { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
-      else if op == 32 { sp = sp - 1; if mem_get_i64(st, sp - 1) < mem_get_i64(st, sp) { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
-      else if op == 33 { sp = sp - 1; if mem_get_i64(st, sp - 1) <= mem_get_i64(st, sp) { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
-      else if op == 34 { sp = sp - 1; if mem_get_i64(st, sp - 1) > mem_get_i64(st, sp) { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
-      else if op == 35 { sp = sp - 1; if mem_get_i64(st, sp - 1) >= mem_get_i64(st, sp) { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
-    } else if op == 36 {
-      if sp < 1 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      if mem_get_i64(st, sp - 1) == 0 { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); }
-    } else if op == 37 {
-      if imm < 0 || imm > bcnt { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      pc = imm;
-    } else if op == 38 {
-      if sp < 1 || imm < 0 || imm > bcnt { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      sp = sp - 1; if mem_get_i64(st, sp) == 0 { pc = imm; }
-    } else if op == 39 {
-      if sp < 1 || imm < 0 || imm > bcnt { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      sp = sp - 1; if mem_get_i64(st, sp) != 0 { pc = imm; }
-    } else if op == 40 { // CALL
-      if fp >= 1020 || imm < 0 || imm >= fcnt_v || sp < aux { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let nbp = bp + mem_get_i64(fn_locs, cur_fn) + 2;
-      if nbp + mem_get_i64(fn_locs, imm) + 8 >= 131000 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(f_pc, fp, pc);
-      mem_set_i64(f_bp, fp, bp);
-      mem_set_i64(f_fn, fp, cur_fn);
-      fp = fp + 1;
-      let mut k = aux - 1;
-      while k >= 0 {
-        sp = sp - 1;
-        mem_set_i64(locs, nbp + k, mem_get_i64(st, sp));
-        k = k - 1;
-      }
-      bp = nbp;
-      cur_fn = imm;
-      pc = mem_get_i64(fn_entry, imm);
-    } else if op == 41 { // RET
-      if sp < 1 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let rv = mem_get_i64(st, sp - 1);
-      sp = sp - 1;
-      fp = fp - 1;
-      if fp <= 0 {
-        mem_set_i64(vm, 23, rv);
-        break;
-      }
-      pc = mem_get_i64(f_pc, fp);
-      bp = mem_get_i64(f_bp, fp);
-      cur_fn = mem_get_i64(f_fn, fp);
-      if sp >= 32760 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(st, sp, rv); sp = sp + 1;
-    } else if op == 42 { // CALL_INT (+ VM 태그 fn_addr 간접 콜백 프레임 직결)
-      if sp < aux || sp >= 32760 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let mut k = aux - 1;
-      while k >= 0 {
-        sp = sp - 1;
-        if k < 16 { mem_set_i64(args_tmp, k, mem_get_i64(st, sp)); }
-        k = k - 1;
-      }
-      let is_dll_call = (imm >= 29 && imm <= 33) || (imm >= 45 && imm <= 48) || (imm >= 92 && imm <= 95);
-      if is_dll_call != 0 && aux >= 1 && bit_and(mem_get_i64(args_tmp, 0), vm_fn_tag) != 0 {
-        let tfid = bit_and(mem_get_i64(args_tmp, 0), 65535);
-        let nargs = aux - 1;
-        if fp >= 1020 || tfid < 0 || tfid >= fcnt_v { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-        let nbp_i = bp + mem_get_i64(fn_locs, cur_fn) + 2;
-        if nbp_i + mem_get_i64(fn_locs, tfid) + 8 >= 131000 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-        mem_set_i64(f_pc, fp, pc);
-        mem_set_i64(f_bp, fp, bp);
-        mem_set_i64(f_fn, fp, cur_fn);
-        fp = fp + 1;
-        let mut ak = 0;
-        while ak < nargs && ak < 15 {
-          mem_set_i64(locs, nbp_i + ak, mem_get_i64(args_tmp, ak + 1));
-          ak = ak + 1;
+      if op >= 48 {
+        if op >= 54 {
+          if op >= 58 {
+            if op == 58 { // ADD_LOC_LOC_STORE (v5.2 로컬 누적 슈퍼인스트럭션)
+              let li1 = bp + bit_and(shr(meta, 8), 65535);
+              let li2 = bp + mem_get_i64(bc_imm, pc - 1);
+              if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { trap_code = 101; break; }
+              mem_set_i64(locs, li1, mem_get_i64(locs, li1) + mem_get_i64(locs, li2));
+              pc = pc + 3;
+            } else if op == 59 { // ADD_LOC_IMM_PUSH (v5.3 로컬+상수 푸시 슈퍼인스트럭션)
+              let li = bp + bit_and(shr(meta, 8), 65535);
+              if sp >= 32760 || li < 0 || li >= 131072 { trap_code = 101; break; }
+              mem_set_i64(st, sp, mem_get_i64(locs, li) + mem_get_i64(bc_imm, pc - 1));
+              sp = sp + 1;
+              pc = pc + 2;
+            } else { // op == 60 MEM_GET_LOC2 (v5.3 0-스택 MRU 레지스터 가드 직결 배열 읽기)
+              let aux = bit_and(shr(meta, 8), 65535);
+              let li1 = bp + bit_and(aux, 255);
+              let li2 = bp + shr(aux, 8);
+              if sp >= 32760 || li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { trap_code = 101; break; }
+              if allow_mem == 0 {
+                vm_eff_check(vm, 64, shr(meta, 24), cur_fn);
+                break;
+              }
+              let ptr_g = mem_get_i64(locs, li1);
+              let idx_g = mem_get_i64(locs, li2);
+              if idx_g < 0 || idx_g > 67108864 { trap_code = 109; break; }
+              let boff_g = idx_g * 8;
+              if !(mru_base != 0 && ptr_g >= mru_base && ptr_g < mru_end && (ptr_g - mru_base) + boff_g + 8 <= mru_end - mru_base) {
+                if vm_heap_check(vm, ptr_g, boff_g, 8, shr(meta, 24), cur_fn) != 0 { break; }
+                let mru_r = mem_get_i64(vm, 51);
+                if mru_r >= 0 && mru_r < mem_get_i64(vm, 27) && mem_get_i64(mem_get_i64(vm, 30), mru_r) == 1 {
+                  mru_base = mem_get_i64(mem_get_i64(vm, 28), mru_r);
+                  mru_end = mru_base + mem_get_i64(mem_get_i64(vm, 29), mru_r);
+                }
+              }
+              mem_set_i64(st, sp, mem_get_i64(ptr_g, idx_g));
+              sp = sp + 1;
+              pc = pc + 2;
+            }
+          } else if op == 55 { // BLT/BLE_LOC_IMM_JZ (v5.2 상수 비교-분기 슈퍼인스트럭션)
+            let aux = bit_and(shr(meta, 8), 65535);
+            let li = bp + bit_and(aux, 4095);
+            if li < 0 || li >= 131072 || pc + 2 >= bcnt { trap_code = 101; break; }
+            let dst = mem_get_i64(bc_imm, pc + 2);
+            if dst < 0 || dst > bcnt { trap_code = 101; break; }
+            let lv = mem_get_i64(locs, li);
+            let kv = mem_get_i64(bc_imm, pc - 1);
+            if bit_and(aux, 8192) == 0 {
+              if lv < kv { pc = pc + 3; } else { pc = dst; }
+            } else {
+              if lv <= kv { pc = pc + 3; } else { pc = dst; }
+            }
+          } else if op == 57 { // MEM_SET_I64_FAST (v5.3 레지스터 MRU 가드 직결 쓰기 + POP 융합)
+            if sp < 3 { trap_code = 101; break; }
+            if allow_mem == 0 {
+              vm_eff_check(vm, 64, shr(meta, 24), cur_fn);
+              break;
+            }
+            let val_s = mem_get_i64(st, sp - 1);
+            let idx_s = mem_get_i64(st, sp - 2);
+            let ptr_s = mem_get_i64(st, sp - 3);
+            if idx_s < 0 || idx_s > 67108864 { trap_code = 109; break; }
+            let boff_s = idx_s * 8;
+            if !(mru_base != 0 && ptr_s >= mru_base && ptr_s < mru_end && (ptr_s - mru_base) + boff_s + 8 <= mru_end - mru_base) {
+              if vm_heap_check_rw(vm, ptr_s, boff_s, 8, 1, shr(meta, 24), cur_fn) != 0 { break; }
+              let mru_sr = mem_get_i64(vm, 51);
+              if mru_sr >= 0 && mru_sr < mem_get_i64(vm, 27) && mem_get_i64(mem_get_i64(vm, 30), mru_sr) == 1 {
+                mru_base = mem_get_i64(mem_get_i64(vm, 28), mru_sr);
+                mru_end = mru_base + mem_get_i64(mem_get_i64(vm, 29), mru_sr);
+              }
+            }
+            mem_set_i64(ptr_s, idx_s, val_s);
+            if bit_and(shr(meta, 8), 65535) == 1 {
+              sp = sp - 3;
+              pc = pc + 1;
+            } else {
+              sp = sp - 2;
+              mem_set_i64(st, sp - 1, 0);
+            }
+          } else if op == 56 { // MEM_GET_I64_FAST (v5.3 레지스터 MRU 가드 직결 읽기)
+            if sp < 2 { trap_code = 101; break; }
+            if allow_mem == 0 {
+              vm_eff_check(vm, 64, shr(meta, 24), cur_fn);
+              break;
+            }
+            let idx_m = mem_get_i64(st, sp - 1);
+            let ptr_m = mem_get_i64(st, sp - 2);
+            if idx_m < 0 || idx_m > 67108864 { trap_code = 109; break; }
+            let boff_m = idx_m * 8;
+            if !(mru_base != 0 && ptr_m >= mru_base && ptr_m < mru_end && (ptr_m - mru_base) + boff_m + 8 <= mru_end - mru_base) {
+              if vm_heap_check(vm, ptr_m, boff_m, 8, shr(meta, 24), cur_fn) != 0 { break; }
+              let mru_mr = mem_get_i64(vm, 51);
+              if mru_mr >= 0 && mru_mr < mem_get_i64(vm, 27) && mem_get_i64(mem_get_i64(vm, 30), mru_mr) == 1 {
+                mru_base = mem_get_i64(mem_get_i64(vm, 28), mru_mr);
+                mru_end = mru_base + mem_get_i64(mem_get_i64(vm, 29), mru_mr);
+              }
+            }
+            sp = sp - 1;
+            mem_set_i64(st, sp - 1, mem_get_i64(ptr_m, idx_m));
+          } else { // op == 54 TAIL_CALL (O(1) 스택 프레임 재사용 꼬리 호출, 1~2인자 패스트패스)
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            let aux = bit_and(shr(meta, 8), 65535);
+            if imm < 0 || imm >= mem_get_i64(vp, 11) || sp < aux { trap_code = 101; break; }
+            if bp + mem_get_i64(mem_get_i64(vp, 7), imm) + 8 >= 131000 { trap_code = 101; break; }
+            if aux == 2 {
+              sp = sp - 2;
+              mem_set_i64(locs, bp + 1, mem_get_i64(st, sp + 1));
+              mem_set_i64(locs, bp, mem_get_i64(st, sp));
+            } else if aux == 1 {
+              sp = sp - 1;
+              mem_set_i64(locs, bp, mem_get_i64(st, sp));
+            } else {
+              let mut kt = aux - 1;
+              while kt >= 0 {
+                sp = sp - 1;
+                mem_set_i64(locs, bp + kt, mem_get_i64(st, sp));
+                kt = kt - 1;
+              }
+            }
+            cur_fn = imm;
+            pc = mem_get_i64(mem_get_i64(vp, 5), imm);
+          }
+        } else {
+          if op == 48 { // ADD_LOC_IMM (v5.0 슈퍼인스트럭션)
+            let li = bp + bit_and(shr(meta, 8), 65535);
+            if li < 0 || li >= 131072 { trap_code = 101; break; }
+            mem_set_i64(locs, li, mem_get_i64(locs, li) + mem_get_i64(bc_imm, pc - 1));
+            pc = pc + 3;
+          } else if op == 50 { // BLT_LOC_LOC_JZ (v5.1 비교-분기 슈퍼인스트럭션)
+            let aux = bit_and(shr(meta, 8), 65535);
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            let li1 = bp + bit_and(aux, 255);
+            let li2 = bp + shr(aux, 8);
+            if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 || imm < 0 || imm > bcnt { trap_code = 101; break; }
+            if mem_get_i64(locs, li1) < mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = imm; }
+          } else if op == 51 { // BLE_LOC_LOC_JZ (v5.1 비교-분기 슈퍼인스트럭션)
+            let aux = bit_and(shr(meta, 8), 65535);
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            let li1 = bp + bit_and(aux, 255);
+            let li2 = bp + shr(aux, 8);
+            if li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 || imm < 0 || imm > bcnt { trap_code = 101; break; }
+            if mem_get_i64(locs, li1) <= mem_get_i64(locs, li2) { pc = pc + 3; } else { pc = imm; }
+          } else if op == 49 { // ADD_LOC_LOC (v5.0 슈퍼인스트럭션)
+            let li1 = bp + bit_and(shr(meta, 8), 65535);
+            let li2 = bp + mem_get_i64(bc_imm, pc - 1);
+            if sp >= 32760 || li1 < 0 || li1 >= 131072 || li2 < 0 || li2 >= 131072 { trap_code = 101; break; }
+            mem_set_i64(st, sp, mem_get_i64(locs, li1) + mem_get_i64(locs, li2));
+            sp = sp + 1;
+            pc = pc + 2;
+          } else if op == 52 { // CALL_EXT (extern "C" 동적 DLL 심볼 직결)
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            let aux = bit_and(shr(meta, 8), 65535);
+            let ln = shr(meta, 24);
+            if sp < aux || sp >= 32760 || imm < 0 || imm >= mem_get_i64(vp, 44) { trap_code = 101; break; }
+            let mut ke = aux - 1;
+            while ke >= 0 {
+              sp = sp - 1;
+              if ke < 16 { mem_set_i64(args_tmp, ke, mem_get_i64(st, sp)); }
+              ke = ke - 1;
+            }
+            if vm_eff_check(vm, 32, ln, cur_fn) != 0 { break; }
+            let fn_ptr = vm_resolve_ext(vm, imm, ln, cur_fn);
+            if mem_get_i64(vm, 18) != 0 { break; }
+            let f64m = mem_get_i64(mem_get_i64(vp, 43), imm);
+            let rve = vm_exec_dll_native(vm, fn_ptr, aux, args_tmp, 0, f64m, ln, cur_fn);
+            mru_base = 0; mru_end = 0;
+            if mem_get_i64(vm, 18) != 0 { break; }
+            mem_set_i64(st, sp, rve); sp = sp + 1;
+          } else if op == 53 { // CALL_CLOSURE (렉시컬 클로저 객체 호출)
+            let aux = bit_and(shr(meta, 8), 65535);
+            let ln = shr(meta, 24);
+            if sp < aux + 1 || sp >= 32760 { trap_code = 101; break; }
+            let mut kc = aux - 1;
+            while kc >= 0 {
+              sp = sp - 1;
+              if kc < 16 { mem_set_i64(args_tmp, kc, mem_get_i64(st, sp)); }
+              kc = kc - 1;
+            }
+            sp = sp - 1;
+            let cl_ptr = mem_get_i64(st, sp);
+            if vm_heap_check(vm, cl_ptr, 0, 8, ln, cur_fn) != 0 { break; }
+            let cl_h = mem_get_i64(cl_ptr, 0);
+            if bit_and(cl_h, shl(1, 61)) == 0 { trap_code = 105; break; }
+            let cfid = bit_and(cl_h, 65535);
+            if fp >= 1020 || cfid < 0 || cfid >= mem_get_i64(vp, 11) { trap_code = 101; break; }
+            let ccap = mem_get_i64(mem_get_i64(vp, 57), cfid);
+            if ccap > 0 && vm_heap_check(vm, cl_ptr, 0, (1 + ccap) * 8, ln, cur_fn) != 0 { break; }
+            let fn_locs_c = mem_get_i64(vp, 7);
+            let nbp_c = bp + mem_get_i64(fn_locs_c, cur_fn) + 2;
+            if nbp_c + mem_get_i64(fn_locs_c, cfid) + 8 >= 131000 { trap_code = 101; break; }
+            mem_set_i64(mem_get_i64(vm, 3), fp, pc);
+            mem_set_i64(mem_get_i64(vm, 4), fp, bp);
+            mem_set_i64(mem_get_i64(vm, 5), fp, cur_fn);
+            fp = fp + 1;
+            let mut ck = 0;
+            while ck < aux && ck < 16 {
+              mem_set_i64(locs, nbp_c + ck, mem_get_i64(args_tmp, ck));
+              ck = ck + 1;
+            }
+            let mut ci = 0;
+            while ci < ccap {
+              mem_set_i64(locs, nbp_c + aux + ci, mem_get_i64(cl_ptr, 1 + ci));
+              ci = ci + 1;
+            }
+            bp = nbp_c;
+            cur_fn = cfid;
+            pc = mem_get_i64(mem_get_i64(vp, 5), cfid);
+          }
         }
-        bp = nbp_i;
-        cur_fn = tfid;
-        pc = mem_get_i64(fn_entry, tfid);
-      } else {
-        let rv = vm_exec_intrinsic(vm, imm, aux, args_tmp, ln, cur_fn);
-        mem_set_i64(st, sp, rv); sp = sp + 1;
+      } else if op < 10 {
+        if op == 5 { // LOAD_LOC
+          let li = bp + mem_get_i64(bc_imm, pc - 1);
+          if sp >= 32760 || li < 0 || li >= 131072 { trap_code = 101; break; }
+          mem_set_i64(st, sp, mem_get_i64(locs, li)); sp = sp + 1;
+        } else if op == 1 { // PUSH_I64
+          if sp >= 32760 { trap_code = 101; break; }
+          mem_set_i64(st, sp, mem_get_i64(bc_imm, pc - 1)); sp = sp + 1;
+        } else if op == 6 { // STORE_LOC
+          let li = bp + mem_get_i64(bc_imm, pc - 1);
+          if sp < 1 || li < 0 || li >= 131072 { trap_code = 101; break; }
+          sp = sp - 1;
+          mem_set_i64(locs, li, mem_get_i64(st, sp));
+        } else if op == 3 { // POP
+          if sp > 0 { sp = sp - 1; }
+        } else if op == 4 { // DUP
+          if sp < 1 || sp >= 32760 { trap_code = 101; break; }
+          mem_set_i64(st, sp, mem_get_i64(st, sp - 1)); sp = sp + 1;
+        } else if op == 2 { // PUSH_STR
+          let imm = mem_get_i64(bc_imm, pc - 1);
+          if sp >= 32760 || imm < 0 || imm >= mem_get_i64(vp, 14) { trap_code = 101; break; }
+          mem_set_i64(st, sp, mem_get_i64(vp, 13) + imm); sp = sp + 1;
+        }
+      } else if op >= 36 {
+        if op < 42 {
+          if op == 37 { // JMP
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            if imm < 0 || imm > bcnt { trap_code = 101; break; }
+            pc = imm;
+          } else if op == 38 { // JZ
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            if sp < 1 || imm < 0 || imm > bcnt { trap_code = 101; break; }
+            sp = sp - 1; if mem_get_i64(st, sp) == 0 { pc = imm; }
+          } else if op == 40 { // CALL
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            let aux = bit_and(shr(meta, 8), 65535);
+            if fp >= 1020 || imm < 0 || imm >= mem_get_i64(vp, 11) || sp < aux { trap_code = 101; break; }
+            let fn_locs_v = mem_get_i64(vp, 7);
+            let nbp = bp + mem_get_i64(fn_locs_v, cur_fn) + 2;
+            if nbp + mem_get_i64(fn_locs_v, imm) + 8 >= 131000 { trap_code = 101; break; }
+            mem_set_i64(mem_get_i64(vm, 3), fp, pc);
+            mem_set_i64(mem_get_i64(vm, 4), fp, bp);
+            mem_set_i64(mem_get_i64(vm, 5), fp, cur_fn);
+            fp = fp + 1;
+            if aux == 1 {
+              sp = sp - 1;
+              mem_set_i64(locs, nbp, mem_get_i64(st, sp));
+            } else if aux == 2 {
+              sp = sp - 2;
+              mem_set_i64(locs, nbp + 1, mem_get_i64(st, sp + 1));
+              mem_set_i64(locs, nbp, mem_get_i64(st, sp));
+            } else {
+              let mut k = aux - 1;
+              while k >= 0 {
+                sp = sp - 1;
+                mem_set_i64(locs, nbp + k, mem_get_i64(st, sp));
+                k = k - 1;
+              }
+            }
+            bp = nbp;
+            cur_fn = imm;
+            pc = mem_get_i64(mem_get_i64(vp, 5), imm);
+          } else if op == 41 { // RET
+            if sp < 1 { trap_code = 101; break; }
+            let rv = mem_get_i64(st, sp - 1);
+            sp = sp - 1;
+            fp = fp - 1;
+            if fp <= 0 {
+              mem_set_i64(vm, 23, rv);
+              break;
+            }
+            if sp >= 32760 { trap_code = 101; break; }
+            pc = mem_get_i64(mem_get_i64(vm, 3), fp);
+            bp = mem_get_i64(mem_get_i64(vm, 4), fp);
+            cur_fn = mem_get_i64(mem_get_i64(vm, 5), fp);
+            mem_set_i64(st, sp, rv); sp = sp + 1;
+          } else if op == 39 { // JNZ
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            if sp < 1 || imm < 0 || imm > bcnt { trap_code = 101; break; }
+            sp = sp - 1; if mem_get_i64(st, sp) != 0 { pc = imm; }
+          } else { // op == 36 NOT
+            if sp < 1 { trap_code = 101; break; }
+            if mem_get_i64(st, sp - 1) == 0 { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); }
+          }
+        } else {
+          if op == 42 { // CALL_INT (+ VM 태그 fn_addr 간접 콜백 프레임 직결)
+            let imm = mem_get_i64(bc_imm, pc - 1);
+            let aux = bit_and(shr(meta, 8), 65535);
+            if sp < aux || sp >= 32760 { trap_code = 101; break; }
+            let mut k = aux - 1;
+            while k >= 0 {
+              sp = sp - 1;
+              if k < 16 { mem_set_i64(args_tmp, k, mem_get_i64(st, sp)); }
+              k = k - 1;
+            }
+            let is_dll_call = (imm >= 29 && imm <= 33) || (imm >= 45 && imm <= 48) || (imm >= 92 && imm <= 95);
+            if is_dll_call != 0 && aux >= 1 && bit_and(mem_get_i64(args_tmp, 0), shl(1, 61)) != 0 {
+              let tfid = bit_and(mem_get_i64(args_tmp, 0), 65535);
+              let nargs = aux - 1;
+              if fp >= 1020 || tfid < 0 || tfid >= mem_get_i64(vp, 11) { trap_code = 101; break; }
+              let fn_locs_i = mem_get_i64(vp, 7);
+              let nbp_i = bp + mem_get_i64(fn_locs_i, cur_fn) + 2;
+              if nbp_i + mem_get_i64(fn_locs_i, tfid) + 8 >= 131000 { trap_code = 101; break; }
+              mem_set_i64(mem_get_i64(vm, 3), fp, pc);
+              mem_set_i64(mem_get_i64(vm, 4), fp, bp);
+              mem_set_i64(mem_get_i64(vm, 5), fp, cur_fn);
+              fp = fp + 1;
+              let mut ak = 0;
+              while ak < nargs && ak < 15 {
+                mem_set_i64(locs, nbp_i + ak, mem_get_i64(args_tmp, ak + 1));
+                ak = ak + 1;
+              }
+              bp = nbp_i;
+              cur_fn = tfid;
+              pc = mem_get_i64(mem_get_i64(vp, 5), tfid);
+            } else {
+              let rv = vm_exec_intrinsic(vm, imm, aux, args_tmp, shr(meta, 24), cur_fn);
+              mru_base = 0; mru_end = 0;
+              if mem_get_i64(vm, 18) != 0 { break; }
+              mem_set_i64(st, sp, rv); sp = sp + 1;
+            }
+          } else if op == 45 { // DEREF_I64 (*ptr)
+            if sp < 1 { trap_code = 101; break; }
+            let ptr = mem_get_i64(st, sp - 1);
+            if vm_heap_check(vm, ptr, 0, 8, shr(meta, 24), cur_fn) != 0 { break; }
+            mem_set_i64(st, sp - 1, mem_get_i64(ptr, 0));
+          } else if op == 46 { // STORE_DEREF_I64 (*ptr = val)
+            if sp < 2 { trap_code = 101; break; }
+            sp = sp - 2;
+            let ptr = mem_get_i64(st, sp);
+            let val = mem_get_i64(st, sp + 1);
+            if vm_heap_check_rw(vm, ptr, 0, 8, 1, shr(meta, 24), cur_fn) != 0 { break; }
+            mem_set_i64(ptr, 0, val);
+          } else if op == 47 { // ADDR_LOC (&x)
+            let li = bp + mem_get_i64(bc_imm, pc - 1);
+            if sp >= 32760 || li < 0 || li >= 131072 { trap_code = 101; break; }
+            mem_set_i64(st, sp, locs + li * 8); sp = sp + 1;
+          } else if op == 43 { // ASSERT_REQ
+            if sp < 1 { trap_code = 101; break; }
+            sp = sp - 1;
+            if mem_get_i64(st, sp) == 0 {
+              trap_code = 103;
+              break;
+            }
+          } else if op == 44 {
+            break;
+          }
+        }
+      } else { // 10 <= op <= 35
+        if (op == 15 && sp < 1) || (op != 15 && sp < 2) { trap_code = 101; break; }
+        if op < 21 {
+          if op == 10 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) + mem_get_i64(st, sp)); }
+          else if op == 11 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) - mem_get_i64(st, sp)); }
+          else if op == 12 { sp = sp - 1; mem_set_i64(st, sp - 1, mem_get_i64(st, sp - 1) * mem_get_i64(st, sp)); }
+          else if op == 13 { // DIV (0 및 i64::MIN / -1 가드)
+            sp = sp - 1;
+            let d = mem_get_i64(st, sp);
+            if d == 0 { trap_code = 102; break; }
+            let lhs_d = mem_get_i64(st, sp - 1);
+            if !(d == -1 && lhs_d == -9223372036854775807 - 1) { mem_set_i64(st, sp - 1, lhs_d / d); }
+          } else if op == 14 { // MOD
+            sp = sp - 1;
+            let d = mem_get_i64(st, sp);
+            if d == 0 { trap_code = 102; break; }
+            let lhs_d = mem_get_i64(st, sp - 1);
+            if d == -1 && lhs_d == -9223372036854775807 - 1 { mem_set_i64(st, sp - 1, 0); }
+            else { mem_set_i64(st, sp - 1, lhs_d % d); }
+          } else if op == 15 { mem_set_i64(st, sp - 1, 0 - mem_get_i64(st, sp - 1)); }
+          else if op == 16 { sp = sp - 1; mem_set_i64(st, sp - 1, bit_and(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
+          else if op == 17 { sp = sp - 1; mem_set_i64(st, sp - 1, bit_or(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
+          else if op == 18 { sp = sp - 1; mem_set_i64(st, sp - 1, bit_xor(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
+          else if op == 19 { sp = sp - 1; mem_set_i64(st, sp - 1, shl(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
+          else { sp = sp - 1; mem_set_i64(st, sp - 1, shr(mem_get_i64(st, sp - 1), mem_get_i64(st, sp))); }
+        } else if op >= 30 {
+          sp = sp - 1;
+          let lhs_c = mem_get_i64(st, sp - 1);
+          let rhs_c = mem_get_i64(st, sp);
+          let mut cres = 0;
+          if op == 32 { if lhs_c < rhs_c { cres = 1; } }
+          else if op == 33 { if lhs_c <= rhs_c { cres = 1; } }
+          else if op == 30 { if lhs_c == rhs_c { cres = 1; } }
+          else if op == 31 { if lhs_c != rhs_c { cres = 1; } }
+          else if op == 34 { if lhs_c > rhs_c { cres = 1; } }
+          else { if lhs_c >= rhs_c { cres = 1; } }
+          mem_set_i64(st, sp - 1, cres);
+        } else { // 21 <= op <= 29 (f64 연산)
+          sp = sp - 1;
+          let fa = mem_get_i64(st, sp - 1);
+          let fb = mem_get_i64(st, sp);
+          if op == 21 { mem_set_i64(st, sp - 1, f64_add(fa, fb)); }
+          else if op == 22 { mem_set_i64(st, sp - 1, f64_sub(fa, fb)); }
+          else if op == 23 { mem_set_i64(st, sp - 1, f64_mul(fa, fb)); }
+          else if op == 24 { mem_set_i64(st, sp - 1, f64_div(fa, fb)); }
+          else if op == 25 { mem_set_i64(st, sp - 1, f64_lt(fa, fb)); }
+          else if op == 26 { mem_set_i64(st, sp - 1, f64_eq(fa, fb)); }
+          else if op == 27 { if f64_lt(fa, fb) != 0 || f64_eq(fa, fb) != 0 { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
+          else if op == 28 { mem_set_i64(st, sp - 1, f64_lt(fb, fa)); }
+          else { if f64_lt(fb, fa) != 0 || f64_eq(fa, fb) != 0 { mem_set_i64(st, sp - 1, 1); } else { mem_set_i64(st, sp - 1, 0); } }
+        }
       }
-    } else if op == 52 { // CALL_EXT (extern "C" 동적 DLL 심볼 직결)
-      if sp < aux || sp >= 32760 || imm < 0 || imm >= ecnt_v { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let mut ke = aux - 1;
-      while ke >= 0 {
-        sp = sp - 1;
-        if ke < 16 { mem_set_i64(args_tmp, ke, mem_get_i64(st, sp)); }
-        ke = ke - 1;
-      }
-      if vm_eff_check(vm, 32, ln, cur_fn) != 0 { break; }
-      let fn_ptr = vm_resolve_ext(vm, imm, ln, cur_fn);
-      if mem_get_i64(vm, 18) != 0 { break; }
-      let f64m = mem_get_i64(mem_get_i64(vp, 43), imm);
-      let rve = vm_exec_dll_native(vm, fn_ptr, aux, args_tmp, 0, f64m, ln, cur_fn);
-      mem_set_i64(st, sp, rve); sp = sp + 1;
-    } else if op == 54 { // TAIL_CALL (O(1) 스택 프레임 재사용 꼬리 호출)
-      if imm < 0 || imm >= fcnt_v || sp < aux { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      if bp + mem_get_i64(fn_locs, imm) + 8 >= 131000 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let mut kt = aux - 1;
-      while kt >= 0 {
-        sp = sp - 1;
-        mem_set_i64(locs, bp + kt, mem_get_i64(st, sp));
-        kt = kt - 1;
-      }
-      cur_fn = imm;
-      pc = mem_get_i64(fn_entry, imm);
-    } else if op == 53 { // CALL_CLOSURE (렉시컬 클로저 객체 호출)
-      if sp < aux + 1 || sp >= 32760 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let mut kc = aux - 1;
-      while kc >= 0 {
-        sp = sp - 1;
-        if kc < 16 { mem_set_i64(args_tmp, kc, mem_get_i64(st, sp)); }
-        kc = kc - 1;
-      }
-      sp = sp - 1;
-      let cl_ptr = mem_get_i64(st, sp);
-      if vm_heap_check(vm, cl_ptr, 0, 8, ln, cur_fn) != 0 { break; }
-      let cl_h = mem_get_i64(cl_ptr, 0);
-      if bit_and(cl_h, vm_fn_tag) == 0 { vm_trap(vm, 105, ln, 0, 0, cur_fn); break; }
-      let cfid = bit_and(cl_h, 65535);
-      if fp >= 1020 || cfid < 0 || cfid >= fcnt_v { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let ccap = mem_get_i64(fn_caps, cfid);
-      if ccap > 0 && vm_heap_check(vm, cl_ptr, 0, (1 + ccap) * 8, ln, cur_fn) != 0 { break; }
-      let nbp_c = bp + mem_get_i64(fn_locs, cur_fn) + 2;
-      if nbp_c + mem_get_i64(fn_locs, cfid) + 8 >= 131000 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      mem_set_i64(f_pc, fp, pc);
-      mem_set_i64(f_bp, fp, bp);
-      mem_set_i64(f_fn, fp, cur_fn);
-      fp = fp + 1;
-      let mut ck = 0;
-      while ck < aux && ck < 16 {
-        mem_set_i64(locs, nbp_c + ck, mem_get_i64(args_tmp, ck));
-        ck = ck + 1;
-      }
-      let mut ci = 0;
-      while ci < ccap {
-        mem_set_i64(locs, nbp_c + aux + ci, mem_get_i64(cl_ptr, 1 + ci));
-        ci = ci + 1;
-      }
-      bp = nbp_c;
-      cur_fn = cfid;
-      pc = mem_get_i64(fn_entry, cfid);
-    } else if op == 43 { // ASSERT_REQ
-      if sp < 1 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      sp = sp - 1;
-      if mem_get_i64(st, sp) == 0 {
-        vm_trap(vm, 103, ln, 0, 0, cur_fn);
-        break;
-      }
-    } else if op == 45 { // DEREF_I64 (*ptr)
-      if sp < 1 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      let ptr = mem_get_i64(st, sp - 1);
-      if vm_heap_check(vm, ptr, 0, 8, ln, cur_fn) != 0 { break; }
-      mem_set_i64(st, sp - 1, mem_get_i64(ptr, 0));
-    } else if op == 46 { // STORE_DEREF_I64 (*ptr = val)
-      if sp < 2 { vm_trap(vm, 101, ln, 0, 0, cur_fn); break; }
-      sp = sp - 2;
-      let ptr = mem_get_i64(st, sp);
-      let val = mem_get_i64(st, sp + 1);
-      if vm_heap_check_rw(vm, ptr, 0, 8, 1, ln, cur_fn) != 0 { break; }
-      mem_set_i64(ptr, 0, val);
-    } else if op == 44 {
-      break;
     }
   }
 
+  if trap_code != 0 {
+    let tpc = pc - 1;
+    let mut tln = 0;
+    if tpc >= 0 && tpc < bcnt { tln = shr(mem_get_i64(bc_meta, tpc), 24); }
+    vm_trap(vm, trap_code, tln, 0, 0, cur_fn);
+  }
   mem_set_i64(vm, 8, steps);
   mem_set_i64(vm, 6, fp);
   mem_set_i64(vm, 2, sp);

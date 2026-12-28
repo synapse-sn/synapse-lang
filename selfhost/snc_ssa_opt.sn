@@ -515,8 +515,44 @@ pub fn ssa_pass_licm(sc: i64) -> i64 effects { mem } {
   let a_arr = mem_get_i64(sc, 4);
   let b_arr = mem_get_i64(sc, 5);
   let cop_arr = mem_get_i64(sc, 6);
+  let bb_of = mem_get_i64(sc, 8);
   let flags = mem_get_i64(sc, 9);
   let mut total_moved = 0;
+
+  // 루프 헤더별 메모리 쓰기/비순수 호출 존재 여부 사전 계산 (읽기 전용 루프 Load LICM 안전 게이트)
+  let hdr_dirty = mem_alloc(nbb * 8 + 64);
+  let mut hb = 0;
+  while hb < nbb { mem_set_i64(hdr_dirty, hb, 0); hb = hb + 1; }
+  hb = 0;
+  while hb < nbb {
+    if mem_get_i64(bb_depth, hb) > 0 {
+      let mut dirty_b = 0;
+      let mut cid = mem_get_i64(heads, hb);
+      while cid >= 0 && dirty_b == 0 {
+        let cflg = mem_get_i64(flags, cid);
+        if bit_and(cflg, 1) == 0 {
+          let cop = mem_get_i64(ops, cid);
+          if cop == 41 || cop == 43 || cop == 45 || cop == 47 || cop == 49 || cop == 51 { dirty_b = 1; }
+          else if cop == 50 && bit_and(cflg, 8) == 0 { dirty_b = 1; }
+        }
+        cid = mem_get_i64(inext, cid);
+      }
+      if dirty_b != 0 {
+        let mut hcur = mem_get_i64(bb_lhdr, hb);
+        let mut hg = 0;
+        while hcur >= 0 && hg < 32 {
+          mem_set_i64(hdr_dirty, hcur, 1);
+          let pre_h = mem_get_i64(bb_pre, hcur);
+          if pre_h < 0 { break; }
+          let nxt_h = mem_get_i64(bb_lhdr, pre_h);
+          if nxt_h < 0 || nxt_h == hcur { break; }
+          hcur = nxt_h;
+          hg = hg + 1;
+        }
+      }
+    }
+    hb = hb + 1;
+  }
 
   let mut moved = 1;
   let mut iter = 0;
@@ -534,26 +570,69 @@ pub fn ssa_pass_licm(sc: i64) -> i64 effects { mem } {
             while id >= 0 {
               let nxt_id = mem_get_i64(inext, id);
               let op = mem_get_i64(ops, id);
-              if bit_and(mem_get_i64(flags, id), 1) == 0 && ssa_is_licm_safe(op) != 0 {
-                let mut inv = 1;
-                if op == 1 || op == 2 || op == 6 {
-                  // 상수/문자열 리터럴 주소는 루프 밖(preheader)으로 100% 이동 가능 (매 반복 리로드 방지!)
-                  inv = 1;
-                } else if op == 15 || (op >= 25 && op <= 29) || op == 33 || (op >= 36 && op <= 38) {
-                  inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr);
-                } else if op == 32 || op == 52 || op == 53 {
-                  inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr)
-                    && ssa_opnd_invariant(sc, mem_get_i64(b_arr, id), hdr, prehdr)
-                    && ssa_opnd_invariant(sc, mem_get_i64(cop_arr, id), hdr, prehdr);
-                } else {
-                  inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr)
-                    && ssa_opnd_invariant(sc, mem_get_i64(b_arr, id), hdr, prehdr);
-                }
-                if inv != 0 {
-                  ssa_unlink_inst(sc, id);
-                  ssa_insert_before_term(sc, prehdr, id);
-                  moved = 1;
-                  total_moved = total_moved + 1;
+              if bit_and(mem_get_i64(flags, id), 1) == 0 {
+                if ssa_is_licm_safe(op) != 0 {
+                  let mut inv = 1;
+                  if op == 1 || op == 2 || op == 6 {
+                    // 상수/문자열 리터럴 주소는 루프 밖(preheader)으로 100% 이동 가능 (매 반복 리로드 방지!)
+                    inv = 1;
+                  } else if op == 15 || (op >= 25 && op <= 29) || op == 33 || (op >= 36 && op <= 38) {
+                    inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr);
+                  } else if op == 32 || op == 52 || op == 53 {
+                    inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr)
+                      && ssa_opnd_invariant(sc, mem_get_i64(b_arr, id), hdr, prehdr)
+                      && ssa_opnd_invariant(sc, mem_get_i64(cop_arr, id), hdr, prehdr);
+                  } else {
+                    inv = ssa_opnd_invariant(sc, mem_get_i64(a_arr, id), hdr, prehdr)
+                      && ssa_opnd_invariant(sc, mem_get_i64(b_arr, id), hdr, prehdr);
+                  }
+                  if inv != 0 {
+                    ssa_unlink_inst(sc, id);
+                    ssa_insert_before_term(sc, prehdr, id);
+                    moved = 1;
+                    total_moved = total_moved + 1;
+                  }
+                } else if mem_get_i64(hdr_dirty, hdr) == 0 && (op == 40 || op == 42 || op == 44 || op == 46 || op == 48) {
+                  // 읽기 전용 루프: 헤더에서 무조건 실행되거나 preheader 지배 블록에서 이미 역참조된 베이스의 불변 로드만 안전 호이스팅
+                  let lbase = mem_get_i64(a_arr, id);
+                  let mut linv = ssa_opnd_invariant(sc, lbase, hdr, prehdr);
+                  if linv != 0 && op != 46 {
+                    linv = ssa_opnd_invariant(sc, mem_get_i64(b_arr, id), hdr, prehdr);
+                  }
+                  if linv != 0 {
+                    let mut safe_deref = 0;
+                    if bb == hdr { safe_deref = 1; }
+                    if safe_deref == 0 {
+                      let lidx = mem_get_i64(b_arr, id);
+                      let limm = mem_get_i64(mem_get_i64(sc, 7), id);
+                      let ninst_l = mem_get_i64(sc, 1);
+                      let mut li_d = 0;
+                      while li_d < ninst_l && safe_deref == 0 {
+                        if bit_and(mem_get_i64(flags, li_d), 1) == 0 {
+                          let lop_d = mem_get_i64(ops, li_d);
+                          if lop_d >= 40 && lop_d <= 49 && mem_get_i64(a_arr, li_d) == lbase {
+                            let mut same_addr = 0;
+                            if op == 46 && (lop_d == 46 || lop_d == 47) && mem_get_i64(mem_get_i64(sc, 7), li_d) == limm {
+                              same_addr = 1;
+                            } else if op != 46 && lop_d != 46 && lop_d != 47 && mem_get_i64(b_arr, li_d) == lidx {
+                              same_addr = 1;
+                            }
+                            if same_addr != 0 {
+                              let dbb = mem_get_i64(bb_of, li_d);
+                              if dbb >= 0 && ssa_dom(sc, dbb, prehdr) != 0 { safe_deref = 1; }
+                            }
+                          }
+                        }
+                        li_d = li_d + 1;
+                      }
+                    }
+                    if safe_deref != 0 {
+                      ssa_unlink_inst(sc, id);
+                      ssa_insert_before_term(sc, prehdr, id);
+                      moved = 1;
+                      total_moved = total_moved + 1;
+                    }
+                  }
                 }
               }
               id = nxt_id;
@@ -564,6 +643,7 @@ pub fn ssa_pass_licm(sc: i64) -> i64 effects { mem } {
       bb = bb + 1;
     }
   }
+  mem_free(hdr_dirty);
   return total_moved;
 }
 
@@ -975,6 +1055,99 @@ pub fn ssa_pass_fbip_reuse(sc: i64) -> i64 effects { mem } {
   return changed;
 }
 
+// ===================== Pass 3.5: Intra-BB Load CSE & Store-to-Load 포워딩 =====================
+// 동일 기본 블록 내 Store/비순수 Call 사이의 중복 LOAD 제거 + 직전 64비트 STORE 값 즉시 포워딩 (별칭 100% 안전)
+pub fn ssa_pass_load_cse(sc: i64) -> i64 effects { mem } {
+  let nbb = mem_get_i64(sc, 10);
+  let heads = mem_get_i64(sc, 45);
+  let inext = mem_get_i64(sc, 47);
+  let ops = mem_get_i64(sc, 2);
+  let a_arr = mem_get_i64(sc, 4);
+  let b_arr = mem_get_i64(sc, 5);
+  let cop_arr = mem_get_i64(sc, 6);
+  let imm_arr = mem_get_i64(sc, 7);
+  let flags = mem_get_i64(sc, 9);
+
+  let ck = mem_alloc(128);
+  let cb = mem_alloc(128);
+  let ci = mem_alloc(128);
+  let cm = mem_alloc(128);
+  let cv = mem_alloc(128);
+  let mut changed = 0;
+
+  let mut bb = 0;
+  while bb < nbb {
+    let mut cnt = 0;
+    let mut id = mem_get_i64(heads, bb);
+    while id >= 0 {
+      let flg = mem_get_i64(flags, id);
+      if bit_and(flg, 1) == 0 {
+        let op = mem_get_i64(ops, id);
+        if op == 40 || op == 42 || op == 44 || op == 46 || op == 48 {
+          let mut kd = 1;
+          if op == 42 { kd = 2; }
+          else if op == 44 { kd = 3; }
+          else if op == 46 { kd = 4; }
+          else if op == 48 { kd = 5; }
+          let ba = mem_get_i64(a_arr, id);
+          let mut ix = mem_get_i64(b_arr, id);
+          let mut im = 0;
+          if op == 46 { ix = 0; im = mem_get_i64(imm_arr, id); }
+          let mut hit = -1;
+          let mut k = 0;
+          while k < cnt && hit < 0 {
+            if mem_get_i64(ck, k) == kd && mem_get_i64(cb, k) == ba && mem_get_i64(ci, k) == ix && mem_get_i64(cm, k) == im {
+              hit = mem_get_i64(cv, k);
+            }
+            k = k + 1;
+          }
+          if hit >= 0 && mem_get_i64(mem_get_i64(sc, 3), hit) == mem_get_i64(mem_get_i64(sc, 3), id) {
+            ssa_make_copy(sc, id, hit);
+            changed = 1;
+          } else if hit < 0 && cnt < 16 {
+            mem_set_i64(ck, cnt, kd);
+            mem_set_i64(cb, cnt, ba);
+            mem_set_i64(ci, cnt, ix);
+            mem_set_i64(cm, cnt, im);
+            mem_set_i64(cv, cnt, id);
+            cnt = cnt + 1;
+          }
+        } else if op == 41 || op == 43 || op == 45 || op == 47 || op == 49 {
+          // 보수적 별칭 무효화 후 64비트 전폭 스토어(41/47/49)만 단일 포워딩 엔트리로 기록
+          cnt = 0;
+          if op == 41 || op == 47 || op == 49 {
+            let mut kd_s = 1;
+            let mut ba_s = mem_get_i64(a_arr, id);
+            let mut ix_s = mem_get_i64(b_arr, id);
+            let mut im_s = 0;
+            let mut vl_s = mem_get_i64(cop_arr, id);
+            if op == 47 {
+              kd_s = 4; ix_s = 0; im_s = mem_get_i64(imm_arr, id); vl_s = mem_get_i64(b_arr, id);
+            } else if op == 49 {
+              kd_s = 5;
+            }
+            if vl_s >= 0 {
+              mem_set_i64(ck, 0, kd_s);
+              mem_set_i64(cb, 0, ba_s);
+              mem_set_i64(ci, 0, ix_s);
+              mem_set_i64(cm, 0, im_s);
+              mem_set_i64(cv, 0, vl_s);
+              cnt = 1;
+            }
+          }
+        } else if op == 51 || (op == 50 && bit_and(flg, 8) == 0) {
+          cnt = 0;
+        }
+      }
+      id = mem_get_i64(inext, id);
+    }
+    bb = bb + 1;
+  }
+
+  mem_free(ck); mem_free(cb); mem_free(ci); mem_free(cm); mem_free(cv);
+  return changed;
+}
+
 // ===================== 전체 SSA 최적화 파이프라인 드라이버 =====================
 
 pub fn ssa_optimize(sc: i64) -> i64 effects { mem } {
@@ -987,12 +1160,13 @@ pub fn ssa_optimize(sc: i64) -> i64 effects { mem } {
     let c5 = ssa_pass_cgo_nonneg(sc);
     ssa_canonicalize_uses(sc);
     let c2 = ssa_pass_gvn(sc);
+    let c7 = ssa_pass_load_cse(sc);
     ssa_canonicalize_uses(sc);
     let c3 = ssa_pass_licm(sc);
     let c4 = ssa_pass_if_convert(sc);
     let c6 = ssa_pass_fbip_reuse(sc);
     ssa_canonicalize_uses(sc);
-    if c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 { round = 3; }
+    if c1 == 0 && c2 == 0 && c3 == 0 && c4 == 0 && c5 == 0 && c6 == 0 && c7 == 0 { round = 3; }
     else { round = round + 1; }
   }
   ssa_pass_dce(sc);

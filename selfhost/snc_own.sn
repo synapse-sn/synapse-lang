@@ -53,6 +53,8 @@ pub fn oc_new(c: i64, strict: i64, json_out: i64) -> i64 effects { mem } {
   mem_set_i64(oc, 31, 1);
   mem_set_i64(oc, 32, 0);
   mem_set_i64(oc, 33, 0);
+  mem_set_i64(oc, 34, 0); // 단조 라인 커서: 마지막 스캔 바이트 오프셋
+  mem_set_i64(oc, 35, 1); // 단조 라인 커서: 마지막 줄 번호
   return oc;
 }
 
@@ -68,7 +70,21 @@ pub fn own_line_of(src: i64, pos: i64) -> i64 effects { mem } {
 
 pub fn oc_tok_line(oc: i64, ti: i64) -> i64 effects { mem } {
   let c = mem_get_i64(oc, 0);
-  return own_line_of(cget(c, 0), tk_pos(c, ti));
+  let src = cget(c, 0);
+  let pos = tk_pos(c, ti);
+  let mut i = mem_get_i64(oc, 34);
+  let mut line = mem_get_i64(oc, 35);
+  if pos < i {
+    i = 0;
+    line = 1;
+  }
+  while i < pos {
+    if ch_at(src, i) == '\n' { line = line + 1; }
+    i = i + 1;
+  }
+  mem_set_i64(oc, 34, pos);
+  mem_set_i64(oc, 35, line);
+  return line;
 }
 
 pub fn oc_find_var(oc: i64, p: i64, l: i64) -> i64 effects { mem } {
@@ -257,7 +273,6 @@ pub fn oc_check_borrow_conflict(oc: i64, cur_ti: i64, target_vid: i64, fp: i64, 
   let vnp = mem_get_i64(mem_get_i64(oc, 12), target_vid);
   let vnl = mem_get_i64(mem_get_i64(oc, 13), target_vid);
   let ol = mem_get_i64(mem_get_i64(oc, 17), target_vid);
-  let cl = oc_tok_line(oc, cur_ti);
 
   let mut i = 0;
   while i < n {
@@ -270,6 +285,7 @@ pub fn oc_check_borrow_conflict(oc: i64, cur_ti: i64, target_vid: i64, fp: i64, 
         if oc_fields_overlap(s, efp, efl, fp, fl) != 0 {
           let emut = mem_get_i64(bmut, i);
           let bl = mem_get_i64(bline, i);
+          let cl = oc_tok_line(oc, cur_ti);
           if req_mut == 2 {
             return oc_set_err(oc, 76, vnp, vnl, efp, efl, ol, bl, cl);
           }

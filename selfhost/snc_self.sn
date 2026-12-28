@@ -441,12 +441,19 @@ fn e_pop(c: i64, r: i64) -> i64 effects { mem } {
 }
 
 fn e_mov_rr(c: i64, dst: i64, src: i64) -> i64 effects { mem } {
+  if dst == src { return 0; }
   e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
   e1(c, 0x89);
   return e1(c, modrm(3, src, dst));
 }
 
 fn e_mov_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
+  // 비음수 32비트 상수는 5~6B `mov r32, imm32` (자동 64비트 0-확장, EFLAGS 불변!)
+  if imm >= 0 && imm <= 4294967295 {
+    if dst >= 8 { e1(c, 0x41); }
+    e1(c, 0xB8 + bit_and(dst, 7));
+    return e_u32(c, imm);
+  }
   e_rex(c, 1, 0, 0, shr(dst, 3));
   e1(c, 0xC7);
   e1(c, modrm(3, 0, dst));
@@ -461,9 +468,12 @@ fn e_mov_ri64(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
 
 fn e_mov_imm(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
   if imm == 0 {
-    return e_xor_rr(c, dst, dst);
+    // 2~3B `xor r32, r32` (자동 64비트 0-확장 + 0사이클 제로잉 이디엄)
+    if dst >= 8 { e1(c, 0x45); }
+    e1(c, 0x31);
+    return e1(c, modrm(3, dst, dst));
   }
-  if imm >= -2147483648 && imm <= 2147483647 {
+  if imm >= -2147483648 && imm <= 4294967295 {
     return e_mov_ri32(c, dst, imm);
   }
   return e_mov_ri64(c, dst, imm);
@@ -478,6 +488,10 @@ fn e_movsxd(c: i64, dst: i64, src: i64) -> i64 effects { mem } {
 fn e_mov_rm_rbp(c: i64, dst: i64, disp: i64) -> i64 effects { mem } {
   e_rex(c, 1, shr(dst, 3), 0, 0);
   e1(c, 0x8B);
+  if disp >= -128 && disp <= 127 {
+    e1(c, modrm(1, dst, 5));
+    return e1(c, disp);
+  }
   e1(c, modrm(2, dst, 5));
   return e_u32(c, disp);
 }
@@ -485,6 +499,10 @@ fn e_mov_rm_rbp(c: i64, dst: i64, disp: i64) -> i64 effects { mem } {
 fn e_mov_mr_rbp(c: i64, disp: i64, src: i64) -> i64 effects { mem } {
   e_rex(c, 1, shr(src, 3), 0, 0);
   e1(c, 0x89);
+  if disp >= -128 && disp <= 127 {
+    e1(c, modrm(1, src, 5));
+    return e1(c, disp);
+  }
   e1(c, modrm(2, src, 5));
   return e_u32(c, disp);
 }
@@ -492,6 +510,10 @@ fn e_mov_mr_rbp(c: i64, disp: i64, src: i64) -> i64 effects { mem } {
 fn e_lea_rbp(c: i64, dst: i64, disp: i64) -> i64 effects { mem } {
   e_rex(c, 1, shr(dst, 3), 0, 0);
   e1(c, 0x8D);
+  if disp >= -128 && disp <= 127 {
+    e1(c, modrm(1, dst, 5));
+    return e1(c, disp);
+  }
   e1(c, modrm(2, dst, 5));
   return e_u32(c, disp);
 }
@@ -499,6 +521,15 @@ fn e_lea_rbp(c: i64, dst: i64, disp: i64) -> i64 effects { mem } {
 fn e_mov_mr_rsp(c: i64, disp: i64, src: i64) -> i64 effects { mem } {
   e_rex(c, 1, shr(src, 3), 0, 0);
   e1(c, 0x89);
+  if disp == 0 {
+    e1(c, modrm(0, src, 4));
+    return e1(c, 0x24);
+  }
+  if disp >= -128 && disp <= 127 {
+    e1(c, modrm(1, src, 4));
+    e1(c, 0x24);
+    return e1(c, disp);
+  }
   e1(c, modrm(2, src, 4));
   e1(c, 0x24);
   return e_u32(c, disp);
@@ -507,6 +538,15 @@ fn e_mov_mr_rsp(c: i64, disp: i64, src: i64) -> i64 effects { mem } {
 fn e_mov_rm_rsp(c: i64, dst: i64, disp: i64) -> i64 effects { mem } {
   e_rex(c, 1, shr(dst, 3), 0, 0);
   e1(c, 0x8B);
+  if disp == 0 {
+    e1(c, modrm(0, dst, 4));
+    return e1(c, 0x24);
+  }
+  if disp >= -128 && disp <= 127 {
+    e1(c, modrm(1, dst, 4));
+    e1(c, 0x24);
+    return e1(c, disp);
+  }
   e1(c, modrm(2, dst, 4));
   e1(c, 0x24);
   return e_u32(c, disp);
@@ -566,6 +606,11 @@ fn e_or_ri32(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
 
 fn e_imul_rri32(c: i64, dst: i64, src: i64, imm: i64) -> i64 effects { mem } {
   e_rex(c, 1, shr(dst, 3), 0, shr(src, 3));
+  if imm >= -128 && imm <= 127 {
+    e1(c, 0x6B);
+    e1(c, modrm(3, dst, src));
+    return e1(c, imm);
+  }
   e1(c, 0x69);
   e1(c, modrm(3, dst, src));
   return e_u32(c, imm);
@@ -573,6 +618,10 @@ fn e_imul_rri32(c: i64, dst: i64, src: i64, imm: i64) -> i64 effects { mem } {
 
 fn e_shl_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
   e_rex(c, 1, 0, 0, shr(dst, 3));
+  if imm == 1 {
+    e1(c, 0xD1);
+    return e1(c, modrm(3, 4, dst));
+  }
   e1(c, 0xC1);
   e1(c, modrm(3, 4, dst));
   return e1(c, imm);
@@ -580,6 +629,10 @@ fn e_shl_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
 
 fn e_shr_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
   e_rex(c, 1, 0, 0, shr(dst, 3));
+  if imm == 1 {
+    e1(c, 0xD1);
+    return e1(c, modrm(3, 5, dst));
+  }
   e1(c, 0xC1);
   e1(c, modrm(3, 5, dst));
   return e1(c, imm);
@@ -587,6 +640,10 @@ fn e_shr_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
 
 fn e_sar_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
   e_rex(c, 1, 0, 0, shr(dst, 3));
+  if imm == 1 {
+    e1(c, 0xD1);
+    return e1(c, modrm(3, 7, dst));
+  }
   e1(c, 0xC1);
   e1(c, modrm(3, 7, dst));
   return e1(c, imm);
@@ -638,11 +695,21 @@ fn e_mov_mr_rsp_i32(c: i64, disp: i64, imm: i64) -> i64 effects { mem } {
 }
 
 fn e_sub_rsp(c: i64, imm: i64) -> i64 effects { mem } {
+  if imm == 0 { return 0; }
+  if imm >= -128 && imm <= 127 {
+    e3(c, 0x48, 0x83, 0xEC);
+    return e1(c, imm);
+  }
   e3(c, 0x48, 0x81, 0xEC);
   return e_u32(c, imm);
 }
 
 fn e_add_rsp(c: i64, imm: i64) -> i64 effects { mem } {
+  if imm == 0 { return 0; }
+  if imm >= -128 && imm <= 127 {
+    e3(c, 0x48, 0x83, 0xC4);
+    return e1(c, imm);
+  }
   e3(c, 0x48, 0x81, 0xC4);
   return e_u32(c, imm);
 }

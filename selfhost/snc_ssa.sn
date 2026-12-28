@@ -546,7 +546,7 @@ pub fn ssa_check_var_sroa_safe(c: i64, bt: i64, vp: i64, vl: i64) -> i64 effects
 pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64, ret_ty: i64, ret_sec: i64) -> i64 effects { mem } {
   if pidx > 16 { return 0; }
   if ret_sec != 0 { return 0; }
-  if ret_ty != 0 && ret_ty != 1 && ret_ty < 200 { return 0; } // i64/i32/bool, f64, enum(>=200) 지원
+  if ret_ty < 0 { return 0; } // i64/i32/bool(0), f64(1), struct(100..199), enum(>=200) 전부 SSA-O3 지원
   let mut pi = 0;
   while pi < pidx {
     let pt = mem_get_i64(p_ty_arr, pi);
@@ -619,20 +619,20 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
                 let mfi = mem_get_i64(im_fi, mi);
                 if mfi >= 0 && mem_get_i64(cget(c, 158), mfi) == 0 && mem_get_i64(cget(c, 132), mfi) == 0 {
                   let mrty = mem_get_i64(cget(c, 91), mfi);
-                  if mrty == 0 || mrty == 1 { m_ok = 1; }
+                  if mrty >= 0 { m_ok = 1; }
                 }
               }
               mi = mi + 1;
             }
             if m_ok == 0 { return 0; }
           } else {
-            // 사용자 함수 검증: 제네릭/보안태그/미지원 반환형이면 폴백 (enum 반환 >= 200 허용)
+            // 사용자 함수 검증: 제네릭/보안태그면 폴백 (struct/enum 반환 >= 100 허용)
             let fidx = find_fn_idx(c, tp, tl);
             if fidx < 0 { return 0; }
             if mem_get_i64(cget(c, 158), fidx) != 0 { return 0; }
             if mem_get_i64(cget(c, 132), fidx) != 0 { return 0; }
             let rty = mem_get_i64(cget(c, 91), fidx);
-            if rty != 0 && rty != 1 && rty < 200 { return 0; }
+            if rty < 0 { return 0; }
           }
         }
       }
@@ -1281,6 +1281,7 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
       if mem_get_i64(cget(c, 60), fidx) == 1 {
         mem_set_i64(mem_get_i64(sc, 9), cid, 8); // PURE 플래그
       }
+      if rty >= 100 && rty < 200 { mem_set_i64(sc, 80, rty - 100); }
       return cid;
     }
     // Enum::Variant[(args...)] v5.1 SSA-O3 네이티브 지원 (무페이로드 즉시태그 + 박스형 힙할당)
@@ -1360,6 +1361,7 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         fi = fi + 1;
       }
       mem_free(fvals);
+      mem_set_i64(sc, 80, sid_lit);
       return ptr;
     }
     // 상수 조회
@@ -1418,6 +1420,7 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         if rty == 1 { ssa_rty = 1; }
         let cid = ssa_emit(sc, 50, ssa_rty, flbl, cs, argc, mfidx);
         if mem_get_i64(cget(c, 60), mfidx) == 1 { mem_set_i64(mem_get_i64(sc, 9), cid, 8); }
+        if rty >= 100 && rty < 200 { mem_set_i64(sc, 80, rty - 100); }
         return cid;
       }
       if vty >= 100 && vty < 200 {
@@ -1704,12 +1707,14 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
         return ssa_fail(sc, 129);
       }
     }
+    mem_set_i64(sc, 80, -1);
     let rhs = ssa_lower_expr(sc);
     expect_sym(c, ';');
     let mut vty = ssa_val_ty(sc, rhs);
     if ann_ty == 1 { vty = 1; }
     let vid = ssa_add_var(sc, np, nl, vty);
     if ann_ty >= 100 && ann_ty < 200 { mem_set_i64(mem_get_i64(sc, 67), vid, ann_ty - 100); }
+    else if mem_get_i64(sc, 80) >= 0 { mem_set_i64(mem_get_i64(sc, 67), vid, mem_get_i64(sc, 80)); }
     ssa_write_var(sc, mem_get_i64(sc, 18), vid, rhs);
     if is_own != 0 {
       let cur_b = mem_get_i64(sc, 18);

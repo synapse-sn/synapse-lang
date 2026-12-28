@@ -246,19 +246,10 @@ pub fn island_pop_finalizer(isl: i64, out_pair2: i64) -> i64 effects { mem } {
   return 1;
 }
 
-// O(1) 초고속 범프 할당 (핫 패스 3명령, OOM 상한은 eff_cap 클램핑으로 추가 분기 0회!)
-pub fn island_alloc(isl: i64, size: i64) -> i64 effects { mem } {
-  if isl == 0 || size <= 0 { return 0; }
-  if mem_get_i64(isl, 6) != 0 { return 0; } // Frozen 섬에는 가변 할당 차단
-  let mut sz = shl(shr(size + 7, 3), 3);
-  if size <= 8 { sz = 8; }
+// Slow path: OOM 예산 검증 + 다음 청크 재사용(island_reset 후) 또는 2배 확장 체이닝 (콜드 경로 분리)
+fn island_alloc_slow(isl: i64, sz: i64) -> i64 effects { mem } {
   let cur = mem_get_i64(isl, 1);
   let used = mem_get_i64(cur, 2);
-  if used + sz <= mem_get_i64(cur, 1) {
-    mem_set_i64(cur, 2, used + sz);
-    return cur + 32 + used;
-  }
-  // Slow path: OOM 예산 검증 + 다음 청크 재사용(island_reset 후) 또는 2배 확장 체이닝
   let committed = mem_get_i64(isl, 4) + used;
   let limit = mem_get_i64(isl, 8);
   if limit > 0 && committed + sz > limit { return 0; }
@@ -289,6 +280,21 @@ pub fn island_alloc(isl: i64, size: i64) -> i64 effects { mem } {
   mem_set_i64(isl, 4, committed);
   mem_set_i64(isl, 5, mem_get_i64(isl, 5) + 1);
   return nch + 32;
+}
+
+// O(1) 초고속 범프 할당 (핫 패스 분리 -> SSA/레거시/VM 호출 시 초경량 인라이닝 + 분기 최소화)
+pub fn island_alloc(isl: i64, size: i64) -> i64 effects { mem } {
+  if isl == 0 || size <= 0 { return 0; }
+  if mem_get_i64(isl, 6) != 0 { return 0; } // Frozen 섬에는 가변 할당 차단
+  let mut sz = shl(shr(size + 7, 3), 3);
+  if size <= 8 { sz = 8; }
+  let cur = mem_get_i64(isl, 1);
+  let used = mem_get_i64(cur, 2);
+  if used + sz <= mem_get_i64(cur, 1) {
+    mem_set_i64(cur, 2, used + sz);
+    return cur + 32 + used;
+  }
+  return island_alloc_slow(isl, sz);
 }
 
 pub fn island_stats_bytes(isl: i64) -> i64 effects { mem } {
