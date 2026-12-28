@@ -1,0 +1,500 @@
+// Synapse Lang 0-Dep 이펙트·서비스 모킹 및 결정론적 테스트 핸들러 (std/provide.sn)
+// - AOT 네이티브(x64/ARM64/WASM) 및 프로덕션 VM(--vm / --sandbox) 100% 동일 동작
+// - 전역 가변 상태 0% · 스레드 안전 · 중첩 상속(prov_derive) · RAII 자동 해제(누수 0B)
+// - 제공 핸들러: MemFs(인메모리 가상 FS), MockClock(가상 클럭), HttpLoopback(0-소켓 HTTP), Custom(0..3)
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn prov_max_files() -> i64 effects { pure } { return 128; }
+fn prov_max_routes() -> i64 effects { pure } { return 64; }
+fn prov_max_custom_slots() -> i64 effects { pure } { return 4; }
+fn prov_header_bytes() -> i64 effects { pure } { return 96; } // 12 * 8B
+
+fn prov_cstr_len(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let mut i = 0;
+  while mem_get_u8(p, i) != 0 { i = i + 1; }
+  return i;
+}
+
+fn prov_cstr_eq(a: i64, b: i64) -> i64 effects { mem } {
+  if a == 0 || b == 0 { return 0; }
+  let mut i = 0;
+  while 1 != 0 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn prov_copy_bytes(dst: i64, src: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    mem_set_u8(dst, i, mem_get_u8(src, i));
+    i = i + 1;
+  }
+  return n;
+}
+
+// ===================== 1) MemFs: 인메모리 가상 파일시스템 =====================
+// 레이아웃 (40B = 5*8B): [0]=cap, [1]=cnt, [2]=paths_arr, [3]=datas_arr, [4]=lens_arr
+
+pub fn memfs_new() -> i64 effects { mem } {
+  let cap = prov_max_files();
+  let fs = mem_alloc(40);
+  if fs == 0 { return 0; }
+  let pa = mem_alloc(cap * 8);
+  let da = mem_alloc(cap * 8);
+  let la = mem_alloc(cap * 8);
+  if pa == 0 || da == 0 || la == 0 {
+    if pa != 0 { mem_free(pa); }
+    if da != 0 { mem_free(da); }
+    if la != 0 { mem_free(la); }
+    mem_free(fs);
+    return 0;
+  }
+  let mut i = 0;
+  while i < cap {
+    mem_set_i64(pa, i, 0);
+    mem_set_i64(da, i, 0);
+    mem_set_i64(la, i, 0);
+    i = i + 1;
+  }
+  mem_set_i64(fs, 0, cap);
+  mem_set_i64(fs, 1, 0);
+  mem_set_i64(fs, 2, pa);
+  mem_set_i64(fs, 3, da);
+  mem_set_i64(fs, 4, la);
+  return fs;
+}
+
+pub fn memfs_free(fs: i64) -> i64 effects { mem } {
+  if fs == 0 { return 0; }
+  let cap = mem_get_i64(fs, 0);
+  let pa = mem_get_i64(fs, 2);
+  let da = mem_get_i64(fs, 3);
+  let la = mem_get_i64(fs, 4);
+  let mut i = 0;
+  while i < cap {
+    let p = mem_get_i64(pa, i);
+    if p != 0 { mem_free(p); }
+    let d = mem_get_i64(da, i);
+    if d != 0 { mem_free(d); }
+    i = i + 1;
+  }
+  mem_free(pa);
+  mem_free(da);
+  mem_free(la);
+  mem_free(fs);
+  return 0;
+}
+
+fn memfs_find_slot(fs: i64, path: i64) -> i64 effects { mem } {
+  let cap = mem_get_i64(fs, 0);
+  let pa = mem_get_i64(fs, 2);
+  let mut i = 0;
+  while i < cap {
+    let p = mem_get_i64(pa, i);
+    if p != 0 && prov_cstr_eq(p, path) != 0 { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn memfs_write(fs: i64, path: i64, buf: i64, len: i64) -> i64 effects { mem } {
+  if fs == 0 || path == 0 || len < 0 { return -1; }
+  let cap = mem_get_i64(fs, 0);
+  let pa = mem_get_i64(fs, 2);
+  let da = mem_get_i64(fs, 3);
+  let la = mem_get_i64(fs, 4);
+  let mut idx = memfs_find_slot(fs, path);
+  if idx < 0 {
+    let mut i = 0;
+    while i < cap && idx < 0 {
+      if mem_get_i64(pa, i) == 0 { idx = i; }
+      i = i + 1;
+    }
+    if idx < 0 { return -1; }
+    let plen = prov_cstr_len(path);
+    let pcopy = mem_alloc(plen + 1);
+    if pcopy == 0 { return -1; }
+    prov_copy_bytes(pcopy, path, plen);
+    mem_set_u8(pcopy, plen, 0);
+    mem_set_i64(pa, idx, pcopy);
+    mem_set_i64(fs, 1, mem_get_i64(fs, 1) + 1);
+  } else {
+    let old_d = mem_get_i64(da, idx);
+    if old_d != 0 { mem_free(old_d); mem_set_i64(da, idx, 0); }
+  }
+  let mut alloc_n = len + 1;
+  if alloc_n < 8 { alloc_n = 8; }
+  let dcopy = mem_alloc(alloc_n);
+  if dcopy == 0 { return -1; }
+  if buf != 0 && len > 0 { prov_copy_bytes(dcopy, buf, len); }
+  mem_set_u8(dcopy, len, 0);
+  mem_set_i64(da, idx, dcopy);
+  mem_set_i64(la, idx, len);
+  return len;
+}
+
+pub fn memfs_write_cstr(fs: i64, path: i64, text: i64) -> i64 effects { mem } {
+  return memfs_write(fs, path, text, prov_cstr_len(text));
+}
+
+pub fn memfs_read(fs: i64, path: i64, out_buf: i64, max_len: i64) -> i64 effects { mem } {
+  if fs == 0 || path == 0 || out_buf == 0 || max_len <= 0 { return -1; }
+  let idx = memfs_find_slot(fs, path);
+  if idx < 0 { return -1; }
+  let d = mem_get_i64(mem_get_i64(fs, 3), idx);
+  let mut n = mem_get_i64(mem_get_i64(fs, 4), idx);
+  if n > max_len { n = max_len; }
+  if d != 0 && n > 0 { prov_copy_bytes(out_buf, d, n); }
+  if n < max_len { mem_set_u8(out_buf, n, 0); }
+  return n;
+}
+
+pub fn memfs_exists(fs: i64, path: i64) -> i64 effects { mem } {
+  if fs == 0 || path == 0 { return 0; }
+  if memfs_find_slot(fs, path) >= 0 { return 1; }
+  return 0;
+}
+
+pub fn memfs_delete(fs: i64, path: i64) -> i64 effects { mem } {
+  if fs == 0 || path == 0 { return 0; }
+  let idx = memfs_find_slot(fs, path);
+  if idx < 0 { return 0; }
+  let pa = mem_get_i64(fs, 2);
+  let da = mem_get_i64(fs, 3);
+  let la = mem_get_i64(fs, 4);
+  let p = mem_get_i64(pa, idx);
+  if p != 0 { mem_free(p); }
+  let d = mem_get_i64(da, idx);
+  if d != 0 { mem_free(d); }
+  mem_set_i64(pa, idx, 0);
+  mem_set_i64(da, idx, 0);
+  mem_set_i64(la, idx, 0);
+  mem_set_i64(fs, 1, mem_get_i64(fs, 1) - 1);
+  return 1;
+}
+
+pub fn memfs_count(fs: i64) -> i64 effects { mem } {
+  if fs == 0 { return 0; }
+  return mem_get_i64(fs, 1);
+}
+
+// ===================== 2) MockClock: 결정론적 가상 클럭 =====================
+// 레이아웃 (16B = 2*8B): [0]=now_ms, [1]=auto_step_ms
+
+pub fn clock_mock_new(init_ms: i64) -> i64 effects { mem } {
+  let clk = mem_alloc(16);
+  if clk == 0 { return 0; }
+  mem_set_i64(clk, 0, init_ms);
+  mem_set_i64(clk, 1, 0);
+  return clk;
+}
+
+pub fn clock_mock_free(clk: i64) -> i64 effects { mem } {
+  if clk != 0 { mem_free(clk); }
+  return 0;
+}
+
+pub fn clock_mock_set(clk: i64, ms: i64) -> i64 effects { mem } {
+  if clk == 0 { return 0; }
+  mem_set_i64(clk, 0, ms);
+  return ms;
+}
+
+pub fn clock_mock_advance(clk: i64, delta_ms: i64) -> i64 effects { mem } {
+  if clk == 0 { return 0; }
+  let nv = mem_get_i64(clk, 0) + delta_ms;
+  mem_set_i64(clk, 0, nv);
+  return nv;
+}
+
+pub fn clock_mock_set_auto_step(clk: i64, step_ms: i64) -> i64 effects { mem } {
+  if clk == 0 { return 0; }
+  mem_set_i64(clk, 1, step_ms);
+  return 1;
+}
+
+pub fn clock_mock_now(clk: i64) -> i64 effects { mem } {
+  if clk == 0 { return 0; }
+  let cur = mem_get_i64(clk, 0);
+  let stp = mem_get_i64(clk, 1);
+  if stp != 0 { mem_set_i64(clk, 0, cur + stp); }
+  return cur;
+}
+
+// ===================== 3) HttpLoopback: 0-소켓 인프로세스 HTTP 루프백 =====================
+// 레이아웃 (32B = 4*8B): [0]=cap, [1]=cnt, [2]=paths_arr, [3]=handlers_arr
+// 핸들러 시그니처: fn(path: i64, out_buf: i64, out_cap: i64) -> i64 (응답 바이트 수, <0이면 오류)
+
+pub fn loopback_new() -> i64 effects { mem } {
+  let cap = prov_max_routes();
+  let lb = mem_alloc(32);
+  if lb == 0 { return 0; }
+  let pa = mem_alloc(cap * 8);
+  let ha = mem_alloc(cap * 8);
+  if pa == 0 || ha == 0 {
+    if pa != 0 { mem_free(pa); }
+    if ha != 0 { mem_free(ha); }
+    mem_free(lb);
+    return 0;
+  }
+  let mut i = 0;
+  while i < cap {
+    mem_set_i64(pa, i, 0);
+    mem_set_i64(ha, i, 0);
+    i = i + 1;
+  }
+  mem_set_i64(lb, 0, cap);
+  mem_set_i64(lb, 1, 0);
+  mem_set_i64(lb, 2, pa);
+  mem_set_i64(lb, 3, ha);
+  return lb;
+}
+
+pub fn loopback_free(lb: i64) -> i64 effects { mem } {
+  if lb == 0 { return 0; }
+  let cap = mem_get_i64(lb, 0);
+  let pa = mem_get_i64(lb, 2);
+  let ha = mem_get_i64(lb, 3);
+  let mut i = 0;
+  while i < cap {
+    let p = mem_get_i64(pa, i);
+    if p != 0 { mem_free(p); }
+    i = i + 1;
+  }
+  mem_free(pa);
+  mem_free(ha);
+  mem_free(lb);
+  return 0;
+}
+
+pub fn loopback_register(lb: i64, path: i64, handler_fn: i64) -> i64 effects { mem } {
+  if lb == 0 || path == 0 || handler_fn == 0 { return 0; }
+  let cap = mem_get_i64(lb, 0);
+  let pa = mem_get_i64(lb, 2);
+  let ha = mem_get_i64(lb, 3);
+  let mut i = 0;
+  while i < cap {
+    let p = mem_get_i64(pa, i);
+    if p != 0 && prov_cstr_eq(p, path) != 0 {
+      mem_set_i64(ha, i, handler_fn);
+      return 1;
+    }
+    i = i + 1;
+  }
+  let cnt = mem_get_i64(lb, 1);
+  if cnt >= cap { return 0; }
+  let plen = prov_cstr_len(path);
+  let pcopy = mem_alloc(plen + 1);
+  if pcopy == 0 { return 0; }
+  prov_copy_bytes(pcopy, path, plen);
+  mem_set_u8(pcopy, plen, 0);
+  mem_set_i64(pa, cnt, pcopy);
+  mem_set_i64(ha, cnt, handler_fn);
+  mem_set_i64(lb, 1, cnt + 1);
+  return 1;
+}
+
+pub fn loopback_call(lb: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem, ffi } {
+  if lb == 0 || path == 0 || out_buf == 0 || out_cap <= 0 { return -1; }
+  let cnt = mem_get_i64(lb, 1);
+  let pa = mem_get_i64(lb, 2);
+  let ha = mem_get_i64(lb, 3);
+  let mut i = 0;
+  while i < cnt {
+    let p = mem_get_i64(pa, i);
+    if p != 0 && prov_cstr_eq(p, path) != 0 {
+      return dll_call3(mem_get_i64(ha, i), path, out_buf, out_cap);
+    }
+    i = i + 1;
+  }
+  return -404;
+}
+
+// ===================== 4) Provider 컨텍스트 (스코프 상속 & 소유권 자동 정리) =====================
+// 레이아웃 (96B = 12*8B):
+//  0: parent_prov    1: memfs_ptr      2: clock_ptr      3: http_lb_ptr
+//  4: owned_mask (bit0=memfs, bit1=clock, bit2=http)
+//  5: fs_calls       6: clock_calls    7: http_calls
+//  8..11: custom_slot[0..3]
+
+pub fn prov_live() -> i64 effects { pure } { return 0; }
+
+pub fn prov_new() -> i64 effects { mem } {
+  let p = mem_alloc(prov_header_bytes());
+  if p == 0 { return 0; }
+  let mut i = 0;
+  while i < 12 { mem_set_i64(p, i, 0); i = i + 1; }
+  return p;
+}
+
+// 부모 Provider의 핸들러를 상속(비소유)하여 특정 서비스만 오버라이드하는 중첩 컨텍스트 생성
+pub fn prov_derive(parent: i64) -> i64 effects { mem } {
+  let p = prov_new();
+  if p == 0 { return 0; }
+  mem_set_i64(p, 0, parent);
+  return p;
+}
+
+pub fn prov_set_memfs(p: i64, fs: i64, owned: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let om = mem_get_i64(p, 4);
+  if bit_and(om, 1) != 0 && mem_get_i64(p, 1) != 0 { memfs_free(mem_get_i64(p, 1)); }
+  mem_set_i64(p, 1, fs);
+  if owned != 0 { mem_set_i64(p, 4, bit_or(om, 1)); }
+  else { mem_set_i64(p, 4, bit_and(om, -2)); }
+  return fs;
+}
+
+pub fn prov_set_clock(p: i64, clk: i64, owned: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let om = mem_get_i64(p, 4);
+  if bit_and(om, 2) != 0 && mem_get_i64(p, 2) != 0 { clock_mock_free(mem_get_i64(p, 2)); }
+  mem_set_i64(p, 2, clk);
+  if owned != 0 { mem_set_i64(p, 4, bit_or(om, 2)); }
+  else { mem_set_i64(p, 4, bit_and(om, -3)); }
+  return clk;
+}
+
+pub fn prov_set_http(p: i64, lb: i64, owned: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let om = mem_get_i64(p, 4);
+  if bit_and(om, 4) != 0 && mem_get_i64(p, 3) != 0 { loopback_free(mem_get_i64(p, 3)); }
+  mem_set_i64(p, 3, lb);
+  if owned != 0 { mem_set_i64(p, 4, bit_or(om, 4)); }
+  else { mem_set_i64(p, 4, bit_and(om, -5)); }
+  return lb;
+}
+
+pub fn prov_set_custom(p: i64, slot: i64, handler: i64) -> i64 effects { mem } {
+  if p == 0 || slot < 0 || slot >= prov_max_custom_slots() { return 0; }
+  mem_set_i64(p, 8 + slot, handler);
+  return 1;
+}
+
+pub fn prov_get_memfs(p: i64) -> i64 effects { mem } {
+  let mut cur = p;
+  let mut hop = 0;
+  while cur != 0 && hop < 16 {
+    let v = mem_get_i64(cur, 1);
+    if v != 0 { return v; }
+    cur = mem_get_i64(cur, 0);
+    hop = hop + 1;
+  }
+  return 0;
+}
+
+pub fn prov_get_clock(p: i64) -> i64 effects { mem } {
+  let mut cur = p;
+  let mut hop = 0;
+  while cur != 0 && hop < 16 {
+    let v = mem_get_i64(cur, 2);
+    if v != 0 { return v; }
+    cur = mem_get_i64(cur, 0);
+    hop = hop + 1;
+  }
+  return 0;
+}
+
+pub fn prov_get_http(p: i64) -> i64 effects { mem } {
+  let mut cur = p;
+  let mut hop = 0;
+  while cur != 0 && hop < 16 {
+    let v = mem_get_i64(cur, 3);
+    if v != 0 { return v; }
+    cur = mem_get_i64(cur, 0);
+    hop = hop + 1;
+  }
+  return 0;
+}
+
+pub fn prov_get_custom(p: i64, slot: i64) -> i64 effects { mem } {
+  if slot < 0 || slot >= prov_max_custom_slots() { return 0; }
+  let mut cur = p;
+  let mut hop = 0;
+  while cur != 0 && hop < 16 {
+    let v = mem_get_i64(cur, 8 + slot);
+    if v != 0 { return v; }
+    cur = mem_get_i64(cur, 0);
+    hop = hop + 1;
+  }
+  return 0;
+}
+
+pub fn prov_drop(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let om = mem_get_i64(p, 4);
+  if bit_and(om, 1) != 0 && mem_get_i64(p, 1) != 0 { memfs_free(mem_get_i64(p, 1)); }
+  if bit_and(om, 2) != 0 && mem_get_i64(p, 2) != 0 { clock_mock_free(mem_get_i64(p, 2)); }
+  if bit_and(om, 4) != 0 && mem_get_i64(p, 3) != 0 { loopback_free(mem_get_i64(p, 3)); }
+  mem_free(p);
+  return 0;
+}
+
+// ===================== 5) 통합 서비스 진입점 (모킹 시 0-OS, 미지정 시 실제 OS) =====================
+
+pub fn svc_fs_read(p: i64, path: i64, out_buf: i64, max_len: i64) -> i64 effects { fs_read, mem } {
+  let fs = prov_get_memfs(p);
+  if fs != 0 {
+    if p != 0 { mem_set_i64(p, 5, mem_get_i64(p, 5) + 1); }
+    return memfs_read(fs, path, out_buf, max_len);
+  }
+  return fs_read_bytes(path, out_buf, max_len);
+}
+
+pub fn svc_fs_write(p: i64, path: i64, buf: i64, len: i64) -> i64 effects { fs_write, mem } {
+  let fs = prov_get_memfs(p);
+  if fs != 0 {
+    if p != 0 { mem_set_i64(p, 5, mem_get_i64(p, 5) + 1); }
+    return memfs_write(fs, path, buf, len);
+  }
+  return fs_write_bytes(path, buf, len);
+}
+
+pub fn svc_fs_exists(p: i64, path: i64) -> i64 effects { fs_read, mem } {
+  let fs = prov_get_memfs(p);
+  if fs != 0 { return memfs_exists(fs, path); }
+  let probe = mem_alloc(16);
+  let r = fs_read_bytes(path, probe, 8);
+  mem_free(probe);
+  if r >= 0 { return 1; }
+  return 0;
+}
+
+pub fn svc_time_ms(p: i64) -> i64 effects { io, mem } {
+  let clk = prov_get_clock(p);
+  if clk != 0 {
+    if p != 0 { mem_set_i64(p, 6, mem_get_i64(p, 6) + 1); }
+    return clock_mock_now(clk);
+  }
+  return sys_time_ms();
+}
+
+pub fn svc_http_get(p: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem, ffi } {
+  let lb = prov_get_http(p);
+  if lb != 0 {
+    if p != 0 { mem_set_i64(p, 7, mem_get_i64(p, 7) + 1); }
+    return loopback_call(lb, path, out_buf, out_cap);
+  }
+  return -503; // Live 네트워크 핸들러 미주입 시 명시적 오류 반환
+}
+
+pub fn prov_stats_fs_calls(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  return mem_get_i64(p, 5);
+}
+
+pub fn prov_stats_clock_calls(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  return mem_get_i64(p, 6);
+}
+
+pub fn prov_stats_http_calls(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  return mem_get_i64(p, 7);
+}

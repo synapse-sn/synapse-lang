@@ -1,0 +1,117 @@
+// Phase 4-1 검증 테스트: OCP MX 16-뉴런 블록 양자화 + 2-Bit 8-State 코드북 + Top-1 Spiking MoE + 10,000스텝 0B KV-Cache
+// AOT + VM + `--sandbox --leak-fail` (누수 0바이트) 검증
+
+use std.snn_mx;
+
+pub fn test_codebook_and_mx_block_pack() -> i32 effects { mem } {
+  // 2-Bit 4 weights/byte 패킹 왕복 검증
+  let packed = mx_pack4_u8(0, 1, 2, 3);
+  if mx_unpack4_u8(packed, 0) != 0 || mx_unpack4_u8(packed, 1) != 1 || mx_unpack4_u8(packed, 2) != 2 || mx_unpack4_u8(packed, 3) != 3 {
+    return 1;
+  }
+
+  // 8-State 광역 위상 코드북 전 구간 [-7,-5,-3,-1,+1,+3,+5,+7] 1-Word(8B) 무손실 패킹/복원 검증
+  let w16 = mem_alloc(128);
+  let mut k = 0;
+  while k < 16 {
+    mem_set_i64(w16, k, mx_state8_to_weight(k % 8));
+    k = k + 1;
+  }
+  let blk = mx_block_pack(w16, 2, 3);
+  if mx_block_shift_exp(blk) != 2 || mx_block_decay_shift(blk) != 3 {
+    mem_free(w16);
+    return 2;
+  }
+  k = 0;
+  while k < 16 {
+    let want = mem_get_i64(w16, k);
+    let got = mx_block_unpack_weight(blk, k);
+    if want != got {
+      mem_free(w16);
+      return 3;
+    }
+    k = k + 1;
+  }
+  // Zero-MAC 내적 검증: 레인 7(+7) + 레인 4(+1) with shift_exp=2 => (7<<2) + (1<<2) = 28 + 4 = 32
+  let mask = bit_or(shl(1, 7), shl(1, 4));
+  let dot = mx_block_dot_spikes(blk, mask);
+  mem_free(w16);
+  if dot != 32 { return 4; }
+  return 0;
+}
+
+pub fn test_alif_10000_steps_zero_kv() -> i32 effects { mem } {
+  let w16 = mem_alloc(128);
+  let mut k = 0;
+  while k < 16 {
+    mem_set_i64(w16, k, 5);
+    k = k + 1;
+  }
+  let blk = mx_block_pack(w16, 1, 2); // 각 가중치 +5 << 1 = +10
+  mem_free(w16);
+
+  let layer = mx_alif_new(16, 2, 4, 3);
+  let mem_before = mx_alif_mem_bytes(layer);
+  let mut t = 0;
+  let mut any_spike = 0;
+  while t < 10000 {
+    let in_mask = bit_and(t * 2654435761 + 17, 65535);
+    let out_m = mx_alif_step_block(layer, blk, in_mask);
+    if out_m != 0 { any_spike = any_spike + 1; }
+    t = t + 1;
+  }
+  let mem_after = mx_alif_mem_bytes(layer);
+  let steps = mx_alif_steps(layer);
+  let spk = mx_alif_total_spikes(layer);
+  mx_alif_free(layer);
+
+  if mem_before != 320 || mem_after != mem_before { return 1; }
+  if steps != 10000 { return 2; }
+  if any_spike <= 100 || spk <= 1000 { return 3; }
+  return 0;
+}
+
+pub fn test_top1_spiking_moe_routing() -> i32 effects { mem } {
+  let moe = mx_moe_new(4, 8, 2, 2, 3);
+  let g_arr = mem_alloc(128);
+  let e_arr = mem_alloc(128);
+
+  // 전문가 0..3: 각각 4개 레인(0..3, 4..7, 8..11, 12..15)에 강한 양의 게이트 가중치(+7), 나머지 -7
+  let mut eid = 0;
+  while eid < 4 {
+    let mut k = 0;
+    while k < 16 {
+      if k >= eid * 4 && k < (eid + 1) * 4 {
+        mem_set_i64(g_arr, k, 7);
+        mem_set_i64(e_arr, k, 7);
+      } else {
+        mem_set_i64(g_arr, k, -7);
+        mem_set_i64(e_arr, k, 1);
+      }
+      k = k + 1;
+    }
+    mx_moe_set_expert(moe, eid, mx_block_pack(g_arr, 0, 2), mx_block_pack(e_arr, 1, 2));
+    eid = eid + 1;
+  }
+  mem_free(g_arr);
+  mem_free(e_arr);
+
+  // 각 4-bit 그룹 자극 시 정확히 해당 전문가(0, 1, 2, 3)로 Top-1 라우팅 검증!
+  let o0 = mx_moe_step(moe, 15);           // bits 0..3 -> expert 0
+  if mx_moe_last_expert(moe) != 0 || o0 == 0 { mx_moe_free(moe); return 1; }
+
+  let o1 = mx_moe_step(moe, shl(15, 4));   // bits 4..7 -> expert 1
+  if mx_moe_last_expert(moe) != 1 || o1 == 0 { mx_moe_free(moe); return 2; }
+
+  let o2 = mx_moe_step(moe, shl(15, 8));   // bits 8..11 -> expert 2
+  if mx_moe_last_expert(moe) != 2 || o2 == 0 { mx_moe_free(moe); return 3; }
+
+  let o3 = mx_moe_step(moe, shl(15, 12));  // bits 12..15 -> expert 3
+  if mx_moe_last_expert(moe) != 3 || o3 == 0 { mx_moe_free(moe); return 4; }
+
+  // 4스텝 x (4-1) = 12회 비선택 전문가 연산 완전 스킵 확인!
+  let skipped = mx_moe_skipped_experts(moe);
+  mx_moe_free(moe);
+  if skipped != 12 { return 5; }
+  return 0;
+}

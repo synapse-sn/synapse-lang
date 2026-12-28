@@ -1,0 +1,296 @@
+// Synapse Lang 0-Dep 자동 축소(Shrinking) Property-Based Testing & CEGAR 경계 힌트 (std/prop.sn)
+// - SplitMix64 결정론적 PropTape (AOT 네이티브 및 Production VM --vm 100% 동일 시퀀스)
+// - 이진 + 경계 자동 축소(Shrinking): 실패 입력을 최소 반례로 자동 축소 (예: 535 -> 1)
+// - CEGAR(Counterexample-Guided) 경계 쌍(near_pass, min_fail) 자동 추출 및 --replay 재현 명령 출력
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn prop_default_cases() -> i64 effects { pure } { return 100; }
+fn prop_max_shrink_steps() -> i64 effects { pure } { return 64; }
+fn prop_sm64_inc() -> i64 effects { pure } { return -7046029254386353131; }   // 0x9E3779B97F4A7C15
+fn prop_sm64_m1() -> i64 effects { pure } { return -4658895280553007687; }    // 0xBF58476D1CE4E5B9
+fn prop_sm64_m2() -> i64 effects { pure } { return -7723592293110705685; }    // 0x94D049BB133111EB
+
+// PropTape 레이아웃 (72B = 9*8B):
+//  0: rng_state      1: draw_idx       2: override_on (0|1)
+//  3: override_idx   4: override_val   5: first_val
+//  6: first_lo       7: first_hi       8: init_seed
+
+pub fn prop_tape_new(seed: i64) -> i64 effects { mem } {
+  let t = mem_alloc(72);
+  if t == 0 { return 0; }
+  mem_set_i64(t, 0, seed + 1442695040888963407);
+  mem_set_i64(t, 1, 0);
+  mem_set_i64(t, 2, 0);
+  mem_set_i64(t, 3, -1);
+  mem_set_i64(t, 4, 0);
+  mem_set_i64(t, 5, 0);
+  mem_set_i64(t, 6, 0);
+  mem_set_i64(t, 7, 0);
+  mem_set_i64(t, 8, seed);
+  return t;
+}
+
+pub fn prop_tape_free(t: i64) -> i64 effects { mem } {
+  if t != 0 { mem_free(t); }
+  return 0;
+}
+
+pub fn prop_tape_reset(t: i64, seed: i64) -> i64 effects { mem } {
+  if t == 0 { return 0; }
+  mem_set_i64(t, 0, seed + 1442695040888963407);
+  mem_set_i64(t, 1, 0);
+  mem_set_i64(t, 2, 0);
+  mem_set_i64(t, 3, -1);
+  mem_set_i64(t, 4, 0);
+  mem_set_i64(t, 8, seed);
+  return 0;
+}
+
+pub fn prop_tape_set_override(t: i64, idx: i64, val: i64) -> i64 effects { mem } {
+  if t == 0 { return 0; }
+  mem_set_i64(t, 0, mem_get_i64(t, 8) + 1442695040888963407);
+  mem_set_i64(t, 1, 0);
+  mem_set_i64(t, 2, 1);
+  mem_set_i64(t, 3, idx);
+  mem_set_i64(t, 4, val);
+  return 0;
+}
+
+pub fn prop_next_u64(t: i64) -> i64 effects { mem } {
+  let mut z = mem_get_i64(t, 0) + prop_sm64_inc();
+  mem_set_i64(t, 0, z);
+  z = bit_xor(z, shr(z, 30)) * prop_sm64_m1();
+  z = bit_xor(z, shr(z, 27)) * prop_sm64_m2();
+  return bit_xor(z, shr(z, 31));
+}
+
+// [lo, hi] 범위의 결정론적 정수 생성 (첫 번째 추출값 자동 기록 -> 실패 시 이진 축소 지원!)
+pub fn prop_i64(t: i64, lo: i64, hi: i64) -> i64 effects { mem } {
+  if t == 0 { return lo; }
+  let didx = mem_get_i64(t, 1);
+  mem_set_i64(t, 1, didx + 1);
+  let r = prop_next_u64(t);
+  if mem_get_i64(t, 2) != 0 && didx == mem_get_i64(t, 3) {
+    return mem_get_i64(t, 4);
+  }
+  let mut val = lo;
+  if hi > lo {
+    let span = hi - lo + 1;
+    let pos = bit_and(r, 9223372036854775807);
+    if span > 0 { val = lo + (pos % span); }
+  }
+  if didx == 0 {
+    mem_set_i64(t, 5, val);
+    mem_set_i64(t, 6, lo);
+    mem_set_i64(t, 7, hi);
+  }
+  return val;
+}
+
+pub fn prop_u64(t: i64, max_val: i64) -> i64 effects { mem } {
+  if max_val <= 0 { return prop_i64(t, 0, 0); }
+  return prop_i64(t, 0, max_val);
+}
+
+pub fn prop_bool(t: i64) -> i64 effects { mem } {
+  return prop_i64(t, 0, 1);
+}
+
+// ===================== CEGAR 반례 리포트 출력 헬퍼 =====================
+
+fn prop_buf_cstr(buf: i64, pos: i64, s: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut i = 0;
+  while mem_get_u8(s, i) != 0 {
+    mem_set_u8(buf, p, mem_get_u8(s, i));
+    p = p + 1;
+    i = i + 1;
+  }
+  return p;
+}
+
+fn prop_buf_i64(buf: i64, pos: i64, v_in: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut v = v_in;
+  if v == 0 {
+    mem_set_u8(buf, p, '0');
+    return p + 1;
+  }
+  if v < 0 {
+    mem_set_u8(buf, p, '-');
+    p = p + 1;
+    v = 0 - v;
+  }
+  let tmp = mem_alloc(32);
+  let mut n = 0;
+  while v > 0 && n < 24 {
+    mem_set_u8(tmp, n, '0' + (v % 10));
+    v = v / 10;
+    n = n + 1;
+  }
+  let mut k = n - 1;
+  while k >= 0 {
+    mem_set_u8(buf, p, mem_get_u8(tmp, k));
+    p = p + 1;
+    k = k - 1;
+  }
+  mem_free(tmp);
+  return p;
+}
+
+pub fn prop_print_cegar_report(name: i64, seed: i64, raw_fail: i64, min_fail: i64, near_pass: i64, has_pass: i64) -> i64 effects { io, mem } {
+  let buf = mem_alloc(512);
+  let mut p = prop_buf_cstr(buf, 0, "[snc prop] FAIL ");
+  if name != 0 { p = prop_buf_cstr(buf, p, name); }
+  p = prop_buf_cstr(buf, p, " | seed=");
+  p = prop_buf_i64(buf, p, seed);
+  p = prop_buf_cstr(buf, p, " | shrunk: ");
+  p = prop_buf_i64(buf, p, raw_fail);
+  p = prop_buf_cstr(buf, p, " -> ");
+  p = prop_buf_i64(buf, p, min_fail);
+  if has_pass != 0 {
+    p = prop_buf_cstr(buf, p, " | cegar_hint: boundary(pass=");
+    p = prop_buf_i64(buf, p, near_pass);
+    p = prop_buf_cstr(buf, p, ", fail=");
+    p = prop_buf_i64(buf, p, min_fail);
+    p = prop_buf_cstr(buf, p, ")");
+  }
+  p = prop_buf_cstr(buf, p, " | replay: --replay ");
+  p = prop_buf_i64(buf, p, seed);
+  mem_set_u8(buf, p, '\n');
+  p = p + 1;
+  sys_write_buf(buf, p);
+  mem_free(buf);
+  return 0;
+}
+
+// ===================== 1) 단일 정수 속성 자동 검증 + 이진/경계 축소 + CEGAR 경계 추론 =====================
+// pred_fn: fn(x: i64) -> i64 (0=통과, 0이 아니면 실패)
+// out_res5 (40B): [0]=failed(0|1), [1]=raw_fail, [2]=min_fail, [3]=near_pass, [4]=has_pass
+
+pub fn prop_check_i64(pred_fn: i64, seed: i64, cases_in: i64, lo: i64, hi: i64, out_res5: i64) -> i64 effects { mem, ffi } {
+  let mut cases = cases_in;
+  if cases <= 0 { cases = prop_default_cases(); }
+  if out_res5 != 0 {
+    mem_set_i64(out_res5, 0, 0);
+    mem_set_i64(out_res5, 1, 0);
+    mem_set_i64(out_res5, 2, 0);
+    mem_set_i64(out_res5, 3, 0);
+    mem_set_i64(out_res5, 4, 0);
+  }
+  let t = prop_tape_new(seed);
+  if t == 0 { return -1; }
+  let mut found = 0;
+  let mut raw_fail = 0;
+  let mut i = 0;
+  while i < cases && found == 0 {
+    let x = prop_i64(t, lo, hi);
+    if dll_call1(pred_fn, x) != 0 {
+      found = 1;
+      raw_fail = x;
+    }
+    i = i + 1;
+  }
+  prop_tape_free(t);
+  if found == 0 { return 0; }
+
+  // 자동 축소(Shrinking): target(0 또는 lo) 방향으로 이진 탐색 + 1단위 경계 탐침
+  let mut target = 0;
+  if lo > 0 { target = lo; }
+  else if hi < 0 { target = hi; }
+
+  let mut cur_fail = raw_fail;
+  let mut near_pass = target;
+  let mut has_pass = 0;
+
+  if target != cur_fail {
+    if dll_call1(pred_fn, target) != 0 {
+      cur_fail = target;
+    } else {
+      has_pass = 1;
+      near_pass = target;
+      let mut step = 0;
+      let max_s = prop_max_shrink_steps();
+      while step < max_s {
+        let diff = cur_fail - near_pass;
+        if diff == 1 || diff == -1 || diff == 0 { break; }
+        let mid = near_pass + diff / 2;
+        if mid == cur_fail || mid == near_pass { break; }
+        if dll_call1(pred_fn, mid) != 0 {
+          cur_fail = mid;
+        } else {
+          near_pass = mid;
+        }
+        step = step + 1;
+      }
+      // 최종 인접 경계 확인 (cur_fail - sign(diff))
+      if cur_fail > lo && cur_fail > target {
+        if dll_call1(pred_fn, cur_fail - 1) == 0 { near_pass = cur_fail - 1; has_pass = 1; }
+      }
+    }
+  }
+
+  if out_res5 != 0 {
+    mem_set_i64(out_res5, 0, 1);
+    mem_set_i64(out_res5, 1, raw_fail);
+    mem_set_i64(out_res5, 2, cur_fail);
+    mem_set_i64(out_res5, 3, near_pass);
+    mem_set_i64(out_res5, 4, has_pass);
+  }
+  return 1;
+}
+
+// ===================== 2) snc test 통합 PropTape 러너 (fn prop_<name>(tape: i64) -> i32) =====================
+
+pub fn prop_run_tape_fn(prop_fn: i64, name: i64, seed_base: i64, cases_in: i64) -> i64 effects { io, mem, ffi } {
+  let mut cases = cases_in;
+  if cases <= 0 { cases = prop_default_cases(); }
+  let t = prop_tape_new(seed_base);
+  if t == 0 { return 1; }
+  let mut i = 0;
+  while i < cases {
+    let cur_seed = seed_base + i;
+    prop_tape_reset(t, cur_seed);
+    let rc = dll_call1(prop_fn, t);
+    if rc != 0 {
+      // 첫 번째 추출값(didx==0)이 기록되어 있으면 자동 축소 + CEGAR 경계 추론 수행!
+      let raw_v = mem_get_i64(t, 5);
+      let lo = mem_get_i64(t, 6);
+      let hi = mem_get_i64(t, 7);
+      let mut min_v = raw_v;
+      let mut near_p = lo;
+      let mut has_p = 0;
+      if hi > lo && mem_get_i64(t, 1) >= 1 {
+        let mut tgt = 0;
+        if lo > 0 { tgt = lo; }
+        else if hi < 0 { tgt = hi; }
+        if tgt != min_v {
+          prop_tape_set_override(t, 0, tgt);
+          if dll_call1(prop_fn, t) != 0 {
+            min_v = tgt;
+          } else {
+            has_p = 1;
+            near_p = tgt;
+            let mut st = 0;
+            while st < prop_max_shrink_steps() {
+              let d = min_v - near_p;
+              if d == 1 || d == -1 || d == 0 { break; }
+              let mid = near_p + d / 2;
+              if mid == min_v || mid == near_p { break; }
+              prop_tape_set_override(t, 0, mid);
+              if dll_call1(prop_fn, t) != 0 { min_v = mid; }
+              else { near_p = mid; }
+              st = st + 1;
+            }
+          }
+        }
+      }
+      prop_print_cegar_report(name, cur_seed, raw_v, min_v, near_p, has_p);
+      prop_tape_free(t);
+      return 1;
+    }
+    i = i + 1;
+  }
+  prop_tape_free(t);
+  return 0;
+}

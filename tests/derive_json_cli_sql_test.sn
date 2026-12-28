@@ -1,0 +1,72 @@
+// Phase 3-B 검증 테스트: 선언적 #[derive(Json, Cli, SqlRow)] + Clone/PartialEq/Default 연동
+// AOT + VM + `--sandbox --leak-fail` (누수 0바이트) 검증
+
+use std.json;
+
+#[derive(Clone, PartialEq, Default, Json, Cli, SqlRow)]
+pub struct ServerCfg {
+  port: i64,
+  workers: i64,
+  rate: f64
+}
+
+fn cstr_eq_local(a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while 1 == 1 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn test_derive_json_roundtrip() -> i32 effects { mem } {
+  let cfg = ServerCfg { port: 8080, workers: 16, rate: 2.5 };
+  let buf = mem_alloc(512);
+  let jlen = ServerCfg_to_json(cfg, buf, 512);
+  if jlen <= 10 { mem_free(buf); mem_free(cfg); return 1; }
+  let parsed = ServerCfg_from_json(buf, jlen);
+  mem_free(buf);
+  let ok = (parsed.port == 8080) && (parsed.workers == 16)
+    && (f64_to_i64(parsed.rate * 100.0 + 0.5) == 250)
+    && (ServerCfg_eq(cfg, parsed) != 0);
+  mem_free(parsed);
+  mem_free(cfg);
+  if !ok { return 2; }
+  return 0;
+}
+
+pub fn test_derive_cli_parse() -> i32 effects { mem } {
+  let arg_s = "--port 9090 --workers=8 --rate 3.25";
+  let mut alen = 0;
+  while mem_get_u8(arg_s, alen) != 0 { alen = alen + 1; }
+  let cfg = ServerCfg_from_cli_str(arg_s, alen);
+  let ok1 = (cfg.port == 9090) && (cfg.workers == 8)
+    && (f64_to_i64(cfg.rate * 100.0 + 0.5) == 325);
+  mem_free(cfg);
+  if !ok1 { return 1; }
+
+  let def = ServerCfg_default();
+  let ok2 = (def.port == 0) && (def.workers == 0);
+  mem_free(def);
+  if !ok2 { return 2; }
+  return 0;
+}
+
+pub fn test_derive_sql_row_roundtrip() -> i32 effects { mem } {
+  let cols = ServerCfg_sql_columns();
+  if cstr_eq_local(cols, "port,workers,rate") == 0 { return 1; }
+  let orig = ServerCfg { port: 443, workers: 32, rate: 9.875 };
+  let row = mem_alloc(64);
+  let n_cols = ServerCfg_to_row(orig, row);
+  if n_cols != 3 { mem_free(row); mem_free(orig); return 2; }
+  let back = ServerCfg_from_row(row);
+  mem_free(row);
+  let ok = (back.port == 443) && (back.workers == 32) && (ServerCfg_eq(orig, back) != 0);
+  mem_free(back);
+  mem_free(orig);
+  if !ok { return 3; }
+  return 0;
+}

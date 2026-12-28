@@ -40,6 +40,9 @@ pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64
   let mut has_copy = 0;
   let mut has_hash = 0;
   let mut has_dbg = 0;
+  let mut has_json = 0;
+  let mut has_cli = 0;
+  let mut has_sql = 0;
   let mut k = drv_s;
   while k < drv_e {
     if tr_match_kw(s, drv_e, k, "Clone") != 0 { has_clone = 1; k = k + 5; }
@@ -48,9 +51,12 @@ pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64
     else if tr_match_kw(s, drv_e, k, "Copy") != 0 { has_copy = 1; k = k + 4; }
     else if tr_match_kw(s, drv_e, k, "Hash") != 0 { has_hash = 1; k = k + 4; }
     else if tr_match_kw(s, drv_e, k, "Debug") != 0 { has_dbg = 1; k = k + 5; }
+    else if tr_match_kw(s, drv_e, k, "Json") != 0 { has_json = 1; k = k + 4; }
+    else if tr_match_kw(s, drv_e, k, "Cli") != 0 { has_cli = 1; k = k + 3; }
+    else if tr_match_kw(s, drv_e, k, "SqlRow") != 0 { has_sql = 1; k = k + 6; }
     else { k = k + 1; }
   }
-  if has_clone == 0 && has_eq == 0 && has_def == 0 && has_copy == 0 && has_hash == 0 && has_dbg == 0 { return op; }
+  if has_clone == 0 && has_eq == 0 && has_def == 0 && has_copy == 0 && has_hash == 0 && has_dbg == 0 && has_json == 0 && has_cli == 0 && has_sql == 0 { return op; }
 
   // 필드 이름 및 타입(f64 여부) 수집
   let fp_arr = mem_alloc(256);
@@ -201,6 +207,149 @@ pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64
     }
     op = b_append_cstr(out, op, "return 0; }\n");
   }
+  if has_json != 0 {
+    // S_to_json(src, out, cap) -> len  &  S_from_json(buf, len) -> S (std/json.sn 연동)
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_to_json(src: ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, ", out: i64, cap: i64) -> i64 effects { mem } { let mut p = json_b_ch(out, 0, cap, '{'); ");
+    let mut fi = 0;
+    while fi < fc {
+      op = b_append_cstr(out, op, "p = json_b_key(out, p, cap, \"");
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      if fi > 0 { op = b_append_cstr(out, op, "\", 1); "); }
+      else { op = b_append_cstr(out, op, "\", 0); "); }
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, "p = json_b_f64(out, p, cap, src."); }
+      else { op = b_append_cstr(out, op, "p = json_b_i64(out, p, cap, src."); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "); ");
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "return json_b_ch(out, p, cap, '}'); }\n");
+
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_from_json(buf: i64, len: i64) -> ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " effects { mem } { return ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " { ");
+    fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_append_cstr(out, op, ", "); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, ": json_get_f64(buf, len, \""); }
+      else { op = b_append_cstr(out, op, ": json_get_i64(buf, len, \""); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, "\", 0.0)"); }
+      else { op = b_append_cstr(out, op, "\", 0)"); }
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, " }; }\n");
+  }
+  if has_cli != 0 {
+    // 0-Dep 자립 CLI 파서: `--field val` 또는 `--field=val` 지원 (S_from_cli_str + S_from_cli)
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_from_cli_str(cmd: i64, clen: i64) -> ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " effects { mem } { ");
+    let mut fi = 0;
+    while fi < fc {
+      op = b_append_cstr(out, op, "let mut __v");
+      op = b_append_u64(out, op, fi);
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, " = 0.0; "); }
+      else { op = b_append_cstr(out, op, " = 0; "); }
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "let mut i = 0; while i + 2 < clen { if mem_get_u8(cmd, i) == '-' && mem_get_u8(cmd, i + 1) == '-' { let ks = i + 2; let mut ke = ks; while ke < clen && mem_get_u8(cmd, ke) != ' ' && mem_get_u8(cmd, ke) != '=' && mem_get_u8(cmd, ke) != '\t' { ke = ke + 1; } let kl = ke - ks; let mut vs = ke; if vs < clen && (mem_get_u8(cmd, vs) == '=' || mem_get_u8(cmd, vs) == ' ') { vs = vs + 1; } while vs < clen && (mem_get_u8(cmd, vs) == ' ' || mem_get_u8(cmd, vs) == '\t') { vs = vs + 1; } let mut neg = 0; let mut p = vs; if p < clen && mem_get_u8(cmd, p) == '-' { neg = 1; p = p + 1; } let mut iv = 0; while p < clen && mem_get_u8(cmd, p) >= '0' && mem_get_u8(cmd, p) <= '9' { iv = iv * 10 + (mem_get_u8(cmd, p) - '0'); p = p + 1; } let mut fv = f64_from_i64(iv); if p < clen && mem_get_u8(cmd, p) == '.' { p = p + 1; let mut sc = 0.1; while p < clen && mem_get_u8(cmd, p) >= '0' && mem_get_u8(cmd, p) <= '9' { fv = fv + f64_from_i64(mem_get_u8(cmd, p) - '0') * sc; sc = sc * 0.1; p = p + 1; } } if neg != 0 { iv = 0 - iv; fv = 0.0 - fv; } ");
+    fi = 0;
+    while fi < fc {
+      let fn_p = mem_get_i64(fp_arr, fi);
+      let fn_l = mem_get_i64(fl_arr, fi);
+      op = b_append_cstr(out, op, "if kl == ");
+      op = b_append_u64(out, op, fn_l);
+      op = b_append_cstr(out, op, " { let mut __m = 1; let __k = \"");
+      op = b_append_slice(out, op, s, fn_p, fn_l);
+      op = b_append_cstr(out, op, "\"; let mut __j = 0; while __j < kl { if mem_get_u8(cmd, ks + __j) != mem_get_u8(__k, __j) { __m = 0; } __j = __j + 1; } if __m != 0 { __v");
+      op = b_append_u64(out, op, fi);
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, " = fv; } } "); }
+      else { op = b_append_cstr(out, op, " = iv; } } "); }
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "i = p; } else { i = i + 1; } } return ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " { ");
+    fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_append_cstr(out, op, ", "); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, ": __v");
+      op = b_append_u64(out, op, fi);
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, " }; }\n");
+
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_from_cli() -> ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " effects { io, mem } { let buf = mem_alloc(4096); let tmp = mem_alloc(256); let mut bp = 0; let mut ai = 1; while ai < 32 { let al = cli_arg_copy(ai, tmp, 250); if al <= 0 { break; } if bp + al + 2 < 4096 { if bp > 0 { mem_set_u8(buf, bp, ' '); bp = bp + 1; } let mut j = 0; while j < al { mem_set_u8(buf, bp, mem_get_u8(tmp, j)); bp = bp + 1; j = j + 1; } } ai = ai + 1; } mem_set_u8(buf, bp, 0); let res = ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_from_cli_str(buf, bp); mem_free(tmp); mem_free(buf); return res; }\n");
+  }
+  if has_sql != 0 {
+    // SqlRow: S_sql_columns() / S_to_row(src, row) / S_from_row(row) (f64 IEEE-754 무손실 저장)
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_sql_columns() -> i64 effects { pure } { return \"");
+    let mut fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_ch(out, op, ','); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "\"; }\n");
+
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_to_row(src: ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, ", row: i64) -> i64 effects { mem } { ");
+    fi = 0;
+    while fi < fc {
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, "mem_set_f64(row, "); }
+      else { op = b_append_cstr(out, op, "mem_set_i64(row, "); }
+      op = b_append_u64(out, op, fi);
+      op = b_append_cstr(out, op, ", src.");
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "); ");
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "return ");
+    op = b_append_u64(out, op, fc);
+    op = b_append_cstr(out, op, "; }\n");
+
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_from_row(row: i64) -> ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " effects { mem } { return ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, " { ");
+    fi = 0;
+    while fi < fc {
+      if fi > 0 { op = b_append_cstr(out, op, ", "); }
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      if mem_get_i64(ff_arr, fi) != 0 { op = b_append_cstr(out, op, ": mem_get_f64(row, "); }
+      else { op = b_append_cstr(out, op, ": mem_get_i64(row, "); }
+      op = b_append_u64(out, op, fi);
+      op = b_ch(out, op, ')');
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, " }; }\n");
+  }
   mem_free(fp_arr); mem_free(fl_arr); mem_free(ff_arr);
   return op;
 }
@@ -345,10 +494,11 @@ pub fn mac_expand_source(c: i64) -> i64 effects { mem } {
       continue;
     }
 
-    // #[derive(...)] struct S { ... }
+    // #[derive(...)] [pub] struct S { ... }
     if ch == '#' && i + 1 < n && mem_get_u8(s, i + 1) == '[' {
       let aend = tr_skip_balanced(s, n, i + 1, '[', ']');
-      let j1 = tr_skip_ws(s, n, aend);
+      let mut j1 = tr_skip_ws(s, n, aend);
+      if tr_match_kw(s, n, j1, "pub") != 0 { j1 = tr_skip_ws(s, n, j1 + 3); }
       if tr_match_kw(s, n, j1, "struct") != 0 {
         let j2 = tr_read_id(s, n, j1 + 6, pbox, lbox);
         let sp = mem_get_i64(pbox, 0); let sl = mem_get_i64(lbox, 0);

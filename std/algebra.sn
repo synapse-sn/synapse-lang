@@ -1,0 +1,336 @@
+// Synapse Lang 0-Dep 통일 대수 스펙트럼 엔진 (std/algebra.sn)
+// - 1) 사영 동차 유리수 ProjRat [N : D] (0-alloc 64-bit 패킹, 0-나눗셈 무한대 [1:0] 크래시 0%)
+// - 2) 복소 고정소수점 회전 CxQ16 (0-alloc 64-bit Q16.16 패킹, 무오차 90° 회전)
+// - 3) 모듈러 환 Z_n (가감승, 고속 거듭제곱, 확장 유클리드 역원)
+// - 4) 트로피컬 Min-Plus 반환 (min, +) & 최단 경로 행렬곱
+// - 5) p-진 초거리 공간 (2-adic tzcnt(x ^ y) 및 임의 소수 p-진 부치)
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn alg_u32_mask() -> i64 effects { pure } { return 4294967295; }
+fn alg_i32_sign() -> i64 effects { pure } { return 2147483648; }
+fn alg_i32_wrap() -> i64 effects { pure } { return 4294967296; }
+pub fn cx_q16_one() -> i64 effects { pure } { return 65536; }
+pub fn cx_q16_cos45() -> i64 effects { pure } { return 46341; } // floor(65536 / sqrt(2) + 0.5)
+pub fn trop_inf() -> i64 effects { pure } { return 4611686018427387903; } // (1<<62)-1 (덧셈 오버플로우 안전)
+
+fn alg_abs(x: i64) -> i64 effects { pure } {
+  if x < 0 { return 0 - x; }
+  return x;
+}
+
+pub fn alg_gcd(a_in: i64, b_in: i64) -> i64 effects { pure } {
+  let mut a = alg_abs(a_in);
+  let mut b = alg_abs(b_in);
+  while b > 0 {
+    if b <= 0 { break; }
+    let t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+
+fn alg_pack_i32x2(lo: i64, hi: i64) -> i64 effects { pure } {
+  let a = bit_and(lo, alg_u32_mask());
+  let b = bit_and(hi, alg_u32_mask());
+  return bit_or(a, shl(b, 32));
+}
+
+fn alg_unpack_lo_i32(w: i64) -> i64 effects { pure } {
+  let u = bit_and(w, alg_u32_mask());
+  if u >= alg_i32_sign() { return u - alg_i32_wrap(); }
+  return u;
+}
+
+fn alg_unpack_hi_i32(w: i64) -> i64 effects { pure } {
+  let u = bit_and(shr(w, 32), alg_u32_mask());
+  if u >= alg_i32_sign() { return u - alg_i32_wrap(); }
+  return u;
+}
+
+// ===================== 1) 사영 동차 유리수 ProjRat [N : D] (0-나눗셈 무한대 안전) =====================
+// 정규형:
+//   [0 : 0] = 부정형(Indeterminate)
+//   [1 : 0] = 사영 무한대(Infinity, 1/0 == -1/0)
+//   [N : D] = D > 0, gcd(|N|, D) == 1
+
+pub fn proj_inf() -> i64 effects { pure } { return alg_pack_i32x2(1, 0); }
+pub fn proj_indet() -> i64 effects { pure } { return alg_pack_i32x2(0, 0); }
+pub fn proj_zero() -> i64 effects { pure } { return alg_pack_i32x2(0, 1); }
+
+pub fn proj_new(n_in: i64, d_in: i64) -> i64 effects { pure } {
+  if d_in == 0 {
+    if n_in == 0 { return proj_indet(); }
+    return proj_inf();
+  }
+  if n_in == 0 { return proj_zero(); }
+  let mut n = n_in;
+  let mut d = d_in;
+  if d < 0 {
+    n = 0 - n;
+    d = 0 - d;
+  }
+  let g = alg_gcd(n, d);
+  if g > 1 {
+    n = n / g;
+    d = d / g;
+  }
+  return alg_pack_i32x2(n, d);
+}
+
+pub fn proj_num(r: i64) -> i64 effects { pure } { return alg_unpack_lo_i32(r); }
+pub fn proj_den(r: i64) -> i64 effects { pure } { return alg_unpack_hi_i32(r); }
+pub fn proj_is_inf(r: i64) -> i64 effects { pure } { return proj_den(r) == 0 && proj_num(r) != 0; }
+pub fn proj_is_indet(r: i64) -> i64 effects { pure } { return proj_den(r) == 0 && proj_num(r) == 0; }
+
+pub fn proj_add(a: i64, b: i64) -> i64 effects { pure } {
+  let na = proj_num(a); let da = proj_den(a);
+  let nb = proj_num(b); let db = proj_den(b);
+  if (da == 0 && na == 0) || (db == 0 && nb == 0) { return proj_indet(); }
+  if da == 0 && db == 0 { return proj_indet(); } // inf + inf -> 사영 직선 상 부정형
+  return proj_new(na * db + nb * da, da * db);
+}
+
+pub fn proj_sub(a: i64, b: i64) -> i64 effects { pure } {
+  let nb = proj_num(b); let db = proj_den(b);
+  return proj_add(a, proj_new(0 - nb, db));
+}
+
+pub fn proj_mul(a: i64, b: i64) -> i64 effects { pure } {
+  let na = proj_num(a); let da = proj_den(a);
+  let nb = proj_num(b); let db = proj_den(b);
+  return proj_new(na * nb, da * db);
+}
+
+// 0으로 나누어도 절대 트랩되지 않음: [n:d] / [0:1] == [n:0] -> proj_inf()!
+pub fn proj_div(a: i64, b: i64) -> i64 effects { pure } {
+  let na = proj_num(a); let da = proj_den(a);
+  let nb = proj_num(b); let db = proj_den(b);
+  return proj_new(na * db, da * nb);
+}
+
+pub fn proj_inv(a: i64) -> i64 effects { pure } {
+  return proj_new(proj_den(a), proj_num(a));
+}
+
+pub fn proj_eq(a: i64, b: i64) -> i64 effects { pure } {
+  if proj_is_indet(a) != 0 || proj_is_indet(b) != 0 { return 0; }
+  return proj_num(a) == proj_num(b) && proj_den(a) == proj_den(b);
+}
+
+// ===================== 2) 복소 고정소수점 CxQ16 (Q16.16) =====================
+
+pub fn cx_new(re_q16: i64, im_q16: i64) -> i64 effects { pure } {
+  return alg_pack_i32x2(re_q16, im_q16);
+}
+
+pub fn cx_re(z: i64) -> i64 effects { pure } { return alg_unpack_lo_i32(z); }
+pub fn cx_im(z: i64) -> i64 effects { pure } { return alg_unpack_hi_i32(z); }
+
+pub fn cx_add(a: i64, b: i64) -> i64 effects { pure } {
+  return cx_new(cx_re(a) + cx_re(b), cx_im(a) + cx_im(b));
+}
+
+pub fn cx_sub(a: i64, b: i64) -> i64 effects { pure } {
+  return cx_new(cx_re(a) - cx_re(b), cx_im(a) - cx_im(b));
+}
+
+fn alg_arshift16(v: i64) -> i64 effects { pure } {
+  if v >= 0 { return shr(v, 16); }
+  return 0 - shr(0 - v, 16);
+}
+
+pub fn cx_mul(a: i64, b: i64) -> i64 effects { pure } {
+  let ar = cx_re(a); let ai = cx_im(a);
+  let br = cx_re(b); let bi = cx_im(b);
+  let re = alg_arshift16(ar * br - ai * bi);
+  let im = alg_arshift16(ar * bi + ai * br);
+  return cx_new(re, im);
+}
+
+pub fn cx_conj(z: i64) -> i64 effects { pure } {
+  return cx_new(cx_re(z), 0 - cx_im(z));
+}
+
+pub fn cx_norm2_q16(z: i64) -> i64 effects { pure } {
+  let r = cx_re(z); let i = cx_im(z);
+  return alg_arshift16(r * r + i * i);
+}
+
+// 정확한 90도 반시계 회전 (z * i = (-im, re), 반올림 오차 0!)
+pub fn cx_rot90(z: i64) -> i64 effects { pure } {
+  return cx_new(0 - cx_im(z), cx_re(z));
+}
+
+// 45도 반시계 회전
+pub fn cx_rot45(z: i64) -> i64 effects { pure } {
+  let u = cx_new(cx_q16_cos45(), cx_q16_cos45());
+  return cx_mul(z, u);
+}
+
+// ===================== 3) 모듈러 환 Z_n =====================
+
+pub fn mod_norm(a: i64, m: i64) -> i64 effects { pure } {
+  if m <= 0 { return 0; }
+  let r = a % m;
+  if r < 0 { return r + m; }
+  return r;
+}
+
+pub fn mod_add(a: i64, b: i64, m: i64) -> i64 effects { pure } {
+  return mod_norm(mod_norm(a, m) + mod_norm(b, m), m);
+}
+
+pub fn mod_sub(a: i64, b: i64, m: i64) -> i64 effects { pure } {
+  return mod_norm(mod_norm(a, m) - mod_norm(b, m), m);
+}
+
+pub fn mod_mul(a: i64, b: i64, m: i64) -> i64 effects { pure } {
+  return mod_norm(mod_norm(a, m) * mod_norm(b, m), m);
+}
+
+pub fn mod_pow(base: i64, exp: i64, m: i64) -> i64 effects { pure } {
+  if m <= 1 { return 0; }
+  let mut res = 1;
+  let mut b = mod_norm(base, m);
+  let mut e = exp;
+  while e > 0 {
+    if bit_and(e, 1) != 0 { res = (res * b) % m; }
+    b = (b * b) % m;
+    e = shr(e, 1);
+  }
+  return res;
+}
+
+// 확장 유클리드 역원 (gcd(a, m) != 1이면 -1 반환)
+pub fn mod_inv(a: i64, m: i64) -> i64 effects { pure } {
+  if m <= 1 { return -1; }
+  let mut t = 0;
+  let mut new_t = 1;
+  let mut r = m;
+  let mut new_r = mod_norm(a, m);
+  while new_r > 0 {
+    if new_r <= 0 { break; }
+    let q = r / new_r;
+    let tmp_t = t - q * new_t;
+    t = new_t;
+    new_t = tmp_t;
+    let tmp_r = r - q * new_r;
+    r = new_r;
+    new_r = tmp_r;
+  }
+  if r != 1 { return -1; }
+  if t < 0 { t = t + m; }
+  return t;
+}
+
+// ===================== 4) 트로피컬 Min-Plus 반환 (min, +) =====================
+
+pub fn trop_add(a: i64, b: i64) -> i64 effects { pure } {
+  if a < b { return a; }
+  return b;
+}
+
+pub fn trop_mul(a: i64, b: i64) -> i64 effects { pure } {
+  let inf = trop_inf();
+  if a >= inf || b >= inf { return inf; }
+  let s = a + b;
+  if s >= inf { return inf; }
+  return s;
+}
+
+// N x N 트로피컬 행렬곱: out[i*n + j] = min_k (a[i*n + k] + b[k*n + j])
+pub fn trop_mat_mul(a: i64, b: i64, out: i64, n: i64) -> i64 effects { mem } {
+  let inf = trop_inf();
+  let mut i = 0;
+  while i < n {
+    let mut j = 0;
+    while j < n {
+      let mut best = inf;
+      let mut k = 0;
+      while k < n {
+        let cand = trop_mul(mem_get_i64(a, i * n + k), mem_get_i64(b, k * n + j));
+        best = trop_add(best, cand);
+        k = k + 1;
+      }
+      mem_set_i64(out, i * n + j, best);
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// 모든 쌍 최단 경로 (트로피컬 폐포 / Floyd-Warshall)
+pub fn trop_shortest_paths(adj: i64, dist_out: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n * n {
+    mem_set_i64(dist_out, i, mem_get_i64(adj, i));
+    i = i + 1;
+  }
+  let mut k = 0;
+  while k < n {
+    let mut r = 0;
+    while r < n {
+      let drk = mem_get_i64(dist_out, r * n + k);
+      if drk < trop_inf() {
+        let mut c = 0;
+        while c < n {
+          let cand = trop_mul(drk, mem_get_i64(dist_out, k * n + c));
+          let cur = mem_get_i64(dist_out, r * n + c);
+          if cand < cur { mem_set_i64(dist_out, r * n + c, cand); }
+          c = c + 1;
+        }
+      }
+      r = r + 1;
+    }
+    k = k + 1;
+  }
+  return 0;
+}
+
+// ===================== 5) p-진 초거리 공간 (2-adic tzcnt(x ^ y) & 임의 소수 p) =====================
+
+pub fn alg_tzcnt(x_in: i64) -> i64 effects { pure } {
+  if x_in == 0 { return 64; }
+  let mut x = x_in;
+  let mut cnt = 0;
+  while cnt < 64 && bit_and(x, 1) == 0 {
+    x = shr(x, 1);
+    cnt = cnt + 1;
+  }
+  return cnt;
+}
+
+pub fn padic_val_2(x: i64) -> i64 effects { pure } {
+  return alg_tzcnt(x);
+}
+
+// 2-진 초거리 지수: v_2(x ^ y) (클수록 가까움, 동일 시 64; 실제 초거리 = 2^(-exp))
+pub fn padic_dist_2_exp(x: i64, y: i64) -> i64 effects { pure } {
+  return alg_tzcnt(bit_xor(x, y));
+}
+
+// 임의 소수 p에 대한 p-진 부치 v_p(x) (0이면 64)
+pub fn padic_val_p(x_in: i64, p: i64) -> i64 effects { pure } {
+  if p <= 1 { return 0; }
+  if x_in == 0 { return 64; }
+  let mut x = alg_abs(x_in);
+  let mut v = 0;
+  while x > 0 && (x % p) == 0 {
+    x = x / p;
+    v = v + 1;
+  }
+  return v;
+}
+
+// 초거리 강삼각부등식 검증: v_2(x^z) >= min(v_2(x^y), v_2(y^z))
+pub fn padic_ultrametric_holds(x: i64, y: i64, z: i64) -> i64 effects { pure } {
+  let dxy = padic_dist_2_exp(x, y);
+  let dyz = padic_dist_2_exp(y, z);
+  let dxz = padic_dist_2_exp(x, z);
+  let mut mn = dxy;
+  if dyz < mn { mn = dyz; }
+  if dxz >= mn { return 1; }
+  return 0;
+}

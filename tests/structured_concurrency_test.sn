@@ -1,0 +1,95 @@
+// Phase 3-A 검증 테스트: 구조적 동시성 (결정론적 가상-틱 스케줄러, fut_timeout, fut_scope_*, race/timeout 설탕)
+// AOT + VM + `--sandbox --leak-fail` (누수 0바이트) 검증
+
+use std.async_rt;
+
+async fn work_step(n: i64, val: i64) -> i64 effects { mem, ffi } {
+  let x = fut_yield_n(n, val).await;
+  return x + 10;
+}
+
+pub fn test_deterministic_rt_ticks() -> i32 effects { mem, ffi } {
+  let rt = rt_new_deterministic(16);
+  rt_spawn(rt, work_step(1, 100));
+  rt_spawn(rt, work_step(3, 200));
+  rt_spawn(rt, work_step(2, 300));
+  let sum = rt_run_all_sum(rt);
+  let ticks = rt_virtual_ticks(rt);
+  let polls = rt_total_polls(rt);
+  rt_free(rt);
+  // (100+10) + (200+10) + (300+10) = 630
+  if sum != 630 { return 1; }
+  if ticks < 4 || polls < 6 { return 2; }
+  return 0;
+}
+
+pub fn test_fut_timeout_pass_and_expire() -> i32 effects { mem, ffi } {
+  // 1) 제한 내 완료
+  let f_ok = fut_timeout_ticks(work_step(2, 50), 10, -99);
+  while fut_poll(f_ok) == 0 {}
+  let v_ok = fut_result(f_ok);
+  let exp_ok = fut_timeout_ticks_expired(f_ok);
+  fut_free(f_ok);
+  if v_ok != 60 || exp_ok != 0 { return 1; }
+
+  // 2) 제한 초과 -> 자동 취소(누수 0) + fallback(-99)
+  let f_to = fut_timeout_ticks(work_step(15, 500), 3, -99);
+  while fut_poll(f_to) == 0 {}
+  let v_to = fut_result(f_to);
+  let exp_to = fut_timeout_ticks_expired(f_to);
+  fut_free(f_to);
+  if v_to != -99 || exp_to != 1 { return 2; }
+  return 0;
+}
+
+pub fn test_fut_scope_wait_and_race() -> i32 effects { mem, ffi } {
+  // 1) Scope wait_all (6개 태스크)
+  let sc1 = fut_scope_new();
+  fut_scope_spawn(sc1, work_step(1, 1));
+  fut_scope_spawn(sc1, work_step(2, 2));
+  fut_scope_spawn(sc1, work_step(3, 3));
+  fut_scope_spawn(sc1, work_step(1, 4));
+  fut_scope_spawn(sc1, work_step(2, 5));
+  fut_scope_spawn(sc1, work_step(3, 6));
+  let total = fut_scope_wait_all(sc1);
+  fut_scope_free(sc1);
+  // (1+2+3+4+5+6) + 6*10 = 21 + 60 = 81
+  if total != 81 { return 1; }
+
+  // 2) Scope race (가장 빠른 2번 인덱스 승리, 나머지 자동 취소 0-leak)
+  let sc2 = fut_scope_new();
+  fut_scope_spawn(sc2, work_step(10, 100));
+  fut_scope_spawn(sc2, work_step(8, 200));
+  fut_scope_spawn(sc2, work_step(1, 300));
+  fut_scope_spawn(sc2, work_step(12, 400));
+  let wval = fut_scope_race(sc2);
+  let widx = fut_scope_winner(sc2);
+  fut_scope_free(sc2);
+  if wval != 310 || widx != 2 { return 2; }
+
+  // 3) 미완료 상태로 즉시 scope_free 호출 시에도 0-leak 보장
+  let sc3 = fut_scope_new();
+  fut_scope_spawn(sc3, work_step(20, 777));
+  fut_scope_spawn(sc3, fut_timeout_ticks(work_step(30, 888), 5, -1));
+  fut_scope_free(sc3);
+  return 0;
+}
+
+pub fn test_race_and_timeout_sugar() -> i32 effects { mem, ffi } {
+  let r2 = race { work_step(10, 100), work_step(1, 42) };
+  if r2 != 52 { return 1; }
+
+  let r3 = race {
+    work_step(12, 100),
+    work_step(8, 200),
+    work_step(2, 70)
+  };
+  if r3 != 80 { return 2; }
+
+  let t_ok = timeout(8, -777) { work_step(2, 90) };
+  if t_ok != 100 { return 3; }
+
+  let t_exp = timeout(2, -777) { work_step(15, 90) };
+  if t_exp != -777 { return 4; }
+  return 0;
+}

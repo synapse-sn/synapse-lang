@@ -76,6 +76,12 @@ pub fn fut_free(f: i64) -> i64 effects { mem } {
         mem_set_i64(f, 5, 0);
         fut_free(ch2);
       }
+    } else if pf == fn_addr(__poll_timeout_ticks) {
+      let ch1 = mem_get_i64(f, 4);
+      if ch1 != 0 {
+        mem_set_i64(f, 4, 0);
+        fut_free(ch1);
+      }
     } else if pf != fn_addr(__poll_yield_n) {
       let st = mem_get_i64(f, 0);
       if st > 0 {
@@ -160,12 +166,16 @@ pub fn block_on(f: i64) -> i64 effects { mem, ffi } {
 }
 
 // ===================== 다중 태스크 라운드-로빈 협력적 Executor =====================
-// rt 헤더 (32B): [0]=tasks_arr, [1]=cnt, [2]=cap, [3]=total_polls
+// 상수 설정 (하드코딩 방지)
+fn async_rt_min_cap() -> i64 effects { pure } { return 16; }
+fn async_scope_max_tasks() -> i64 effects { pure } { return 64; }
+
+// rt 헤더 (48B): [0]=tasks_arr, [1]=cnt, [2]=cap, [3]=total_polls, [4]=det_mode(0|1), [5]=virtual_ticks
 
 pub fn rt_new(cap: i64) -> i64 effects { mem } {
   let mut c2 = cap;
-  if c2 < 16 { c2 = 16; }
-  let rt = mem_alloc(32);
+  if c2 < async_rt_min_cap() { c2 = async_rt_min_cap(); }
+  let rt = mem_alloc(48);
   if rt == 0 { return 0; }
   let arr = mem_alloc(c2 * 8);
   if arr == 0 { mem_free(rt); return 0; }
@@ -173,7 +183,21 @@ pub fn rt_new(cap: i64) -> i64 effects { mem } {
   mem_set_i64(rt, 1, 0);
   mem_set_i64(rt, 2, c2);
   mem_set_i64(rt, 3, 0);
+  mem_set_i64(rt, 4, 0);
+  mem_set_i64(rt, 5, 0);
   return rt;
+}
+
+// 결정론적 가상-틱 스케줄러: OS 백오프/슬립 없이 라운드당 정확히 1 가상 틱 전진 (재현 가능한 테스트/시뮬레이션용)
+pub fn rt_new_deterministic(cap: i64) -> i64 effects { mem } {
+  let rt = rt_new(cap);
+  if rt != 0 { mem_set_i64(rt, 4, 1); }
+  return rt;
+}
+
+pub fn rt_virtual_ticks(rt: i64) -> i64 effects { mem } {
+  if rt == 0 { return 0; }
+  return mem_get_i64(rt, 5);
 }
 
 pub fn rt_spawn(rt: i64, fut: i64) -> i64 effects { mem } {
@@ -190,11 +214,14 @@ pub fn rt_run_all_sum(rt: i64) -> i64 effects { mem, ffi } {
   if rt == 0 { return 0; }
   let arr = mem_get_i64(rt, 0);
   let cnt = mem_get_i64(rt, 1);
+  let det_mode = mem_get_i64(rt, 4);
+  let mut vticks = mem_get_i64(rt, 5);
   let mut rem = cnt;
   let mut polls = 0;
   let mut idle_rounds = 0;
   while rem > 0 {
     let prev_rem = rem;
+    vticks = vticks + 1;
     let mut i = 0;
     while i < cnt {
       let f = mem_get_i64(arr, i);
@@ -214,12 +241,13 @@ pub fn rt_run_all_sum(rt: i64) -> i64 effects { mem, ffi } {
     }
     if rem > 0 && rem == prev_rem {
       idle_rounds = idle_rounds + 1;
-      rt_park_backoff(idle_rounds);
+      if det_mode == 0 { rt_park_backoff(idle_rounds); }
     } else {
       idle_rounds = 0;
     }
   }
   mem_set_i64(rt, 3, polls);
+  mem_set_i64(rt, 5, vticks);
   let mut sum = 0;
   let mut i = 0;
   while i < cnt {
@@ -335,4 +363,194 @@ pub fn fut_select2(fa: i64, fb: i64) -> i64 effects { mem } {
 pub fn fut_select2_winner(f: i64) -> i64 effects { mem } {
   if f == 0 { return -1; }
   return mem_get_i64(f, 6);
+}
+
+// ===================== 취소-안전 가상-틱 타임아웃 조합기: fut_timeout_ticks =====================
+// 레이아웃 (64B): [0]=elapsed, [1]=result, [2]=ready, [3]=poll_fn, [4]=child, [5]=max_ticks, [6]=fallback, [7]=timed_out
+
+fn __poll_timeout_ticks(f: i64) -> i64 effects { mem, ffi } {
+  let ch = mem_get_i64(f, 4);
+  if ch != 0 && fut_poll(ch) != 0 {
+    mem_set_i64(f, 1, fut_result(ch));
+    mem_set_i64(f, 7, 0);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    fut_free(ch);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  let el = mem_get_i64(f, 0) + 1;
+  mem_set_i64(f, 0, el);
+  let lim = mem_get_i64(f, 5);
+  if el >= lim {
+    if ch != 0 {
+      fut_free(ch);
+      mem_set_i64(f, 4, 0);
+    }
+    mem_set_i64(f, 1, mem_get_i64(f, 6));
+    mem_set_i64(f, 7, 1);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    return 1;
+  }
+  return 0;
+}
+
+// max_ticks 이내에 child가 완료되지 않으면 즉시 자식 Future를 취소(0-leak)하고 fallback_val 반환
+pub fn fut_timeout_ticks(child: i64, max_ticks: i64, fallback_val: i64) -> i64 effects { mem } {
+  let f = mem_alloc(64);
+  if f == 0 {
+    if child != 0 { fut_free(child); }
+    return 0;
+  }
+  let mut lim = max_ticks;
+  if lim < 1 { lim = 1; }
+  mem_set_i64(f, 0, 0);
+  mem_set_i64(f, 1, fallback_val);
+  mem_set_i64(f, 2, 0);
+  mem_set_i64(f, 3, fn_addr(__poll_timeout_ticks));
+  mem_set_i64(f, 4, child);
+  mem_set_i64(f, 5, lim);
+  mem_set_i64(f, 6, fallback_val);
+  mem_set_i64(f, 7, 0);
+  return f;
+}
+
+pub fn fut_timeout_ticks_expired(f: i64) -> i64 effects { mem } {
+  if f == 0 { return 0; }
+  return mem_get_i64(f, 7);
+}
+
+// ===================== 구조적 동시성 Scope (최대 64태스크, 종료 시 0-leak 보장) =====================
+// Scope 헤더 (40B): [0]=tasks_arr, [1]=cnt, [2]=cap, [3]=polls, [4]=winner_idx
+
+pub fn fut_scope_new() -> i64 effects { mem } {
+  let cap = async_scope_max_tasks();
+  let sc = mem_alloc(40);
+  if sc == 0 { return 0; }
+  let arr = mem_alloc(cap * 8);
+  if arr == 0 { mem_free(sc); return 0; }
+  let mut i = 0;
+  while i < cap { mem_set_i64(arr, i, 0); i = i + 1; }
+  mem_set_i64(sc, 0, arr);
+  mem_set_i64(sc, 1, 0);
+  mem_set_i64(sc, 2, cap);
+  mem_set_i64(sc, 3, 0);
+  mem_set_i64(sc, 4, -1);
+  return sc;
+}
+
+pub fn fut_scope_spawn(sc: i64, fut: i64) -> i64 effects { mem } {
+  if sc == 0 {
+    if fut != 0 { fut_free(fut); }
+    return -1;
+  }
+  if fut == 0 { return -1; }
+  let cnt = mem_get_i64(sc, 1);
+  if cnt >= mem_get_i64(sc, 2) {
+    fut_free(fut);
+    return -1;
+  }
+  mem_set_i64(mem_get_i64(sc, 0), cnt, fut);
+  mem_set_i64(sc, 1, cnt + 1);
+  return cnt;
+}
+
+fn fut_scope_cancel_all(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  let arr = mem_get_i64(sc, 0);
+  let cnt = mem_get_i64(sc, 1);
+  let mut i = 0;
+  while i < cnt {
+    let f = mem_get_i64(arr, i);
+    if f != 0 {
+      fut_free(f);
+      mem_set_i64(arr, i, 0);
+    }
+    i = i + 1;
+  }
+  mem_set_i64(sc, 1, 0);
+  return 0;
+}
+
+// 스코프 내 모든 태스크를 결정론적 라운드-로빈으로 완료까지 실행 후 합계 반환 (종료 시 전부 해제)
+pub fn fut_scope_wait_all(sc: i64) -> i64 effects { mem, ffi } {
+  if sc == 0 { return 0; }
+  let arr = mem_get_i64(sc, 0);
+  let cnt = mem_get_i64(sc, 1);
+  let mut polls = mem_get_i64(sc, 3);
+  let mut rem = cnt;
+  while rem > 0 {
+    rem = 0;
+    let mut i = 0;
+    while i < cnt {
+      let f = mem_get_i64(arr, i);
+      if f != 0 && mem_get_i64(f, 2) == 0 {
+        polls = polls + 1;
+        if fut_poll(f) == 0 { rem = rem + 1; }
+      }
+      i = i + 1;
+    }
+  }
+  mem_set_i64(sc, 3, polls);
+  let mut sum = 0;
+  let mut i = 0;
+  while i < cnt {
+    let f = mem_get_i64(arr, i);
+    if f != 0 {
+      sum = sum + fut_result(f);
+      fut_free(f);
+      mem_set_i64(arr, i, 0);
+    }
+    i = i + 1;
+  }
+  mem_set_i64(sc, 1, 0);
+  return sum;
+}
+
+// 스코프 내 최초 완료 태스크의 결과를 반환하고 나머지 미완료 태스크 전부 즉시 취소(0-leak)
+pub fn fut_scope_race(sc: i64) -> i64 effects { mem, ffi } {
+  if sc == 0 { return 0; }
+  let arr = mem_get_i64(sc, 0);
+  let cnt = mem_get_i64(sc, 1);
+  if cnt <= 0 { return 0; }
+  let mut polls = mem_get_i64(sc, 3);
+  let mut winner = -1;
+  let mut win_val = 0;
+  while winner < 0 {
+    let mut i = 0;
+    while i < cnt && winner < 0 {
+      let f = mem_get_i64(arr, i);
+      if f != 0 {
+        polls = polls + 1;
+        if fut_poll(f) != 0 {
+          winner = i;
+          win_val = fut_result(f);
+        }
+      }
+      i = i + 1;
+    }
+  }
+  mem_set_i64(sc, 3, polls);
+  mem_set_i64(sc, 4, winner);
+  fut_scope_cancel_all(sc);
+  return win_val;
+}
+
+pub fn fut_scope_winner(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return -1; }
+  return mem_get_i64(sc, 4);
+}
+
+pub fn fut_scope_polls(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  return mem_get_i64(sc, 3);
+}
+
+pub fn fut_scope_free(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  fut_scope_cancel_all(sc);
+  mem_free(mem_get_i64(sc, 0));
+  mem_free(sc);
+  return 0;
 }

@@ -1,0 +1,115 @@
+// Phase 1 검증 테스트: provide 이펙트·서비스 모킹 (MemFs · MockClock · HttpLoopback · 중첩 상속 · 조기 return RAII 해제)
+// AOT(--release) + Production VM(--vm) + Sandbox(--sandbox --leak-fail) 100% 통과 검증
+
+use std.provide;
+
+fn parse_dec_buf(buf: i64, n: i64) -> i64 effects { mem } {
+  let mut v = 0;
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(buf, i);
+    if ch >= '0' && ch <= '9' { v = v * 10 + (ch - '0'); }
+    i = i + 1;
+  }
+  return v;
+}
+
+// 실제 서비스 로직: env==0이면 Live OS, provide 스코프 내에서는 0-디스크/0-소켓 모킹!
+fn read_page_size(env: i64) -> i64 effects { fs_read, mem } {
+  let buf = mem_alloc(64);
+  let n = svc_fs_read(env, "page_size.txt", buf, 60);
+  let mut res = 25;
+  if n > 0 { res = parse_dec_buf(buf, n); }
+  mem_free(buf);
+  return res;
+}
+
+fn mock_user_handler(path: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem } {
+  if out_cap < 4 { return -1; }
+  mem_set_u8(out_buf, 0, 'A');
+  mem_set_u8(out_buf, 1, 'd');
+  mem_set_u8(out_buf, 2, 'a');
+  mem_set_u8(out_buf, 3, 0);
+  return 3;
+}
+
+fn helper_early_return(flag: i64) -> i64 effects { io, fs_read, fs_write, mem } {
+  provide env { MemFs, MockClockAt(123456) } {
+    let fs = prov_get_memfs(env);
+    memfs_write_cstr(fs, "early.txt", "99");
+    if flag != 0 {
+      return svc_time_ms(env) + read_page_size(env); // 조기 return 시 env + inline MemFs/MockClock 자동 해제!
+    }
+    return 0;
+  }
+  return -1;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, ffi, mem } {
+  // 1) 외부 소유 핸들(차용) + 인라인 소유 핸들 + 중첩 상속(provide env2 from env)
+  let fs = memfs_new();
+  let clk = clock_mock_new(1700000000000);
+  let lb = loopback_new();
+  loopback_register(lb, "/users/42", fn_addr(mock_user_handler));
+
+  let mut score = 0;
+  provide env { MemFs(fs), MockClock(clk), HttpLoopback(lb) } {
+    // 1a) MemFs 쓰기/읽기/존재/삭제 검증 (디스크 0회 접근)
+    memfs_write_cstr(fs, "page_size.txt", "50");
+    if read_page_size(env) != 50 { return 1; }
+    if svc_fs_exists(env, "page_size.txt") != 1 { return 2; }
+    if svc_fs_exists(env, "missing.txt") != 0 { return 3; }
+
+    // 1b) MockClock 시간 고정 & 전진 검증
+    let t0 = svc_time_ms(env);
+    if t0 != 1700000000000 { return 4; }
+    clock_mock_advance(clk, 250);
+    if svc_time_ms(env) != 1700000000250 { return 5; }
+
+    // 1c) HttpLoopback 0-소켓 API 호출 검증
+    let rbuf = mem_alloc(32);
+    let rlen = svc_http_get(env, "/users/42", rbuf, 32);
+    if rlen != 3 || mem_get_u8(rbuf, 0) != 'A' || mem_get_u8(rbuf, 2) != 'a' {
+      mem_free(rbuf);
+      return 6;
+    }
+    let nf = svc_http_get(env, "/missing", rbuf, 32);
+    mem_free(rbuf);
+    if nf != -404 { return 7; }
+
+    // 1d) 중첩 상속: env의 MemFs/HttpLoopback은 유지하고 MockClock만 9999로 오버라이드
+    provide inner from env { MockClockAt(9999), Custom(0, 777) } {
+      if read_page_size(inner) != 50 { return 8; }
+      if svc_time_ms(inner) != 9999 { return 9; }
+      if prov_get_custom(inner, 0) != 777 { return 10; }
+    }
+    // inner 종료 후 바깥 env 클럭 원복 확인
+    if svc_time_ms(env) != 1700000000250 { return 11; }
+
+    if prov_stats_fs_calls(env) < 1 || prov_stats_clock_calls(env) < 3 || prov_stats_http_calls(env) != 2 {
+      return 12;
+    }
+    score = score + 1;
+  }
+
+  // 외부 핸들 명시적 해제 (누수 0B)
+  memfs_delete(fs, "page_size.txt");
+  if memfs_count(fs) != 0 { return 13; }
+  memfs_free(fs);
+  clock_mock_free(clk);
+  loopback_free(lb);
+
+  // 2) 조기 return RAII 자동 해제 검증 (inline MemFs + MockClockAt 누수 0B!)
+  let er = helper_early_return(1);
+  if er != 123481 { return 14; } // 123456 + 25 (page_size.txt 없으므로 기본값 25)
+
+  // 3) Live provider(0)일 때 HttpLoopback 미주입 안전 오류 코드 확인
+  let p0 = mem_alloc(16);
+  let live_http = svc_http_get(prov_live(), "/x", p0, 16);
+  mem_free(p0);
+  if live_http != -503 { return 15; }
+
+  if score != 1 { return 16; }
+  print_i64(7771);
+  return 0;
+}

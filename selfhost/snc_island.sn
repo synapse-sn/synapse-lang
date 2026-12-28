@@ -13,7 +13,7 @@ fn isl_default_cap() -> i64 effects { pure } { return 65536; }
 //  4: st_fcnt      5: st_acyc       6: st_gc_mask    7: st_dyn_mask
 //  8: dep_cnt      9: dep_np       10: dep_nl       11: scnt
 // 12: out         13: helper_buf   14: hpos         15: hseen
-// 16: stk_p       17: stk_l        18: err_code     19: stk_kind (0=island,1=cslab_pin,2=gcdom_pin)
+// 16: stk_p       17: stk_l        18: err_code     19: stk_kind (0=island,1=cslab_pin,2=gcdom_pin,3=provide)
 // 20: stk_uid     21: next_uid
 
 fn isl_skip_str_or_comment(s: i64, n: i64, i: i64) -> i64 effects { mem } {
@@ -75,6 +75,10 @@ pub fn island_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
     if ch == 'g' && tr_match_kw(s, n, i, "gcdom_pin_scope") != 0 {
       let j = tr_skip_ws(s, n, i + 15);
       if j < n && mem_get_u8(s, j) == '(' { return 1; }
+    }
+    if ch == 'p' && tr_match_kw(s, n, i, "provide") != 0 {
+      let j = tr_skip_ws(s, n, i + 7);
+      if j < n && tr_is_id_ch(mem_get_u8(s, j)) != 0 { return 1; }
     }
     i = i + 1;
   }
@@ -436,6 +440,16 @@ fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 
         op = b_append_cstr(out, op, "); ");
         op = b_append_slice(out, op, s, dp, dl);
         op = b_append_cstr(out, op, " = 0; } ");
+      } else if kd == 3 {
+        let dp = mem_get_i64(stk_p, di);
+        let dl = mem_get_i64(stk_l, di);
+        op = b_append_cstr(out, op, "if ");
+        op = b_append_slice(out, op, s, dp, dl);
+        op = b_append_cstr(out, op, " != 0 { prov_drop(");
+        op = b_append_slice(out, op, s, dp, dl);
+        op = b_append_cstr(out, op, "); ");
+        op = b_append_slice(out, op, s, dp, dl);
+        op = b_append_cstr(out, op, " = 0; } ");
       } else {
         let uid = mem_get_i64(stk_u, di);
         if kd == 1 { op = b_append_cstr(out, op, "cslab_unpin(__sn_gp_s"); }
@@ -658,6 +672,122 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
           op = b_append_cstr(out, op, "); }");
           i = bend;
           continue;
+        }
+      }
+    }
+
+    // 3c) provide env [from parent] { MemFs[(fs)], MockClock[(clk)], MockClockAt(ms), HttpLoopback[(lb)], Custom(slot, fn) } { body }
+    if ch == 'p' && tr_match_kw(s, end, i, "provide") != 0 && stk_d < 16 {
+      let j = tr_skip_ws(s, end, i + 7);
+      let j2 = tr_read_id(s, end, j, pbox, lbox);
+      let pnp = mem_get_i64(pbox, 0);
+      let pnl = mem_get_i64(lbox, 0);
+      if pnl > 0 {
+        let mut k = tr_skip_ws(s, end, j2);
+        let mut par_p = -1;
+        let mut par_l = 0;
+        if tr_match_kw(s, end, k, "from") != 0 {
+          let k_par = tr_skip_ws(s, end, k + 4);
+          let k_par2 = tr_read_id(s, end, k_par, pbox, lbox);
+          par_p = mem_get_i64(pbox, 0);
+          par_l = mem_get_i64(lbox, 0);
+          k = tr_skip_ws(s, end, k_par2);
+        }
+        if k < end && mem_get_u8(s, k) == '{' {
+          let spec_end = tr_skip_balanced(s, end, k, '{', '}');
+          let kb = tr_skip_ws(s, end, spec_end);
+          if kb < end && mem_get_u8(s, kb) == '{' {
+            let bend = tr_skip_balanced(s, end, kb, '{', '}');
+            op = b_append_cstr(out, op, "if 1 != 0 { let mut ");
+            op = b_append_slice(out, op, s, pnp, pnl);
+            if par_l > 0 {
+              op = b_append_cstr(out, op, " = prov_derive(");
+              op = b_append_slice(out, op, s, par_p, par_l);
+              op = b_append_cstr(out, op, "); ");
+            } else {
+              op = b_append_cstr(out, op, " = prov_new(); ");
+            }
+            // 스펙 항목 파싱: MemFs[(fs)], MockClock[(clk)], MockClockAt(ms), HttpLoopback[(lb)], Custom(slot, h)
+            let mut sp_i = k + 1;
+            let sp_lim = spec_end - 1;
+            while sp_i < sp_lim {
+              sp_i = tr_skip_ws(s, sp_lim, sp_i);
+              if sp_i >= sp_lim { break; }
+              if mem_get_u8(s, sp_i) == ',' { sp_i = sp_i + 1; continue; }
+              let sp_n = tr_read_id(s, sp_lim, sp_i, pbox, lbox);
+              let hp = mem_get_i64(pbox, 0);
+              let hl = mem_get_i64(lbox, 0);
+              if hl <= 0 { sp_i = sp_i + 1; continue; }
+              let mut sp_a = tr_skip_ws(s, sp_lim, sp_n);
+              let mut arg_s = -1;
+              let mut arg_e = -1;
+              if sp_a < sp_lim && mem_get_u8(s, sp_a) == '(' {
+                let ap_end = tr_skip_balanced(s, sp_lim, sp_a, '(', ')');
+                arg_s = sp_a + 1;
+                arg_e = ap_end - 1;
+                sp_a = ap_end;
+              }
+              if hl == 5 && eq5(s, hp, 5, 'M', 'e', 'm', 'F', 's') {
+                op = b_append_cstr(out, op, "prov_set_memfs(");
+                op = b_append_slice(out, op, s, pnp, pnl);
+                if arg_s >= 0 && arg_e > arg_s {
+                  op = b_append_cstr(out, op, ", ");
+                  op = b_append_slice(out, op, s, arg_s, arg_e - arg_s);
+                  op = b_append_cstr(out, op, ", 0); ");
+                } else {
+                  op = b_append_cstr(out, op, ", memfs_new(), 1); ");
+                }
+              } else if hl == 9 && eq4(s, hp, 4, 'M', 'o', 'c', 'k') && eq5(s, hp + 4, 5, 'C', 'l', 'o', 'c', 'k') {
+                op = b_append_cstr(out, op, "prov_set_clock(");
+                op = b_append_slice(out, op, s, pnp, pnl);
+                if arg_s >= 0 && arg_e > arg_s {
+                  op = b_append_cstr(out, op, ", ");
+                  op = b_append_slice(out, op, s, arg_s, arg_e - arg_s);
+                  op = b_append_cstr(out, op, ", 0); ");
+                } else {
+                  op = b_append_cstr(out, op, ", clock_mock_new(0), 1); ");
+                }
+              } else if hl == 11 && eq4(s, hp, 4, 'M', 'o', 'c', 'k') && eq7(s, hp + 4, 7, 'C', 'l', 'o', 'c', 'k', 'A', 't') {
+                op = b_append_cstr(out, op, "prov_set_clock(");
+                op = b_append_slice(out, op, s, pnp, pnl);
+                op = b_append_cstr(out, op, ", clock_mock_new(");
+                if arg_s >= 0 && arg_e > arg_s { op = b_append_slice(out, op, s, arg_s, arg_e - arg_s); }
+                else { op = b_ch(out, op, '0'); }
+                op = b_append_cstr(out, op, "), 1); ");
+              } else if hl == 12 && eq4(s, hp, 4, 'H', 't', 't', 'p') && eq4(s, hp + 4, 4, 'L', 'o', 'o', 'p') && eq4(s, hp + 8, 4, 'b', 'a', 'c', 'k') {
+                op = b_append_cstr(out, op, "prov_set_http(");
+                op = b_append_slice(out, op, s, pnp, pnl);
+                if arg_s >= 0 && arg_e > arg_s {
+                  op = b_append_cstr(out, op, ", ");
+                  op = b_append_slice(out, op, s, arg_s, arg_e - arg_s);
+                  op = b_append_cstr(out, op, ", 0); ");
+                } else {
+                  op = b_append_cstr(out, op, ", loopback_new(), 1); ");
+                }
+              } else if hl == 6 && eq6(s, hp, 6, 'C', 'u', 's', 't', 'o', 'm') && arg_s >= 0 && arg_e > arg_s {
+                op = b_append_cstr(out, op, "prov_set_custom(");
+                op = b_append_slice(out, op, s, pnp, pnl);
+                op = b_append_cstr(out, op, ", ");
+                op = b_append_slice(out, op, s, arg_s, arg_e - arg_s);
+                op = b_append_cstr(out, op, "); ");
+              }
+              sp_i = sp_a;
+            }
+            mem_set_i64(stk_p, stk_d, pnp);
+            mem_set_i64(stk_l, stk_d, pnl);
+            mem_set_i64(stk_k, stk_d, 3);
+            mem_set_i64(stk_u, stk_d, 0);
+            op = isl_rewrite_range(ic, kb + 1, bend - 1, stk_d + 1, op);
+            op = b_append_cstr(out, op, " if ");
+            op = b_append_slice(out, op, s, pnp, pnl);
+            op = b_append_cstr(out, op, " != 0 { prov_drop(");
+            op = b_append_slice(out, op, s, pnp, pnl);
+            op = b_append_cstr(out, op, "); ");
+            op = b_append_slice(out, op, s, pnp, pnl);
+            op = b_append_cstr(out, op, " = 0; } }");
+            i = bend;
+            continue;
+          }
         }
       }
     }

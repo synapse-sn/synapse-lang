@@ -824,6 +824,19 @@ fn cmd_init() -> i64 effects { io, fs_write, mem } {
   return 0;
 }
 
+fn cli_parse_i64(s: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  let mut neg = 0;
+  if mem_get_u8(s, 0) == '-' { neg = 1; i = 1; }
+  let mut acc = 0;
+  while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+    acc = acc * 10 + (mem_get_u8(s, i) - '0');
+    i = i + 1;
+  }
+  if neg != 0 { return 0 - acc; }
+  return acc;
+}
+
 fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let vopt = vm_parse_cli_opts();
   if mem_get_i64(vopt, 0) != 0 {
@@ -835,14 +848,35 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let mut n = 0;
   let mut opt_lvl = 1;
   let mut cpu_mode_t = 0;
+  let mut prop_seed = 0;
+  let mut prop_cases = 100;
+  let mut use_inc_t = 0;
+  let mut no_cache_t = 0;
+  let mut has_replay = 0;
   let targ = mem_alloc(1024);
   let mut tidx = 2;
   let mut has_tpath = 0;
-  while tidx < 12 {
+  while tidx < 16 {
     let tal = cli_arg_copy(tidx, targ, 1020);
-    if tal <= 0 { tidx = 12; }
+    if tal <= 0 { tidx = 16; }
     else if (tal == 9 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq7(targ, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (tal == 3 && eq3(targ, 0, 3, '-', 'O', '3')) {
       opt_lvl = 3; tidx = tidx + 1;
+    } else if tal == 13 && eq6(targ, 0, 6, '-', '-', 'i', 'n', 'c', 'r') && eq7(targ, 6, 7, 'e', 'm', 'e', 'n', 't', 'a', 'l') {
+      use_inc_t = 1; tidx = tidx + 1;
+    } else if tal == 10 && eq5(targ, 0, 5, '-', '-', 'n', 'o', '-') && eq5(targ, 5, 5, 'c', 'a', 'c', 'h', 'e') {
+      no_cache_t = 1; tidx = tidx + 1;
+    } else if tal == 6 && eq6(targ, 0, 6, '-', '-', 's', 'e', 'e', 'd') {
+      tidx = tidx + 1;
+      if cli_arg_copy(tidx, targ, 1020) > 0 { prop_seed = cli_parse_i64(targ); }
+      tidx = tidx + 1;
+    } else if tal == 8 && eq4(targ, 0, 4, '-', '-', 'r', 'e') && eq4(targ, 4, 4, 'p', 'l', 'a', 'y') {
+      tidx = tidx + 1;
+      if cli_arg_copy(tidx, targ, 1020) > 0 { prop_seed = cli_parse_i64(targ); prop_cases = 1; has_replay = 1; }
+      tidx = tidx + 1;
+    } else if tal == 7 && eq7(targ, 0, 7, '-', '-', 'c', 'a', 's', 'e', 's') {
+      tidx = tidx + 1;
+      if cli_arg_copy(tidx, targ, 1020) > 0 { prop_cases = cli_parse_i64(targ); if prop_cases < 1 { prop_cases = 1; } }
+      tidx = tidx + 1;
     } else if tal == 5 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq3(targ, 2, 3, 'c', 'p', 'u') {
       tidx = tidx + 1;
       let tcl = cli_arg_copy(tidx, targ, 1020);
@@ -886,7 +920,57 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
     return 4;
   }
 
-  // 토크나이저 기반 `fn test_<name>()` 스캔 (#[cfg] 선행 평가 + 주석/문자열 위조 주입 차단)
+  // b5: 인과 의존 지문 기반 증분 테스트 스킵 (--incremental 지정 시 전이적 use + 플래그 SHA-256 일치하면 0ms CACHED PASS)
+  let tcache_key = mem_alloc(2048);
+  let mut tcache_len = 0;
+  if use_inc_t != 0 && no_cache_t == 0 && has_replay == 0 {
+    let hc = ctx_new();
+    cset(hc, 56, host_default_target());
+    let hsrc = cget(hc, 0);
+    let mut hi = 0;
+    while hi < n { mem_set_u8(hsrc, hi, mem_get_u8(src, hi)); hi = hi + 1; }
+    mem_set_u8(hsrc, n, 0);
+    cset(hc, 1, n);
+    load_uses(hc, tpath);
+    let fh = mem_alloc(128);
+    sha256_hex_buf(cget(hc, 0), cget(hc, 1), fh);
+    ctx_free(hc);
+    let mut kp = b_append_cstr(tcache_key, 0, "b5:");
+    kp = b_append_slice(tcache_key, kp, fh, 0, 64);
+    kp = b_ch(tcache_key, kp, ':'); kp = b_append_u64(tcache_key, kp, opt_lvl);
+    kp = b_ch(tcache_key, kp, ':'); kp = b_append_u64(tcache_key, kp, cpu_mode_t);
+    kp = b_ch(tcache_key, kp, ':'); kp = b_append_u64(tcache_key, kp, prop_seed);
+    kp = b_ch(tcache_key, kp, ':'); kp = b_append_u64(tcache_key, kp, prop_cases);
+    kp = b_ch(tcache_key, kp, ':'); kp = b_append_cstr(tcache_key, kp, tpath);
+    mem_set_u8(tcache_key, kp, 0);
+    tcache_len = kp;
+    mem_free(fh);
+    let cb = mem_alloc(4096);
+    let cn = fs_read_bytes(".sn_test.cache", cb, 4000);
+    let mut cache_hit = 0;
+    if cn == kp {
+      let mut ceq = 1;
+      let mut ci2 = 0;
+      while ci2 < kp && ceq != 0 {
+        if mem_get_u8(cb, ci2) != mem_get_u8(tcache_key, ci2) { ceq = 0; }
+        ci2 = ci2 + 1;
+      }
+      if ceq != 0 { cache_hit = 1; }
+    }
+    mem_free(cb);
+    if cache_hit != 0 {
+      mem_free(tcache_key);
+      let cmsg = mem_alloc(128);
+      let mut cp2 = b_append_cstr(cmsg, 0, "[snc test] CACHED PASS (b5) | ");
+      cp2 = b_append_u64(cmsg, cp2, sys_time_ms() - t0);
+      cp2 = b_append_cstr(cmsg, cp2, "ms\n");
+      say_buf(cmsg, cp2);
+      mem_free(cmsg);
+      return 0;
+    }
+  }
+
+  // 토크나이저 기반 `fn test_<name>()` 및 `fn prop_<name>(tape: i64)` 스캔 (#[cfg] 선행 평가 + 주석/문자열 위조 주입 차단)
   let tc = ctx_new();
   cset(tc, 56, host_default_target());
   let tsrc = cget(tc, 0);
@@ -935,6 +1019,29 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         wlen = b_ch(src, wlen, '+'); wlen = b_ch(src, wlen, '1'); wlen = b_ch(src, wlen, ';');
         wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, '\n');
         total = total + 1;
+      } else if nl > 5 && ti + 6 < tcnt
+        && mem_get_u8(tsrc, ns) == 'p' && mem_get_u8(tsrc, ns + 1) == 'r'
+        && mem_get_u8(tsrc, ns + 2) == 'o' && mem_get_u8(tsrc, ns + 3) == 'p' && mem_get_u8(tsrc, ns + 4) == '_'
+        && tk_kind(tc, ti + 2) == 4 && tk_val(tc, ti + 2) == '('
+        && tk_kind(tc, ti + 3) == 2
+        && tk_kind(tc, ti + 4) == 4 && tk_val(tc, ti + 4) == ':'
+        && tk_kind(tc, ti + 5) == 2 && eq3(tsrc, tk_pos(tc, ti + 5), tk_len(tc, ti + 5), 'i', '6', '4')
+        && tk_kind(tc, ti + 6) == 4 && tk_val(tc, ti + 6) == ')'
+      {
+        if wlen + nl * 2 + 128 >= 1048576 {
+          say_err_code('T', 6);
+          return 6;
+        }
+        wlen = b_append_cstr(src, wlen, "if prop_run_tape_fn(fn_addr(");
+        wlen = b_append_slice(src, wlen, tsrc, ns, nl);
+        wlen = b_append_cstr(src, wlen, "), \"");
+        wlen = b_append_slice(src, wlen, tsrc, ns, nl);
+        wlen = b_append_cstr(src, wlen, "\", ");
+        wlen = b_append_u64(src, wlen, prop_seed);
+        wlen = b_append_cstr(src, wlen, ", ");
+        wlen = b_append_u64(src, wlen, prop_cases);
+        wlen = b_append_cstr(src, wlen, ") != 0 { f = f + 1; }\n");
+        total = total + 1;
       }
     }
     ti = ti + 1;
@@ -981,6 +1088,10 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let fail_cnt = proc_run(tmp_exe);
   fs_remove(tmp_src);
   fs_remove(tmp_exe);
+  if fail_cnt == 0 && tcache_len > 0 {
+    fs_write_bytes(".sn_test.cache", tcache_key, tcache_len);
+  }
+  mem_free(tcache_key);
   let dt = sys_time_ms() - t0;
 
   let msg = mem_alloc(256);

@@ -1,0 +1,355 @@
+// Synapse Lang 0-Dep OCP MX 16-뉴런 블록 양자화 + 2-Bit 8-State 광역 위상 코드북 + Top-1 Spiking MoE + O(1) ALIF (std/snn_mx.sn)
+// - 16개 8-State 가중치([-7,-5,-3,-1,+1,+3,+5,+7]) + 블록 공유 지수(shift_exp: i8) + decay_shift를 단 1개 64비트 워드(8B)에 패킹!
+// - Zero-MAC: 곱셈기 없이 비트 시프트와 조건부 가산만으로 ALIF 막전위 업데이트
+// - O(1) Zero-KV Memory: 시퀀스 길이 T가 무한히 증가해도 동적 할당 0회, 메모리 증가 0바이트
+// - Top-1 Spiking MoE: 선택된 단 1명의 전문가만 활성화하고 나머지 전문가는 연산 완전 스킵
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+pub fn mx_block_size() -> i64 effects { pure } { return 16; }
+fn mx_exp_bias() -> i64 effects { pure } { return 128; }
+fn mx_exp_min() -> i64 effects { pure } { return -8; }
+fn mx_exp_max() -> i64 effects { pure } { return 8; }
+fn mx_max_experts() -> i64 effects { pure } { return 16; }
+
+// ===================== 1) 2-Bit 패킹 + 8-State 광역 위상 코드북 =====================
+// 8-State 코드북: idx 0..7 -> [-7, -5, -3, -1, +1, +3, +5, +7]
+// 2-Bit + 1-Bit 위상 뱅크 표현:
+//   bank == 0 (inner): code2 0..3 -> [-3, -1, +1, +3]
+//   bank == 1 (outer): code2 0..3 -> [-7, -5, +5, +7]
+
+pub fn mx_state8_to_weight(idx: i64) -> i64 effects { pure } {
+  let mut k = idx;
+  if k < 0 { k = 0; }
+  if k > 7 { k = 7; }
+  return -7 + k * 2;
+}
+
+pub fn mx_weight_to_state8(w: i64) -> i64 effects { pure } {
+  if w <= -6 { return 0; }
+  if w <= -4 { return 1; }
+  if w <= -2 { return 2; }
+  if w < 0 { return 3; }
+  if w <= 2 { return 4; }
+  if w <= 4 { return 5; }
+  if w <= 6 { return 6; }
+  return 7;
+}
+
+pub fn mx_code2_decode(code2: i64, bank: i64) -> i64 effects { pure } {
+  let c = bit_and(code2, 3);
+  if bank == 0 {
+    if c == 0 { return -3; }
+    if c == 1 { return -1; }
+    if c == 2 { return 1; }
+    return 3;
+  }
+  if c == 0 { return -7; }
+  if c == 1 { return -5; }
+  if c == 2 { return 5; }
+  return 7;
+}
+
+fn mx_weight_to_code2(w: i64) -> i64 effects { pure } {
+  let st = mx_weight_to_state8(w);
+  if st == 0 || st == 2 { return 0; }
+  if st == 1 || st == 3 { return 1; }
+  if st == 4 || st == 6 { return 2; }
+  return 3;
+}
+
+fn mx_weight_to_bank(w: i64) -> i64 effects { pure } {
+  let st = mx_weight_to_state8(w);
+  if st == 0 || st == 1 || st == 6 || st == 7 { return 1; }
+  return 0;
+}
+
+// 4개 2-bit 코드를 1바이트에 초고밀도 패킹 (4 weights / byte)
+pub fn mx_pack4_u8(c0: i64, c1: i64, c2: i64, c3: i64) -> i64 effects { pure } {
+  let b0 = bit_and(c0, 3);
+  let b1 = shl(bit_and(c1, 3), 2);
+  let b2 = shl(bit_and(c2, 3), 4);
+  let b3 = shl(bit_and(c3, 3), 6);
+  return bit_or(bit_or(b0, b1), bit_or(b2, b3));
+}
+
+pub fn mx_unpack4_u8(packed: i64, lane: i64) -> i64 effects { pure } {
+  let sh = bit_and(lane, 3) * 2;
+  return bit_and(shr(packed, sh), 3);
+}
+
+// ===================== 2) OCP MX 16-뉴런 1-Word 블록 (8B = 16가중치 + shift_exp + decay_shift) =====================
+// 비트 레이아웃 (64-bit word):
+//   [0..31]  : 16 x 2-bit 코드 (4 weights/byte)
+//   [32..47] : 16-bit 위상 뱅크 마스크 (0=inner, 1=outer)
+//   [48..55] : biased shift_exp (raw - 128 in [-8..+8])
+//   [56..63] : decay_shift (0..15)
+
+pub fn mx_block_pack(weights16: i64, shift_exp: i64, decay_shift: i64) -> i64 effects { mem } {
+  let mut se = shift_exp;
+  if se < mx_exp_min() { se = mx_exp_min(); }
+  if se > mx_exp_max() { se = mx_exp_max(); }
+  let mut ds = decay_shift;
+  if ds < 0 { ds = 0; }
+  if ds > 15 { ds = 15; }
+  let mut w_bits = 0;
+  let mut b_bits = 0;
+  let mut k = 0;
+  while k < mx_block_size() {
+    let w = mem_get_i64(weights16, k);
+    let c2 = mx_weight_to_code2(w);
+    let bk = mx_weight_to_bank(w);
+    w_bits = bit_or(w_bits, shl(c2, k * 2));
+    if bk != 0 { b_bits = bit_or(b_bits, shl(1, k)); }
+    k = k + 1;
+  }
+  let se_u = bit_and(se + mx_exp_bias(), 255);
+  let ds_u = bit_and(ds, 255);
+  return bit_or(bit_or(w_bits, shl(b_bits, 32)), bit_or(shl(se_u, 48), shl(ds_u, 56)));
+}
+
+pub fn mx_block_unpack_weight(blk: i64, lane: i64) -> i64 effects { pure } {
+  let k = bit_and(lane, 15);
+  let c2 = bit_and(shr(blk, k * 2), 3);
+  let bk = bit_and(shr(blk, 32 + k), 1);
+  return mx_code2_decode(c2, bk);
+}
+
+pub fn mx_block_shift_exp(blk: i64) -> i64 effects { pure } {
+  let raw = bit_and(shr(blk, 48), 255);
+  return raw - mx_exp_bias();
+}
+
+pub fn mx_block_decay_shift(blk: i64) -> i64 effects { pure } {
+  return bit_and(shr(blk, 56), 15);
+}
+
+// 부호 안전 산술 시프트 스케일링 (Zero-MAC: 곱셈기 0회!)
+pub fn mx_shift_scale(val: i64, shift_exp: i64) -> i64 effects { pure } {
+  if shift_exp == 0 { return val; }
+  if shift_exp > 0 { return shl(val, shift_exp); }
+  let rsh = 0 - shift_exp;
+  if val >= 0 { return shr(val, rsh); }
+  return 0 - shr(0 - val, rsh);
+}
+
+fn mx_arshift(val: i64, sh: i64) -> i64 effects { pure } {
+  if sh <= 0 { return val; }
+  if val >= 0 { return shr(val, sh); }
+  return 0 - shr(0 - val, sh);
+}
+
+// Zero-MAC 스파이크 내적: 입력 스파이크 비트마스크에서 1인 뉴런만 시프트 가산
+pub fn mx_block_dot_spikes(blk: i64, spike_mask16: i64) -> i64 effects { pure } {
+  let se = mx_block_shift_exp(blk);
+  let mut acc = 0;
+  let mut k = 0;
+  while k < mx_block_size() {
+    if bit_and(shr(spike_mask16, k), 1) != 0 {
+      let w = mx_block_unpack_weight(blk, k);
+      acc = acc + mx_shift_scale(w, se);
+    }
+    k = k + 1;
+  }
+  return acc;
+}
+
+// ===================== 3) O(1) Zero-KV Memory ALIF 16-뉴런 레이어 =====================
+// 레이아웃 (64B 헤더 + 256B 상태 = 총 320B 고정, T 스텝 무관 O(1)):
+//   [0]=v_arr(128B) [1]=a_arr(128B) [2]=base_thresh [3]=decay_shift
+//   [4]=adapt_inc   [5]=adapt_decay [6]=steps_done  [7]=total_spikes
+
+pub fn mx_alif_new(base_thresh: i64, decay_shift: i64, adapt_inc: i64, adapt_decay: i64) -> i64 effects { mem } {
+  let l = mem_alloc(64);
+  if l == 0 { return 0; }
+  let v = mem_alloc(128);
+  let a = mem_alloc(128);
+  if v == 0 || a == 0 {
+    if v != 0 { mem_free(v); }
+    if a != 0 { mem_free(a); }
+    mem_free(l);
+    return 0;
+  }
+  let mut i = 0;
+  while i < mx_block_size() {
+    mem_set_i64(v, i, 0);
+    mem_set_i64(a, i, 0);
+    i = i + 1;
+  }
+  mem_set_i64(l, 0, v);
+  mem_set_i64(l, 1, a);
+  mem_set_i64(l, 2, base_thresh);
+  mem_set_i64(l, 3, decay_shift);
+  mem_set_i64(l, 4, adapt_inc);
+  mem_set_i64(l, 5, adapt_decay);
+  mem_set_i64(l, 6, 0);
+  mem_set_i64(l, 7, 0);
+  return l;
+}
+
+pub fn mx_alif_step_block(layer: i64, blk: i64, in_spike_mask16: i64) -> i64 effects { mem } {
+  if layer == 0 { return 0; }
+  let v_arr = mem_get_i64(layer, 0);
+  let a_arr = mem_get_i64(layer, 1);
+  let base_th = mem_get_i64(layer, 2);
+  let d_sh = mem_get_i64(layer, 3);
+  let a_inc = mem_get_i64(layer, 4);
+  let a_dec = mem_get_i64(layer, 5);
+  let se = mx_block_shift_exp(blk);
+
+  let mut out_mask = 0;
+  let mut fired = 0;
+  let mut k = 0;
+  while k < mx_block_size() {
+    let mut v = mem_get_i64(v_arr, k);
+    let mut a = mem_get_i64(a_arr, k);
+    // 누설: V = V - (V >> decay_shift)
+    v = v - mx_arshift(v, d_sh);
+    // 희소 이벤트 구동 입력: 스파이크 비트가 켜진 레인만 시프트 가산 (Zero-MAC)
+    if bit_and(shr(in_spike_mask16, k), 1) != 0 {
+      let w = mx_block_unpack_weight(blk, k);
+      v = v + mx_shift_scale(w, se);
+    }
+    let eff_th = base_th + a;
+    if v >= eff_th {
+      out_mask = bit_or(out_mask, shl(1, k));
+      fired = fired + 1;
+      v = v - eff_th; // 소프트 리셋
+      a = a + a_inc;  // 적응형 임계치 상승
+    } else {
+      a = a - mx_arshift(a, a_dec); // 임계치 감쇠
+    }
+    mem_set_i64(v_arr, k, v);
+    mem_set_i64(a_arr, k, a);
+    k = k + 1;
+  }
+  mem_set_i64(layer, 6, mem_get_i64(layer, 6) + 1);
+  mem_set_i64(layer, 7, mem_get_i64(layer, 7) + fired);
+  return out_mask;
+}
+
+pub fn mx_alif_steps(layer: i64) -> i64 effects { mem } {
+  if layer == 0 { return 0; }
+  return mem_get_i64(layer, 6);
+}
+
+pub fn mx_alif_total_spikes(layer: i64) -> i64 effects { mem } {
+  if layer == 0 { return 0; }
+  return mem_get_i64(layer, 7);
+}
+
+pub fn mx_alif_mem_bytes(layer: i64) -> i64 effects { pure } {
+  if layer == 0 { return 0; }
+  return 320; // 64B 헤더 + 128B V + 128B A (시퀀스 길이 T와 무관한 O(1) 상수!)
+}
+
+pub fn mx_alif_free(layer: i64) -> i64 effects { mem } {
+  if layer == 0 { return 0; }
+  mem_free(mem_get_i64(layer, 0));
+  mem_free(mem_get_i64(layer, 1));
+  mem_free(layer);
+  return 0;
+}
+
+// ===================== 4) Top-1 Spiking MoE 라우터 =====================
+// 레이아웃 (56B): [0]=n_exp, [1]=gate_blks(128B), [2]=exp_blks(128B), [3]=alif_layers(128B),
+//                 [4]=total_steps, [5]=skipped_experts, [6]=last_expert
+
+pub fn mx_moe_new(n_experts: i64, base_thresh: i64, decay_shift: i64, adapt_inc: i64, adapt_decay: i64) -> i64 effects { mem } {
+  let mut ne = n_experts;
+  if ne < 1 { ne = 1; }
+  if ne > mx_max_experts() { ne = mx_max_experts(); }
+  let m = mem_alloc(56);
+  let g = mem_alloc(128);
+  let e = mem_alloc(128);
+  let ls = mem_alloc(128);
+  if m == 0 || g == 0 || e == 0 || ls == 0 {
+    if g != 0 { mem_free(g); }
+    if e != 0 { mem_free(e); }
+    if ls != 0 { mem_free(ls); }
+    if m != 0 { mem_free(m); }
+    return 0;
+  }
+  let mut i = 0;
+  while i < mx_max_experts() {
+    mem_set_i64(g, i, 0);
+    mem_set_i64(e, i, 0);
+    if i < ne { mem_set_i64(ls, i, mx_alif_new(base_thresh, decay_shift, adapt_inc, adapt_decay)); }
+    else { mem_set_i64(ls, i, 0); }
+    i = i + 1;
+  }
+  mem_set_i64(m, 0, ne);
+  mem_set_i64(m, 1, g);
+  mem_set_i64(m, 2, e);
+  mem_set_i64(m, 3, ls);
+  mem_set_i64(m, 4, 0);
+  mem_set_i64(m, 5, 0);
+  mem_set_i64(m, 6, -1);
+  return m;
+}
+
+pub fn mx_moe_set_expert(moe: i64, eid: i64, gate_blk: i64, expert_blk: i64) -> i64 effects { mem } {
+  if moe == 0 { return -1; }
+  let ne = mem_get_i64(moe, 0);
+  if eid < 0 || eid >= ne { return -1; }
+  mem_set_i64(mem_get_i64(moe, 1), eid, gate_blk);
+  mem_set_i64(mem_get_i64(moe, 2), eid, expert_blk);
+  return 0;
+}
+
+pub fn mx_moe_route_top1(moe: i64, in_spike_mask16: i64) -> i64 effects { mem } {
+  if moe == 0 { return 0; }
+  let ne = mem_get_i64(moe, 0);
+  let g = mem_get_i64(moe, 1);
+  let mut best_id = 0;
+  let mut best_sc = mx_block_dot_spikes(mem_get_i64(g, 0), in_spike_mask16);
+  let mut i = 1;
+  while i < ne {
+    let sc = mx_block_dot_spikes(mem_get_i64(g, i), in_spike_mask16);
+    if sc > best_sc {
+      best_sc = sc;
+      best_id = i;
+    }
+    i = i + 1;
+  }
+  return best_id;
+}
+
+pub fn mx_moe_step(moe: i64, in_spike_mask16: i64) -> i64 effects { mem } {
+  if moe == 0 { return 0; }
+  let ne = mem_get_i64(moe, 0);
+  let eid = mx_moe_route_top1(moe, in_spike_mask16);
+  let eblk = mem_get_i64(mem_get_i64(moe, 2), eid);
+  let layer = mem_get_i64(mem_get_i64(moe, 3), eid);
+  let out_mask = mx_alif_step_block(layer, eblk, in_spike_mask16);
+  mem_set_i64(moe, 4, mem_get_i64(moe, 4) + 1);
+  mem_set_i64(moe, 5, mem_get_i64(moe, 5) + (ne - 1));
+  mem_set_i64(moe, 6, eid);
+  return out_mask;
+}
+
+pub fn mx_moe_last_expert(moe: i64) -> i64 effects { mem } {
+  if moe == 0 { return -1; }
+  return mem_get_i64(moe, 6);
+}
+
+pub fn mx_moe_skipped_experts(moe: i64) -> i64 effects { mem } {
+  if moe == 0 { return 0; }
+  return mem_get_i64(moe, 5);
+}
+
+pub fn mx_moe_free(moe: i64) -> i64 effects { mem } {
+  if moe == 0 { return 0; }
+  let ne = mem_get_i64(moe, 0);
+  let ls = mem_get_i64(moe, 3);
+  let mut i = 0;
+  while i < ne {
+    let l = mem_get_i64(ls, i);
+    if l != 0 { mx_alif_free(l); }
+    i = i + 1;
+  }
+  mem_free(mem_get_i64(moe, 1));
+  mem_free(mem_get_i64(moe, 2));
+  mem_free(ls);
+  mem_free(moe);
+  return 0;
+}

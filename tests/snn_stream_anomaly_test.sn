@@ -1,0 +1,98 @@
+// Phase 4-3 검증 테스트: 실시간 시계열 스파이크 이상 탐지 + 로컬 STDP 드리프트 적응 + 인과 규칙 영속화
+// AOT + VM + `--sandbox --leak-fail` (누수 0바이트) 검증
+
+use std.snn_stream;
+
+pub fn test_rate_and_latency_encoders() -> i32 effects { pure } {
+  let r_lo = stream_encode_rate(0, 0, 100, 16);
+  let r_hi = stream_encode_rate(100, 0, 100, 16);
+  if r_lo != 0 || r_hi != 65535 { return 1; }
+
+  let l_hi = stream_encode_latency(100, 0, 100, 20);
+  let l_lo = stream_encode_latency(0, 0, 100, 20);
+  let l_mid = stream_encode_latency(50, 0, 100, 20);
+  if l_hi != 0 || l_lo != 20 || l_mid != 10 { return 2; }
+  return 0;
+}
+
+pub fn test_stdp_drift_adaptation_and_anomaly() -> i32 effects { mem } {
+  let det = snn_stream_new(100, 2, 16, 4);
+
+  // 1) 워밍업 16샘플 (안정 기준선 ~100)
+  let mut i = 0;
+  while i < 16 {
+    let f = snn_stream_step(det, 100 + (i % 3) - 1);
+    if f != 0 { snn_stream_free(det); return 1; }
+    i = i + 1;
+  }
+
+  // 2) 정상 구간 20샘플: 거짓 경보 0회
+  let mut false_pos = 0;
+  i = 0;
+  while i < 20 {
+    false_pos = false_pos + snn_stream_step(det, 100 + (i % 3) - 1);
+    i = i + 1;
+  }
+  if false_pos != 0 { snn_stream_free(det); return 2; }
+
+  // 3) 급격한 이상 스파이크 주입 (100 -> 180) -> 즉각 발화(1)!
+  let spike1 = snn_stream_step(det, 180);
+  if spike1 != 1 { snn_stream_free(det); return 3; }
+
+  // 4) 완만한 기준선 드리프트 (100 -> 200, 스텝당 +1씩 100스텝): 로컬 STDP 자율 적응!
+  let mut drift_fp = 0;
+  i = 1;
+  while i <= 100 {
+    drift_fp = drift_fp + snn_stream_step(det, 100 + i);
+    i = i + 1;
+  }
+  // 적응 후 기준선 안정화(200 부근)
+  i = 0;
+  while i < 24 {
+    snn_stream_step(det, 200 + (i % 3) - 1);
+    i = i + 1;
+  }
+  let base_after = snn_stream_baseline(det);
+  // 새 기준선(200)에서 다시 급격한 이상 스파이크(290) 주입 -> 즉각 발화(1)!
+  let spike2 = snn_stream_step(det, 290);
+  snn_stream_free(det);
+
+  if drift_fp > 3 { return 4; }
+  if base_after < 185 || base_after > 215 { return 5; }
+  if spike2 != 1 { return 6; }
+  return 0;
+}
+
+pub fn test_causal_rule_persistence_roundtrip() -> i32 effects { fs_read, fs_write, mem } {
+  let det = snn_stream_new(50, 2, 8, 4);
+  let mut i = 0;
+  while i < 32 {
+    snn_stream_step(det, 50 + (i % 2));
+    i = i + 1;
+  }
+  snn_stream_step(det, 140); // 이상 1회 기록 + STDP 가중치 상승
+
+  let b0 = snn_stream_baseline(det);
+  let a0 = snn_stream_anomalies(det);
+  let s0 = snn_stream_samples(det);
+  let w0 = snn_stream_stdp_weight(det);
+
+  let tmp_path = "_tmp_causal_rule_test.sncr";
+  let saved = causal_store_save(det, tmp_path);
+  snn_stream_free(det);
+  if saved != 120 { fs_remove(tmp_path); return 1; }
+
+  let restored = causal_store_load(tmp_path);
+  fs_remove(tmp_path);
+  if restored == 0 { return 2; }
+
+  let ok = (snn_stream_baseline(restored) == b0)
+    && (snn_stream_anomalies(restored) == a0)
+    && (snn_stream_samples(restored) == s0)
+    && (snn_stream_stdp_weight(restored) == w0);
+  // 복원 직후 즉시 이상 탐지 정상 동작 확인
+  let sp = snn_stream_step(restored, 150);
+  snn_stream_free(restored);
+  if !ok || sp != 1 { return 3; }
+  return 0;
+}

@@ -1,0 +1,260 @@
+// Synapse Lang 0-Dep 실시간 시계열 스파이크 이상 탐지 + 로컬 STDP 드리프트 적응 + 인과 규칙 영속화 (std/snn_stream.sn)
+// - 시간축 Rate / Latency 스파이크 인코더
+// - Zero-MAC ALIF + 로컬 STDP 자율 드리프트 적응 (< 10 us/샘플, 스텝당 동적 할당 0회!)
+// - FNV-64 무결성 검증 포함 Causal Rule 바이너리 영속화 & 즉각 복원
+
+// ===================== 상수 설정 (하드코딩 방지) =====================
+fn stream_magic() -> i64 effects { pure } { return 1397641043; } // "SNCS"
+fn stream_version() -> i64 effects { pure } { return 1; }
+fn stream_q_shift() -> i64 effects { pure } { return 8; }       // Q8 고정소수점 (1.0 = 256)
+fn stream_q_one() -> i64 effects { pure } { return 256; }
+fn stream_drift_shift() -> i64 effects { pure } { return 2; }   // 1/4 자율 드리프트 추적 (EMA lag = 4*slope)
+fn stream_decay_shift() -> i64 effects { pure } { return 2; }   // ALIF 막전위 누설 1/4
+fn stream_fnv_offset() -> i64 effects { pure } { return -3750763034362895579; } // 0xCBF29CE484222325
+fn stream_fnv_prime() -> i64 effects { pure } { return 1099511628211; }
+fn stream_frame_bytes() -> i64 effects { pure } { return 120; } // 15 x 8B
+
+fn stream_arshift(v: i64, sh: i64) -> i64 effects { pure } {
+  if sh <= 0 { return v; }
+  if v >= 0 { return shr(v, sh); }
+  return 0 - shr(0 - v, sh);
+}
+
+fn stream_abs(v: i64) -> i64 effects { pure } {
+  if v < 0 { return 0 - v; }
+  return v;
+}
+
+// ===================== 1) 시간축 스파이크 인코더 (Rate & Latency) =====================
+
+// Rate Encoding: [min_v, max_v] 구간 값을 균일 분산된 window_bits(1..60) 스파이크 비트열로 변환
+pub fn stream_encode_rate(val: i64, min_v: i64, max_v: i64, window_bits: i64) -> i64 effects { pure } {
+  let mut w = window_bits;
+  if w < 1 { w = 1; }
+  if w > 60 { w = 60; }
+  if max_v <= min_v { return 0; }
+  let mut clamped = val;
+  if clamped < min_v { clamped = min_v; }
+  if clamped > max_v { clamped = max_v; }
+  let span = max_v - min_v;
+  let num = (clamped - min_v) * w;
+  let mut mask = 0;
+  let mut acc = 0;
+  let mut t = 0;
+  while t < w {
+    acc = acc + num;
+    if acc >= span {
+      acc = acc - span;
+      mask = bit_or(mask, shl(1, t));
+    }
+    t = t + 1;
+  }
+  return mask;
+}
+
+// Latency Encoding (Time-To-First-Spike): 큰 자극일수록 빠른 지연(0=즉시, max_lat=무발화/최대지연)
+pub fn stream_encode_latency(val: i64, min_v: i64, max_v: i64, max_lat: i64) -> i64 effects { pure } {
+  if max_lat <= 0 { return 0; }
+  let span = max_v - min_v;
+  if span <= 0 { return max_lat; }
+  let mut clamped = val;
+  if clamped < min_v { clamped = min_v; }
+  if clamped > max_v { clamped = max_v; }
+  let norm = ((clamped - min_v) * max_lat) / span;
+  return max_lat - norm;
+}
+
+// ===================== 2) Zero-MAC ALIF + 로컬 STDP 자율 드리프트 이상 탐지기 =====================
+// 레이아웃 (96B = 12 x 8B):
+//   [0]=ema_q8        [1]=dev_q8       [2]=membrane_v   [3]=adapt_thresh
+//   [4]=stdp_w_q8     [5]=drift_shift  [6]=decay_shift  [7]=warmup_left
+//   [8]=samples_seen  [9]=anomalies    [10]=last_err_q8 [11]=sigma_mult
+
+pub fn snn_stream_new(init_baseline: i64, init_dev: i64, warmup_samples: i64, sigma_mult: i64) -> i64 effects { mem } {
+  let d = mem_alloc(96);
+  if d == 0 { return 0; }
+  let mut dv = init_dev;
+  if dv < 1 { dv = 1; }
+  let mut sm = sigma_mult;
+  if sm < 2 { sm = 4; }
+  mem_set_i64(d, 0, shl(init_baseline, stream_q_shift()));
+  mem_set_i64(d, 1, shl(dv, stream_q_shift()));
+  mem_set_i64(d, 2, 0);
+  mem_set_i64(d, 3, 0);
+  mem_set_i64(d, 4, stream_q_one());
+  mem_set_i64(d, 5, stream_drift_shift());
+  mem_set_i64(d, 6, stream_decay_shift());
+  mem_set_i64(d, 7, warmup_samples);
+  mem_set_i64(d, 8, 0);
+  mem_set_i64(d, 9, 0);
+  mem_set_i64(d, 10, 0);
+  mem_set_i64(d, 11, sm);
+  return d;
+}
+
+// 1 샘플 실시간 스텝 (0 dynamic allocs, Zero-MAC 시프트 연산 중심):
+// 반환값: 0=정상(또는 워밍업/드리프트 적응), 1=이상 스파이크 발화!
+pub fn snn_stream_step(det: i64, sample: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  let x_q = shl(sample, stream_q_shift());
+  let ema = mem_get_i64(det, 0);
+  let dev = mem_get_i64(det, 1);
+  let mut v = mem_get_i64(det, 2);
+  let mut ath = mem_get_i64(det, 3);
+  let mut w = mem_get_i64(det, 4);
+  let dr_sh = mem_get_i64(det, 5);
+  let dc_sh = mem_get_i64(det, 6);
+  let warm = mem_get_i64(det, 7);
+  let sm = mem_get_i64(det, 11);
+
+  let diff = x_q - ema;
+  let err = stream_abs(diff);
+  mem_set_i64(det, 8, mem_get_i64(det, 8) + 1);
+  mem_set_i64(det, 10, err);
+
+  // 워밍업 구간: 기준선/편차 고속 수렴
+  if warm > 0 {
+    let n_ema = ema + stream_arshift(diff, 2);
+    let mut n_dev = dev + stream_arshift(err - dev, 2);
+    if n_dev < stream_q_one() { n_dev = stream_q_one(); }
+    mem_set_i64(det, 0, n_ema);
+    mem_set_i64(det, 1, n_dev);
+    mem_set_i64(det, 7, warm - 1);
+    return 0;
+  }
+
+  // 유효 임계치: max(dev * sigma_mult, 2 * Q1) + adapt_thresh
+  let mut base_th = dev * sm;
+  let min_th = shl(stream_q_one(), 1);
+  if base_th < min_th { base_th = min_th; }
+  let eff_th = base_th + ath;
+
+  // ALIF 막전위 업데이트: 이상 후보(err > base_th/2)일 때만 흥분성 전류 주입, 정상 구간은 누설 감쇠 (감각 순응)
+  v = v - stream_arshift(v, dc_sh);
+  if err > stream_arshift(base_th, 1) {
+    let cur_in = stream_arshift(err * w, stream_q_shift());
+    v = v + cur_in;
+  }
+
+  if err > eff_th || v >= shl(eff_th, 1) {
+    // 이상 스파이크 발화! 기준선 오염 방지(ema 고정) + 소프트 리셋 + 로컬 STDP 가중치 강화
+    mem_set_i64(det, 9, mem_get_i64(det, 9) + 1);
+    v = 0;
+    ath = ath + stream_arshift(base_th, 3);
+    if ath > shl(base_th, 1) { ath = shl(base_th, 1); }
+    // 로컬 STDP LTP (최대 1.5x = 384)
+    w = w + 8;
+    if w > 384 { w = 384; }
+    mem_set_i64(det, 2, v);
+    mem_set_i64(det, 3, ath);
+    mem_set_i64(det, 4, w);
+    return 1;
+  }
+
+  // 정상 구간: 완만한 기준선 드리프트에 자율 적응 (로컬 STDP LTD로 안정화)
+  let n_ema = ema + stream_arshift(diff, dr_sh);
+  let mut n_dev = dev + stream_arshift(err - dev, dr_sh);
+  if n_dev < stream_q_one() { n_dev = stream_q_one(); }
+  ath = ath - stream_arshift(ath, 2);
+  if w > stream_q_one() { w = w - 2; }
+  if w < 192 { w = 192; }
+
+  mem_set_i64(det, 0, n_ema);
+  mem_set_i64(det, 1, n_dev);
+  mem_set_i64(det, 2, v);
+  mem_set_i64(det, 3, ath);
+  mem_set_i64(det, 4, w);
+  return 0;
+}
+
+pub fn snn_stream_baseline(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return stream_arshift(mem_get_i64(det, 0), stream_q_shift());
+}
+
+pub fn snn_stream_anomalies(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return mem_get_i64(det, 9);
+}
+
+pub fn snn_stream_samples(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return mem_get_i64(det, 8);
+}
+
+pub fn snn_stream_stdp_weight(det: i64) -> i64 effects { mem } {
+  if det == 0 { return 0; }
+  return mem_get_i64(det, 4);
+}
+
+pub fn snn_stream_free(det: i64) -> i64 effects { mem } {
+  if det != 0 { mem_free(det); }
+  return 0;
+}
+
+// ===================== 3) 인과 규칙(Causal Rule) 바이너리 영속화 & 즉각 복원 =====================
+
+fn causal_fnv64_words(buf: i64, word_cnt: i64) -> i64 effects { mem } {
+  let mut h = stream_fnv_offset();
+  let prime = stream_fnv_prime();
+  let mut i = 0;
+  let total_b = word_cnt * 8;
+  while i < total_b {
+    h = bit_xor(h, mem_get_u8(buf, i)) * prime;
+    i = i + 1;
+  }
+  return h;
+}
+
+// 감지기 전체 상태(기준선, 편차, ALIF 막전위, 적응 임계치, STDP 가중치, 통계)를 FNV-64 체크섬과 함께 저장
+pub fn causal_store_save(det: i64, path: i64) -> i64 effects { fs_write, mem } {
+  if det == 0 || path == 0 { return -1; }
+  let frame = mem_alloc(stream_frame_bytes());
+  if frame == 0 { return -1; }
+  mem_set_i64(frame, 0, stream_magic());
+  mem_set_i64(frame, 1, stream_version());
+  let mut i = 0;
+  while i < 12 {
+    mem_set_i64(frame, 2 + i, mem_get_i64(det, i));
+    i = i + 1;
+  }
+  let csum = causal_fnv64_words(frame, 14);
+  mem_set_i64(frame, 14, csum);
+  let wrc = fs_write_bytes(path, frame, stream_frame_bytes());
+  mem_free(frame);
+  if wrc < 0 { return -1; }
+  return stream_frame_bytes();
+}
+
+// 저장된 인과 규칙 파일 검증 후 비트-정확 즉각 복원 (손상/변조 시 0 반환)
+pub fn causal_store_load(path: i64) -> i64 effects { fs_read, mem } {
+  if path == 0 { return 0; }
+  let frame = mem_alloc(stream_frame_bytes() + 16);
+  if frame == 0 { return 0; }
+  let n = fs_read_bytes(path, frame, stream_frame_bytes() + 8);
+  if n != stream_frame_bytes() {
+    mem_free(frame);
+    return 0;
+  }
+  if mem_get_i64(frame, 0) != stream_magic() || mem_get_i64(frame, 1) != stream_version() {
+    mem_free(frame);
+    return 0;
+  }
+  let expect_csum = causal_fnv64_words(frame, 14);
+  if mem_get_i64(frame, 14) != expect_csum {
+    mem_free(frame);
+    return 0;
+  }
+  let det = mem_alloc(96);
+  if det == 0 {
+    mem_free(frame);
+    return 0;
+  }
+  let mut i = 0;
+  while i < 12 {
+    mem_set_i64(det, i, mem_get_i64(frame, 2 + i));
+    i = i + 1;
+  }
+  mem_free(frame);
+  return det;
+}
