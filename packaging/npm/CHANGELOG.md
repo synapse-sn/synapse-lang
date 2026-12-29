@@ -2,6 +2,20 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [6.3.0] - 2026-12-30
+
+### Added
+- Bundled `snc v6.3.0` binaries (`2.08 MiB` / `2,176,512 B` 3-Stage Fixed Point, `1,067 fns | smt=0`) with **Architecture & Security Hardening**:
+  - **Algebraic Effects v2**: Expanded to 16 params / 8 perform args with explicit `E98` overflow check, typed `f64`/`Secret`/`Tainted` state-frame preservation, 1-shot expression-position `resume(k, v)` with 0-leak linear ownership, and `fiber_sched_free` pending fiber cleanup.
+  - **ARM64 ELF64 `ET_DYN` PIE, ±4 GiB `ADRP+ADD` & `impl` Methods**: Upgraded Linux AArch64 output to position-independent `ET_DYN` with dynamic 64KB-aligned `.bss` (removing the 4 MiB ceiling), PIE-invariant `ADRP+ADD` addressing, and full `impl` method compilation.
+  - **Enhanced `sn-sec` (`50.5 KiB`, 18 SARIF 2.1.0 rules)**: Added ARM64 `ET_DYN`/`PT_GNU_STACK` inspection and `.snb` bytecode opcode/jump/superinstruction verification (`SN-SEC-304`) plus FFI/non-PIE advisory (`SN-SEC-305`).
+
+### Security
+- **Frozen Island Static + Runtime Read-Only Guard**: Ownership checker (`E91`) blocks writes to pre-freeze island pointers and aliases; `mem_freeze_ro` transitions VM chunks to `READONLY_FROZEN` trapping writes with `E_VM_READONLY_WRITE (115)` while compiling to a zero-cost no-op in AOT/WASM/ARM64.
+- **Unified VM Verification & FFI Pointer Whitelist**: `--vm` and `--sandbox` now share `vm_build_or_load_pol` (strict SMT, `--forbid-unsafe`, `--require-unsafe-blocks`, `Secret`/`Tainted` CT audit, policy-salted `.snb` cache keys) and reject forged non-FFI integer pointers (`E_VM_OOB 109`).
+- **Container Information-Flow Hardening**: Tracks `Container-Secret` and `Container-Tainted` propagation across structs, arrays, raw buffers (`mem_set_*` → `mem_get_*`), closure captures, `dll_call2..12` / `dll_call_f64_1..4` / `extern "C"`, and WASM/ARM64 backends.
+- **Tightened `@fbip`, `defer`, and `--require-unsafe-blocks`**: `@fbip` forbids `mem_alloc` and requires in-place reuse (`E94`), `defer` blocks undergo LIFO double-free/UAF ownership verification, and `--require-unsafe-blocks` scans user `use` modules and `*p = ...` dereference assignments.
+
 ## [6.2.0] - 2026-12-29
 
 ### Added

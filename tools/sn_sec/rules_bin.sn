@@ -79,6 +79,8 @@ fn sec_audit_elf64(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effec
     sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 헤더가 손상되었거나 64비트 형식이 아닙니다.");
     return 1;
   }
+  let e_type = sec_u16_le(buf, 16);
+  let e_mach = sec_u16_le(buf, 18);
   let phoff = sec_u64_le(buf, 32);
   let phent = sec_u16_le(buf, 54);
   let phnum = sec_u16_le(buf, 56);
@@ -86,6 +88,7 @@ fn sec_audit_elf64(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effec
     sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 프로그램 헤더 테이블이 파일 경계를 초과합니다.");
     return 1;
   }
+  let mut has_gnu_stack = 0;
   let mut i = 0;
   while i < phnum {
     let ph = phoff + i * phent;
@@ -96,10 +99,20 @@ fn sec_audit_elf64(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effec
       sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 PT_LOAD 세그먼트에 실행+쓰기(PF_W|PF_X) 동시 권한이 있습니다(W^X 위반).");
     }
     // PT_GNU_STACK(0x6474E551) 실행 가능 스택 차단!
-    if p_type == 0x6474E551 && bit_and(p_flags, 1) != 0 {
-      sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 PT_GNU_STACK에 실행 권한(PF_X)이 허용되어 있습니다.");
+    if p_type == 0x6474E551 {
+      has_gnu_stack = 1;
+      if bit_and(p_flags, 1) != 0 {
+        sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 PT_GNU_STACK에 실행 권한(PF_X)이 허용되어 있습니다.");
+      }
     }
     i = i + 1;
+  }
+  // ARM64(EM_AARCH64=183) ELF64는 PIE(ET_DYN=3) + PT_GNU_STACK NX 권장 검증
+  if e_mach == 183 && e_type != 3 {
+    sec_add_finding(fc, 305, SEC_SEV_WARN, path, plen, 1, "ARM64 ELF64 바이너리가 비-PIE(ET_EXEC) 형식입니다. ASLR 보호를 위해 ET_DYN PIE 빌드를 권장합니다.");
+  }
+  if e_mach == 183 && has_gnu_stack == 0 {
+    sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ARM64 ELF64 바이너리에 PT_GNU_STACK(NX 스택) 헤더가 누락되었습니다.");
   }
   return 0;
 }
@@ -166,6 +179,31 @@ fn sec_audit_sn_binary(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 e
     if expect_n != n {
       sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snb 바이트코드 캐시 파일 크기가 헤더 섹션 합계와 불일치합니다(절단/변조 의심).");
       return 1;
+    }
+    // 바이트코드 명령 스트림 정밀 감사 (미정의 오피코드, 점프 OOB, 슈퍼명령 경계, FFI 호출 경고)
+    let bc_off = 64 + fcnt * 72 + ecnt * 32;
+    let mut bi = 0;
+    let mut bad_op = 0;
+    let mut bad_jmp = 0;
+    let mut has_ffi = 0;
+    while bi < bcnt {
+      let ioff = bc_off + bi * 16;
+      let op = sec_u32_le(buf, ioff);
+      let imm = sec_u64_le(buf, ioff + 8);
+      if op > 61 { bad_op = 1; }
+      if (op == 37 || op == 38 || op == 39) && (imm < 0 || imm >= bcnt) { bad_jmp = 1; }
+      if (op == 48 || op == 49 || op == 50 || op == 51 || op == 58) && bi + 1 >= bcnt { bad_op = 1; }
+      if op == 55 || (op == 42 && ((imm >= 27 && imm <= 33) || (imm >= 45 && imm <= 52) || (imm >= 92 && imm <= 95))) { has_ffi = 1; }
+      bi = bi + 1;
+    }
+    if bad_op != 0 {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snb 바이트코드 스트림에 미정의 오피코드(>61) 또는 경계 위반 슈퍼명령이 포함되어 있습니다.");
+    }
+    if bad_jmp != 0 {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snb 바이트코드에 명령 버퍼 경계를 벗어나는 점프(JMP/JZ/JNZ) 타깃이 존재합니다.");
+    }
+    if has_ffi != 0 {
+      sec_add_finding(fc, 305, SEC_SEV_WARN, path, plen, 1, ".snb 바이트코드에 네이티브 FFI/DLL 호출 명령이 포함되어 있습니다(--sandbox 실행 시 차단됨).");
     }
     return 0;
   }

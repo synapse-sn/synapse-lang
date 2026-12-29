@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v6.2.0
+﻿# ⚡ Synapse Lang (`snc`) v6.3.0
 
 > **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v6.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.2.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v6.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.3.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -39,21 +39,21 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/6.2.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.2.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/6.3.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.3.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,141,184 B`, Windows AVX2/FMA3 3-Stage Fixed Point), `snc-sse2.exe` (`2,136,576 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,139,202 B`, Static PIE ELF64), or the pure `.sn` security scanner `sn-sec.exe` (`48,128 B`) / `sn-sec-linux-x86_64` (`46,286 B`) from [v6.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.2.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,176,512 B`, Windows AVX2/FMA3 3-Stage Fixed Point), `snc-sse2.exe` (`2,171,904 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,174,664 B`, Static PIE ELF64), or the pure `.sn` security scanner `sn-sec.exe` (`51,712 B`) / `sn-sec-linux-x86_64` (`49,875 B`) from [v6.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.3.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v6.2.0 --release 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v6.3.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      DD4C5423E40245406497AA557FA796461065FDEAE0FCC6ABB8710008F948F709
-# snc-sse2.exe (SSE2 0-VEX): BB846CFCC549E9DB64001DB1D7EA4DC95D1665D0CA2AEDDEFDFF729EBA524A44
-# snc-linux-x86_64 (ELF64): 800DC11CAA99633C220C0EE5400B4CABB529FB8820FA8C0ABD7CED392EE99815
-# sn-sec.exe (Win64 0-dep): 21782EEE99AAB7350687062783607917267E1876C190EFDCF9C8FCC893536A6D
-# sn-sec-linux-x86_64:      C832F9B743BEDD8A48336B0EBB4EF019ACF12046577E739D1762CA383EB57A00
+# snc.exe (AVX2/FMA3):      B29458E921519379A552243097E0860AAD8468C08C4AEDB0DECFF45767B867C2
+# snc-sse2.exe (SSE2 0-VEX): 8A44804C6BA99A9A6259288CEF19D01686FF1222BF2731069557F63D62D4D4D8
+# snc-linux-x86_64 (ELF64): A050F26D4CAB94A5A67086D17CF105697F38FF1538E5612C6300DD1BB779D332
+# sn-sec.exe (Win64 0-dep): 304BAA4C0A3B08D5C546E4357814454A4E331653B83C5B11EE9637F5E2A1B9BC
+# sn-sec-linux-x86_64:      44FA4BD4B17DC9F352EB821EBBC008EA7C2C5FA0284F6B19A802B51BDE4AEB7B
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
@@ -77,6 +77,11 @@ snc run src\main.sn --sandbox --leak-fail
 snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ What's New in `v6.3` (Architecture & Security Hardening — Frozen Island RO-Guard, Unified VM Security, Container Info-Flow, Algebraic Effects v2 & ARM64 PIE)
+- **Frozen Island Read-Only Guard & Unified VM Security (`selfhost/snc_own.sn`, `snc_vm.sn`, `std/island.sn`)**: Statically blocks writes (`mem_set_*`, `atomic_*`, `*p=`) to pre-freeze island pointers & aliases (`E91`), while `mem_freeze_ro` transitions VM memory chunks to `READONLY_FROZEN` trapping mutations with `E_VM_READONLY_WRITE (115)` (zero-cost no-op in AOT/WASM/ARM64). Unified `vm_build_or_load_pol` runs strict SMT, `--forbid-unsafe`, `--require-unsafe-blocks`, and `Secret`/`Tainted` constant-time checks across both `--vm` and `--sandbox` with policy-salted `.snb` caches, plus an FFI return-pointer whitelist rejecting forged integer pointers (`E_VM_OOB 109`).
+- **Container Information-Flow Tracking (`selfhost/snc_lang_ext.sn`, `snc_self.sn`, `snc_vm.sn`)**: Prevents `Secret<T>` and `Tainted<T>` laundering across struct fields, arrays, raw buffers (`mem_set_*` → `mem_get_*`), closure captures, `dll_call2..12` / `dll_call_f64_1..4` / `extern "C"`, and WASM/ARM64 compilation targets.
+- **Algebraic Effects v2, ARM64 ELF64 `ET_DYN` PIE & `sn-sec` v6.3 (`snc_effects.sn`, `snc_arm64.sn`, `snc_island.sn`, `snc_dx.sn`, `tools/sn_sec/`)**: Expanded Algebraic Effects to 16 params / 8 perform args (`E98` overflow check), preserved `f64`/`Secret`/`Tainted` types in state frames, enabled 0-leak 1-shot expression-position `resume(k, v)`, and added `fiber_sched_free`; upgraded Linux ARM64 output to **`ET_DYN` PIE** with ±4 GiB `ADRP+ADD`, dynamic 64KB-aligned `.bss`, and `impl` methods; tightened `@fbip` (`E94`), `defer` LIFO ownership verification, and user-module `--require-unsafe-blocks`; expanded `sn-sec` (`50.5 KiB`) to 18 SARIF 2.1.0 rules including ARM64 PIE and `.snb` bytecode verification (`SN-SEC-304`/`SN-SEC-305`) — **all within the `2,180,000 B` ratchet (`2,176,512 B`, `1,067 fns | smt=0`, 3-Stage SHA-256 bit-identical)**.
 
 ### ✨ What's New in `v6.2` (Blood × Rattle Frontier Upgrade — Resumable Algebraic Effects, `const fn` CTFE, `quick-specialize`, ARM64 NEON SLP & WASM SIMD128)
 - **Resumable First-Class Algebraic Effects (`selfhost/snc_effects.sn`, `std/effects.sn`, `E97`–`E99`)**: Full stackless state-machine lowering for `effect`, `eff fn`, `perform E::op(...)`, `handle { ... } with { ... }`, 1-shot zero-alloc `resume(k, val)`, early `abort(val)` with 0-leak cleanup, nested `eff fn` bubbling, explicit multi-shot `resume_clone(k, val)` backtracking, and zero-`ffi` user-level cooperative fibers (`eff_step`/`eff_free`/`eff_clone`/`eff_arg`/`eff_result`) — works across x86-64, ARM64, WASM, `--vm`, and `--sandbox --leak-fail`, guarded statically by `E97` (unhandled effect), `E98` (borrow across `perform`), and `E99` (linear `k` double `resume`).

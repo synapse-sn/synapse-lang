@@ -202,11 +202,34 @@ pub fn types_compat(expect_ty: i64, actual_ty: i64) -> i64 effects { pure } {
   return 0;
 }
 
-// 두 보안 태그 병합 (Secret > Tainted > Trusted/Plain)
+// 두 보안 태그 병합 (Secret(2) > Container-Secret(5) > Tainted(1) > Container-Tainted(4) > Trusted(3)/Plain(0))
 pub fn merge_sec(a: i64, b: i64) -> i64 effects { pure } {
   if a == 2 || b == 2 { return 2; }
+  if a == 5 || b == 5 { return 5; }
   if a == 1 || b == 1 { return 1; }
+  if a == 4 || b == 4 { return 4; }
   if a == 3 && b == 3 { return 3; }
+  return 0;
+}
+
+pub fn sec_to_container(cur: i64, val: i64) -> i64 effects { pure } {
+  if cur == 2 || cur == 1 { return cur; }
+  if val == 2 || val == 5 { return 5; }
+  if cur == 5 { return 5; }
+  if val == 1 || val == 4 { return 4; }
+  return cur;
+}
+
+pub fn sec_from_container(tag: i64) -> i64 effects { pure } {
+  if tag == 5 { return 2; }
+  if tag == 4 { return 1; }
+  return tag;
+}
+
+pub fn check_sec_sink(c: i64) -> i64 effects { mem } {
+  let s = cget(c, 134);
+  if s == 2 || s == 5 { fail_err(c, 82); return 1; }
+  if s == 1 || s == 4 { fail_err(c, 81); return 1; }
   return 0;
 }
 
@@ -521,9 +544,12 @@ pub fn emit_lambda_or_closure(c: i64) -> i64 effects { mem } {
   e_mov_rr(c, 2, 0);
   e_mov_rm_rbp(c, 0, d_cl);
   e3(c, 0x48, 0x89, 0x10); // mov [rax], rdx (fn_ptr)
+  let mut cl_sec = 0;
   let mut ci = 0;
   while ci < cap_cnt {
-    load_loc(c, 2, mem_get_i64(cap_lidx, ci));
+    let cap_i = mem_get_i64(cap_lidx, ci);
+    cl_sec = merge_sec(cl_sec, sec_from_container(mem_get_i64(cget(c, 133), cap_i)));
+    load_loc(c, 2, cap_i);
     e_mov_rm_rbp(c, 0, d_cl);
     e3(c, 0x48, 0x89, 0x90); e_u32(c, (1 + ci) * 8);
     ci = ci + 1;
@@ -532,20 +558,24 @@ pub fn emit_lambda_or_closure(c: i64) -> i64 effects { mem } {
   e_mov_rm_rbp(c, 0, d_cl);
   cset(c, 28, cget(c, 28) - 1);
   cset(c, 92, 98); // Closure type
+  cset(c, 134, cl_sec);
   return 0;
 }
 
-// 클로저 변수 호출: cl(a0, a1, ...) -> r10 = cl, call qword ptr [r10]
+// 클로저 변수 호출: cl(a0, a1, ...) -> r10 = cl, call qword ptr [r10] (캡처·인자 보안 태그 전파)
 pub fn emit_closure_call(c: i64, lidx: i64) -> i64 effects { mem } {
   let disps = mem_alloc(128);
+  let mut res_sec = sec_from_container(mem_get_i64(cget(c, 133), lidx));
   let mut argc = 0;
   if !is_sym(c, ')') {
     parse_expr(c);
+    res_sec = merge_sec(res_sec, sec_from_container(cget(c, 134)));
     mem_set_i64(disps, argc, push_tmp(c, 0));
     argc = argc + 1;
     while is_sym(c, ',') {
       adv(c);
       parse_expr(c);
+      res_sec = merge_sec(res_sec, sec_from_container(cget(c, 134)));
       mem_set_i64(disps, argc, push_tmp(c, 0));
       argc = argc + 1;
     }
@@ -563,7 +593,7 @@ pub fn emit_closure_call(c: i64, lidx: i64) -> i64 effects { mem } {
   load_loc(c, 10, lidx); // r10 = closure ptr
   e3(c, 0x41, 0xFF, 0x12); // call qword ptr [r10]
   cset(c, 92, 0);
-  cset(c, 134, 0);
+  cset(c, 134, res_sec);
   return 0;
 }
 
@@ -1241,8 +1271,9 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
       cset(c, 28, cget(c, 28) - 1);
       e4(c, 0x48, 0x8B, 0x04, 0xC8); // mov rax, [rax + rcx*8]
       cset(c, 92, 0);
-      cset(c, 134, bsec);
+      cset(c, 134, sec_from_container(bsec));
     } else {
+      let bsec_f = cget(c, 134);
       adv(c); // '.'
       let fp = cur_p(c);
       let fl = cur_l(c);
@@ -1313,6 +1344,7 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
         if fidx < 0 { fail_err(c, 41); return 0; }
         e3(c, 0x48, 0x8B, 0x80); e_u32(c, fidx * 8); // mov rax, [rax + fidx*8]
         cset(c, 92, struct_field_ty(c, sid, fidx));
+        cset(c, 134, sec_from_container(bsec_f));
       }
       }
     }

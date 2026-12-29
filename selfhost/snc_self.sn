@@ -1402,7 +1402,7 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
   if l > 14 { return 0; }
   let r1 = match_id_tbl(s, p, l, "abs=1|min=2|max=3|shl=4|shr=5|clamp=6|bit_and=7|bit_xor=8|bit_or=9|print_i64=10|print_i32=11|mem_alloc=12|mem_get_u8=13|mem_set_u8=14|mem_get_i64=15|mem_set_i64=16|sanitize_i32=17|cli_arg_copy=18|fs_read_bytes=19|sys_write_buf=20|fs_write_bytes=21|fs_mkdir=22|fs_remove=23|fs_rename=24|proc_run=25|sys_time_ms=26|dll_open=27|dll_sym=28|dll_call0=29|dll_call1=30|dll_call2=31|dll_call3=32|dll_call4=33|mem_free=34|f64_from_i64=35|f64_to_i64=36");
   if r1 != 0 { return r1; }
-  return match_id_tbl(s, p, l, "f64_sqrt=37|f64_add=38|f64_sub=39|f64_mul=40|f64_div=41|f64_lt=42|f64_eq=43|sys_read_stdin=44|dll_call5=45|dll_call6=46|dll_call7=47|dll_call8=48|dll_call_f64_1=49|dll_call_f64_2=50|dll_call_f64_3=51|dll_call_f64_4=52|fn_addr=53|f32_from_f64=54|f32_to_f64=55|move=56|str_from_i64=57|pack_u8_4=58|pack_u32_2=59|unpack_lo32=60|unpack_hi32=61|drop=62|borrow=63|borrow_mut=64|region_alloc=65|dll_call9=92|dll_call10=93|dll_call11=94|dll_call12=95|sar=98|panic=104|assert=105");
+  return match_id_tbl(s, p, l, "f64_sqrt=37|f64_add=38|f64_sub=39|f64_mul=40|f64_div=41|f64_lt=42|f64_eq=43|sys_read_stdin=44|dll_call5=45|dll_call6=46|dll_call7=47|dll_call8=48|dll_call_f64_1=49|dll_call_f64_2=50|dll_call_f64_3=51|dll_call_f64_4=52|fn_addr=53|f32_from_f64=54|f32_to_f64=55|move=56|str_from_i64=57|pack_u8_4=58|pack_u32_2=59|unpack_lo32=60|unpack_hi32=61|drop=62|borrow=63|borrow_mut=64|region_alloc=65|dll_call9=92|dll_call10=93|dll_call11=94|dll_call12=95|sar=98|panic=104|assert=105|mem_freeze_ro=115");
 }
 
 // O(1) 인라인 리전 범프 할당기: rax=r, rcx=sz -> rax=할당 포인터 (초과 시 0)
@@ -1567,18 +1567,21 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
     cset(c, 134, 0);
     return e_xor_rr(c, 0, 0);
   }
-  if is_sym(c, '[') { // 배열 리터럴 [e0, e1, ...]
+  if is_sym(c, '[') { // 배열 리터럴 [e0, e1, ...] (원소 보안 태그 컨테이너 전파)
     adv(c);
     let disps = mem_alloc(512);
     let mut cnt = 0;
+    let mut arr_sec = 0;
     if !is_sym(c, ']') {
       parse_expr(c);
+      arr_sec = sec_to_container(arr_sec, cget(c, 134));
       mem_set_i64(disps, cnt, push_tmp(c, 0));
       cnt = cnt + 1;
       while is_sym(c, ',') && cnt < 64 {
         adv(c);
         if !is_sym(c, ']') {
           parse_expr(c);
+          arr_sec = sec_to_container(arr_sec, cget(c, 134));
           mem_set_i64(disps, cnt, push_tmp(c, 0));
           cnt = cnt + 1;
         }
@@ -1597,6 +1600,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
     }
     cset(c, 28, cget(c, 28) - cnt);
     cset(c, 92, 0);
+    cset(c, 134, arr_sec);
     return 0;
   }
   if is_sym(c, '|') || is_sym(c, '|' * 256 + '|') { // 인라인 람다 / 렉시컬 캡처 클로저
@@ -1618,8 +1622,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       if bid == 10 || bid == 11 { // print_i64 / print_i32
         require_eff(c, 2);
         parse_expr(c);
-        if cget(c, 134) == 2 { fail_err(c, 82); return 0; } // SN-SECRET-001
-        if cget(c, 134) == 1 { fail_err(c, 81); return 0; } // SN-TAINT-001
+        if check_sec_sink(c) != 0 { return 0; }
         expect_sym(c, ')');
         if bid == 11 { e_movsxd(c, 0, 0); }
         e_mov_rr(c, 1, 0);
@@ -1752,6 +1755,14 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       if bid == 63 || bid == 64 { // borrow(x) / borrow_mut(x) -> Zero-Cost pass-through
         parse_expr(c);
         expect_sym(c, ')');
+        return 0;
+      }
+      if bid == 115 { // mem_freeze_ro(ptr) -> AOT 제로-비용 no-op (VM에서는 청크 읽기 전용 동결)
+        require_eff(c, 64);
+        parse_expr(c);
+        expect_sym(c, ')');
+        e_xor_rr(c, 0, 0);
+        cset(c, 92, 0);
         return 0;
       }
       if bid == 65 { // region_alloc(r, sz) -> O(1) 인라인 범프 할당
@@ -1893,7 +1904,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         if (bid == 13 || bid == 15) && (a0_sec == 2 || a1_sec == 2) { fail_err(c, 88); return 0; } // SN-CT-001: Secret 기본 포인터 및 메모리 인덱스 차단
         expect_sym(c, ')');
         e_mov_rr(c, 1, 0); pop_tmp(c, 0);
-        if bid == 13 || bid == 15 { cset(c, 134, a0_sec); }
+        if bid == 13 || bid == 15 { cset(c, 134, sec_from_container(a0_sec)); }
         else { cset(c, 134, merge_sec(a0_sec, a1_sec)); }
         if bid == 4 { return e3(c, 0x48, 0xD3, 0xE0); } // shl
         if bid == 5 { return e3(c, 0x48, 0xD3, 0xE8); } // shr
@@ -1942,26 +1953,35 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         else { cset(c, 134, merge_sec(a0_sec_cl, merge_sec(a1_sec_cl, a2_sec_cl))); }
         return 0;
       }
-      if bid == 14 || bid == 16 { // mem_set_u8 / mem_set_i64
+      if bid == 14 || bid == 16 { // mem_set_u8 / mem_set_i64 (버퍼에 Secret/Tainted 기록 시 컨테이너 태그 전파)
         require_eff(c, 64);
+        let mut dst_lidx_ms = -1;
+        if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == ',' {
+          dst_lidx_ms = find_loc_idx(c, cur_p(c), cur_l(c));
+        }
         parse_expr(c); let a0_sec_ms = cget(c, 134); let dp = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c);
         if a0_sec_ms == 2 || cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 기본 포인터 및 메모리 쓰기 인덱스 차단
         let di = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); expect_sym(c, ')');
+        parse_expr(c);
+        if dst_lidx_ms >= 0 {
+          let cur_bs = mem_get_i64(cget(c, 133), dst_lidx_ms);
+          mem_set_i64(cget(c, 133), dst_lidx_ms, sec_to_container(cur_bs, cget(c, 134)));
+        }
+        expect_sym(c, ')');
         e_mov_rr(c, 2, 0); // rdx = val
         e_mov_rm_rbp(c, 1, di); // rcx = idx
         e_mov_rm_rbp(c, 0, dp); // rax = ptr
         if bid == 14 { e3(c, 0x88, 0x14, 0x08); }
         else { e4(c, 0x48, 0x89, 0x14, 0xC8); }
         cset(c, 28, cget(c, 28) - 2);
+        cset(c, 134, 0);
         return e_xor_rr(c, 0, 0);
       }
       if bid == 20 || bid == 44 { // sys_write_buf / sys_read_stdin
         require_eff(c, 2);
         parse_expr(c);
-        if bid == 20 && cget(c, 134) == 2 { fail_err(c, 82); return 0; }
-        if bid == 20 && cget(c, 134) == 1 { fail_err(c, 81); return 0; }
+        if bid == 20 && check_sec_sink(c) != 0 { return 0; }
         let d0 = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ')');
         e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1);
@@ -1975,12 +1995,10 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         else if bid == 19 { require_eff(c, 4); }
         else { require_eff(c, 8); }
         parse_expr(c);
-        if bid == 21 && cget(c, 134) == 1 { fail_err(c, 81); return 0; }
-        if bid == 21 && cget(c, 134) == 2 { fail_err(c, 82); return 0; }
+        if bid == 21 && check_sec_sink(c) != 0 { return 0; }
         let d0 = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c);
-        if bid == 21 && cget(c, 134) == 1 { fail_err(c, 81); return 0; }
-        if bid == 21 && cget(c, 134) == 2 { fail_err(c, 82); return 0; }
+        if bid == 21 && check_sec_sink(c) != 0 { return 0; }
         let d1 = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ')');
         e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2);
@@ -2014,12 +2032,10 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       if bid == 24 || bid == 28 || bid == 30 { // fs_rename / dll_sym / dll_call1
         if bid == 24 { require_eff(c, 8); } else { require_eff(c, 32); }
         parse_expr(c);
-        if cget(c, 134) == 1 { fail_err(c, 81); return 0; }
-        if cget(c, 134) == 2 { fail_err(c, 82); return 0; }
+        if check_sec_sink(c) != 0 { return 0; }
         let d0 = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c);
-        if cget(c, 134) == 1 { fail_err(c, 81); return 0; }
-        if cget(c, 134) == 2 { fail_err(c, 82); return 0; }
+        if check_sec_sink(c) != 0 { return 0; }
         let d1 = push_tmp(c, 0); expect_sym(c, ')');
         e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1);
         cset(c, 28, cget(c, 28) - 2);
@@ -2028,53 +2044,25 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         if bid == 28 { return e_call(c, cget(c, 49)); }
         return e_call(c, cget(c, 51));
       }
-      if bid == 31 { // dll_call2
+      if (bid >= 31 && bid <= 33) || (bid >= 45 && bid <= 48) || (bid >= 92 && bid <= 95) { // dll_call2..dll_call12 (Win64 / SysV C ABI 통합 인라인 호출 + 보안 싱크 검사)
         require_eff(c, 32);
-        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ')');
-        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2);
-        cset(c, 28, cget(c, 28) - 3);
-        return e_call(c, cget(c, 52));
-      }
-      if bid == 32 { // dll_call3
-        require_eff(c, 32);
-        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d3 = push_tmp(c, 0); expect_sym(c, ')');
-        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2); e_mov_rm_rbp(c, 9, d3);
-        cset(c, 28, cget(c, 28) - 4);
-        return e_call(c, cget(c, 53));
-      }
-      if bid == 33 { // dll_call4
-        require_eff(c, 32);
-        parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d1 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d2 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d3 = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let d4 = push_tmp(c, 0); expect_sym(c, ')');
-        e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1); e_mov_rm_rbp(c, 8, d2); e_mov_rm_rbp(c, 9, d3);
-        e_mov_rm_rbp(c, 0, d4);
-        e_mov_mr_rsp(c, 32, 0);
-        cset(c, 28, cget(c, 28) - 5);
-        return e_call(c, cget(c, 54));
-      }
-      if (bid >= 45 && bid <= 48) || (bid >= 92 && bid <= 95) { // dll_call5..dll_call12 (Win64 / SysV C ABI 인라인 호출)
-        require_eff(c, 32);
-        let mut n_args = bid - 40;
+        let mut n_args = bid - 29;
+        if bid >= 45 { n_args = bid - 40; }
         if bid >= 92 { n_args = bid - 83; }
         parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
         let d_fn = push_tmp(c, 0);
         let disps = mem_alloc(128);
         let mut ai = 0;
         while ai < n_args {
           expect_sym(c, ',');
           parse_expr(c);
+          if check_sec_sink(c) != 0 { mem_free(disps); return 0; }
           mem_set_i64(disps, ai, push_tmp(c, 0));
           ai = ai + 1;
         }
         expect_sym(c, ')');
+        cset(c, 134, 0);
         if cget(c, 56) == 3 {
           let mut j = 0;
           while j < n_args {
@@ -2108,20 +2096,23 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         cset(c, 28, cget(c, 28) - (1 + n_args));
         return e_call_r(c, 10);
       }
-      if bid >= 49 && bid <= 52 { // dll_call_f64_1..4 (Win64 XMM C ABI 호출)
+      if bid >= 49 && bid <= 52 { // dll_call_f64_1..4 (Win64 XMM C ABI 호출 + 보안 싱크 검사)
         require_eff(c, 32);
         let n_args = bid - 48;
         parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
         let d_fn = push_tmp(c, 0);
         let disps = mem_alloc(64);
         let mut ai = 0;
         while ai < n_args {
           expect_sym(c, ',');
           parse_expr(c);
+          if check_sec_sink(c) != 0 { mem_free(disps); return 0; }
           mem_set_i64(disps, ai, push_tmp(c, 0));
           ai = ai + 1;
         }
         expect_sym(c, ')');
+        cset(c, 134, 0);
         let mut j = 0;
         while j < n_args {
           e_mov_rm_rbp(c, arg_reg_of(j), mem_get_i64(disps, j));
@@ -2167,14 +2158,14 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         let mut eargc = 0;
         if !is_sym(c, ')') {
           parse_expr(c);
-          if cget(c, 134) == 1 { fail_err(c, 81); return 0; } // SN-TAINT-001 (FFI sink)
+          if check_sec_sink(c) != 0 { return 0; } // SN-TAINT/SECRET-001 (FFI sink)
           mem_set_i64(edisps, eargc, push_tmp(c, 0));
           mem_set_i64(etys, eargc, cget(c, 92));
           eargc = eargc + 1;
           while is_sym(c, ',') {
             adv(c);
             parse_expr(c);
-            if cget(c, 134) == 1 { fail_err(c, 81); return 0; }
+            if check_sec_sink(c) != 0 { return 0; }
             mem_set_i64(edisps, eargc, push_tmp(c, 0));
             mem_set_i64(etys, eargc, cget(c, 92));
             eargc = eargc + 1;
@@ -2344,7 +2335,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       return 0;
     }
 
-    // Struct 리터럴 `Point { x: 10, y: 20 }` (로컬 변수와 비중첩일 때만)
+    // Struct 리터럴 `Point { x: 10, y: 20 }` (로컬 변수와 비중첩일 때만, 필드 보안 태그 컨테이너 전파)
     if is_sym(c, '{') && find_loc_idx(c, np, nl) < 0 {
       let sid = find_struct_idx(c, np, nl);
       if sid >= 0 {
@@ -2354,6 +2345,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         e_mov_imm(c, 1, alloc_sz);
         e_call(c, cget(c, 32)); // rt_alloc
         let d_st = push_tmp(c, 0);
+        let mut st_sec = 0;
         adv(c); // '{'
         while !is_sym(c, '}') && cur_k(c) != 5 {
           let fp = cur_p(c); let fl = cur_l(c); adv(c);
@@ -2361,6 +2353,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
           let fi = find_struct_field(c, sid, fp, fl);
           if fi < 0 { fail_err(c, 41); return 0; }
           parse_expr(c);
+          st_sec = sec_to_container(st_sec, cget(c, 134));
           e_mov_rr(c, 2, 0);
           e_mov_rm_rbp(c, 0, d_st);
           e3(c, 0x48, 0x89, 0x90); e_u32(c, fi * 8);
@@ -2370,6 +2363,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         e_mov_rm_rbp(c, 0, d_st);
         cset(c, 28, cget(c, 28) - 1);
         cset(c, 92, 100 + sid);
+        cset(c, 134, st_sec);
         return 0;
       }
     }
@@ -3577,14 +3571,14 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       parse_expr(c);
       let rv_sec = cget(c, 134);
       let fn_rsec = cget(c, 136);
-      if rv_sec == 2 && fn_rsec != 2 { return fail_err(c, 82); }
-      if rv_sec == 1 && fn_rsec != 1 && fn_rsec != 3 { return fail_err(c, 81); }
+      if (rv_sec == 2 || rv_sec == 5) && fn_rsec != 2 { return fail_err(c, 82); }
+      if (rv_sec == 1 || rv_sec == 4) && fn_rsec != 1 && fn_rsec != 3 { return fail_err(c, 81); }
     }
     expect_sym(c, ';');
     emit_defers(c);
     return e_jmp(c, cget(c, 29));
   }
-  // 구조체 필드 대입: ident.field = expr;
+  // 구조체 필드 대입: ident.field = expr; (컨테이너 보안 태그 승격)
   if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '.'
     && tk_kind(c, cget(c, 7) + 2) == 2 && tk_kind(c, cget(c, 7) + 3) == 4 && tk_val(c, cget(c, 7) + 3) == '='
   {
@@ -3596,13 +3590,15 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     if fi < 0 { fail_err(c, 41); return 0; }
     adv(c); adv(c); // field '='
     parse_expr(c);
+    let cur_fs = mem_get_i64(cget(c, 133), lidx);
+    mem_set_i64(cget(c, 133), lidx, sec_to_container(cur_fs, cget(c, 134)));
     expect_sym(c, ';');
     e_mov_rr(c, 2, 0); // rdx = val
     load_loc(c, 0, lidx); // rax = struct ptr
     e3(c, 0x48, 0x89, 0x90); e_u32(c, fi * 8);
     return 0;
   }
-  // 배열 원소 대입: ident[idx] = expr;
+  // 배열 원소 대입: ident[idx] = expr; (Secret 인덱스 차단 + 컨테이너 보안 태그 승격)
   if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '[' {
     let mut scan_b = cget(c, 7) + 2;
     let mut bd = 1;
@@ -3614,12 +3610,16 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     if tk_kind(c, scan_b) == 4 && tk_val(c, scan_b) == '=' {
       let lidx = find_loc_idx(c, cur_p(c), cur_l(c));
       if lidx < 0 { fail_err(c, 43); return 0; }
+      if mem_get_i64(cget(c, 133), lidx) == 2 { fail_err(c, 88); return 0; }
       adv(c); adv(c); // ident '['
       parse_expr(c);
+      if cget(c, 134) == 2 { fail_err(c, 88); return 0; }
       let d_idx = push_tmp(c, 0);
       expect_sym(c, ']');
       expect_sym(c, '=');
       parse_expr(c);
+      let cur_as = mem_get_i64(cget(c, 133), lidx);
+      mem_set_i64(cget(c, 133), lidx, sec_to_container(cur_as, cget(c, 134)));
       expect_sym(c, ';');
       e_mov_rr(c, 2, 0);          // rdx = val
       e_mov_rm_rbp(c, 1, d_idx);  // rcx = idx
@@ -4684,7 +4684,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(256);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.2.0 (self-hosting, 0-dep, AlgEffects+CTFE+QSpec+ARM64NEON+WasmSIMD128+SLP4+TV+OWN-ISLAND)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.3.0 (self-hosting, 0-dep, AlgEffectsV2+ARM64PIE+CTFE+QSpec+SLP4+TV+OWN-ISLAND)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4692,7 +4692,7 @@ fn say_cli_version() -> i64 effects { io, mem } {
 
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
-  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.2.0 (self-hosting, 0-dep, AlgEffects+CTFE+QSpec+ARM64NEON+WasmSIMD128+SLP4+TV+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
+  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.3.0 (self-hosting, 0-dep, AlgEffectsV2+ARM64PIE+CTFE+QSpec+SLP4+TV+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
   p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/ctfe/effects/async/gen/qspec expanded source\n  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n  evolve | snn                            Time-series regression engine / Q16.16 SNN\n  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n  -h, --help | -V, --version              Show help or compiler version\n");
   say_buf(b, p);
   mem_free(b);
@@ -5052,6 +5052,16 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
   if cget(c, 181) != 0 { pgo_load_profile(c, cget(c, 181)); }
   if cget(c, 170) >= 3 { pgo_apply_snn_hints(c); }
   if tr_on != 0 { cset(c, 196, sys_time_ms()); }
+  if is_dll == 4 || is_dll == 7 || is_dll == 8 {
+    let ct_ln = mem_alloc(16);
+    mem_set_i64(ct_ln, 0, 0);
+    let sec_rc = vm_ct_audit_ctx(c, ct_ln);
+    mem_free(ct_ln);
+    if sec_rc != 0 {
+      if sec_rc == 114 { cset(c, 30, 88); } else { cset(c, 30, sec_rc); }
+      return 7;
+    }
+  }
   if is_dll == 4 {
     let wtotal = build_wasm_module(c);
     if tr_on != 0 { cset(c, 197, sys_time_ms()); }

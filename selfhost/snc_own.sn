@@ -55,6 +55,7 @@ pub fn oc_new(c: i64, strict: i64, json_out: i64) -> i64 effects { mem } {
   mem_set_i64(oc, 33, 0);
   mem_set_i64(oc, 34, 0); // 단조 라인 커서: 마지막 스캔 바이트 오프셋
   mem_set_i64(oc, 35, 1); // 단조 라인 커서: 마지막 줄 번호
+  mem_set_i64(oc, 36, mem_alloc(4096)); // v_owner_isl (512*8: -1 또는 소속 island 변수 인덱스)
   return oc;
 }
 
@@ -141,6 +142,7 @@ pub fn oc_add_var(oc: i64, np: i64, nl: i64, kind: i64, orig_line: i64, reg_dept
   mem_set_i64(mem_get_i64(oc, 23), n, 0);
   mem_set_i64(mem_get_i64(oc, 24), n, 0);
   mem_set_i64(mem_get_i64(oc, 25), n, 0);
+  mem_set_i64(mem_get_i64(oc, 36), n, -1);
   mem_set_i64(oc, 11, n + 1);
   return n;
 }
@@ -470,6 +472,21 @@ pub fn oc_check_call_borrows(oc: i64, lparen_ti: i64, stop_ti: i64) -> i64 effec
   return 0;
 }
 
+fn oc_check_frozen_write(oc: i64, dvid: i64, cur_ti: i64) -> i64 effects { mem } {
+  if dvid < 0 { return 0; }
+  let doisl = mem_get_i64(mem_get_i64(oc, 36), dvid);
+  let dfroz = mem_get_i64(mem_get_i64(oc, 15), dvid) == 6
+    || (doisl >= 0 && mem_get_i64(mem_get_i64(oc, 15), doisl) == 6);
+  if dfroz == 0 { return 0; }
+  let vnp = mem_get_i64(mem_get_i64(oc, 12), dvid);
+  let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
+  let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
+  let mut el = mem_get_i64(mem_get_i64(oc, 18), dvid);
+  if doisl >= 0 { el = mem_get_i64(mem_get_i64(oc, 18), doisl); }
+  oc_set_err(oc, 91, vnp, vnl, 0, 0, ol, el, oc_tok_line(oc, cur_ti));
+  return 1;
+}
+
 // 표현식 범위 [start_ti, stop_ti) 스캔: move, drop, mem_free, region_alloc, 일반 변수 사용 및 리전 깊이 산출
 pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_ptr: i64) -> i64 effects { mem } {
   let c = mem_get_i64(oc, 0);
@@ -580,8 +597,9 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
               oc_set_err(oc, 91, vnp, vnl, 0, 0, ol, el, oc_tok_line(oc, i));
               return 1;
             }
-            // 로컬 생성 섬(v_scope >= 1)에서 할당된 포인터는 해당 섬 스코프 깊이와 kind=5 전파 (파라미터 섬 v_scope==0은 함수간 전달 허용!)
+            // 로컬 생성 섬(v_scope >= 1)에서 할당된 포인터는 해당 섬 스코프 깊이와 kind=5 전파 (파라미터 섬 v_scope==0은 함수간 전달 허용, 단 동결 쓰기 추적을 위해 소유 섬은 항상 기록!)
             if is_ialloc != 0 {
+              if out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 2, ivid); }
               let isc = mem_get_i64(mem_get_i64(oc, 14), ivid);
               if isc >= 1 {
                 if isc > max_rd { max_rd = isc; }
@@ -656,11 +674,13 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         continue;
       }
 
-      // 5b) mem_set_i64(dst, idx, val) / atomic_store(dst, val) / atomic_cas(dst, exp, val): 외부 버퍼에 내부 리전 포인터 저장 차단
-      let is_mset = tl == 11 && ch_at(s, tp) == 'm' && ch_at(s, tp + 4) == 's' && ch_at(s, tp + 8) == 'i';
+      // 5b) mem_set_*(dst, idx, val) / atomic_store(dst, val) / atomic_add(dst, d) / atomic_cas(dst, exp, val):
+      //     (1) 동결된 Frozen Island 포인터/헤더 쓰기 차단(E91) + (2) 외부 버퍼에 내부 리전 포인터 저장 차단(E77/E90)
+      let is_mset = tl >= 10 && eq_cstr(s, tp, 8, "mem_set_");
       let is_astore = tl == 12 && eq_cstr(s, tp, 6, "atomic") && ch_at(s, tp + 7) == 's';
+      let is_aadd = tl == 10 && eq_cstr(s, tp, 10, "atomic_add");
       let is_acas = tl == 10 && eq_cstr(s, tp, 6, "atomic") && ch_at(s, tp + 7) == 'c';
-      if (is_mset != 0 || is_astore != 0 || is_acas != 0) && i + 2 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
+      if (is_mset != 0 || is_astore != 0 || is_aadd != 0 || is_acas != 0) && i + 2 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
         let mut pd = 1;
         let mut ri = i + 2;
         let mut c1 = -1;
@@ -673,8 +693,15 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
           }
           ri = ri + 1;
         }
+        if c1 > 0 {
+          let mut dst_t0 = i + 2;
+          while dst_t0 < c1 && tk_kind(c, dst_t0) == 4 && tk_val(c, dst_t0) == '(' { dst_t0 = dst_t0 + 1; }
+          if dst_t0 < c1 && tk_kind(c, dst_t0) == 2 {
+            if oc_check_frozen_write(oc, oc_find_var(oc, tk_pos(c, dst_t0), tk_len(c, dst_t0)), i) != 0 { return 1; }
+          }
+        }
         let mut val_s = -1;
-        if is_astore != 0 && c1 > 0 {
+        if (is_astore != 0 || is_aadd != 0) && c1 > 0 {
           oc_scan_expr_range(oc, i + 2, c1, 0);
           val_s = c1 + 1;
         } else if c1 > 0 && c2 > 0 {
@@ -683,9 +710,10 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
           val_s = c2 + 1;
         }
         if val_s > 0 {
-          let vrd_box = mem_alloc(16);
+          let vrd_box = mem_alloc(24);
           mem_set_i64(vrd_box, 0, -1);
           mem_set_i64(vrd_box, 1, 0);
+          mem_set_i64(vrd_box, 2, -1);
           oc_scan_expr_range(oc, val_s, ri - 1, vrd_box);
           let vrd = mem_get_i64(vrd_box, 0);
           let vk_tag = mem_get_i64(vrd_box, 1);
@@ -727,6 +755,8 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         if is_deref == 0 {
           let vk = mem_get_i64(mem_get_i64(oc, 15), vid);
           let vrd = mem_get_i64(mem_get_i64(oc, 19), vid);
+          let voisl = mem_get_i64(mem_get_i64(oc, 36), vid);
+          if voisl >= 0 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 2, voisl); }
           if vrd > max_rd {
             max_rd = vrd;
             if vk == 5 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 5); }
@@ -877,7 +907,11 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
   let saved_vcnt = mem_get_i64(oc, 11);
   let cur_sd = mem_get_i64(oc, 27) + 1;
   mem_set_i64(oc, 27, cur_sd);
-  let rd_box = mem_alloc(16);
+  let rd_box = mem_alloc(24);
+  mem_set_i64(rd_box, 2, -1);
+  let def_s = mem_alloc(128);
+  let def_e = mem_alloc(128);
+  let mut def_cnt = 0;
 
   let mut i = open_ti + 1;
   while i < close_ti && mem_get_i64(oc, 3) == 0 {
@@ -887,9 +921,14 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       continue;
     }
 
-    // 0) defer { ... } 는 스코프 종료 시 실행되므로 선형 흐름 조기 해제에서 제외
+    // 0) defer { ... } 는 스코프 종료 시 역순(LIFO) 실행되므로 기록 후 블록 말미에 소유권·UAF·이중해제 검증!
     if k == 2 && eq_cstr(s, tk_pos(c, i), tk_len(c, i), "defer") && i + 1 < close_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '{' {
       let db_end = oc_find_rbrace(c, i + 1, close_ti);
+      if def_cnt < 16 {
+        mem_set_i64(def_s, def_cnt, i + 1);
+        mem_set_i64(def_e, def_cnt, db_end);
+        def_cnt = def_cnt + 1;
+      }
       i = db_end + 1;
       continue;
     }
@@ -955,6 +994,7 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
           if b_nxt < 0 {
             mem_set_i64(rd_box, 0, -1);
             mem_set_i64(rd_box, 1, 0);
+            mem_set_i64(rd_box, 2, -1);
             oc_scan_expr_range(oc, rhs_ti, semi, rd_box);
             // 암묵적 소유권 이전: `let [own] y = x;` 에서 x가 owned(1) 또는 로컬 island_hdr(4)이면 x를 MOVED로 전환, frozen_island(6)는 그대로 전파!
             if rhs_ti + 1 == semi && tk_kind(c, rhs_ti) == 2 && mem_get_i64(oc, 3) == 0 {
@@ -972,6 +1012,11 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
                   mem_set_i64(mem_get_i64(oc, 18), dst_vid, mem_get_i64(mem_get_i64(oc, 18), src_vid));
                 } else if skind == 4 {
                   mem_set_i64(mem_get_i64(oc, 15), dst_vid, 4);
+                  let mut oki = 0; let okn = mem_get_i64(oc, 11);
+                  while oki < okn {
+                    if mem_get_i64(mem_get_i64(oc, 36), oki) == src_vid { mem_set_i64(mem_get_i64(oc, 36), oki, dst_vid); }
+                    oki = oki + 1;
+                  }
                   if mem_get_i64(mem_get_i64(oc, 14), src_vid) >= 1 {
                     mem_set_i64(mem_get_i64(oc, 16), src_vid, 1); // MOVED (에일리어스 후 freeze 우회 차단)
                     mem_set_i64(mem_get_i64(oc, 18), src_vid, oc_tok_line(oc, rhs_ti));
@@ -981,6 +1026,9 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
             }
             let rrd = mem_get_i64(rd_box, 0);
             let ktag = mem_get_i64(rd_box, 1);
+            if mem_get_i64(rd_box, 2) >= 0 {
+              mem_set_i64(mem_get_i64(oc, 36), dst_vid, mem_get_i64(rd_box, 2));
+            }
             // gc_raw_ptr(7)을 own 변수에 영구 저장 시도 -> E93 차단!
             if ktag == 7 && is_own != 0 && mem_get_i64(oc, 3) == 0 {
               oc_set_err(oc, 93, vnp, vnl, 0, 0, decl_line, decl_line, decl_line);
@@ -1149,6 +1197,7 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       let dvid = oc_find_var(oc, tk_pos(c, i + 1), tk_len(c, i + 1));
       let semi = oc_find_semi(c, i + 3, close_ti);
       if dvid >= 0 && oc_check_use_var(oc, i + 1, dvid) != 0 { break; }
+      if oc_check_frozen_write(oc, dvid, i) != 0 { break; }
       mem_set_i64(rd_box, 0, -1);
       oc_scan_expr_range(oc, i + 3, semi, rd_box);
       let rrd = mem_get_i64(rd_box, 0);
@@ -1223,7 +1272,9 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       } else {
         mem_set_i64(rd_box, 0, -1);
         mem_set_i64(rd_box, 1, 0);
+        mem_set_i64(rd_box, 2, -1);
         oc_scan_expr_range(oc, i + 2, semi, rd_box);
+        if dvid >= 0 { mem_set_i64(mem_get_i64(oc, 36), dvid, mem_get_i64(rd_box, 2)); }
         let rrd = mem_get_i64(rd_box, 0);
         let ktag_a = mem_get_i64(rd_box, 1);
         if dvid >= 0 && ktag_a == 7 && mem_get_i64(mem_get_i64(oc, 15), dvid) == 1 {
@@ -1262,6 +1313,14 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
     if semi < close_ti { i = semi + 1; } else { i = close_ti; }
   }
 
+  // 블록 정상 종료 시점에 등록된 defer { ... } 본문들을 LIFO 역순으로 소유권·이중해제·UAF 검증
+  let mut d_idx = def_cnt - 1;
+  while d_idx >= 0 && mem_get_i64(oc, 3) == 0 {
+    oc_check_block(oc, mem_get_i64(def_s, d_idx), mem_get_i64(def_e, d_idx));
+    d_idx = d_idx - 1;
+  }
+  mem_free(def_s);
+  mem_free(def_e);
   mem_free(rd_box);
   mem_set_i64(oc, 27, cur_sd - 1);
   mem_set_i64(oc, 11, saved_vcnt);
@@ -1371,6 +1430,7 @@ pub fn own_check_tokens(c: i64, strict: i64, json_out: i64) -> i64 effects { io,
     mem_free(mem_get_i64(oc, fi));
     fi = fi + 1;
   }
+  mem_free(mem_get_i64(oc, 36));
   mem_free(oc);
   return err;
 }

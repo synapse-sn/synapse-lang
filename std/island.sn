@@ -446,9 +446,10 @@ pub fn island_drop(isl: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// Tier 4: Frozen Island (동결 시 fast_end=0 클램핑하여 인라인 fast-path도 즉시 slow-path 차단!)
+// Tier 4: Frozen Island (동결 시 fast_end=0 클램핑 + VM 청크 읽기 전용 동결 전환)
 pub fn island_freeze(isl: i64) -> i64 effects { mem } {
   if isl == 0 { return 0; }
+  if atomic_load(isl + 48) != 0 { return 1; }
   let cur = mem_get_i64(isl, 1);
   if cur != 0 {
     let used = mem_get_i64(isl, 2) - (cur + 32);
@@ -458,6 +459,12 @@ pub fn island_freeze(isl: i64) -> i64 effects { mem } {
   mem_set_i64(isl, 3, 0);
   atomic_store(isl + 56, 1);
   atomic_store(isl + 48, 1);
+  let mut ch = mem_get_i64(isl, 0);
+  while ch != 0 {
+    let nxt = mem_get_i64(ch, 0);
+    mem_freeze_ro(ch);
+    ch = nxt;
+  }
   return 1;
 }
 

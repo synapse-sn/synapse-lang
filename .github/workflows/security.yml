@@ -17,8 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SNC_SEED_VERSION: "v6.1.0"
-  SNC_SEED_SHA256: "5fbbe6429a787621ccf2811bee2180785daa40824f30481be94b9877a024489d"
+  SNC_SEED_VERSION: "v6.2.0"
+  SNC_SEED_SHA256: "dd4c5423e40245406497aa557fa796461065fdeae0fcc6abb8710008f948f709"
 
 jobs:
   sn-sec-and-fuzz:
@@ -103,9 +103,9 @@ jobs:
         with:
           name: sec-cross-bins
           path: cross
-      - name: External Valgrind Memcheck, ELF64 W^X, Radamsa & Bytecode Alliance WASM Validation
+      - name: External Valgrind Memcheck, ELF64 W^X, Fuzzing & Bytecode Alliance WASM Validation
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind radamsa binutils curl
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind binutils curl xz-utils
           chmod +x cross/snc-linux-x86_64 cross/sec_x64.elf cross/eff_x64.elf
           # 1) External ELF64 W^X check (0 RWX PT_LOAD segments)
           for b in cross/snc-linux-x86_64 cross/sec_x64.elf cross/eff_x64.elf; do
@@ -117,11 +117,13 @@ jobs:
           # 2) External Valgrind Memcheck on native ELF64 binaries emitted by snc
           valgrind --error-exitcode=1 --leak-check=full ./cross/sec_x64.elf
           valgrind --error-exitcode=1 --leak-check=full ./cross/eff_x64.elf
-          # 3) External Radamsa-backed 4-track security fuzzer on Linux snc
+          # 3) Independent 4-track security fuzzer on Linux snc
           python3 scripts/sec_fuzz.py --snc cross/snc-linux-x86_64 --cases 100 --seed 2026 --tracks ABC
-          # 4) External Bytecode Alliance wasm-tools validate + wasmtime cross-execution
-          curl -fsSL https://wasmtime.dev/install.sh | bash
-          export PATH="$HOME/.wasmtime/bin:$PATH"
+          # 4) External Bytecode Alliance wasmtime pinned tarball (SHA-256 verified, zero curl|bash)
+          curl -fsSL -o /tmp/wasmtime.tar.xz https://github.com/bytecodealliance/wasmtime/releases/download/v52.0.1/wasmtime-v52.0.1-x86_64-linux.tar.xz
+          echo "d9ba28a44c5eef07c6ca9290264433087895a601aef48ba7ea37d92922fdca9b  /tmp/wasmtime.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/wasmtime.tar.xz -C /tmp
+          export PATH="/tmp/wasmtime-v52.0.1-x86_64-linux:$PATH"
           for w in cross/v62_simd.wasm cross/v62_sec.wasm; do
             out=$(wasmtime run --invoke main "$w")
             echo "wasmtime $w => $out"
@@ -136,10 +138,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Gitleaks Full Git History Secret Scan
-        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
-        env:
-          GITLEAKS_CONFIG: .gitleaks.toml
+      - name: Gitleaks Full Git History Secret Scan (Pinned OSS CLI)
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --config .gitleaks.toml --redact --verbose .
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           components: clippy

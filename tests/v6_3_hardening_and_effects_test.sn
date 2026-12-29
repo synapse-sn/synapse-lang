@@ -1,0 +1,151 @@
+// Synapse Lang v6.3.0 아키텍처·보안·Effects v2 종합 회귀 테스트 (AOT + VM + Sandbox 0-leak)
+// 검증 항목:
+//  1) Frozen Island 동결 전 쓰기 + 동결 후 읽기 + 공유 해제 0-leak (mem_freeze_ro 교차 백엔드 호환)
+//  2) Algebraic Effects v2: f64 파라미터/로컬 보존, 표현식 위치 1-shot resume(k, v) + 1, 10파라미터 + 6인자 perform
+//  3) std/effects.sn fiber_sched_free 대기 파이버 프레임 자동 회수 (0B 누수)
+//  4) Secret<i64> 컨테이너/클로저 안전 사용 (비유출 경로 정상 컴파일·실행)
+//  5) defer { mem_free(p); } 정상 수명 및 @fbip 제자리 재사용 통과
+
+use std.island;
+use std.effects;
+
+effect WideOp {
+  fn emit6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64;
+}
+
+struct SecBox {
+  val: i64,
+  tag: i64,
+}
+
+@fbip
+fn fbip_inc(pool: i64, ptr: i64, d: i64) -> i64 effects { mem } {
+  let r = fbip_reuse_inplace(pool, ptr);
+  mem_set_i64(r, 0, mem_get_i64(r, 0) + d);
+  return r;
+}
+
+eff fn f64_stepper(step: f64, base: f64) -> i64 effects { Yield } {
+  let mut acc: f64 = base;
+  let k1 = perform Yield::emit(1);
+  acc = acc + step;
+  let k2 = perform Yield::emit(2);
+  acc = acc + step * 2.0;
+  return f64_to_i64(acc * 100.0) + k1 + k2;
+}
+
+eff fn expr_res_worker(x: i64) -> i64 effects { Yield } {
+  let a = perform Yield::emit(x);
+  let b = perform Yield::emit(x + 1);
+  return a + b;
+}
+
+eff fn wide_params_worker(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, p6: i64, p7: i64, p8: i64, p9: i64) -> i64 effects { WideOp } {
+  let s1 = p0 + p1 + p2 + p3 + p4;
+  let s2 = p5 + p6 + p7 + p8 + p9;
+  let ack = perform WideOp::emit6(p0, p1, p2, p3, p4, p9);
+  return s1 + s2 + ack;
+}
+
+eff fn pending_fiber(seed: i64) -> i64 effects { FiberYield } {
+  let a = perform FiberYield::coop_yield(seed);
+  let b = perform FiberYield::coop_yield(seed + a);
+  return b;
+}
+
+fn test_defer_ok() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  defer { mem_free(p); }
+  mem_set_i64(p, 0, 123);
+  return mem_get_i64(p, 0);
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) Frozen Island 정상 동결 후 읽기 + 공유 해제 0-leak
+  let isl = island_new(1024);
+  let ip = island_alloc(isl, 16);
+  mem_set_i64(ip, 0, 42);
+  mem_set_i64(ip, 1, 99);
+  island_freeze(isl);
+  if mem_get_i64(ip, 0) != 42 || mem_get_i64(ip, 1) != 99 { island_share_release(isl); print_i64(6301); return 1; }
+  let isl_c = island_share_clone(isl);
+  if isl_c != isl { island_share_release(isl); print_i64(6302); return 2; }
+  island_share_release(isl_c);
+  island_share_release(isl);
+
+  // 2) Algebraic Effects v2: f64 파라미터/로컬 보존 (base=2.25 + 1.5 + 3.0 = 6.75 -> 675 + 10 + 20 = 705)
+  let r_f64 = handle {
+    f64_stepper(1.5, 2.25)
+  } with {
+    Yield::emit(v, k) => {
+      resume(k, v * 10);
+    }
+  };
+  if r_f64 != 705 { print_i64(6303); return 3; }
+
+  // 3) 표현식 위치 1-shot resume(k, v): emit(3)->resume(6), emit(4)->resume(8) -> base=14, 각 단계 +1씩 두 번 = 16!
+  let r_expr1 = handle {
+    expr_res_worker(3)
+  } with {
+    Yield::emit(v, k) => {
+      let tmp = resume(k, v * 2) + 1;
+      return tmp;
+    }
+  };
+  if r_expr1 != 16 { print_i64(6304); return 4; }
+
+  // 표현식 단독 arm (return/; 없음): emit(3)->resume(3), emit(4)->resume(4) -> 7 + 10 + 10 = 27
+  let r_expr2 = handle {
+    expr_res_worker(3)
+  } with {
+    Yield::emit(v, k) => { resume(k, v) + 10 }
+  };
+  if r_expr2 != 27 { print_i64(6305); return 5; }
+
+  // 4) 10개 파라미터 + 6개 인자 perform (sum(1..10)=55, ack=1+2+3+4+5+10=25 -> 80)
+  let r_wide = handle {
+    wide_params_worker(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+  } with {
+    WideOp::emit6(a, b, c, d, e, f, k) => {
+      resume(k, a + b + c + d + e + f);
+    }
+  };
+  if r_wide != 80 { print_i64(6306); return 6; }
+
+  // 5) fiber_sched_free: 미완료 대기 파이버 2개 자동 회수 (Sandbox --leak-fail 0B 검증!)
+  let sc = fiber_sched_new();
+  let pf1 = pending_fiber(10);
+  let pf2 = pending_fiber(20);
+  fiber_sched_spawn(sc, pf1);
+  fiber_sched_spawn(sc, pf2);
+  let st1 = eff_step(pf1, 0);
+  if st1 != 1 || eff_arg(pf1, 0) != 10 { fiber_sched_free(sc); print_i64(6307); return 7; }
+  fiber_sched_free(sc);
+
+  // 6) Secret<i64> 컨테이너/클로저 비유출 안전 사용 (E82/E88 오탐 없음 확인)
+  let sec_k: Secret<i64> = 0x55AA;
+  let sb = SecBox { val: sec_k, tag: 1 };
+  let sec_v: Secret<i64> = sb.val;
+  let sbuf = mem_alloc(16);
+  mem_set_i64(sbuf, 0, sec_v);
+  let sec_r: Secret<i64> = mem_get_i64(sbuf, 0);
+  let cl = |x: i64| bit_xor(x, sec_r);
+  let _sec_out: Secret<i64> = cl(0x0F0F);
+  mem_free(cl);
+  mem_free(sbuf);
+  mem_free(sb);
+
+  // 7) defer + @fbip 정상 경로
+  if test_defer_ok() != 123 { print_i64(6308); return 8; }
+  let fp = fbip_pool_new(16, 4);
+  let mut fp_p = fbip_acquire(fp);
+  mem_set_i64(fp_p, 0, 10);
+  fp_p = fbip_inc(fp, fp_p, 5);
+  let ok_fbip = mem_get_i64(fp_p, 0);
+  fbip_release(fp, fp_p);
+  fbip_pool_free(fp);
+  if ok_fbip != 15 { print_i64(6309); return 9; }
+
+  print_i64(0);
+  return 0;
+}
