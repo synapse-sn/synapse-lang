@@ -167,6 +167,11 @@ def main() -> int:
         default="",
         help="Optional path to compiled WASM playground binary (fail-closed when provided)",
     )
+    parser.add_argument(
+        "--with-security",
+        action="store_true",
+        help="Also run sn-sec (pure .sn scanner + binary W^X audit) and 4-track security fuzzer",
+    )
     args = parser.parse_args()
 
     repo = Path(__file__).resolve().parent.parent
@@ -270,6 +275,32 @@ def main() -> int:
             print(f"[ratchet] wasm_playground_size={w_sz} B (limit <= {w_max} B)")
             if w_sz > w_max:
                 failures.append(f"WASM playground size {w_sz} > {w_max}")
+
+    # 7. Optional Security Gate (--with-security): sn-sec self-verify + scan + W^X + 4-track sec_fuzz
+    if args.with_security:
+        with tempfile.TemporaryDirectory(prefix="snc_ratchet_sec_") as std:
+            std_p = Path(std)
+            ext = ".exe" if os.name == "nt" else ""
+            sn_sec_src = repo / "tools" / "sn_sec" / "main.sn"
+            sn_sec_bin = std_p / f"sn-sec{ext}"
+            rv = run_cmd([str(snc), "verify", str(sn_sec_src), "--strict", "--forbid-unsafe"], repo)
+            rb = run_cmd([str(snc), "build", str(sn_sec_src), "--release", "-o", str(sn_sec_bin)], repo)
+            if rv.returncode != 0 or rb.returncode != 0 or not sn_sec_bin.exists():
+                failures.append(f"sn-sec verify/build failed (rv={rv.returncode}, rb={rb.returncode})")
+            else:
+                manifest = std_p / "manifest.txt"
+                scan_files: list[str] = []
+                for pat in ("selfhost/*.sn", "std/*.sn", "tools/sn_sec/*.sn", "scripts/*.py", "scripts/*.ps1", ".github/workflows/*.yml"):
+                    scan_files.extend(str(p) for p in sorted(repo.glob(pat)))
+                manifest.write_text("\n".join(scan_files) + "\n", encoding="utf-8")
+                rs = run_cmd([str(sn_sec_bin), "--list", str(manifest), "--bin", str(snc), "--bin", str(sn_sec_bin)], repo)
+                print(f"[ratchet] sn_sec_scan rc={rs.returncode} ({len(scan_files)} files + 2 bins)")
+                if rs.returncode != 0:
+                    failures.append(f"sn-sec scan reported errors:\n{rs.stdout}")
+            rf = run_cmd([sys.executable, str(repo / "scripts" / "sec_fuzz.py"), "--snc", str(snc), "--cases", "25", "--seed", "2026"], repo)
+            print(f"[ratchet] sec_fuzz rc={rf.returncode}")
+            if rf.returncode != 0:
+                failures.append(f"sec_fuzz failed:\n{rf.stdout}\n{rf.stderr}")
 
     if failures:
         for f in failures:

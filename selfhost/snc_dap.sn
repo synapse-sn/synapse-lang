@@ -5,8 +5,7 @@
 pub fn dap_send_resp(out: i64, seq: i64, req_seq: i64, cmd_p: i64, cmd_l: i64, body_json: i64) -> i64 effects { io, mem } {
   let mut p = b_append_cstr(out, 0, "{\"seq\":");
   p = b_append_u64(out, p, seq);
-  p = b_append_cstr(out, p, ",\"type\":\"response\",\"request_seq\":");
-  p = b_append_u64(out, p, req_seq);
+  p = e_su(out, p, ",\"type\":\"response\",\"request_seq\":", req_seq);
   p = b_append_cstr(out, p, ",\"success\":true,\"command\":\"");
   let mut ci = 0;
   while ci < cmd_l {
@@ -152,10 +151,10 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
     } else {
       let cl = lsp_extract_str(body, blen, k_cmd, 7, cmd, 120);
       let rseq = lsp_extract_int(body, blen, k_seq, 3);
-      if cl == 10 && eq7(cmd, 0, 7, 'i', 'n', 'i', 't', 'i', 'a', 'l') {
+      if cl == 10 && eq_cstr(cmd, 0, 7, "initial") {
         dap_send_resp(out, seq, rseq, cmd, cl, "{\"supportsConfigurationDoneRequest\":true,\"supportsFunctionBreakpoints\":true,\"supportsConditionalBreakpoints\":true,\"supportsEvaluateForHovers\":true}");
         seq = seq + 1;
-      } else if cl == 6 && eq6(cmd, 0, 6, 'l', 'a', 'u', 'n', 'c', 'h') {
+      } else if cl == 6 && eq_cstr(cmd, 0, 6, "launch") {
         let pl = lsp_extract_str(body, blen, k_prog, 7, prog, 1000);
         if pl > 0 {
           let rn = fs_read_bytes(prog, src, 260000);
@@ -183,7 +182,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         }
         dap_send_resp(out, seq, rseq, cmd, cl, "{}");
         seq = seq + 1;
-      } else if cl == 14 && eq6(cmd, 0, 6, 's', 'e', 't', 'B', 'r', 'e') {
+      } else if cl == 14 && eq_cstr(cmd, 0, 6, "setBre") {
         let bp_ln = lsp_extract_int(body, blen, k_line, 4);
         if bp_ln > 0 { last_bp = bp_ln; }
         if live_vm != 0 { mem_set_i64(live_vm, 37, last_bp); }
@@ -193,7 +192,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         mem_set_u8(jbuf, bp, 0);
         dap_send_resp(out, seq, rseq, cmd, cl, jbuf);
         seq = seq + 1;
-      } else if (cl == 4 && eq4(cmd, 0, 4, 'n', 'e', 'x', 't')) || (cl == 6 && eq6(cmd, 0, 6, 's', 't', 'e', 'p', 'I', 'n')) || (cl == 8 && eq7(cmd, 0, 7, 'c', 'o', 'n', 't', 'i', 'n', 'u')) {
+      } else if (cl == 4 && eq_cstr(cmd, 0, 4, "next")) || (cl == 6 && eq_cstr(cmd, 0, 6, "stepIn")) || (cl == 8 && eq_cstr(cmd, 0, 7, "continu")) {
         let is_cont = cl == 8;
         if live_vm != 0 && mem_get_i64(live_vm, 38) != 0 {
           mem_set_i64(live_vm, 37, last_bp);
@@ -208,7 +207,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         }
         dap_send_resp(out, seq, rseq, cmd, cl, "{\"allThreadsContinued\":false}");
         seq = seq + 1;
-      } else if cl == 8 && eq7(cmd, 0, 7, 'e', 'v', 'a', 'l', 'u', 'a', 't') {
+      } else if cl == 8 && eq_cstr(cmd, 0, 7, "evaluat") {
         let el = lsp_extract_str(body, blen, k_expr, 10, expr_buf, 4000);
         mem_set_i64(eval_box, 0, 0);
         let mut p = 0;
@@ -223,10 +222,10 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         mem_set_u8(jbuf, p, 0);
         dap_send_resp(out, seq, rseq, cmd, cl, jbuf);
         seq = seq + 1;
-      } else if cl == 7 && eq7(cmd, 0, 7, 't', 'h', 'r', 'e', 'a', 'd', 's') {
+      } else if cl == 7 && eq_cstr(cmd, 0, 7, "threads") {
         dap_send_resp(out, seq, rseq, cmd, cl, "{\"threads\":[{\"id\":1,\"name\":\"main\"}]}");
         seq = seq + 1;
-      } else if cl == 10 && eq5(cmd, 0, 5, 's', 't', 'a', 'c', 'k') {
+      } else if cl == 10 && eq_cstr(cmd, 0, 5, "stack") {
         let fc = mem_get_i64(counts, 0);
         let vc_st = mem_get_i64(counts, 1);
         let mut p = b_append_cstr(jbuf, 0, "{\"stackFrames\":[");
@@ -243,8 +242,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
           } else {
             p = b_append_cstr(jbuf, p, "main");
           }
-          p = b_append_cstr(jbuf, p, "\",\"line\":");
-          p = b_append_u64(jbuf, p, cur_ln);
+          p = e_su(jbuf, p, "\",\"line\":", cur_ln);
           p = b_append_cstr(jbuf, p, ",\"column\":1}],\"totalFrames\":1}");
         } else if fc > 0 {
           let mut fi = 0;
@@ -252,30 +250,26 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
             if fi > 0 { p = b_ch(jbuf, p, ','); }
             let mut fline = mem_get_i64(fn_ln, fi);
             if fi == 0 && cur_step_idx < vc_st { fline = mem_get_i64(var_ln, cur_step_idx); }
-            p = b_append_cstr(jbuf, p, "{\"id\":");
-            p = b_append_u64(jbuf, p, fi + 1);
+            p = e_su(jbuf, p, "{\"id\":", fi + 1);
             p = b_append_cstr(jbuf, p, ",\"name\":\"");
             p = b_append_slice(jbuf, p, src, mem_get_i64(fn_np, fi), mem_get_i64(fn_nl, fi));
-            p = b_append_cstr(jbuf, p, "\",\"line\":");
-            p = b_append_u64(jbuf, p, fline);
+            p = e_su(jbuf, p, "\",\"line\":", fline);
             p = b_append_cstr(jbuf, p, ",\"column\":1}");
             fi = fi + 1;
           }
-          p = b_append_cstr(jbuf, p, "],\"totalFrames\":");
-          p = b_append_u64(jbuf, p, fc);
+          p = e_su(jbuf, p, "],\"totalFrames\":", fc);
           p = b_ch(jbuf, p, '}');
         } else {
-          p = b_append_cstr(jbuf, p, "{\"id\":1,\"name\":\"main\",\"line\":");
-          p = b_append_u64(jbuf, p, last_bp);
+          p = e_su(jbuf, p, "{\"id\":1,\"name\":\"main\",\"line\":", last_bp);
           p = b_append_cstr(jbuf, p, ",\"column\":1}],\"totalFrames\":1}");
         }
         mem_set_u8(jbuf, p, 0);
         dap_send_resp(out, seq, rseq, cmd, cl, jbuf);
         seq = seq + 1;
-      } else if cl == 6 && eq6(cmd, 0, 6, 's', 'c', 'o', 'p', 'e', 's') {
+      } else if cl == 6 && eq_cstr(cmd, 0, 6, "scopes") {
         dap_send_resp(out, seq, rseq, cmd, cl, "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":1,\"expensive\":false}]}");
         seq = seq + 1;
-      } else if cl == 9 && eq7(cmd, 0, 7, 'v', 'a', 'r', 'i', 'a', 'b', 'l') {
+      } else if cl == 9 && eq_cstr(cmd, 0, 7, "variabl") {
         let vc = mem_get_i64(counts, 1);
         let mut p = b_append_cstr(jbuf, 0, "{\"variables\":[");
         let mut emitted = 0;
@@ -283,16 +277,11 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
           let mut paused_v = 0;
           let mut cur_ln_v = 0;
           if live_vm != 0 { paused_v = mem_get_i64(live_vm, 38); cur_ln_v = mem_get_i64(live_vm, 39); }
-          p = b_append_cstr(jbuf, p, "{\"name\":\"__vm_paused\",\"value\":\"");
-          p = b_append_u64(jbuf, p, paused_v);
-          p = b_append_cstr(jbuf, p, "\",\"type\":\"bool\",\"variablesReference\":0},{\"name\":\"__vm_line\",\"value\":\"");
-          p = b_append_u64(jbuf, p, cur_ln_v);
-          p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_return\",\"value\":\"");
-          p = b_append_u64(jbuf, p, vm_ret);
-          p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_steps\",\"value\":\"");
-          p = b_append_u64(jbuf, p, vm_steps);
-          p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_exit\",\"value\":\"");
-          p = b_append_u64(jbuf, p, vm_ec);
+          p = e_su(jbuf, p, "{\"name\":\"__vm_paused\",\"value\":\"", paused_v);
+          p = e_su(jbuf, p, "\",\"type\":\"bool\",\"variablesReference\":0},{\"name\":\"__vm_line\",\"value\":\"", cur_ln_v);
+          p = e_su(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_return\",\"value\":\"", vm_ret);
+          p = e_su(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_steps\",\"value\":\"", vm_steps);
+          p = e_su(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_exit\",\"value\":\"", vm_ec);
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i32\",\"variablesReference\":0}");
           emitted = 5;
         }
@@ -309,8 +298,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
             let lv = mem_get_i64(live_locs, live_bp + vi);
             p = b_append_u64(jbuf, p, lv);
           } else {
-            p = b_append_cstr(jbuf, p, "line ");
-            p = b_append_u64(jbuf, p, mem_get_i64(var_ln, vi));
+            p = e_su(jbuf, p, "line ", mem_get_i64(var_ln, vi));
           }
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0}");
           emitted = emitted + 1;
@@ -320,7 +308,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         mem_set_u8(jbuf, p, 0);
         dap_send_resp(out, seq, rseq, cmd, cl, jbuf);
         seq = seq + 1;
-      } else if cl == 10 && eq7(cmd, 0, 7, 'd', 'i', 's', 'c', 'o', 'n', 'n') {
+      } else if cl == 10 && eq_cstr(cmd, 0, 7, "disconn") {
         if live_vm != 0 { vm_heap_audit_and_cleanup(live_vm); live_vm = 0; }
         dap_send_resp(out, seq, rseq, cmd, cl, "{}");
         running = 0;

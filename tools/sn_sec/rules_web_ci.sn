@@ -1,0 +1,197 @@
+// Synapse Lang 보안 검사기 (`sn-sec`): 시크릿 · 웹/XSS · CI 공급망 룰 (SN-SEC-101~104, SN-SEC-201~203)
+// - SN-SEC-101 (Error):   하드코딩 개인키/API 토큰/PAT 노출
+// - SN-SEC-102 (Error):   문자열 결합/보간 SQL Injection 패턴
+// - SN-SEC-103 (Error):   동적 임의 코드 실행(eval/new Function/exec/pickle.loads)
+// - SN-SEC-104 (Warning): 미정화 HTML/XSS 주입({@html, innerHTML, dangerouslySetInnerHTML, document.write)
+// - SN-SEC-201 (Warning): GitHub Actions 외부 uses: 40자리 커밋 SHA 미고정
+// - SN-SEC-202 (Error):   GitHub Actions permissions: write-all 또는 pull_request_target 위험 설정
+// - SN-SEC-203 (Warning): GitHub Actions 비신뢰 이벤트 컨텍스트의 셸 직접 삽입
+
+fn sec_has_tok_tail(buf: i64, st: i64, en: i64, pref: i64, min_tail: i64) -> i64 effects { mem } {
+  let hit = sec_find_sub(buf, st, en, pref);
+  if hit < 0 { return 0; }
+  let pl = sec_cstr_len(pref);
+  let mut k = hit + pl;
+  let mut cnt = 0;
+  while k < en {
+    let ch = mem_get_u8(buf, k);
+    if sec_is_alnum(ch) != 0 || ch == '-' { cnt = cnt + 1; k = k + 1; } else { break; }
+  }
+  return cnt >= min_tail;
+}
+
+fn sec_has_hardcoded_secret(buf: i64, cs: i64, ce: i64) -> i64 effects { mem } {
+  if mem_get_u8(buf, cs) != '"' {
+    if sec_find_sub(buf, cs, ce, "-----BEGIN PRIVATE KEY-----") >= 0
+      || sec_find_sub(buf, cs, ce, "-----BEGIN RSA PRIVATE KEY-----") >= 0
+      || sec_find_sub(buf, cs, ce, "-----BEGIN EC PRIVATE KEY-----") >= 0
+      || sec_find_sub(buf, cs, ce, "-----BEGIN OPENSSH PRIVATE KEY-----") >= 0
+    { return 1; }
+  }
+  if sec_has_tok_tail(buf, cs, ce, "ghp_", 16) != 0 { return 1; }
+  if sec_has_tok_tail(buf, cs, ce, "gho_", 16) != 0 { return 1; }
+  if sec_has_tok_tail(buf, cs, ce, "github_pat_", 16) != 0 { return 1; }
+  if sec_has_tok_tail(buf, cs, ce, "AKIA", 12) != 0 { return 1; }
+  if sec_has_tok_tail(buf, cs, ce, "sk-proj-", 20) != 0 { return 1; }
+  if sec_has_tok_tail(buf, cs, ce, "sk-ant-", 20) != 0 { return 1; }
+  return 0;
+}
+
+fn sec_has_sqli(buf: i64, cs: i64, ce: i64) -> i64 effects { mem } {
+  let has_v = sec_find_sub_ci(buf, cs, ce, "SELECT ") >= 0
+    || sec_find_sub_ci(buf, cs, ce, "DELETE FROM ") >= 0
+    || sec_find_sub_ci(buf, cs, ce, "UPDATE ") >= 0
+    || sec_find_sub_ci(buf, cs, ce, "INSERT INTO ") >= 0;
+  if has_v == 0 { return 0; }
+  let has_c = sec_find_sub_ci(buf, cs, ce, " WHERE ") >= 0
+    || sec_find_sub_ci(buf, cs, ce, " VALUES") >= 0;
+  if has_c == 0 { return 0; }
+  if sec_find_sub(buf, cs, ce, "${") >= 0
+    || sec_find_sub(buf, cs, ce, "\" + ") >= 0
+    || sec_find_sub(buf, cs, ce, "' + ") >= 0
+  { return 1; }
+  return 0;
+}
+
+// 문자열 리터럴('...', "...", `...`) 밖 실제 코드 영역에서만 패턴 탐색 (문서 텍스트 오탐 방지)
+fn sec_find_in_code(buf: i64, st: i64, en: i64, lit: i64) -> i64 effects { mem } {
+  let ll = sec_cstr_len(lit);
+  if ll <= 0 || st + ll > en { return -1; }
+  let c0 = mem_get_u8(lit, 0);
+  let mut q = 0;
+  let mut i = st;
+  while i < en {
+    let ch = mem_get_u8(buf, i);
+    if q != 0 {
+      if ch == '\\' { i = i + 2; continue; }
+      if ch == q { q = 0; }
+      i = i + 1;
+      continue;
+    }
+    if ch == '"' || ch == '\'' || ch == '`' { q = ch; i = i + 1; continue; }
+    if ch == '/' && i + 1 < en && mem_get_u8(buf, i + 1) == '/' { return -1; }
+    if ch == c0 && i + ll <= en {
+      let mut k = 1;
+      while k < ll && mem_get_u8(buf, i + k) == mem_get_u8(lit, k) { k = k + 1; }
+      if k == ll {
+        let ok_l = i == st || sec_is_alnum(mem_get_u8(buf, i - 1)) == 0;
+        if ok_l != 0 { return i; }
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn sec_check_ci_uses_sha(buf: i64, cs: i64, ce: i64) -> i64 effects { mem } {
+  let up = sec_find_sub(buf, cs, ce, "uses:");
+  if up < 0 { return 0; }
+  let mut k = up + 5;
+  while k < ce && (mem_get_u8(buf, k) == ' ' || mem_get_u8(buf, k) == '\t') { k = k + 1; }
+  if k >= ce { return 0; }
+  // 로컬 액션(./...) 또는 docker:// 제외
+  if mem_get_u8(buf, k) == '.' { return 0; }
+  let at = sec_find_sub(buf, k, ce, "@");
+  if at < 0 { return 1; }
+  let mut hx = 0;
+  let mut p = at + 1;
+  while p < ce {
+    let ch = mem_get_u8(buf, p);
+    if sec_is_hex(ch) != 0 { hx = hx + 1; p = p + 1; } else { break; }
+  }
+  // 정확히 40자리 Git 커밋 SHA가 아니면 경고
+  if hx != 40 { return 1; }
+  return 0;
+}
+
+pub fn sec_scan_web_ci_rules(fc: i64, path: i64, plen: i64, fk: i64, buf: i64, blen: i64) -> i64 effects { mem } {
+  let is_rule_self = sec_find_sub_ci(path, 0, plen, "rules_web_ci.sn") >= 0
+    || sec_find_sub_ci(path, 0, plen, "rules_lang.sn") >= 0;
+  if is_rule_self != 0 { return 0; }
+
+  let mut cur_line = 1;
+  let mut pos = 0;
+  while pos < blen {
+    let ls = pos;
+    let mut le = pos;
+    while le < blen && mem_get_u8(buf, le) != '\n' { le = le + 1; }
+    let next_pos = le + 1;
+    if le > ls && mem_get_u8(buf, le - 1) == '\r' { le = le - 1; }
+
+    let mut cs = ls;
+    while cs < le && (mem_get_u8(buf, cs) == ' ' || mem_get_u8(buf, cs) == '\t') { cs = cs + 1; }
+    let mut ce = le;
+    let skip_comment = cs >= ce
+      || (mem_get_u8(buf, cs) == '/' && cs + 1 < ce && mem_get_u8(buf, cs + 1) == '/')
+      || mem_get_u8(buf, cs) == '#'
+      || mem_get_u8(buf, cs) == '*';
+
+    if skip_comment == 0 {
+      // SN-SEC-101: 하드코딩 시크릿/개인키 (전 소스)
+      if sec_has_hardcoded_secret(buf, cs, ce) != 0 {
+        sec_add_finding(fc, 101, SEC_SEV_ERR, path, plen, cur_line, "하드코딩된 비밀키·API 토큰 또는 PEM 개인키 패턴이 감지되었습니다.");
+      }
+
+      // SN-SEC-102: SQL Injection 문자열 결합 (전 소스)
+      if sec_has_sqli(buf, cs, ce) != 0 {
+        sec_add_finding(fc, 102, SEC_SEV_ERR, path, plen, cur_line, "문자열 결합/보간을 이용한 잠재적 SQL Injection 패턴이 감지되었습니다.");
+      }
+
+      // SN-SEC-103 / SN-SEC-104: 웹(TS/JS/Svelte) & Python 위험 실행 / XSS (코드 영역 정밀 검사)
+      if fk == FK_WEB {
+        if sec_find_in_code(buf, cs, ce, "eval(") >= 0 {
+          sec_add_finding(fc, 103, SEC_SEV_ERR, path, plen, cur_line, "임의 코드 실행 위험이 있는 eval() 호출이 감지되었습니다.");
+        }
+        if sec_find_in_code(buf, cs, ce, "new Function(") >= 0 {
+          sec_add_finding(fc, 103, SEC_SEV_ERR, path, plen, cur_line, "임의 코드 실행 위험이 있는 new Function() 호출이 감지되었습니다.");
+        }
+        let html_hit = sec_find_sub(buf, cs, ce, "{@html");
+        if html_hit >= 0 {
+          let is_san = sec_find_sub(buf, html_hit, ce, "renderInlineProse(") >= 0
+            || sec_find_sub(buf, html_hit, ce, "highlightSynapse(") >= 0
+            || sec_find_sub(buf, html_hit, ce, "sanitize") >= 0;
+          if is_san == 0 {
+            sec_add_finding(fc, 104, SEC_SEV_WARN, path, plen, cur_line, "정화 헬퍼를 거치지 않은 Svelte {@html} XSS 위험이 감지되었습니다.");
+          }
+        }
+        if sec_find_in_code(buf, cs, ce, ".innerHTML =") >= 0
+          || sec_find_in_code(buf, cs, ce, "dangerouslySetInnerHTML") >= 0
+          || sec_find_in_code(buf, cs, ce, "document.write(") >= 0
+        {
+          sec_add_finding(fc, 104, SEC_SEV_WARN, path, plen, cur_line, "XSS 위험이 있는 직접 HTML 주입(innerHTML/document.write)이 감지되었습니다.");
+        }
+      } else if fk == FK_PY {
+        if sec_find_in_code(buf, cs, ce, "eval(") >= 0
+          || sec_find_in_code(buf, cs, ce, "exec(") >= 0
+          || sec_find_in_code(buf, cs, ce, "pickle.loads(") >= 0
+        {
+          sec_add_finding(fc, 103, SEC_SEV_ERR, path, plen, cur_line, "Python 임의 코드 실행 위험 함수(eval/exec/pickle.loads)가 감지되었습니다.");
+        }
+      }
+
+      // SN-SEC-201 ~ SN-SEC-203: GitHub Actions YAML 공급망 보안 감사
+      if fk == FK_YAML_CI {
+        if sec_check_ci_uses_sha(buf, cs, ce) != 0 {
+          sec_add_finding(fc, 201, SEC_SEV_WARN, path, plen, cur_line, "GitHub Actions 외부 uses: 참조가 40자리 커밋 SHA로 고정되어 있지 않습니다.");
+        }
+        if sec_find_sub(buf, cs, ce, "write-all") >= 0
+          || sec_find_sub(buf, cs, ce, "pull_request_target") >= 0
+        {
+          sec_add_finding(fc, 202, SEC_SEV_ERR, path, plen, cur_line, "위험한 GitHub Actions 권한(write-all) 또는 pull_request_target 트리거가 감지되었습니다.");
+        }
+        if sec_find_sub(buf, cs, ce, "github.event.issue.title") >= 0
+          || sec_find_sub(buf, cs, ce, "github.event.issue.body") >= 0
+          || sec_find_sub(buf, cs, ce, "github.event.pull_request.title") >= 0
+          || sec_find_sub(buf, cs, ce, "github.event.pull_request.body") >= 0
+          || sec_find_sub(buf, cs, ce, "github.head_ref") >= 0
+        {
+          sec_add_finding(fc, 203, SEC_SEV_WARN, path, plen, cur_line, "비신뢰 GitHub 이벤트 컨텍스트의 셸 직접 삽입 인젝션 위험이 있습니다.");
+        }
+      }
+    }
+
+    cur_line = cur_line + 1;
+    pos = next_pos;
+  }
+  return 0;
+}

@@ -15,8 +15,8 @@ concurrency:
 
 env:
   # 공급망 무결성(SLSA): PR 체크아웃의 bin\snc.exe를 실행하지 않고 고정 공식 릴리즈 시드만 SHA-256 검증 후 사용
-  SNC_SEED_VERSION: "v5.4.0"
-  SNC_SEED_SHA256: "bb307e511ed02853f2fab1d02873863998bb3ce2119051d7b5f2ffcf88691ec4"
+  SNC_SEED_VERSION: "v6.1.0"
+  SNC_SEED_SHA256: "5fbbe6429a787621ccf2811bee2180785daa40824f30481be94b9877a024489d"
 
 jobs:
   windows-x64-selfhost-and-fuzz:
@@ -106,7 +106,9 @@ jobs:
             'v5_0_p2_test.sn','v5_0_p3_test.sn','v5_1_arm64_test.sn','v5_1_p1_test.sn','v5_1_p2_test.sn',
             'translation_validation_test.sn','secret_constant_time_test.sn','rattle_o3_passes_test.sn',
             'prove_total_bce_test.sn','model_checker_verify_test.sn','derive_http_api_test.sn',
-            'sandbox_seed_trace_test.sn','snn_v3_convergence_test.sn','v6_1_slp_unroll_peel_test.sn'
+            'sandbox_seed_trace_test.sn','snn_v3_convergence_test.sn','v6_1_slp_unroll_peel_test.sn',
+            'v6_2_algebraic_effects_test.sn','v6_2_ctfe_qspec_test.sn','v6_2_wasm_simd_ctfe_test.sn',
+            'v6_2_security_hardening_test.sn','sn_sec_test.sn'
           )
           foreach ($t in $vmRun) {
             Write-Host "VM Integration Testing $t..."
@@ -191,6 +193,28 @@ jobs:
           Set-Content build\_vm_t_ct.sn 'fn bad_ct(k: Secret<i64>) -> i64 effects { pure } { if k > 0 { return 1; } return 0; } pub fn main() -> i64 effects { pure } { return bad_ct(1); }'
           .\build\snc3.exe run build\_vm_t_ct.sn --vm --check-ct --no-cache
           if ($LASTEXITCODE -ne 114) { throw "Expected E_VM_CT_VIOLATION(114), got $LASTEXITCODE" }
+          # v6.2 security hardening sandbox & CTFE/Effects negative traps
+          Set-Content build\_vm_t_pptr.sn 'pub fn main() -> i64 effects { pure } { panic(0x41414141); return 0; }'
+          .\build\snc3.exe run build\_vm_t_pptr.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 109) { throw "Expected E_VM_OOB(109) on panic(raw_ptr), got $LASTEXITCODE" }
+          Set-Content build\_vm_t_ro.sn 'pub fn main() -> i64 effects { mem } { let s = "ABCDEFGH"; let b = mem_alloc(16); mem_set_i64(b, 0, 0); simd_f32_gain(s, b, 0, 2); mem_free(b); return 0; }'
+          .\build\snc3.exe run build\_vm_t_ro.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 109) { throw "Expected E_VM_OOB(109) on simd rodata write, got $LASTEXITCODE" }
+          Set-Content build\_vm_t_iovf.sn 'pub fn main() -> i64 effects { mem } { let b = mem_alloc(16); simd_f32_gain(b, b, 0, shl(1, 62) + 1); mem_free(b); return 0; }'
+          .\build\snc3.exe run build\_vm_t_iovf.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 109) { throw "Expected E_VM_OOB(109) on simd len overflow, got $LASTEXITCODE" }
+          Set-Content build\_vm_t_cpu.sn 'pub fn main() -> i64 effects { pure } { cpu_set_features(1); return 0; }'
+          .\build\snc3.exe run build\_vm_t_cpu.sn --sandbox --no-cache
+          if ($LASTEXITCODE -ne 106) { throw "Expected E_VM_EFFECT_DENIED(106) on cpu_set_features, got $LASTEXITCODE" }
+          Set-Content build\_vm_t_aslr.sn 'const A: i64 = mem_alloc(16); pub fn main() -> i64 effects { pure } { return A; }'
+          .\build\snc3.exe check build\_vm_t_aslr.sn --no-cache
+          if ($LASTEXITCODE -ne 5) { throw "Expected E101(5) on CTFE ASLR leak, got $LASTEXITCODE" }
+          Set-Content build\_vm_t_e97p.sn 'effect St { fn get() -> i64; fn put(v: i64) -> i64; } eff fn p() -> i64 effects { St } { perform St::put(1); return 0; } pub fn main() -> i64 effects { mem } { return handle { p() } with { St::get(k) => { resume(k, 1); } }; }'
+          .\build\snc3.exe check build\_vm_t_e97p.sn --no-cache
+          if ($LASTEXITCODE -ne 5) { throw "Expected E97(5) on partial effect handler, got $LASTEXITCODE" }
+          Set-Content build\_vm_t_e99w.sn 'effect Y { fn e(v: i64) -> i64; } eff fn f() -> i64 effects { Y } { return perform Y::e(1); } pub fn main() -> i64 effects { mem } { return handle { f() } with { Y::e(v, k) => { let mut i = 0; while i < 2 { resume(k, v); i = i + 1; } } }; }'
+          .\build\snc3.exe check build\_vm_t_e99w.sn --no-cache
+          if ($LASTEXITCODE -ne 5) { throw "Expected E99(5) on while-loop resume, got $LASTEXITCODE" }
           .\build\snc3.exe run tests\sandbox_seed_trace_test.sn --vm --sandbox --seed 42 --trace-tail --leak-fail --json --no-cache | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Failed seeded trace-tail sandbox run" }
           .\build\snc3.exe verify tests\prove_total_bce_test.sn --json | Out-Null
@@ -237,6 +261,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed hello_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\own_island_ga_closure_test.sn --target wasm -o build\island.wasm
           if ($LASTEXITCODE -ne 0) { throw "Failed island.wasm cross-compile" }
+          .\build\snc3.exe build tests\v6_1_slp_unroll_peel_test.sn --target arm64-linux --release -o build\slp_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed slp_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v6_2_algebraic_effects_test.sn --target arm64-linux --release -o build\eff_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed eff_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v6_2_ctfe_qspec_test.sn --target arm64-linux --release -o build\ctfe_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed ctfe_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v6_2_wasm_simd_ctfe_test.sn --target arm64-linux --release -o build\simd_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed simd_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v6_2_wasm_simd_ctfe_test.sn --target wasm --release -o build\v62_simd.wasm
+          if ($LASTEXITCODE -ne 0) { throw "Failed v62_simd.wasm cross-compile" }
+          .\build\snc3.exe build tests\v6_2_ctfe_qspec_test.sn --target wasm --release -o build\v62_ctfe.wasm
+          if ($LASTEXITCODE -ne 0) { throw "Failed v62_ctfe.wasm cross-compile" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cross-binaries
@@ -250,6 +286,12 @@ jobs:
             build/p2_bigframe_arm64.elf
             build/hello_arm64.macho
             build/island.wasm
+            build/slp_arm64.elf
+            build/eff_arm64.elf
+            build/ctfe_arm64.elf
+            build/simd_arm64.elf
+            build/v62_simd.wasm
+            build/v62_ctfe.wasm
 
   linux-x64-and-arm64-qemu:
     needs: windows-x64-selfhost-and-fuzz
@@ -266,7 +308,7 @@ jobs:
       - name: Verify Native Linux snc Self-Hosting & ELF64 x86-64 / ARM64 QEMU
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user file
-          chmod +x cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf
+          chmod +x cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/slp_arm64.elf cross/eff_arm64.elf cross/ctfe_arm64.elf cross/simd_arm64.elf
           file cross/snc-linux-x86_64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf
           readelf -h cross/hello_arm64.elf | grep -E "AArch64|Entry point"
           ./cross/snc-linux-x86_64 --version
@@ -300,7 +342,12 @@ jobs:
           qemu-aarch64 ./cross/island_arm64.elf
           qemu-aarch64 ./cross/v410_arm64.elf
           qemu-aarch64 ./cross/p2_bigframe_arm64.elf
+          qemu-aarch64 ./cross/slp_arm64.elf
+          qemu-aarch64 ./cross/eff_arm64.elf
+          qemu-aarch64 ./cross/ctfe_arm64.elf
+          qemu-aarch64 ./cross/simd_arm64.elf
           node -e "const fs=require('fs'),b=fs.readFileSync('cross/island.wasm'); if(!WebAssembly.validate(b)||b.length<=64) process.exit(1); console.log('WASM_VALIDATE_OK', b.length);"
+          node -e "const fs=require('fs'); Promise.all(['cross/v62_simd.wasm','cross/v62_ctfe.wasm'].map(p=>WebAssembly.instantiate(fs.readFileSync(p),{}).then(({instance})=>{const r=Number(instance.exports.main()); if(r!==0) process.exit(1); console.log('WASM_RUN_OK',p,r);}))).catch(e=>{console.error(e);process.exit(1);});"
           python3 scripts/ratchet_gate.py --snc cross/snc-linux-x86_64
 
   macos-arm64-verify:

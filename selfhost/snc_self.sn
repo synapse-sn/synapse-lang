@@ -33,6 +33,8 @@ use snc_generics;
 use snc_macro;
 use snc_cfg;
 use snc_async;
+use snc_effects;
+use snc_ctfe;
 use snc_dwarf_pdb;
 use snc_arm64;
 use snc_macho;
@@ -50,10 +52,10 @@ fn ctx_new() -> i64 effects { mem } {
   let c = mem_alloc(2048);
   mem_set_i64(c, 0, mem_alloc(8388608));  // 0: src (8MB, v5.1 무재할당 안전 버퍼)
   mem_set_i64(c, 1, 0);                   // 1: src_len
-  mem_set_i64(c, 2, mem_alloc(4194304));  // 2: tok_kind (524288 * 8)
-  mem_set_i64(c, 3, mem_alloc(4194304));  // 3: tok_val
-  mem_set_i64(c, 4, mem_alloc(4194304));  // 4: tok_pos
-  mem_set_i64(c, 5, mem_alloc(4194304));  // 5: tok_len
+  mem_set_i64(c, 2, mem_alloc(8388608));  // 2: tok_kind (1048576 * 8, v6.2)
+  mem_set_i64(c, 3, mem_alloc(8388608));  // 3: tok_val
+  mem_set_i64(c, 4, mem_alloc(8388608));  // 4: tok_pos
+  mem_set_i64(c, 5, mem_alloc(8388608));  // 5: tok_len
   mem_set_i64(c, 6, 0);                   // 6: tok_count
   mem_set_i64(c, 7, 0);                   // 7: tok_i
   mem_set_i64(c, 8, mem_alloc(4194304));  // 8: code (4MB)
@@ -999,14 +1001,20 @@ fn emit_string_pool(c: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
   let mut i = 0;
   while i < n {
-    bind_lbl(c, mem_get_i64(cget(c, 74), i));
     let p = mem_get_i64(cget(c, 72), i);
     let l = mem_get_i64(cget(c, 73), i);
+    if l >= 32 && ch_at(s, p) == '\\' && ch_at(s, p + 1) == 'x' { while bit_and(cget(c, 9), 7) != 0 { e1(c, 0); } }
+    bind_lbl(c, mem_get_i64(cget(c, 74), i));
     let mut k = 0;
     while k < l {
       let ch = ch_at(s, p + k);
       if ch == '\\' && k + 1 < l {
         let ec = ch_at(s, p + k + 1);
+        if ec == 'x' && k + 3 < l {
+          let hx = hex_val(ch_at(s, p + k + 2));
+          let lx = hex_val(ch_at(s, p + k + 3));
+          if hx >= 0 && lx >= 0 { e1(c, shl(hx, 4) + lx); k = k + 4; continue; }
+        }
         if ec == 'n' { e1(c, 10); }
         else if ec == 'r' { e1(c, 13); }
         else if ec == 't' { e1(c, 9); }
@@ -1175,7 +1183,7 @@ fn reg_fn(c: i64, p: i64, l: i64, is_pub: i64, arity: i64) -> i64 effects { mem 
       probes = probes + 1;
     }
   }
-  if eq4(cget(c, 0), p, l, 'm', 'a', 'i', 'n') {
+  if eq_cstr(cget(c, 0), p, l, "main") {
     cset(c, 37, lbl);
   }
   return lbl;
@@ -1292,16 +1300,16 @@ fn parse_effects_mask(c: i64) -> i64 effects { mem } {
     if is_sym(c, '{') { depth = depth + 1; }
     else if is_sym(c, '}') { depth = depth - 1; }
     else if cur_k(c) == 2 {
-      if is_kw4(c, 'p', 'u', 'r', 'e') { mask = bit_or(mask, 1); }
-      else if is_kw2(c, 'i', 'o') { mask = bit_or(mask, 2); }
-      else if is_kw7(c, 'f', 's', '_', 'r', 'e', 'a', 'd') { mask = bit_or(mask, 4); }
+      if is_kw(c, "pure") { mask = bit_or(mask, 1); }
+      else if is_kw(c, "io") { mask = bit_or(mask, 2); }
+      else if is_kw(c, "fs_read") { mask = bit_or(mask, 4); }
       else if cur_l(c) == 8 && ch_at(cget(c, 0), cur_p(c)) == 'f' && ch_at(cget(c, 0), cur_p(c) + 3) == 'w' {
         mask = bit_or(mask, 8);
       }
-      else if is_kw5(c, 's', 'h', 'e', 'l', 'l') { mask = bit_or(mask, 16); }
-      else if is_kw3(c, 'f', 'f', 'i') { mask = bit_or(mask, 32); }
-      else if is_kw3(c, 'm', 'e', 'm') { mask = bit_or(mask, 64); }
-      else if is_kw2(c, 'g', 'c') { mask = bit_or(mask, 128); }
+      else if is_kw(c, "shell") { mask = bit_or(mask, 16); }
+      else if is_kw(c, "ffi") { mask = bit_or(mask, 32); }
+      else if is_kw(c, "mem") { mask = bit_or(mask, 64); }
+      else if is_kw(c, "gc") { mask = bit_or(mask, 128); }
     }
     adv(c);
   }
@@ -1340,7 +1348,7 @@ fn skip_braces(c: i64) -> i64 effects { mem } {
 fn skip_type(c: i64) -> i64 effects { mem } {
   if is_sym(c, '&') {
     adv(c);
-    if is_kw3(c, 'm', 'u', 't') { adv(c); }
+    if is_kw(c, "mut") { adv(c); }
   }
   if cur_k(c) == 2 {
     adv(c);
@@ -1364,126 +1372,37 @@ fn arg_reg_of(idx: i64) -> i64 effects { pure } {
   return 9;                 // r9
 }
 
+pub fn match_id_tbl(s: i64, p: i64, l: i64, tbl: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  let c0 = ch_at(s, p);
+  while mem_get_u8(tbl, i) != 0 {
+    let st = i;
+    while mem_get_u8(tbl, i) != '=' && mem_get_u8(tbl, i) != 0 { i = i + 1; }
+    let nl = i - st;
+    if mem_get_u8(tbl, i) == '=' { i = i + 1; }
+    let mut val = 0;
+    while mem_get_u8(tbl, i) >= '0' && mem_get_u8(tbl, i) <= '9' {
+      val = val * 10 + (mem_get_u8(tbl, i) - '0');
+      i = i + 1;
+    }
+    if mem_get_u8(tbl, i) == '|' { i = i + 1; }
+    if nl == l && mem_get_u8(tbl, st) == c0 {
+      let mut k = 1;
+      while k < l && ch_at(s, p + k) == mem_get_u8(tbl, st + k) { k = k + 1; }
+      if k == l { return val; }
+    }
+  }
+  return 0;
+}
+
 fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  if l < 3 || l > 24 { return 0; }
   let as_bid = match_atomic_simd_builtin(s, p, l);
   if as_bid != 0 { return as_bid; }
-  if l == 3 {
-    if eq3(s, p, l, 'a', 'b', 's') { return 1; }
-    if eq3(s, p, l, 'm', 'i', 'n') { return 2; }
-    if eq3(s, p, l, 'm', 'a', 'x') { return 3; }
-    if eq3(s, p, l, 's', 'h', 'l') { return 4; }
-    if eq3(s, p, l, 's', 'h', 'r') { return 5; }
-    if eq3(s, p, l, 's', 'a', 'r') { return 98; }
-    return 0;
-  }
-  if l == 4 {
-    if eq4(s, p, l, 'm', 'o', 'v', 'e') { return 56; }
-    if eq4(s, p, l, 'd', 'r', 'o', 'p') { return 62; }
-    return 0;
-  }
-  if l == 5 {
-    if eq5(s, p, l, 'c', 'l', 'a', 'm', 'p') { return 6; }
-    if eq5(s, p, l, 'p', 'a', 'n', 'i', 'c') { return 104; }
-    return 0;
-  }
-  if l == 6 {
-    if eq6(s, p, l, 'b', 'i', 't', '_', 'o', 'r') { return 9; }
-    if eq6(s, p, l, 'f', '6', '4', '_', 'l', 't') { return 42; }
-    if eq6(s, p, l, 'f', '6', '4', '_', 'e', 'q') { return 43; }
-    if eq6(s, p, l, 'b', 'o', 'r', 'r', 'o', 'w') { return 63; }
-    if eq6(s, p, l, 'a', 's', 's', 'e', 'r', 't') { return 105; }
-    return 0;
-  }
-  if l == 7 {
-    if eq7(s, p, l, 'b', 'i', 't', '_', 'a', 'n', 'd') { return 7; }
-    if eq7(s, p, l, 'b', 'i', 't', '_', 'x', 'o', 'r') { return 8; }
-    if eq7(s, p, l, 'd', 'l', 'l', '_', 's', 'y', 'm') { return 28; }
-    if eq7(s, p, l, 'f', '6', '4', '_', 'a', 'd', 'd') { return 38; }
-    if eq7(s, p, l, 'f', '6', '4', '_', 's', 'u', 'b') { return 39; }
-    if eq7(s, p, l, 'f', '6', '4', '_', 'm', 'u', 'l') { return 40; }
-    if eq7(s, p, l, 'f', '6', '4', '_', 'd', 'i', 'v') { return 41; }
-    if eq7(s, p, l, 'f', 'n', '_', 'a', 'd', 'd', 'r') { return 53; }
-    return 0;
-  }
-  if l == 8 {
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'm' && ch_at(s, p + 4) == 'k' && ch_at(s, p + 5) == 'd' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == 'r' { return 22; }
-    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 2) == 'o' && ch_at(s, p + 3) == 'c' && ch_at(s, p + 4) == '_' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'u' && ch_at(s, p + 7) == 'n' { return 25; }
-    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'o' && ch_at(s, p + 5) == 'p' && ch_at(s, p + 6) == 'e' && ch_at(s, p + 7) == 'n' { return 27; }
-    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'f' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'e' && ch_at(s, p + 7) == 'e' { return 34; }
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == '6' && ch_at(s, p + 2) == '4' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 's' && ch_at(s, p + 5) == 'q' && ch_at(s, p + 6) == 'r' && ch_at(s, p + 7) == 't' { return 37; }
-    return 0;
-  }
-  if l == 9 {
-    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 5) == '_' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == '6' && ch_at(s, p + 8) == '4' { return 10; } // print_i64
-    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'r' && ch_at(s, p + 5) == '_' && ch_at(s, p + 6) == 'i' && ch_at(s, p + 7) == '3' && ch_at(s, p + 8) == '2' { return 11; } // print_i32
-    if ch_at(s, p) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'a' && ch_at(s, p + 5) == 'l' && ch_at(s, p + 8) == 'c' { return 12; } // mem_alloc
-    if ch_at(s, p) == 'f' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'r' && ch_at(s, p + 4) == 'e' && ch_at(s, p + 5) == 'm' && ch_at(s, p + 8) == 'e' { return 23; } // fs_remove
-    if ch_at(s, p) == 'f' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'r' && ch_at(s, p + 4) == 'e' && ch_at(s, p + 5) == 'n' && ch_at(s, p + 8) == 'e' { return 24; } // fs_rename
-    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'l' && ch_at(s, p + 7) == 'l' {
-      let dc = ch_at(s, p + 8);
-      if dc == '0' { return 29; }
-      if dc == '1' { return 30; }
-      if dc == '2' { return 31; }
-      if dc == '3' { return 32; }
-      if dc == '4' { return 33; }
-      if dc == '5' { return 45; }
-      if dc == '6' { return 46; }
-      if dc == '7' { return 47; }
-      if dc == '8' { return 48; }
-      if dc == '9' { return 92; }
-    }
-    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'a' && ch_at(s, p + 2) == 'c' && ch_at(s, p + 3) == 'k' && ch_at(s, p + 4) == '_' && ch_at(s, p + 5) == 'u' && ch_at(s, p + 6) == '8' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == '4' { return 58; } // pack_u8_4
-    return 0;
-  }
-  if l == 10 {
-    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'l' && ch_at(s, p + 7) == 'l' && ch_at(s, p + 8) == '1' {
-      let dc2 = ch_at(s, p + 9);
-      if dc2 == '0' { return 93; }
-      if dc2 == '1' { return 94; }
-      if dc2 == '2' { return 95; }
-    }
-    if ch_at(s, p) == 'p' && ch_at(s, p + 1) == 'a' && ch_at(s, p + 2) == 'c' && ch_at(s, p + 3) == 'k' && ch_at(s, p + 4) == '_' && ch_at(s, p + 5) == 'u' && ch_at(s, p + 6) == '3' && ch_at(s, p + 7) == '2' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == '2' { return 59; } // pack_u32_2
-    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'g' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'u' && ch_at(s, p + 9) == '8' { return 13; } // mem_get_u8
-    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 's' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'u' && ch_at(s, p + 9) == '8' { return 14; } // mem_set_u8
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == '6' && ch_at(s, p + 2) == '4' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 't' && ch_at(s, p + 5) == 'o' && ch_at(s, p + 6) == '_' && ch_at(s, p + 7) == 'i' && ch_at(s, p + 8) == '6' && ch_at(s, p + 9) == '4' { return 36; } // f64_to_i64
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == '3' && ch_at(s, p + 2) == '2' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 't' && ch_at(s, p + 5) == 'o' && ch_at(s, p + 6) == '_' && ch_at(s, p + 7) == 'f' && ch_at(s, p + 8) == '6' && ch_at(s, p + 9) == '4' { return 55; } // f32_to_f64
-    if eq6(s, p, 6, 'b', 'o', 'r', 'r', 'o', 'w') && ch_at(s, p + 6) == '_' && ch_at(s, p + 7) == 'm' && ch_at(s, p + 8) == 'u' && ch_at(s, p + 9) == 't' { return 64; } // borrow_mut
-    return 0;
-  }
-  if l == 11 {
-    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'g' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'i' && ch_at(s, p + 9) == '6' && ch_at(s, p + 10) == '4' { return 15; } // mem_get_i64
-    if ch_at(s, p) == 'm' && ch_at(s, p + 1) == 'e' && ch_at(s, p + 2) == 'm' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 's' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 't' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'i' && ch_at(s, p + 9) == '6' && ch_at(s, p + 10) == '4' { return 16; } // mem_set_i64
-    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 't' && ch_at(s, p + 5) == 'i' && ch_at(s, p + 6) == 'm' && ch_at(s, p + 7) == 'e' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'm' && ch_at(s, p + 10) == 's' { return 26; } // sys_time_ms
-    if ch_at(s, p) == 'u' && ch_at(s, p + 1) == 'n' && ch_at(s, p + 2) == 'p' && ch_at(s, p + 3) == 'a' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'k' && ch_at(s, p + 6) == '_' && ch_at(s, p + 7) == 'l' && ch_at(s, p + 8) == 'o' && ch_at(s, p + 9) == '3' && ch_at(s, p + 10) == '2' { return 60; } // unpack_lo32
-    if ch_at(s, p) == 'u' && ch_at(s, p + 1) == 'n' && ch_at(s, p + 2) == 'p' && ch_at(s, p + 3) == 'a' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'k' && ch_at(s, p + 6) == '_' && ch_at(s, p + 7) == 'h' && ch_at(s, p + 8) == 'i' && ch_at(s, p + 9) == '3' && ch_at(s, p + 10) == '2' { return 61; } // unpack_hi32
-    return 0;
-  }
-  if l == 12 {
-    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'a' && ch_at(s, p + 2) == 'n' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'i' && ch_at(s, p + 10) == '3' && ch_at(s, p + 11) == '2' { return 17; } // sanitize_i32
-    if ch_at(s, p) == 'c' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'i' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'a' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'c' && ch_at(s, p + 11) == 'y' { return 18; } // cli_arg_copy
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == '6' && ch_at(s, p + 2) == '4' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'f' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'o' && ch_at(s, p + 7) == 'm' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'i' && ch_at(s, p + 10) == '6' && ch_at(s, p + 11) == '4' { return 35; } // f64_from_i64
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == '3' && ch_at(s, p + 2) == '2' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'f' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'o' && ch_at(s, p + 7) == 'm' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'f' && ch_at(s, p + 10) == '6' && ch_at(s, p + 11) == '4' { return 54; } // f32_from_f64
-    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 't' && ch_at(s, p + 2) == 'r' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'f' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 6) == 'o' && ch_at(s, p + 7) == 'm' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'i' && ch_at(s, p + 10) == '6' && ch_at(s, p + 11) == '4' { return 57; } // str_from_i64
-    if eq6(s, p, 6, 'r', 'e', 'g', 'i', 'o', 'n') && ch_at(s, p + 6) == '_' && ch_at(s, p + 7) == 'a' && ch_at(s, p + 8) == 'l' && ch_at(s, p + 9) == 'l' && ch_at(s, p + 10) == 'o' && ch_at(s, p + 11) == 'c' { return 65; } // region_alloc
-    return 0;
-  }
-  if l == 13 {
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'r' && ch_at(s, p + 4) == 'e' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'd' && ch_at(s, p + 7) == '_' && ch_at(s, p + 8) == 'b' && ch_at(s, p + 12) == 's' { return 19; } // fs_read_bytes
-    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'w' && ch_at(s, p + 5) == 'r' && ch_at(s, p + 9) == '_' && ch_at(s, p + 10) == 'b' && ch_at(s, p + 12) == 'f' { return 20; } // sys_write_buf
-    return 0;
-  }
-  if l == 14 {
-    if ch_at(s, p) == 'f' && ch_at(s, p + 1) == 's' && ch_at(s, p + 2) == '_' && ch_at(s, p + 3) == 'w' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'b' && ch_at(s, p + 13) == 's' { return 21; } // fs_write_bytes
-    if ch_at(s, p) == 's' && ch_at(s, p + 1) == 'y' && ch_at(s, p + 2) == 's' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'r' && ch_at(s, p + 5) == 'e' && ch_at(s, p + 6) == 'a' && ch_at(s, p + 7) == 'd' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 's' && ch_at(s, p + 10) == 't' && ch_at(s, p + 11) == 'd' && ch_at(s, p + 12) == 'i' && ch_at(s, p + 13) == 'n' { return 44; } // sys_read_stdin
-    if ch_at(s, p) == 'd' && ch_at(s, p + 1) == 'l' && ch_at(s, p + 2) == 'l' && ch_at(s, p + 3) == '_' && ch_at(s, p + 4) == 'c' && ch_at(s, p + 5) == 'a' && ch_at(s, p + 6) == 'l' && ch_at(s, p + 7) == 'l' && ch_at(s, p + 8) == '_' && ch_at(s, p + 9) == 'f' && ch_at(s, p + 10) == '6' && ch_at(s, p + 11) == '4' && ch_at(s, p + 12) == '_' {
-      let fc = ch_at(s, p + 13);
-      if fc == '1' { return 49; }
-      if fc == '2' { return 50; }
-      if fc == '3' { return 51; }
-      if fc == '4' { return 52; }
-    }
-  }
-  return match_atomic_simd_builtin(s, p, l);
+  if l > 14 { return 0; }
+  let r1 = match_id_tbl(s, p, l, "abs=1|min=2|max=3|shl=4|shr=5|clamp=6|bit_and=7|bit_xor=8|bit_or=9|print_i64=10|print_i32=11|mem_alloc=12|mem_get_u8=13|mem_set_u8=14|mem_get_i64=15|mem_set_i64=16|sanitize_i32=17|cli_arg_copy=18|fs_read_bytes=19|sys_write_buf=20|fs_write_bytes=21|fs_mkdir=22|fs_remove=23|fs_rename=24|proc_run=25|sys_time_ms=26|dll_open=27|dll_sym=28|dll_call0=29|dll_call1=30|dll_call2=31|dll_call3=32|dll_call4=33|mem_free=34|f64_from_i64=35|f64_to_i64=36");
+  if r1 != 0 { return r1; }
+  return match_id_tbl(s, p, l, "f64_sqrt=37|f64_add=38|f64_sub=39|f64_mul=40|f64_div=41|f64_lt=42|f64_eq=43|sys_read_stdin=44|dll_call5=45|dll_call6=46|dll_call7=47|dll_call8=48|dll_call_f64_1=49|dll_call_f64_2=50|dll_call_f64_3=51|dll_call_f64_4=52|fn_addr=53|f32_from_f64=54|f32_to_f64=55|move=56|str_from_i64=57|pack_u8_4=58|pack_u32_2=59|unpack_lo32=60|unpack_hi32=61|drop=62|borrow=63|borrow_mut=64|region_alloc=65|dll_call9=92|dll_call10=93|dll_call11=94|dll_call12=95|sar=98|panic=104|assert=105");
 }
 
 // O(1) 인라인 리전 범프 할당기: rax=r, rcx=sz -> rax=할당 포인터 (초과 시 0)
@@ -1501,8 +1420,8 @@ fn emit_region_alloc_inline(c: i64) -> i64 effects { mem } {
   e4(c, 0x48, 0x3B, 0x48, 8);  // cmp rcx, [rax + 8] (cap)
   e_jcc(c, 0x7, lfail);        // ja lfail
   e4(c, 0x48, 0x89, 0x48, 16); // mov [rax + 16], rcx
-  e4(c, 0x48, 0x83, 0x40, 24); e1(c, 1); // add qword [rax + 24], 1
-  e3(c, 0x48, 0x8B, 0x00);     // mov rax, [rax] (buf)
+  e4(c, 0x48, 0x83, 0x40, 24); e4(c, 1, 0x48, 0x8B, 0x00);
+     // mov rax, [rax] (buf)
   e_add_rr(c, 0, 2);           // rax = buf + old_used
   e_jmp(c, ldone);
   bind_lbl(c, lfail);
@@ -1522,7 +1441,7 @@ fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) 
   let ret_sec_fn = mem_get_i64(cget(c, 132), fidx);
   let gmask = mem_get_i64(cget(c, 158), fidx);
   let mut inst_ty = explicit_ty;
-  let is_san_fn = nl >= 9 && eq7(cget(c, 0), np, 7, 's', 'a', 'n', 'i', 't', 'i', 'z') && ch_at(cget(c, 0), np + 7) == 'e' && ch_at(cget(c, 0), np + 8) == '_';
+  let is_san_fn = nl >= 9 && eq_cstr(cget(c, 0), np, 7, "sanitiz") && ch_at(cget(c, 0), np + 7) == 'e' && ch_at(cget(c, 0), np + 8) == '_';
   if explicit_ty < 0 && gmask == 0 && ret_sec_fn == 0 && is_san_fn == 0 {
     if opt_try_inline_call(c, fidx, ret_ty_fn) != 0 {
       return 0;
@@ -1636,13 +1555,13 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
     cset(c, 134, 0);
     return e_lea_rip(c, slbl);
   }
-  if is_kw4(c, 't', 'r', 'u', 'e') {
+  if is_kw(c, "true") {
     adv(c);
     cset(c, 92, 0);
     cset(c, 134, 0);
     return e_mov_ri32(c, 0, 1);
   }
-  if is_kw5(c, 'f', 'a', 'l', 's', 'e') {
+  if is_kw(c, "false") {
     adv(c);
     cset(c, 92, 0);
     cset(c, 134, 0);
@@ -1874,7 +1793,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         cset(c, 92, 0);
         return 0;
       }
-      if (bid >= 70 && bid <= 91) || (bid >= 96 && bid <= 97) || (bid >= 99 && bid <= 103) || bid == bid_simd_i8_dot() {
+      if (bid >= 70 && bid <= 91) || (bid >= 96 && bid <= 97) || (bid >= 99 && bid <= 103) || bid == bid_simd_i8_dot() || (bid >= 110 && bid <= 114) {
         return emit_atomic_simd_builtin(c, bid);
       }
       if bid >= 38 && bid <= 43 { // f64_add/sub/mul/div/lt/eq (v1.5.0 순수 XMM 트리 평가)
@@ -2224,7 +2143,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         if cflbl < 0 { fail_err(c, 40); return 0; }
         return e_lea_rip(c, cflbl);
       }
-      if eq2(cget(c, 0), np, nl, 'O', 'k') {
+      if eq_cstr(cget(c, 0), np, nl, "Ok") {
         parse_expr(c);
         expect_sym(c, ')');
         return 0;
@@ -2506,7 +2425,7 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
   // & [mut] s.field (필드 슬롯 주소) 또는 & [mut] x (스칼라 로컬 스택 슬롯 주소)
   if is_sym(c, '&') {
     adv(c);
-    if is_kw3(c, 'm', 'u', 't') { adv(c); }
+    if is_kw(c, "mut") { adv(c); }
     let ti_b = cget(c, 7);
     if cur_k(c) == 2 && tk_kind(c, ti_b + 1) == 4 && tk_val(c, ti_b + 1) == '.' && tk_kind(c, ti_b + 2) == 2 {
       let lidx = find_loc_idx(c, cur_p(c), cur_l(c));
@@ -2551,7 +2470,7 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
     return 0;
   }
   // move ident (괄호 없는 소유권 이전)
-  if is_kw4(c, 'm', 'o', 'v', 'e') && !(tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '(') {
+  if is_kw(c, "move") && !(tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '(') {
     adv(c);
     if cur_k(c) != 2 { fail_err(c, 41); return 0; }
     let mlidx = find_loc_idx(c, cur_p(c), cur_l(c));
@@ -3070,7 +2989,7 @@ fn is_loop_idx_nonneg_mono(c: i64, body_start: i64, idx_p: i64, idx_l: i64) -> i
       let prev_k = tk_kind(c, j - 1);
       let prev_p = tk_pos(c, j - 1);
       let prev_l = tk_len(c, j - 1);
-      if prev_k == 2 && (eq3(s, prev_p, prev_l, 'l', 'e', 't') || eq3(s, prev_p, prev_l, 'm', 'u', 't')) {
+      if prev_k == 2 && (eq_cstr(s, prev_p, prev_l, "let") || eq_cstr(s, prev_p, prev_l, "mut")) {
         return 0;
       }
       if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '=' {
@@ -3175,10 +3094,10 @@ fn can_unroll_4x_loop(c: i64, body_start: i64, idx_p: i64, idx_l: i64, bnd_p: i6
     if k == 2 {
       let jp = tk_pos(c, j);
       let jl = tk_len(c, j);
-      if eq2(s, jp, jl, 'i', 'f') || eq5(s, jp, jl, 'w', 'h', 'i', 'l', 'e') || eq6(s, jp, jl, 'r', 'e', 't', 'u', 'r', 'n')
-        || eq5(s, jp, jl, 'b', 'r', 'e', 'a', 'k') || eq3(s, jp, jl, 'f', 'o', 'r')
-        || eq5(s, jp, jl, 'm', 'a', 't', 'c', 'h') || eq5(s, jp, jl, 'd', 'e', 'f', 'e', 'r')
-        || (jl == 8 && eq4(s, jp, 4, 'c', 'o', 'n', 't'))
+      if eq_cstr(s, jp, jl, "if") || eq_cstr(s, jp, jl, "while") || eq_cstr(s, jp, jl, "return")
+        || eq_cstr(s, jp, jl, "break") || eq_cstr(s, jp, jl, "for")
+        || eq_cstr(s, jp, jl, "match") || eq_cstr(s, jp, jl, "defer")
+        || (jl == 8 && eq_cstr(s, jp, 4, "cont"))
       {
         return 0;
       }
@@ -3192,7 +3111,7 @@ fn can_unroll_4x_loop(c: i64, body_start: i64, idx_p: i64, idx_l: i64, bnd_p: i6
         let pk = tk_kind(c, j - 1);
         let pp = tk_pos(c, j - 1);
         let pl = tk_len(c, j - 1);
-        if pk == 2 && (eq3(s, pp, pl, 'l', 'e', 't') || eq3(s, pp, pl, 'm', 'u', 't')) {
+        if pk == 2 && (eq_cstr(s, pp, pl, "let") || eq_cstr(s, pp, pl, "mut")) {
           return 0;
         }
         if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '=' {
@@ -3203,7 +3122,7 @@ fn can_unroll_4x_loop(c: i64, body_start: i64, idx_p: i64, idx_l: i64, bnd_p: i6
         let pk = tk_kind(c, j - 1);
         let pp = tk_pos(c, j - 1);
         let pl = tk_len(c, j - 1);
-        if pk == 2 && (eq3(s, pp, pl, 'l', 'e', 't') || eq3(s, pp, pl, 'm', 'u', 't')) {
+        if pk == 2 && (eq_cstr(s, pp, pl, "let") || eq_cstr(s, pp, pl, "mut")) {
           return 0;
         }
         if tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == '=' {
@@ -3299,13 +3218,13 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       cset(c, 157, dcnt_l + 1);
     }
   }
-  if is_kw5(c, 'o', 'w', 'n', 'e', 'd') || is_kw3(c, 'l', 'e', 't') {
+  if is_kw(c, "owned") || is_kw(c, "let") {
     let mut is_owned = 0;
-    if is_kw5(c, 'o', 'w', 'n', 'e', 'd') { is_owned = 1; adv(c); }
-    if is_kw3(c, 'l', 'e', 't') { adv(c); }
-    if is_kw3(c, 'o', 'w', 'n') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') { is_owned = 1; adv(c); }
+    if is_kw(c, "owned") { is_owned = 1; adv(c); }
+    if is_kw(c, "let") { adv(c); }
+    if is_kw(c, "own") || is_kw(c, "owned") { is_owned = 1; adv(c); }
     let mut is_mut = 0;
-    if is_kw3(c, 'm', 'u', 't') { is_mut = 1; adv(c); }
+    if is_kw(c, "mut") { is_mut = 1; adv(c); }
     let np = cur_p(c); let nl = cur_l(c); adv(c);
     let mut decl_ty = 0;
     let mut decl_sec = 0;
@@ -3344,13 +3263,13 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     }
     return 0;
   }
-  if is_kw5(c, 'p', 'r', 'o', 'v', 'e') && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+  if is_kw(c, "prove") && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
     adv(c);
     skip_braces(c);
     if is_sym(c, ';') { adv(c); }
     return 0;
   }
-  if is_kw5(c, 'd', 'e', 'f', 'e', 'r') {
+  if is_kw(c, "defer") {
     adv(c);
     let dcnt = cget(c, 120);
     if dcnt < 30 {
@@ -3361,28 +3280,28 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     }
     return skip_braces(c);
   }
-  if is_kw5(c, 'b', 'r', 'e', 'a', 'k') {
+  if is_kw(c, "break") {
     adv(c);
     expect_sym(c, ';');
     let ld = cget(c, 89);
     if ld <= 0 { fail_err(c, 42); return 0; }
     return e_jmp(c, mem_get_i64(cget(c, 87), ld - 1));
   }
-  if cur_k(c) == 2 && cur_l(c) == 8 && eq4(cget(c, 0), cur_p(c), 4, 'c', 'o', 'n', 't') && eq4(cget(c, 0), cur_p(c) + 4, 4, 'i', 'n', 'u', 'e') {
+  if cur_k(c) == 2 && cur_l(c) == 8 && eq_cstr(cget(c, 0), cur_p(c), 4, "cont") && eq_cstr(cget(c, 0), cur_p(c) + 4, 4, "inue") {
     adv(c);
     expect_sym(c, ';');
     let ld = cget(c, 89);
     if ld <= 0 { fail_err(c, 42); return 0; }
     return e_jmp(c, mem_get_i64(cget(c, 88), ld - 1));
   }
-  if is_kw3(c, 'f', 'o', 'r') {
+  if is_kw(c, "for") {
     return parse_for_stmt(c);
   }
-  if is_kw5(c, 'm', 'a', 't', 'c', 'h') {
+  if is_kw(c, "match") {
     return parse_match_stmt(c);
   }
   // region r(cap) { ... } -> O(1) 선형 아레나 생성 및 블록 탈출 시 일괄 해제
-  if is_kw6(c, 'r', 'e', 'g', 'i', 'o', 'n') && tk_kind(c, cget(c, 7) + 1) == 2 {
+  if is_kw(c, "region") && tk_kind(c, cget(c, 7) + 1) == 2 {
     require_eff(c, 64);
     adv(c);
     let rnp = cur_p(c);
@@ -3459,7 +3378,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     e3(c, 0x48, 0x89, 0x10); // mov [rax], rdx
     return 0;
   }
-  if is_kw2(c, 'i', 'f') {
+  if is_kw(c, "if") {
     adv(c);
     let lel = new_lbl(c);
     let len = new_lbl(c);
@@ -3473,24 +3392,24 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       e_jcc(c, 0x4, lel);
     }
     parse_block(c);
-    if is_kw4(c, 'e', 'l', 's', 'e') {
+    if is_kw(c, "else") {
       e_jmp(c, len);
       bind_lbl(c, lel);
       adv(c);
-      if is_kw2(c, 'i', 'f') { parse_stmt(c); } else { parse_block(c); }
+      if is_kw(c, "if") { parse_stmt(c); } else { parse_block(c); }
       bind_lbl(c, len);
     } else {
       bind_lbl(c, lel);
     }
     return 0;
   }
-  if is_kw5(c, 'w', 'h', 'i', 'l', 'e') {
+  if is_kw(c, "while") {
     adv(c);
     let cond_tok = cget(c, 7);
     let mut body_tok = cond_tok;
     while tk_kind(c, body_tok) != 5 && !(tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{') {
       if tk_kind(c, body_tok) == 2 && tk_len(c, body_tok) == 9
-        && (eq4(cget(c, 0), tk_pos(c, body_tok), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), tk_pos(c, body_tok), 4, 'd', 'e', 'c', 'r'))
+        && (eq_cstr(cget(c, 0), tk_pos(c, body_tok), 4, "inva") || eq_cstr(cget(c, 0), tk_pos(c, body_tok), 4, "decr"))
       {
         body_tok = body_tok + 1;
         if tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{' {
@@ -3636,7 +3555,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       cset(c, 7, cond_tok);
       parse_expr(c);
       if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 루프 분기 차단
-      while cur_k(c) == 2 && cur_l(c) == 9 && (eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), cur_p(c), 4, 'd', 'e', 'c', 'r')) {
+      while cur_k(c) == 2 && cur_l(c) == 9 && (eq_cstr(cget(c, 0), cur_p(c), 4, "inva") || eq_cstr(cget(c, 0), cur_p(c), 4, "decr")) {
         adv(c);
         skip_braces(c);
       }
@@ -3649,12 +3568,17 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     cset(c, 7, after_tok);
     return 0;
   }
-  if is_kw6(c, 'r', 'e', 't', 'u', 'r', 'n') {
+  if is_kw(c, "return") {
     adv(c);
     if is_sym(c, ';') {
       e_xor_rr(c, 0, 0);
+      cset(c, 134, 0);
     } else {
       parse_expr(c);
+      let rv_sec = cget(c, 134);
+      let fn_rsec = cget(c, 136);
+      if rv_sec == 2 && fn_rsec != 2 { return fail_err(c, 82); }
+      if rv_sec == 1 && fn_rsec != 1 && fn_rsec != 3 { return fail_err(c, 81); }
     }
     expect_sym(c, ';');
     emit_defers(c);
@@ -3827,8 +3751,8 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
   let op_arr_s = '-' * 256 + '>';
   while cur_k(c) != 5 {
     let mut fpub = 0;
-    if is_kw3(c, 'p', 'u', 'b') { fpub = 1; adv(c); }
-    if is_kw2(c, 'f', 'n') {
+    if is_kw(c, "pub") { fpub = 1; adv(c); }
+    if is_kw(c, "fn") {
       adv(c);
       let mut fn_p = 0;
       let mut fn_l = 0;
@@ -3861,7 +3785,7 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
       if is_sym(c, '(') {
         adv(c);
         while !is_sym(c, ')') && cur_k(c) != 5 {
-          if is_kw3(c, 'm', 'u', 't') { adv(c); }
+          if is_kw(c, "mut") { adv(c); }
           if cur_k(c) == 2 { adv(c); }
           if is_sym(c, ':') {
             adv(c);
@@ -3922,8 +3846,8 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
       mem_free(pty_tmp);
       mem_free(psec_tmp);
       let mut fn_eff_s = 1;
-      while (is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's')) && cur_k(c) != 5 {
-        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+      while (is_kw_requires(c) || is_kw(c, "ensures") || is_kw(c, "effects")) && cur_k(c) != 5 {
+        if is_kw(c, "effects") {
           adv(c);
           fn_eff_s = parse_effects_mask(c);
         } else {
@@ -3941,20 +3865,20 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
           mem_set_i64(cget(c, 162), rfi_rec, cget(c, 7) - bt_s);
         }
       } else if is_sym(c, ';') { adv(c); }
-    } else if is_kw5(c, 'c', 'o', 'n', 's', 't') {
+    } else if is_kw(c, "const") {
       scan_const_decl(c);
-    } else if is_kw5(c, 't', 'r', 'a', 'i', 't') {
+    } else if is_kw(c, "trait") {
       scan_trait_decl(c);
-    } else if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') {
+    } else if is_kw(c, "struct") {
       scan_struct_decl(c);
-    } else if is_kw4(c, 'e', 'n', 'u', 'm') {
+    } else if is_kw(c, "enum") {
       scan_enum_decl(c);
-    } else if is_kw4(c, 'i', 'm', 'p', 'l') {
+    } else if is_kw(c, "impl") {
       scan_impl_decl(c);
-    } else if is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') {
+    } else if is_kw(c, "extern") {
       adv(c);
       if cur_k(c) == 3 { adv(c); } // 선택적 "C" ABI 지정
-      if is_kw4(c, 'f', 'r', 'o', 'm') { adv(c); }
+      if is_kw(c, "from") { adv(c); }
       if cur_k(c) != 3 { fail_err(c, 66); return 0; }
       let dll_idx = reg_ext_dll(c, cur_p(c), cur_l(c));
       adv(c);
@@ -3962,8 +3886,8 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
       expect_sym(c, '{');
       let op_arr_e = '-' * 256 + '>';
       while !is_sym(c, '}') && cur_k(c) != 5 {
-        if is_kw3(c, 'p', 'u', 'b') { adv(c); }
-        if is_kw2(c, 'f', 'n') {
+        if is_kw(c, "pub") { adv(c); }
+        if is_kw(c, "fn") {
           adv(c);
           let efp = cur_p(c);
           let efl = cur_l(c);
@@ -3982,9 +3906,9 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
             } else {
               adv(c);
               if is_sym(c, ':') { adv(c); }
-              if is_kw3(c, 'f', '6', '4') && earity < 4 {
+              if is_kw(c, "f64") && earity < 4 {
                 ef64 = bit_or(ef64, shl(1, earity));
-              } else if is_kw3(c, 'f', '3', '2') && earity < 4 {
+              } else if is_kw(c, "f32") && earity < 4 {
                 ef64 = bit_or(ef64, shl(1, 4 + earity));
               }
               skip_type(c);
@@ -3995,11 +3919,11 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
           expect_sym(c, ')');
           if is_sym(c, op_arr_e) {
             adv(c);
-            if is_kw3(c, 'f', '6', '4') { ef64 = bit_or(ef64, 65536); }
-            else if is_kw3(c, 'f', '3', '2') { ef64 = bit_or(ef64, 131072); }
+            if is_kw(c, "f64") { ef64 = bit_or(ef64, 65536); }
+            else if is_kw(c, "f32") { ef64 = bit_or(ef64, 131072); }
             skip_type(c);
           }
-          if is_kw2(c, 'a', 's') {
+          if is_kw(c, "as") {
             adv(c);
             if cur_k(c) == 3 {
               esp = cur_p(c);
@@ -4018,7 +3942,7 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
         }
       }
       expect_sym(c, '}');
-    } else if is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
+    } else if is_kw(c, "struct") || is_kw(c, "policy") || is_kw(c, "wire") {
       adv(c);
       while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
       skip_braces(c);
@@ -4036,17 +3960,17 @@ fn try_emit_scev_tail_sum(c: i64, bt: i64, fp: i64, fl: i64, pn_p: i64, pn_l: i6
   let op_le = '<' * 256 + '=';
   if tk_kind(c, bt) != 4 || tk_val(c, bt) != '{' { return 0; }
   // if p_n <= 0 { return p_acc; }
-  if !(tk_kind(c, bt + 1) == 2 && eq2(s, tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')) { return 0; }
+  if !(tk_kind(c, bt + 1) == 2 && eq_cstr(s, tk_pos(c, bt + 1), tk_len(c, bt + 1), "if")) { return 0; }
   if !(tk_kind(c, bt + 2) == 2 && eq_slice(s, tk_pos(c, bt + 2), tk_len(c, bt + 2), pn_p, pn_l)) { return 0; }
   if !(tk_kind(c, bt + 3) == 4 && tk_val(c, bt + 3) == op_le) { return 0; }
   if !(tk_kind(c, bt + 4) == 1 && tk_val(c, bt + 4) == 0) { return 0; }
   if !(tk_kind(c, bt + 5) == 4 && tk_val(c, bt + 5) == '{') { return 0; }
-  if !(tk_kind(c, bt + 6) == 2 && eq6(s, tk_pos(c, bt + 6), tk_len(c, bt + 6), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 6) == 2 && eq_cstr(s, tk_pos(c, bt + 6), tk_len(c, bt + 6), "return")) { return 0; }
   if !(tk_kind(c, bt + 7) == 2 && eq_slice(s, tk_pos(c, bt + 7), tk_len(c, bt + 7), pa_p, pa_l)) { return 0; }
   if !(tk_kind(c, bt + 8) == 4 && tk_val(c, bt + 8) == ';') { return 0; }
   if !(tk_kind(c, bt + 9) == 4 && tk_val(c, bt + 9) == '}') { return 0; }
   // return self(p_n - 1, p_acc + p_n); }
-  if !(tk_kind(c, bt + 10) == 2 && eq6(s, tk_pos(c, bt + 10), tk_len(c, bt + 10), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 10) == 2 && eq_cstr(s, tk_pos(c, bt + 10), tk_len(c, bt + 10), "return")) { return 0; }
   if !(tk_kind(c, bt + 11) == 2 && eq_slice(s, tk_pos(c, bt + 11), tk_len(c, bt + 11), fp, fl)) { return 0; }
   if !(tk_kind(c, bt + 12) == 4 && tk_val(c, bt + 12) == '(') { return 0; }
   if !(tk_kind(c, bt + 13) == 2 && eq_slice(s, tk_pos(c, bt + 13), tk_len(c, bt + 13), pn_p, pn_l)) { return 0; }
@@ -4086,19 +4010,19 @@ fn try_emit_assoc_tre(c: i64, bt: i64, fp: i64, fl: i64, flbl: i64, p0_p: i64, p
   let s = cget(c, 0);
   let op_le = '<' * 256 + '=';
   if tk_kind(c, bt) != 4 || tk_val(c, bt) != '{' { return 0; }
-  if !(tk_kind(c, bt + 1) == 2 && eq2(s, tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')) { return 0; }
+  if !(tk_kind(c, bt + 1) == 2 && eq_cstr(s, tk_pos(c, bt + 1), tk_len(c, bt + 1), "if")) { return 0; }
   if !(tk_kind(c, bt + 2) == 2 && eq_slice(s, tk_pos(c, bt + 2), tk_len(c, bt + 2), p0_p, p0_l)) { return 0; }
   if !(tk_kind(c, bt + 3) == 4 && tk_val(c, bt + 3) == op_le) { return 0; }
   if tk_kind(c, bt + 4) != 1 { return 0; }
   let b_imm = tk_val(c, bt + 4);
   if b_imm < -2147483648 || b_imm > 2147483647 { return 0; }
   if !(tk_kind(c, bt + 5) == 4 && tk_val(c, bt + 5) == '{') { return 0; }
-  if !(tk_kind(c, bt + 6) == 2 && eq6(s, tk_pos(c, bt + 6), tk_len(c, bt + 6), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 6) == 2 && eq_cstr(s, tk_pos(c, bt + 6), tk_len(c, bt + 6), "return")) { return 0; }
   if !(tk_kind(c, bt + 7) == 2 && eq_slice(s, tk_pos(c, bt + 7), tk_len(c, bt + 7), p0_p, p0_l)) { return 0; }
   if !(tk_kind(c, bt + 8) == 4 && tk_val(c, bt + 8) == ';') { return 0; }
   if !(tk_kind(c, bt + 9) == 4 && tk_val(c, bt + 9) == '}') { return 0; }
   // return self(p - c1) + self(p - c2); }
-  if !(tk_kind(c, bt + 10) == 2 && eq6(s, tk_pos(c, bt + 10), tk_len(c, bt + 10), 'r', 'e', 't', 'u', 'r', 'n')) { return 0; }
+  if !(tk_kind(c, bt + 10) == 2 && eq_cstr(s, tk_pos(c, bt + 10), tk_len(c, bt + 10), "return")) { return 0; }
   if !(tk_kind(c, bt + 11) == 2 && eq_slice(s, tk_pos(c, bt + 11), tk_len(c, bt + 11), fp, fl)) { return 0; }
   if !(tk_kind(c, bt + 12) == 4 && tk_val(c, bt + 12) == '(') { return 0; }
   if !(tk_kind(c, bt + 13) == 2 && eq_slice(s, tk_pos(c, bt + 13), tk_len(c, bt + 13), p0_p, p0_l)) { return 0; }
@@ -4210,8 +4134,8 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
   cset(c, 7, 0);
   let op_arrow = '-' * 256 + '>';
   while cur_k(c) != 5 && cget(c, 30) == 0 {
-    if is_kw3(c, 'p', 'u', 'b') { adv(c); }
-    if is_kw2(c, 'f', 'n') {
+    if is_kw(c, "pub") { adv(c); }
+    if is_kw(c, "fn") {
       adv(c);
       let fp = cur_p(c); let fl = cur_l(c); adv(c);
       if is_sym(c, '<') {
@@ -4264,7 +4188,7 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
           mem_set_i64(p_len_arr, pidx, cur_l(c));
           adv(c);
           expect_sym(c, ':');
-          mem_set_i64(p_i32_arr, pidx, is_kw3(c, 'i', '3', '2'));
+          mem_set_i64(p_i32_arr, pidx, is_kw(c, "i32"));
           mem_set_i64(p_ty_arr, pidx, parse_type_code(c));
           mem_set_i64(p_sec_arr, pidx, cget(c, 134));
           pidx = pidx + 1;
@@ -4276,11 +4200,14 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
       if is_sym(c, op_arrow) {
         adv(c);
         cset(c, 135, parse_type_code(c));
-        cset(c, 136, cget(c, 134));
+        let rsec_decl = cget(c, 134);
+        let is_cur_san = fl >= 9 && eq_cstr(cget(c, 0), fp, 7, "sanitiz") && ch_at(cget(c, 0), fp + 7) == 'e' && ch_at(cget(c, 0), fp + 8) == '_';
+        if rsec_decl == 3 && is_cur_san == 0 { cset(c, 136, 4); }
+        else { cset(c, 136, rsec_decl); }
       }
       let mut eff_mask = 1;
-      while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
-        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
+      while is_kw_requires(c) || is_kw(c, "ensures") || is_kw(c, "effects") {
+        if is_kw(c, "effects") {
           adv(c);
           eff_mask = parse_effects_mask(c);
         } else {
@@ -4309,12 +4236,12 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
         opt_plan_regs(c, p_pos_arr, p_len_arr, p_ty_arr, pidx, bt);
         let mut shrink_sext = 0;
         if pidx == 1 && tk_kind(c, bt) == 4 && tk_val(c, bt) == '{'
-          && tk_kind(c, bt + 1) == 2 && eq2(cget(c, 0), tk_pos(c, bt + 1), tk_len(c, bt + 1), 'i', 'f')
+          && tk_kind(c, bt + 1) == 2 && eq_cstr(cget(c, 0), tk_pos(c, bt + 1), tk_len(c, bt + 1), "if")
           && tk_kind(c, bt + 2) == 2 && eq_slice(cget(c, 0), tk_pos(c, bt + 2), tk_len(c, bt + 2), mem_get_i64(p_pos_arr, 0), mem_get_i64(p_len_arr, 0))
           && tk_kind(c, bt + 3) == 4 && tk_val(c, bt + 3) == ('<' * 256 + '=')
           && tk_kind(c, bt + 4) == 1
           && tk_kind(c, bt + 5) == 4 && tk_val(c, bt + 5) == '{'
-          && tk_kind(c, bt + 6) == 2 && eq6(cget(c, 0), tk_pos(c, bt + 6), tk_len(c, bt + 6), 'r', 'e', 't', 'u', 'r', 'n')
+          && tk_kind(c, bt + 6) == 2 && eq_cstr(cget(c, 0), tk_pos(c, bt + 6), tk_len(c, bt + 6), "return")
           && tk_kind(c, bt + 8) == 4 && tk_val(c, bt + 8) == ';'
           && tk_kind(c, bt + 9) == 4 && tk_val(c, bt + 9) == '}'
         {
@@ -4397,13 +4324,13 @@ fn compile_all_functions(c: i64) -> i64 effects { mem } {
         e_pop(c, 5);
         e1(c, 0xC3);
       }
-    } else if is_kw5(c, 'c', 'o', 'n', 's', 't') {
+    } else if is_kw(c, "const") {
       adv(c);
       while !is_sym(c, ';') && cur_k(c) != 5 { adv(c); }
       if is_sym(c, ';') { adv(c); }
-    } else if is_kw4(c, 'i', 'm', 'p', 'l') {
+    } else if is_kw(c, "impl") {
       compile_impl_block(c);
-    } else if is_kw5(c, 't', 'r', 'a', 'i', 't') || is_kw6(c, 'e', 'x', 't', 'e', 'r', 'n') || is_kw6(c, 's', 't', 'r', 'u', 'c', 't') || is_kw4(c, 'e', 'n', 'u', 'm') || is_kw6(c, 'p', 'o', 'l', 'i', 'c', 'y') || is_kw4(c, 'w', 'i', 'r', 'e') {
+    } else if is_kw(c, "trait") || is_kw(c, "extern") || is_kw(c, "struct") || is_kw(c, "enum") || is_kw(c, "policy") || is_kw(c, "wire") {
       adv(c);
       while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
       skip_braces(c);
@@ -4539,13 +4466,11 @@ fn say_ok_file(tag_kind: i64, out_p: i64, sz: i64, ms: i64) -> i64 effects { io,
   p = b_append_cstr(b, p, "] OK | ");
   p = b_append_cstr(b, p, out_p);
   if sz >= 0 {
-    p = b_append_cstr(b, p, " (");
-    p = b_append_u64(b, p, sz);
+    p = e_su(b, p, " (", sz);
     p = b_append_cstr(b, p, "B)");
   }
   if ms >= 0 {
-    p = b_append_cstr(b, p, " | ");
-    p = b_append_u64(b, p, ms);
+    p = e_su(b, p, " | ", ms);
     p = b_append_cstr(b, p, "ms");
   }
   p = b_ch(b, p, '\n');
@@ -4593,6 +4518,11 @@ fn err_code_desc(code: i64) -> i64 effects { mem } {
   if code == 94 { return "E_OWN_FBIP_NOT_UNIQUE: @fbip function requires statically unique owned parameter"; }
   if code == 95 { return "E_OWN_CYCLIC_IN_ACYCLIC: @acyclic struct contains cyclic type edge"; }
   if code == 96 { return "SN-LIMIT-001: function parameter limit (>16) exceeded"; }
+  if code == 97 { return "SN-EFF-002: unhandled algebraic effect or perform outside eff fn"; }
+  if code == 98 { return "SN-EFF-003: borrow cannot live across perform suspension point"; }
+  if code == 99 { return "SN-EFF-004: linear continuation k resumed multiple times (use resume_clone for multi-shot)"; }
+  if code == 100 { return "SN-CTFE-001: impure effect disallowed inside const fn evaluation"; }
+  if code == 101 { return "SN-CTFE-002: const fn evaluation trapped or exceeded step/memory limit"; }
   return "compilation error";
 }
 
@@ -4635,7 +4565,7 @@ pub fn resolve_source_span(c: i64, pos0: i64, out_file: i64, out_line: i64, out_
       if llen > 0 && ch_at(s, i - 1) == '\r' { llen = llen - 1; }
       if llen > 12 && ch_at(s, lstart) == '/' && ch_at(s, lstart + 1) == '/'
         && ch_at(s, lstart + 2) == ' ' && ch_at(s, lstart + 3) == '@'
-        && eq7(s, lstart + 4, 7, 's', 'n', '_', 'f', 'i', 'l', 'e')
+        && eq_cstr(s, lstart + 4, 7, "sn_file")
         && ch_at(s, lstart + 11) == ' '
       {
         cur_fp = lstart + 12;
@@ -4692,8 +4622,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
   }
   let b = mem_alloc(1536);
   let mut p = 0;
-  p = b_append_cstr(b, p, "[snc] error[E");
-  p = b_append_u64(b, p, ec);
+  p = e_su(b, p, "[snc] error[E", ec);
   p = b_append_cstr(b, p, "] ");
   if mem_get_u8(fbuf, 0) != 0 {
     p = b_append_cstr(b, p, fbuf);
@@ -4731,8 +4660,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
     p = b_append_cstr(b, p, "line ");
   }
   p = b_append_u64(b, p, line); p = b_ch(b, p, ':'); p = b_append_u64(b, p, col);
-  p = b_append_cstr(b, p, "\n    |\n");
-  p = b_append_u64(b, p, line);
+  p = e_su(b, p, "\n    |\n", line);
   p = b_append_cstr(b, p, " | ");
   p = b_append_slice(b, p, s, lstart, lend - lstart);
   p = b_append_cstr(b, p, "\n    | ");
@@ -4756,7 +4684,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(256);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.1.0 (self-hosting, 0-dep, OWN-ISLAND+BloodRattle+SLP4+TV+SecretCT+ProofBCE+ModelCheck+b6Cache+SeededVM)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.2.0 (self-hosting, 0-dep, AlgEffects+CTFE+QSpec+ARM64NEON+WasmSIMD128+SLP4+TV+OWN-ISLAND)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4764,26 +4692,8 @@ fn say_cli_version() -> i64 effects { io, mem } {
 
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
-  let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v6.1.0 (self-hosting, 0-dep, OWN-ISLAND+BloodRattle+SLP4+TV+SecretCT+ProofBCE+ModelCheck+b6Cache+SeededVM)\n");
-  p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
-  p = b_append_cstr(b, p, "Commands:\n");
-  p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
-  p = b_append_cstr(b, p, "  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n");
-  p = b_append_cstr(b, p, "        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n");
-  p = b_append_cstr(b, p, "  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n");
-  p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n");
-  p = b_append_cstr(b, p, "  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
-  p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n");
-  p = b_append_cstr(b, p, "  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/async/gen expanded source\n");
-  p = b_append_cstr(b, p, "  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n");
-  p = b_append_cstr(b, p, "  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n");
-  p = b_append_cstr(b, p, "  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n");
-  p = b_append_cstr(b, p, "  evolve | snn                            Time-series regression engine / Q16.16 SNN\n");
-  p = b_append_cstr(b, p, "  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n");
-  p = b_append_cstr(b, p, "  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n");
-  p = b_append_cstr(b, p, "  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n");
-  p = b_append_cstr(b, p, "  -h, --help | -V, --version              Show help or compiler version\n");
+  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.2.0 (self-hosting, 0-dep, AlgEffects+CTFE+QSpec+ARM64NEON+WasmSIMD128+SLP4+TV+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
+  p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/ctfe/effects/async/gen/qspec expanded source\n  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n  evolve | snn                            Time-series regression engine / Q16.16 SNN\n  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n  -h, --help | -V, --version              Show help or compiler version\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4832,9 +4742,9 @@ fn resolve_lang_root(out: i64) -> i64 effects { io, mem } {
 
 fn fill_toml_path(out: i64) -> i64 effects { mem } {
   let mut p = 0;
-  p = b_ch(out, p, 's'); p = b_ch(out, p, 'y'); p = b_ch(out, p, 'n'); p = b_ch(out, p, 'a');
-  p = b_ch(out, p, 'p'); p = b_ch(out, p, 's'); p = b_ch(out, p, 'e'); p = b_ch(out, p, '.');
-  p = b_ch(out, p, 't'); p = b_ch(out, p, 'o'); p = b_ch(out, p, 'm'); p = b_ch(out, p, 'l');
+  p = b_append_cstr(out, p, "synapse.toml");
+
+
   mem_set_u8(out, p, 0);
   return p;
 }
@@ -4867,11 +4777,11 @@ fn parse_toml_fields(buf: i64, blen: i64, out_name: i64, out_entry: i64, out_dir
           let mut ve = vs;
           while ve < line_end && mem_get_u8(buf, ve) != '"' { ve = ve + 1; }
           let vlen = ve - vs;
-          if eq4(buf, ks, klen, 'n', 'a', 'm', 'e') {
+          if eq_cstr(buf, ks, klen, "name") {
             b_append_slice(out_name, 0, buf, vs, vlen);
-          } else if eq5(buf, ks, klen, 'e', 'n', 't', 'r', 'y') {
+          } else if eq_cstr(buf, ks, klen, "entry") {
             b_append_slice(out_entry, 0, buf, vs, vlen);
-          } else if eq7(buf, ks, klen, 'o', 'u', 't', '_', 'd', 'i', 'r') {
+          } else if eq_cstr(buf, ks, klen, "out_dir") {
             b_append_slice(out_dir, 0, buf, vs, vlen);
           }
         }
@@ -4960,13 +4870,13 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
           pp = b_append_slice(pt, pp, s, s1_start, s1_len);
           pp = b_ch(pt, pp, '/');
           pp = b_append_slice(pt, pp, s, s2_start, s2_len);
-          pp = b_ch(pt, pp, '.'); pp = b_ch(pt, pp, 's'); pp = b_ch(pt, pp, 'n');
+          pp = b_append_cstr(pt, pp, ".sn");
           mem_set_u8(pt, pp, 0);
-          if eq3(s, s1_start, s1_len, 's', 't', 'd') { is_std = 1; }
+          if eq_cstr(s, s1_start, s1_len, "std") { is_std = 1; }
         }
       } else if s1_len > 0 && j < cget(c, 1) && ch_at(s, j) == ';' {
         pp = b_append_slice(pt, pp, s, s1_start, s1_len);
-        pp = b_ch(pt, pp, '.'); pp = b_ch(pt, pp, 's'); pp = b_ch(pt, pp, 'n');
+        pp = b_append_cstr(pt, pp, ".sn");
         mem_set_u8(pt, pp, 0);
       }
       if pp > 0 && pp < 120 && seen_cnt < 128 && is_mod_loaded(seen, seen_cnt, pt, pp) == 0 {
@@ -4983,20 +4893,20 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
               let mut cp = b_append_slice(cand, 0, dep_base, 0, dbl);
               cp = b_ch(cand, cp, '/');
               cp = b_append_slice(cand, cp, s, s2_start, s2_len);
-              cp = b_ch(cand, cp, '.'); cp = b_ch(cand, cp, 's'); cp = b_ch(cand, cp, 'n');
+              cp = b_append_cstr(cand, cp, ".sn");
               mem_set_u8(cand, cp, 0);
               nread = fs_read_bytes(cand, tmp, 8380000);
               if nread > 0 { cstr_copy(mod_path, cand); }
             } else {
               let mut cp1 = b_append_slice(cand, 0, dep_base, 0, dbl);
-              cp1 = b_ch(cand, cp1, '/'); cp1 = b_ch(cand, cp1, 'l'); cp1 = b_ch(cand, cp1, 'i'); cp1 = b_ch(cand, cp1, 'b');
-              cp1 = b_ch(cand, cp1, '.'); cp1 = b_ch(cand, cp1, 's'); cp1 = b_ch(cand, cp1, 'n');
+              cp1 = b_append_cstr(cand, cp1, "/lib.sn");
+
               mem_set_u8(cand, cp1, 0);
               nread = fs_read_bytes(cand, tmp, 8380000);
               if nread > 0 { cstr_copy(mod_path, cand); }
               if nread <= 0 {
                 let mut cp2 = b_append_slice(cand, 0, dep_base, 0, dbl);
-                cp2 = b_ch(cand, cp2, '.'); cp2 = b_ch(cand, cp2, 's'); cp2 = b_ch(cand, cp2, 'n');
+                cp2 = b_append_cstr(cand, cp2, ".sn");
                 mem_set_u8(cand, cp2, 0);
                 nread = fs_read_bytes(cand, tmp, 8380000);
                 if nread > 0 { cstr_copy(mod_path, cand); }
@@ -5066,8 +4976,11 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
   cfg_expand_source(c);
   mac_expand_source(c);
   if island_expand_source(c) != 0 { return 1; }
+  if ctfe_expand_source(c) != 0 { return 1; }
+  if effects_expand_source(c) != 0 { return 1; }
   async_expand_source(c);
   if gen_expand_source(c) != 0 { return 1; }
+  qspec_expand_source(c);
   return 0;
 }
 
@@ -5120,6 +5033,7 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
   cset(c, 1, n);
   load_uses(c, in_p);
   if cget(c, 30) != 0 { return 7; }
+  if cget(c, 183) == 1 && cget(c, 182) > 0 { cset(c, 30, 85); return 7; }
   if tr_on != 0 { cset(c, 193, sys_time_ms()); }
 
   if tokenize(c) != 0 { return 5; }
@@ -5224,87 +5138,87 @@ pub fn main() -> i32
     say_cli_help();
     return 2;
   }
-  if eq2(a1, 0, n1, '-', 'h') || eq6(a1, 0, n1, '-', '-', 'h', 'e', 'l', 'p') || eq4(a1, 0, n1, 'h', 'e', 'l', 'p') {
+  if eq_cstr(a1, 0, n1, "-h") || eq_cstr(a1, 0, n1, "--help") || eq_cstr(a1, 0, n1, "help") {
     say_cli_help();
     return 0;
   }
-  if eq2(a1, 0, n1, '-', 'v') || eq2(a1, 0, n1, '-', 'V') || (n1 == 9 && eq7(a1, 0, 7, '-', '-', 'v', 'e', 'r', 's', 'i') && ch_at(a1, 7) == 'o' && ch_at(a1, 8) == 'n') {
+  if eq_cstr(a1, 0, n1, "-v") || eq_cstr(a1, 0, n1, "-V") || eq_cstr(a1, 0, n1, "--version") {
     say_cli_version();
     return 0;
   }
-  if eq5(a1, 0, n1, 'b', 'u', 'i', 'l', 'd') {
+  if eq_cstr(a1, 0, n1, "build") {
     return cmd_build();
   }
-  if eq5(a1, 0, n1, 'c', 'h', 'e', 'c', 'k') {
+  if eq_cstr(a1, 0, n1, "check") {
     return cmd_check();
   }
-  if eq6(a1, 0, n1, 'v', 'e', 'r', 'i', 'f', 'y') {
+  if eq_cstr(a1, 0, n1, "verify") {
     return cmd_verify();
   }
-  if eq7(a1, 0, n1, 'b', 'i', 'n', 'd', 'g', 'e', 'n') {
+  if eq_cstr(a1, 0, n1, "bindgen") {
     return cmd_bindgen();
   }
-  if eq7(a1, 0, n1, 'c', 'i', 'm', 'p', 'o', 'r', 't') {
+  if eq_cstr(a1, 0, n1, "cimport") {
     return cmd_cimport();
   }
-  if n1 == 8 && ch_at(a1, 0) == 'r' && ch_at(a1, 1) == 's' && ch_at(a1, 2) == 'i' && ch_at(a1, 3) == 'm' && ch_at(a1, 4) == 'p' && ch_at(a1, 5) == 'o' && ch_at(a1, 6) == 'r' && ch_at(a1, 7) == 't' {
+  if eq_cstr(a1, 0, n1, "rsimport") {
     return cmd_rsimport();
   }
-  if n1 == 9 && ch_at(a1, 0) == 'c' && ch_at(a1, 1) == 'p' && ch_at(a1, 2) == 'p' && ch_at(a1, 3) == 'i' && ch_at(a1, 4) == 'm' && ch_at(a1, 5) == 'p' && ch_at(a1, 6) == 'o' && ch_at(a1, 7) == 'r' && ch_at(a1, 8) == 't' {
+  if eq_cstr(a1, 0, n1, "cppimport") {
     return cmd_cppimport();
   }
-  if eq3(a1, 0, n1, 'p', 'k', 'g') {
+  if eq_cstr(a1, 0, n1, "pkg") {
     return cmd_pkg();
   }
-  if eq4(a1, 0, n1, 'h', 'a', 's', 'h') {
+  if eq_cstr(a1, 0, n1, "hash") {
     return cmd_hash();
   }
-  if eq3(a1, 0, n1, 'l', 's', 'p') {
+  if eq_cstr(a1, 0, n1, "lsp") {
     return cmd_lsp();
   }
-  if eq3(a1, 0, n1, 'd', 'a', 'p') {
+  if eq_cstr(a1, 0, n1, "dap") {
     return cmd_dap();
   }
-  if eq3(a1, 0, n1, 'r', 'u', 'n') {
+  if eq_cstr(a1, 0, n1, "run") {
     return cmd_run();
   }
-  if eq4(a1, 0, n1, 'i', 'n', 'i', 't') {
+  if eq_cstr(a1, 0, n1, "init") {
     return cmd_init();
   }
-  if eq4(a1, 0, n1, 't', 'e', 's', 't') {
+  if eq_cstr(a1, 0, n1, "test") {
     return cmd_test();
   }
-  if eq4(a1, 0, n1, 'e', 'v', 'a', 'l') {
+  if eq_cstr(a1, 0, n1, "eval") {
     return cmd_eval();
   }
-  if eq4(a1, 0, n1, 'r', 'e', 'p', 'l') {
+  if eq_cstr(a1, 0, n1, "repl") {
     return cmd_repl();
   }
-  if eq6(a1, 0, n1, 'v', 'm', '-', 'r', 'p', 'c') {
+  if eq_cstr(a1, 0, n1, "vm-rpc") {
     return cmd_vm_rpc();
   }
-  if eq6(a1, 0, n1, 'e', 'v', 'o', 'l', 'v', 'e') {
+  if eq_cstr(a1, 0, n1, "evolve") {
     return cmd_evolve();
   }
-  if eq3(a1, 0, n1, 's', 'n', 'n') {
+  if eq_cstr(a1, 0, n1, "snn") {
     return cmd_snn();
   }
-  if eq3(a1, 0, n1, 'm', 'e', 'm') {
+  if eq_cstr(a1, 0, n1, "mem") {
     return cmd_mem();
   }
-  if eq5(a1, 0, n1, 'c', 'l', 'e', 'a', 'n') {
+  if eq_cstr(a1, 0, n1, "clean") {
     return cmd_clean();
   }
-  if eq5(a1, 0, n1, 'c', 'a', 'c', 'h', 'e') {
+  if eq_cstr(a1, 0, n1, "cache") {
     return cmd_cache();
   }
-  if eq7(a1, 0, n1, 'i', 'n', 's', 'p', 'e', 'c', 't') {
+  if eq_cstr(a1, 0, n1, "inspect") {
     return cmd_inspect();
   }
-  if eq5(a1, 0, n1, 't', 'r', 'a', 'c', 'e') {
+  if eq_cstr(a1, 0, n1, "trace") {
     return cmd_trace();
   }
-  if n1 == 9 && ch_at(a1, 0) == 'b' && ch_at(a1, 1) == 'o' && ch_at(a1, 2) == 'o' && ch_at(a1, 3) == 't' && ch_at(a1, 4) == 's' && ch_at(a1, 5) == 't' && ch_at(a1, 6) == 'r' && ch_at(a1, 7) == 'a' && ch_at(a1, 8) == 'p' {
+  if eq_cstr(a1, 0, n1, "bootstrap") {
     return cmd_bootstrap();
   }
 

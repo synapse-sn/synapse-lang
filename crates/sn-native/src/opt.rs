@@ -323,13 +323,13 @@ fn simplify_expr(e: MirExpr, bounds: &BoundsInfo) -> MirExpr {
                         return MirExpr::Call("shr".to_string(), vec![sl, MirExpr::Int(sh)]);
                     }
                 }
-                (MirBinOp::Rem, _, MirExpr::Int(k)) if bounds.is_non_neg(&sl) => {
-                    if pow2_shift(*k).is_some() {
-                        return MirExpr::Call(
-                            "bit_and".to_string(),
-                            vec![sl, MirExpr::Int(*k - 1)],
-                        );
-                    }
+                (MirBinOp::Rem, _, MirExpr::Int(k))
+                    if bounds.is_non_neg(&sl) && pow2_shift(*k).is_some() =>
+                {
+                    return MirExpr::Call(
+                        "bit_and".to_string(),
+                        vec![sl, MirExpr::Int(*k - 1)],
+                    );
                 }
                 _ => {}
             }
@@ -375,14 +375,13 @@ fn stmt_monotonically_inc(stmts: &[MirStmt], var: &str) -> bool {
                     return false;
                 }
             }
-            MirStmt::While { body, .. } => {
+            MirStmt::While { body, .. }
                 if !stmt_monotonically_inc(body, var)
                     && body
                         .iter()
-                        .any(|s| matches!(s, MirStmt::Assign { name, .. } if name == var))
-                {
-                    return false;
-                }
+                        .any(|s| matches!(s, MirStmt::Assign { name, .. } if name == var)) =>
+            {
+                return false;
             }
             _ => {}
         }
@@ -910,7 +909,7 @@ pub fn optimize_module(module: &MirModule) -> OptModule {
         }
 
         let mut non_zero_vars = HashSet::new();
-        for (var, _) in &bounds.num {
+        for var in bounds.num.keys() {
             if bounds.is_non_zero_var(var) {
                 non_zero_vars.insert(var.clone());
             }

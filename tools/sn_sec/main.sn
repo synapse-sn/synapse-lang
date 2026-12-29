@@ -1,0 +1,143 @@
+// Synapse Lang 공식 0-의존성 순수 .sn 보안 검사기 CLI (`sn-sec`, tools/sn_sec/main.sn)
+// - 빌드: snc build tools/sn_sec/main.sn --release -o build/sn-sec.exe
+// - 검증: snc verify tools/sn_sec/main.sn --strict --forbid-unsafe
+// - 사용:
+//   sn-sec [--strict] [--sarif <out.sarif>] [--list <manifest.txt>] [--bin <bin_path>] [file1 file2 ...]
+//   * 0-FFI / 0-shell / 0-unsafe: Windows PE64, Linux ELF64, ARM64, --vm, --sandbox 100% 동일 실행!
+
+use sn_sec_util;
+use rules_lang;
+use rules_web_ci;
+use rules_bin;
+use report_sarif;
+
+fn sec_scan_one_path(fc: i64, path: i64, plen: i64, force_bin: i64, io_buf: i64) -> i64 effects { fs_read, mem } {
+  if plen <= 0 { return 0; }
+  let fk = sec_classify_path(path, plen);
+  let n = fs_read_bytes(path, io_buf, SEC_MAX_FILE_BYTES);
+  if n <= 0 { return 0; }
+
+  // 확장자 또는 매직 바이트(MZ / \x7FELF / \0asm) 기반 바이너리 자동 판별
+  let is_magic_bin = n >= 4 && (
+    (mem_get_u8(io_buf, 0) == 'M' && mem_get_u8(io_buf, 1) == 'Z')
+    || (mem_get_u8(io_buf, 0) == 0x7F && mem_get_u8(io_buf, 1) == 'E' && mem_get_u8(io_buf, 2) == 'L' && mem_get_u8(io_buf, 3) == 'F')
+    || (mem_get_u8(io_buf, 0) == 0 && mem_get_u8(io_buf, 1) == 'a' && mem_get_u8(io_buf, 2) == 's' && mem_get_u8(io_buf, 3) == 'm')
+  );
+  if force_bin != 0 || fk == FK_BIN || is_magic_bin != 0 {
+    return sec_scan_binary(fc, path, plen, io_buf, n);
+  }
+  if fk == FK_UNKNOWN { return 0; }
+  mem_set_i64(fc, 14, mem_get_i64(fc, 14) + 1);
+  if sec_is_test_path(path, plen) != 0 { return 0; }
+
+  if fk == FK_SN {
+    sec_scan_sn_rules(fc, path, plen, io_buf, n);
+  }
+  sec_scan_web_ci_rules(fc, path, plen, fk, io_buf, n);
+  return 0;
+}
+
+fn sec_scan_manifest(fc: i64, list_path: i64, io_buf: i64) -> i64 effects { fs_read, mem } {
+  let mbuf = mem_alloc(1048576);
+  let mlen = fs_read_bytes(list_path, mbuf, 1048500);
+  let pbuf = mem_alloc(1024);
+  if mlen > 0 {
+    let mut pos = 0;
+    while pos < mlen {
+      let ls = pos;
+      let mut le = pos;
+      while le < mlen && mem_get_u8(mbuf, le) != '\n' { le = le + 1; }
+      let next_pos = le + 1;
+      if le > ls && mem_get_u8(mbuf, le - 1) == '\r' { le = le - 1; }
+      let mut cs = ls;
+      while cs < le && (mem_get_u8(mbuf, cs) == ' ' || mem_get_u8(mbuf, cs) == '\t') { cs = cs + 1; }
+      let mut ce = le;
+      while ce > cs && (mem_get_u8(mbuf, ce - 1) == ' ' || mem_get_u8(mbuf, ce - 1) == '\t') { ce = ce - 1; }
+      let plen = ce - cs;
+      if plen > 0 && plen < 1000 && mem_get_u8(mbuf, cs) != '#' {
+        let mut i = 0;
+        while i < plen { mem_set_u8(pbuf, i, mem_get_u8(mbuf, cs + i)); i = i + 1; }
+        mem_set_u8(pbuf, plen, 0);
+        sec_scan_one_path(fc, pbuf, plen, 0, io_buf);
+      }
+      pos = next_pos;
+    }
+  }
+  mem_free(pbuf);
+  mem_free(mbuf);
+  return 0;
+}
+
+fn sec_say_usage() -> i64 effects { io, mem } {
+  let msg = "sn-sec v6.2.0 (Synapse Lang 0-dep 보안 검사기)\n사용법: sn-sec [--strict] [--sarif <out.sarif>] [--list <manifest.txt>] [--bin <binary>] [files...]\n";
+  sys_write_buf(msg, sec_cstr_len(msg));
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, mem } {
+  let fc = sec_fc_new();
+  let io_buf = mem_alloc(SEC_MAX_FILE_BYTES + 16);
+  let arg = mem_alloc(1024);
+  let sarif_path = mem_alloc(1024);
+  let mut has_sarif = 0;
+  let mut strict_warn = 0;
+  let mut any_input = 0;
+  let mut show_help = 0;
+  let mut idx = 1;
+
+  while idx < 512 {
+    let al = cli_arg_copy(idx, arg, 1000);
+    if al <= 0 { break; }
+    mem_set_u8(arg, al, 0);
+    if sec_slice_eq(arg, 0, al, "--help") != 0 || sec_slice_eq(arg, 0, al, "-h") != 0 {
+      sec_say_usage();
+      show_help = 1;
+      break;
+    } else if sec_slice_eq(arg, 0, al, "--strict") != 0 {
+      strict_warn = 1;
+      idx = idx + 1;
+    } else if sec_slice_eq(arg, 0, al, "--sarif") != 0 {
+      idx = idx + 1;
+      let sl = cli_arg_copy(idx, sarif_path, 1000);
+      if sl > 0 { mem_set_u8(sarif_path, sl, 0); has_sarif = 1; }
+      idx = idx + 1;
+    } else if sec_slice_eq(arg, 0, al, "--list") != 0 {
+      idx = idx + 1;
+      let ll = cli_arg_copy(idx, arg, 1000);
+      if ll > 0 { mem_set_u8(arg, ll, 0); sec_scan_manifest(fc, arg, io_buf); any_input = 1; }
+      idx = idx + 1;
+    } else if sec_slice_eq(arg, 0, al, "--bin") != 0 {
+      idx = idx + 1;
+      let bl = cli_arg_copy(idx, arg, 1000);
+      if bl > 0 { mem_set_u8(arg, bl, 0); sec_scan_one_path(fc, arg, bl, 1, io_buf); any_input = 1; }
+      idx = idx + 1;
+    } else {
+      sec_scan_one_path(fc, arg, al, 0, io_buf);
+      any_input = 1;
+      idx = idx + 1;
+    }
+  }
+
+  let mut exit_code = 0;
+  if show_help != 0 {
+    exit_code = 0;
+  } else if any_input == 0 {
+    sec_say_usage();
+  } else {
+    sec_print_report(fc);
+    if has_sarif != 0 {
+      sec_write_sarif(fc, sarif_path);
+    }
+    let errs = mem_get_i64(fc, 2);
+    let warns = mem_get_i64(fc, 3);
+    if errs > 0 || (strict_warn != 0 && warns > 0) {
+      exit_code = 2;
+    }
+  }
+
+  mem_free(sarif_path);
+  mem_free(arg);
+  mem_free(io_buf);
+  sec_fc_free(fc);
+  return exit_code;
+}

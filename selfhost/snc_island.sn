@@ -53,8 +53,8 @@ pub fn island_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
       if sk != i { i = sk; continue; }
     }
     if ch == '@' {
-      if i + 8 <= n && eq7(s, i + 1, 7, 'a', 'c', 'y', 'c', 'l', 'i', 'c') { return 1; }
-      if i + 5 <= n && eq4(s, i + 1, 4, 'f', 'b', 'i', 'p') { return 1; }
+      if i + 8 <= n && eq_cstr(s, i + 1, 7, "acyclic") { return 1; }
+      if i + 5 <= n && eq_cstr(s, i + 1, 4, "fbip") { return 1; }
     }
     if ch == 'i' && tr_match_kw(s, n, i, "island") != 0 {
       let j = tr_skip_ws(s, n, i + 6);
@@ -160,7 +160,7 @@ fn isl_collect_structs(ic: i64) -> i64 effects { mem } {
     let sk = isl_skip_str_or_comment(s, n, i);
     if sk != i { i = sk; continue; }
     let ch = mem_get_u8(s, i);
-    if ch == '@' && i + 8 <= n && eq7(s, i + 1, 7, 'a', 'c', 'y', 'c', 'l', 'i', 'c') {
+    if ch == '@' && i + 8 <= n && eq_cstr(s, i + 1, 7, "acyclic") {
       pending_acyc = 1;
       i = i + 8;
       continue;
@@ -398,21 +398,17 @@ fn isl_emit_gcreg_helper(ic: i64, sidx: i64) -> i64 effects { mem } {
   let mut hp = mem_get_i64(ic, 14);
   hp = b_append_cstr(hbuf, hp, "\nfn __sn_gcreg_");
   hp = b_append_slice(hbuf, hp, s, snp, snl);
-  hp = b_append_cstr(hbuf, hp, "(dom: i64, cap: i64) -> i64 effects { mem, gc } {\n  let sid = gcdom_register_type(dom, cap, ");
-  hp = b_append_u64(hbuf, hp, fcnt * 8);
+  hp = e_su(hbuf, hp, "(dom: i64, cap: i64) -> i64 effects { mem, gc } {\n  let sid = gcdom_register_type(dom, cap, ", fcnt * 8);
   hp = b_append_cstr(hbuf, hp, ");\n");
   let mut fi = 0;
   while fi < fcnt && fi < 60 {
     if bit_and(gmask, shl(1, fi)) != 0 {
-      hp = b_append_cstr(hbuf, hp, "  gcdom_add_edge_field(dom, sid, ");
-      hp = b_append_u64(hbuf, hp, fi);
+      hp = e_su(hbuf, hp, "  gcdom_add_edge_field(dom, sid, ", fi);
       hp = b_append_cstr(hbuf, hp, ");\n");
     }
     if bit_and(dmask, shl(1, fi)) != 0 && fi + 1 < fcnt {
-      hp = b_append_cstr(hbuf, hp, "  gcdom_add_dyn_edge_field(dom, sid, ");
-      hp = b_append_u64(hbuf, hp, fi);
-      hp = b_append_cstr(hbuf, hp, ", ");
-      hp = b_append_u64(hbuf, hp, fi + 1);
+      hp = e_su(hbuf, hp, "  gcdom_add_dyn_edge_field(dom, sid, ", fi);
+      hp = e_su(hbuf, hp, ", ", fi + 1);
       hp = b_append_cstr(hbuf, hp, ");\n");
     }
     fi = fi + 1;
@@ -460,8 +456,7 @@ fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 
         if kd == 1 { op = b_append_cstr(out, op, "cslab_unpin(__sn_gp_s"); }
         else { op = b_append_cstr(out, op, "gcdom_unpin(__sn_gp_s"); }
         op = b_append_u64(out, op, uid);
-        op = b_append_cstr(out, op, ", __sn_gp_h");
-        op = b_append_u64(out, op, uid);
+        op = e_su(out, op, ", __sn_gp_h", uid);
         op = b_append_cstr(out, op, "); ");
       }
     }
@@ -496,11 +491,11 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
     let ch = mem_get_u8(s, i);
 
     // 1) @acyclic / @fbip 검증 후 어트리뷰트 제거
-    if ch == '@' && i + 8 <= end && eq7(s, i + 1, 7, 'a', 'c', 'y', 'c', 'l', 'i', 'c') {
+    if ch == '@' && i + 8 <= end && eq_cstr(s, i + 1, 7, "acyclic") {
       i = i + 8;
       continue;
     }
-    if ch == '@' && i + 5 <= end && eq4(s, i + 1, 4, 'f', 'b', 'i', 'p') {
+    if ch == '@' && i + 5 <= end && eq_cstr(s, i + 1, 4, "fbip") {
       if isl_verify_fbip_fn(s, end, i + 5) != 0 {
         mem_set_i64(ic, 18, 94);
         break;
@@ -648,19 +643,16 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
           let bend = tr_skip_balanced(s, end, kb, '{', '}');
           let uid = mem_get_i64(ic, 21);
           mem_set_i64(ic, 21, uid + 1);
-          op = b_append_cstr(out, op, "if 1 != 0 { let __sn_gp_s");
-          op = b_append_u64(out, op, uid);
+          op = e_su(out, op, "if 1 != 0 { let __sn_gp_s", uid);
           op = b_append_cstr(out, op, " = ");
           op = b_append_slice(out, op, s, j + 1, c1 - (j + 1));
-          op = b_append_cstr(out, op, "; let __sn_gp_h");
-          op = b_append_u64(out, op, uid);
+          op = e_su(out, op, "; let __sn_gp_h", uid);
           op = b_append_cstr(out, op, " = ");
           op = b_append_slice(out, op, s, c1 + 1, (pend - 1) - (c1 + 1));
           if is_dom_pin != 0 { op = b_append_cstr(out, op, "; gcdom_pin(__sn_gp_s"); }
           else { op = b_append_cstr(out, op, "; cslab_pin(__sn_gp_s"); }
           op = b_append_u64(out, op, uid);
-          op = b_append_cstr(out, op, ", __sn_gp_h");
-          op = b_append_u64(out, op, uid);
+          op = e_su(out, op, ", __sn_gp_h", uid);
           op = b_append_cstr(out, op, "); ");
           mem_set_i64(stk_p, stk_d, 0);
           mem_set_i64(stk_l, stk_d, 0);
@@ -672,8 +664,7 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
           if is_dom_pin != 0 { op = b_append_cstr(out, op, " gcdom_unpin(__sn_gp_s"); }
           else { op = b_append_cstr(out, op, " cslab_unpin(__sn_gp_s"); }
           op = b_append_u64(out, op, uid);
-          op = b_append_cstr(out, op, ", __sn_gp_h");
-          op = b_append_u64(out, op, uid);
+          op = e_su(out, op, ", __sn_gp_h", uid);
           op = b_append_cstr(out, op, "); }");
           i = bend;
           continue;
@@ -732,7 +723,7 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
                 arg_e = ap_end - 1;
                 sp_a = ap_end;
               }
-              if hl == 5 && eq5(s, hp, 5, 'M', 'e', 'm', 'F', 's') {
+              if hl == 5 && eq_cstr(s, hp, 5, "MemFs") {
                 op = b_append_cstr(out, op, "prov_set_memfs(");
                 op = b_append_slice(out, op, s, pnp, pnl);
                 if arg_s >= 0 && arg_e > arg_s {
@@ -742,7 +733,7 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
                 } else {
                   op = b_append_cstr(out, op, ", memfs_new(), 1); ");
                 }
-              } else if hl == 9 && eq4(s, hp, 4, 'M', 'o', 'c', 'k') && eq5(s, hp + 4, 5, 'C', 'l', 'o', 'c', 'k') {
+              } else if hl == 9 && eq_cstr(s, hp, 4, "Mock") && eq_cstr(s, hp + 4, 5, "Clock") {
                 op = b_append_cstr(out, op, "prov_set_clock(");
                 op = b_append_slice(out, op, s, pnp, pnl);
                 if arg_s >= 0 && arg_e > arg_s {
@@ -752,14 +743,14 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
                 } else {
                   op = b_append_cstr(out, op, ", clock_mock_new(0), 1); ");
                 }
-              } else if hl == 11 && eq4(s, hp, 4, 'M', 'o', 'c', 'k') && eq7(s, hp + 4, 7, 'C', 'l', 'o', 'c', 'k', 'A', 't') {
+              } else if hl == 11 && eq_cstr(s, hp, 4, "Mock") && eq_cstr(s, hp + 4, 7, "ClockAt") {
                 op = b_append_cstr(out, op, "prov_set_clock(");
                 op = b_append_slice(out, op, s, pnp, pnl);
                 op = b_append_cstr(out, op, ", clock_mock_new(");
                 if arg_s >= 0 && arg_e > arg_s { op = b_append_slice(out, op, s, arg_s, arg_e - arg_s); }
                 else { op = b_ch(out, op, '0'); }
                 op = b_append_cstr(out, op, "), 1); ");
-              } else if hl == 12 && eq4(s, hp, 4, 'H', 't', 't', 'p') && eq4(s, hp + 4, 4, 'L', 'o', 'o', 'p') && eq4(s, hp + 8, 4, 'b', 'a', 'c', 'k') {
+              } else if hl == 12 && eq_cstr(s, hp, 4, "Http") && eq_cstr(s, hp + 4, 4, "Loop") && eq_cstr(s, hp + 8, 4, "back") {
                 op = b_append_cstr(out, op, "prov_set_http(");
                 op = b_append_slice(out, op, s, pnp, pnl);
                 if arg_s >= 0 && arg_e > arg_s {
@@ -769,7 +760,7 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
                 } else {
                   op = b_append_cstr(out, op, ", loopback_new(), 1); ");
                 }
-              } else if hl == 6 && eq6(s, hp, 6, 'C', 'u', 's', 't', 'o', 'm') && arg_s >= 0 && arg_e > arg_s {
+              } else if hl == 6 && eq_cstr(s, hp, 6, "Custom") && arg_s >= 0 && arg_e > arg_s {
                 op = b_append_cstr(out, op, "prov_set_custom(");
                 op = b_append_slice(out, op, s, pnp, pnl);
                 op = b_append_cstr(out, op, ", ");
@@ -938,7 +929,7 @@ pub fn cmd_mem() -> i64 effects { io, fs_read, mem } {
   let path = mem_alloc(1024);
   let mut json_mode = 0;
   let mut arg_i = 3;
-  if sl > 0 && !eq7(sub, 0, sl, 'p', 'r', 'o', 'f', 'i', 'l', 'e') {
+  if sl > 0 && !eq_cstr(sub, 0, sl, "profile") {
     cli_arg_copy(2, path, 1020);
     arg_i = 3;
   } else {
@@ -951,7 +942,7 @@ pub fn cmd_mem() -> i64 effects { io, fs_read, mem } {
     arg_i = 4;
   }
   let flg = mem_alloc(64);
-  if cli_arg_copy(arg_i, flg, 60) > 0 && eq6(flg, 0, cstr_len(flg), '-', '-', 'j', 's', 'o', 'n') {
+  if cli_arg_copy(arg_i, flg, 60) > 0 && eq_cstr(flg, 0, cstr_len(flg), "--json") {
     json_mode = 1;
   }
   mem_free(flg);
@@ -977,8 +968,8 @@ pub fn cmd_mem() -> i64 effects { io, fs_read, mem } {
     mp = b_append_cstr(msg, mp, path);
     mp = b_append_cstr(msg, mp, "\",\"functions\":[");
   } else {
-    mp = b_append_cstr(msg, mp, "[snc mem profile] OWN-ISLAND 5-Tier + SNN v4.0 Allocation Advisor\n");
-    mp = b_append_cstr(msg, mp, "file="); mp = b_append_cstr(msg, mp, path); mp = b_ch(msg, mp, '\n');
+    mp = b_append_cstr(msg, mp, "[snc mem profile] OWN-ISLAND 5-Tier + SNN v4.0 Allocation Advisor\nfile=");
+ mp = b_append_cstr(msg, mp, path); mp = b_ch(msg, mp, '\n');
   }
 
   let mut fn_cnt = 0;
@@ -1084,20 +1075,20 @@ pub fn cmd_mem() -> i64 effects { io, fs_read, mem } {
               if fn_cnt > 0 { mp = b_ch(msg, mp, ','); }
               mp = b_append_cstr(msg, mp, "{\"fn\":\"");
               mp = b_append_slice(msg, mp, buf, fnp, fnl);
-              mp = b_append_cstr(msg, mp, "\",\"tier\":"); mp = b_append_u64(msg, mp, tier);
+              mp = e_su(msg, mp, "\",\"tier\":", tier);
               mp = b_append_cstr(msg, mp, ",\"label\":\""); mp = b_append_cstr(msg, mp, tier_lbl);
-              mp = b_append_cstr(msg, mp, "\",\"raw_allocs\":"); mp = b_append_u64(msg, mp, raw_allocs);
-              mp = b_append_cstr(msg, mp, ",\"loops\":"); mp = b_append_u64(msg, mp, loop_cnt);
-              mp = b_append_cstr(msg, mp, ",\"snn_hot_q16\":"); mp = b_append_u64(msg, mp, hot_q16);
+              mp = e_su(msg, mp, "\",\"raw_allocs\":", raw_allocs);
+              mp = e_su(msg, mp, ",\"loops\":", loop_cnt);
+              mp = e_su(msg, mp, ",\"snn_hot_q16\":", hot_q16);
               mp = b_append_cstr(msg, mp, ",\"advice\":\""); mp = b_append_cstr(msg, mp, advice);
               mp = b_append_cstr(msg, mp, "\"}");
             } else {
               mp = b_append_cstr(msg, mp, "  fn ");
               mp = b_append_slice(msg, mp, buf, fnp, fnl);
               mp = b_append_cstr(msg, mp, " | "); mp = b_append_cstr(msg, mp, tier_lbl);
-              mp = b_append_cstr(msg, mp, " | allocs="); mp = b_append_u64(msg, mp, raw_allocs);
-              mp = b_append_cstr(msg, mp, " loops="); mp = b_append_u64(msg, mp, loop_cnt);
-              mp = b_append_cstr(msg, mp, " snn_hot="); mp = b_append_u64(msg, mp, hot_q16);
+              mp = e_su(msg, mp, " | allocs=", raw_allocs);
+              mp = e_su(msg, mp, " loops=", loop_cnt);
+              mp = e_su(msg, mp, " snn_hot=", hot_q16);
               mp = b_append_cstr(msg, mp, " | "); mp = b_append_cstr(msg, mp, advice);
               mp = b_ch(msg, mp, '\n');
             }
@@ -1114,8 +1105,7 @@ pub fn cmd_mem() -> i64 effects { io, fs_read, mem } {
   if json_mode != 0 {
     mp = b_append_cstr(msg, mp, "]}\n");
   } else {
-    mp = b_append_cstr(msg, mp, "[snc mem profile] analyzed_fns=");
-    mp = b_append_u64(msg, mp, fn_cnt);
+    mp = e_su(msg, mp, "[snc mem profile] analyzed_fns=", fn_cnt);
     mp = b_ch(msg, mp, '\n');
   }
   say_buf(msg, mp);

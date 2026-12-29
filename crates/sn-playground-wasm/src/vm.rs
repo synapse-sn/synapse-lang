@@ -35,7 +35,8 @@ impl Value {
         match self {
             Value::Int(v) => *v,
             Value::Float(f) => f.to_bits() as i64,
-            Value::Bool(b) => if *b { 1 } else { 0 },
+            Value::Bool(true) => 1,
+            Value::Bool(false) => 0,
             _ => 0,
         }
     }
@@ -44,7 +45,8 @@ impl Value {
         match self {
             Value::Float(f) => *f,
             Value::Int(v) => f64::from_bits(*v as u64),
-            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+            Value::Bool(true) => 1.0,
+            Value::Bool(false) => 0.0,
             _ => 0.0,
         }
     }
@@ -53,7 +55,8 @@ impl Value {
         match self {
             Value::Float(f) => *f,
             Value::Int(v) => *v as f64,
-            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+            Value::Bool(true) => 1.0,
+            Value::Bool(false) => 0.0,
             _ => 0.0,
         }
     }
@@ -1034,7 +1037,7 @@ impl<'a> SandboxVm<'a> {
                 bytes: self.consts_bytes,
             };
 
-            let mut arg_iter = args.into_iter().zip(arg_bytes.into_iter());
+            let mut arg_iter = args.into_iter().zip(arg_bytes);
             let mut remaining_arg_bytes = total_arg_bytes;
             let mut bind_err: Option<VmTrap> = None;
             for param in &func.params {
@@ -1390,7 +1393,7 @@ impl<'a> SandboxVm<'a> {
                             MatchPattern::EnumVariant { enum_name, variant, bindings },
                             Value::Enum { enum_name: se, variant: sv, fields },
                         ) => {
-                            let name_ok = enum_name.as_deref().map_or(true, |e| e == se);
+                            let name_ok = enum_name.as_deref().is_none_or(|e| e == se);
                             if name_ok && variant == sv {
                                 for (idx, b) in bindings.iter().enumerate() {
                                     if let Some(fv) = fields.get(idx) {
@@ -1980,7 +1983,7 @@ impl<'a> SandboxVm<'a> {
             bytes: captures_bytes,
         };
 
-        let mut arg_iter = args.into_iter().zip(arg_bytes.into_iter());
+        let mut arg_iter = args.into_iter().zip(arg_bytes);
         let mut remaining_arg_bytes = total_arg_bytes;
         for p in params {
             let (val, vb) = arg_iter.next().unwrap_or((Value::Int(0), 0));

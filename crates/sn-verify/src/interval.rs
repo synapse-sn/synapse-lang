@@ -71,18 +71,22 @@ impl Interval {
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn add(self, rhs: Self) -> Self {
         Self::checked_i64_range(self.min.saturating_add(rhs.min), self.max.saturating_add(rhs.max))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(self, rhs: Self) -> Self {
         Self::checked_i64_range(self.min.saturating_sub(rhs.max), self.max.saturating_sub(rhs.min))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn neg(self) -> Self {
         Self::checked_i64_range(self.max.saturating_neg(), self.min.saturating_neg())
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
         let c1 = self.min.saturating_mul(rhs.min);
         let c2 = self.min.saturating_mul(rhs.max);
@@ -91,6 +95,7 @@ impl Interval {
         Self::checked_i64_range(c1.min(c2).min(c3.min(c4)), c1.max(c2).max(c3.max(c4)))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn div(self, rhs: Self) -> Result<Self, &'static str> {
         if rhs.contains_zero() {
             return Err("0 나눗셈 가능성이 정적으로 배제되지 않았습니다.");
@@ -109,6 +114,7 @@ impl Interval {
         ))
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn rem(self, rhs: Self) -> Result<Self, &'static str> {
         if rhs.contains_zero() {
             return Err("0 나머지(%) 연산 가능성이 정적으로 배제되지 않았습니다.");

@@ -1,0 +1,119 @@
+// Synapse Lang v6.2 Phase 2 통합 테스트: const fn CTFE (via snc_vm) & quick-specialize
+// 검증 항목:
+//  1) const fn 순수 컴파일 타임 스칼라 평가 (재귀 fib, 루프 crc32_entry, 상수 연쇄 참조)
+//  2) const_table(256, crc32_entry) 256-엔트리 .rodata / WASM Data Section LUT (0-초기화)
+//  3) const_table(16, make_f64_lut) f64 IEEE-754 비트-정확 CTFE LUT + 스칼라 f64 CTFE
+//  4) quick-specialize: map_with / reduce_with 고차 함수의 fn_addr(g) 상수 전문화 -> 직접 호출·인라인·벡터화
+
+const fn crc32_entry(n: i64) -> i64 effects { pure } {
+  let mut c = n;
+  let mut k = 0;
+  while k < 8 {
+    if bit_and(c, 1) != 0 {
+      c = bit_xor(shr(c, 1), 0xEDB88320);
+    } else {
+      c = shr(c, 1);
+    }
+    k = k + 1;
+  }
+  return c;
+}
+
+const fn fib_ctfe(n: i64) -> i64 effects { pure } {
+  if n <= 1 { return n; }
+  return fib_ctfe(n - 1) + fib_ctfe(n - 2);
+}
+
+const fn make_f64_sq(i: i64) -> f64 effects { pure } {
+  let x = f64_from_i64(i + 1);
+  return f64_add(f64_mul(x, x), 0.5);
+}
+
+const CRC_MAGIC: i64 = crc32_entry(42);
+const FIB_15: i64 = fib_ctfe(15);
+const CHAINED_C: i64 = FIB_15 * 2 + 10;
+const F64_CTFE_VAL: f64 = make_f64_sq(4);
+const CRC_LUT: [i64; 256] = const_table(256, crc32_entry);
+const SQ_F64_LUT: [f64; 16] = const_table(16, make_f64_sq);
+
+// quick-specialize 대상 고차 함수들
+fn xform_affine(x: i64) -> i64 effects { pure } {
+  return x * 3 + 7;
+}
+
+fn xform_sq(x: i64) -> i64 effects { pure } {
+  return x * x + 1;
+}
+
+fn add_acc(acc: i64, x: i64) -> i64 effects { pure } {
+  return acc + x * 2;
+}
+
+fn map_with(dst: i64, src: i64, n: i64, f: i64) -> i64 effects { mem, ffi } {
+  let mut i = 0;
+  while i < n {
+    let v = mem_get_i64(src, i);
+    mem_set_i64(dst, i, dll_call1(f, v));
+    i = i + 1;
+  }
+  return n;
+}
+
+fn reduce_with(src: i64, n: i64, init: i64, f: i64) -> i64 effects { mem, ffi } {
+  let mut acc = init;
+  let mut i = 0;
+  while i < n {
+    acc = dll_call2(f, acc, mem_get_i64(src, i));
+    i = i + 1;
+  }
+  return acc;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) 스칼라 CTFE 검증: fib(15)=610, CHAINED_C=1230, CRC_MAGIC == crc32_entry(42)
+  if FIB_15 != 610 || CHAINED_C != 1230 { print_i64(2001); return 1; }
+  if CRC_MAGIC != crc32_entry(42) { print_i64(2002); return 2; }
+
+  // 2) 256-엔트리 CRC_LUT 비트-정확 검증 (인덱스 문법 + bare 포인터 접근 모두)
+  let mut i = 0;
+  while i < 256 {
+    let expected = crc32_entry(i);
+    if CRC_LUT[i] != expected { print_i64(2003); return 3; }
+    if mem_get_i64(CRC_LUT, i) != expected { print_i64(2004); return 4; }
+    i = i + 1;
+  }
+
+  // 3) f64 스칼라 & 16-엔트리 f64 LUT 비트-정확 검증 (4+1)^2 + 0.5 = 25.5
+  if f64_to_i64(f64_mul(F64_CTFE_VAL, 10.0)) != 255 { print_i64(2005); return 5; }
+  if f64_to_i64(f64_mul(SQ_F64_LUT[4], 10.0)) != 255 { print_i64(2006); return 6; }
+  if f64_to_i64(f64_mul(SQ_F64_LUT[15], 10.0)) != 2565 { print_i64(2007); return 7; }
+
+  // 4) quick-specialize 고차 함수 검증 (map_with x2 + reduce_with + 동일 캐시 재사용)
+  let n = 64;
+  let src = mem_alloc(n * 8);
+  let dst = mem_alloc(n * 8);
+  i = 0;
+  while i < n { mem_set_i64(src, i, i + 1); i = i + 1; }
+  map_with(dst, src, n, fn_addr(xform_affine));
+  // sum_{k=1..64} (3k + 7) = 3 * 2080 + 448 = 6688
+  let mut s1 = 0;
+  i = 0;
+  while i < n { s1 = s1 + mem_get_i64(dst, i); i = i + 1; }
+  if s1 != 6688 { mem_free(src); mem_free(dst); print_i64(2008); return 8; }
+
+  // 캐시 재사용 (같은 (map_with, 3, xform_affine)) + 다른 콜백 (xform_sq)
+  map_with(dst, src, n, fn_addr(xform_sq));
+  // sum_{k=1..64} (k^2 + 1) = 64*65*129/6 + 64 = 89440 + 64 = 89504
+  let mut s2 = 0;
+  i = 0;
+  while i < n { s2 = s2 + mem_get_i64(dst, i); i = i + 1; }
+  if s2 != 89504 { mem_free(src); mem_free(dst); print_i64(2009); return 9; }
+
+  // reduce_with(src, 64, 100, fn_addr(add_acc)) = 100 + 2 * 2080 = 4260
+  let r3 = reduce_with(src, n, 100, fn_addr(add_acc));
+  mem_free(src); mem_free(dst);
+  if r3 != 4260 { print_i64(2010); return 10; }
+
+  print_i64(0);
+  return 0;
+}

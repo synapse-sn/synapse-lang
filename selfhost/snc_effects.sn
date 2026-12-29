@@ -1,0 +1,828 @@
+// Synapse Lang v6.2 재개 가능 1급 대수적 이펙트 전처리기 (selfhost/snc_effects.sn)
+// - Blood식 1급 Algebraic Effects: effect / eff fn / perform / handle / resume / resume_clone / abort
+// - snc_async.sn의 스택리스 상태 머신 파서(async_parse_stmts) 및 차용 가드(async_check_borrow_across_mode) 공용 재사용!
+// - 정적 안전 가드: E97(미처리 이펙트), E98(perform 경계 차용), E99(선형 k 이중 재개)
+
+pub fn e_su(o: i64, p: i64, c: i64, u: i64) -> i64 effects { mem } { return b_append_u64(o, b_append_cstr(o, p, c), u); }
+pub fn eff_skip_lc(s: i64, n: i64, i: i64) -> i64 effects { mem } {
+  let ch = mem_get_u8(s, i);
+  if ch == '"' {
+    let mut k = i + 1;
+    while k < n && mem_get_u8(s, k) != '"' { if mem_get_u8(s, k) == '\\' { k = k + 1; } k = k + 1; }
+    if k < n { return k + 1; }
+    return n;
+  }
+  if ch == '\'' && i + 3 < n && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' { return i + 4; }
+  if ch == '\'' && i + 2 < n && mem_get_u8(s, i + 1) != '\\' && mem_get_u8(s, i + 1) != '\n' && mem_get_u8(s, i + 2) == '\'' { return i + 3; }
+  if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+    let mut k = i + 2; while k < n && mem_get_u8(s, k) != '\n' { k = k + 1; } return k;
+  }
+  if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '*' {
+    let mut k = i + 2;
+    while k + 1 < n && !(mem_get_u8(s, k) == '*' && mem_get_u8(s, k + 1) == '/') { k = k + 1; }
+    if k + 1 < n { return k + 2; }
+    return n;
+  }
+  return -1;
+}
+
+pub fn eff_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    let sk = eff_skip_lc(s, n, i);
+    if sk >= 0 { i = sk; continue; }
+    let ch = mem_get_u8(s, i);
+    if ch == 'e' && tr_match_kw(s, n, i, "effect") != 0 {
+      if tr_skip_ws(s, n, i + 6) < n && tr_is_id_ch(mem_get_u8(s, tr_skip_ws(s, n, i + 6))) != 0 { return 1; }
+      i = i + 6;
+    } else if ch == 'e' && tr_match_kw(s, n, i, "eff") != 0 {
+      if tr_match_kw(s, n, tr_skip_ws(s, n, i + 3), "fn") != 0 { return 1; }
+      i = i + 3;
+    } else if ch == 'h' && tr_match_kw(s, n, i, "handle") != 0 {
+      let j = tr_skip_ws(s, n, i + 6);
+      if j < n && mem_get_u8(s, j) == '{' { return 1; }
+      i = i + 6;
+    } else if ch == 'p' && tr_match_kw(s, n, i, "perform") != 0 { return 1; }
+    else { i = i + 1; }
+  }
+  return 0;
+}
+
+fn eff_pad_nl(out: i64, op_in: i64, op_cur: i64, s: i64, src_s: i64, src_e: i64) -> i64 effects { mem } {
+  let mut onl = 0; let mut k = src_s;
+  while k < src_e { if mem_get_u8(s, k) == '\n' { onl = onl + 1; } k = k + 1; }
+  let mut enl = 0; let mut oi = op_in;
+  while oi < op_cur { if mem_get_u8(out, oi) == '\n' { enl = enl + 1; } oi = oi + 1; }
+  let mut op = op_cur;
+  while enl < onl { op = b_ch(out, op, '\n'); enl = enl + 1; }
+  return op;
+}
+
+fn eff_trim(s: i64, st: i64, en0: i64) -> i64 effects { mem } {
+  let mut en = en0;
+  while en > st {
+    let ch = mem_get_u8(s, en - 1);
+    if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' { en = en - 1; } else { break; }
+  }
+  return en;
+}
+
+pub fn eff_find_id(s: i64, pa: i64, la: i64, cnt: i64, p: i64, l: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(pa, i), mem_get_i64(la, i), p, l) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn eff_find_op(ec: i64, ep: i64, el: i64, np: i64, nl: i64) -> i64 effects { mem } {
+  let s = mem_get_i64(ec, 0); let cnt = mem_get_i64(ec, 11);
+  let oep = mem_get_i64(ec, 5); let oel = mem_get_i64(ec, 6);
+  let onp = mem_get_i64(ec, 7); let onl = mem_get_i64(ec, 8);
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(oep, i), mem_get_i64(oel, i), ep, el)
+      && eq_slice(s, mem_get_i64(onp, i), mem_get_i64(onl, i), np, nl) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn eff_split_args(s: i64, par_s: i64, par_e: i64, as_a: i64, ae_a: i64) -> i64 effects { mem } {
+  let mut cnt = 0; let mut cur = tr_skip_ws(s, par_e - 1, par_s + 1);
+  if cur >= par_e - 1 { return 0; }
+  let mut seg = cur; let mut pd = 0;
+  while cur < par_e - 1 {
+    let sk = eff_skip_lc(s, par_e - 1, cur);
+    if sk >= 0 { cur = sk; continue; }
+    let ch = mem_get_u8(s, cur);
+    if ch == '(' || ch == '{' || ch == '[' { pd = pd + 1; }
+    else if ch == ')' || ch == '}' || ch == ']' { if pd > 0 { pd = pd - 1; } }
+    else if ch == ',' && pd == 0 {
+      if cnt < 8 { mem_set_i64(as_a, cnt, seg); mem_set_i64(ae_a, cnt, eff_trim(s, seg, cur)); }
+      cnt = cnt + 1; seg = tr_skip_ws(s, par_e - 1, cur + 1); cur = seg; continue;
+    }
+    cur = cur + 1;
+  }
+  let se = eff_trim(s, seg, par_e - 1);
+  if se > seg {
+    if cnt < 8 { mem_set_i64(as_a, cnt, seg); mem_set_i64(ae_a, cnt, se); }
+    cnt = cnt + 1;
+  }
+  return cnt;
+}
+
+fn eff_parse_clause(ec: i64, s: i64, k_in: i64, lim: i64, osm: i64, oum: i64) -> i64 effects { mem } {
+  let mut k = k_in; let mut sm = 0; let mut um = 0;
+  let pb = mem_alloc(16); let lb = mem_alloc(16);
+  while k < lim && mem_get_u8(s, k) != '{' {
+    if tr_match_kw(s, lim, k, "effects") != 0 {
+      while k < lim && mem_get_u8(s, k) != '{' { k = k + 1; }
+      if k < lim {
+        let eb = tr_skip_balanced(s, lim, k, '{', '}');
+        let mut ek = k + 1;
+        while ek < eb - 1 {
+          ek = tr_skip_ws(s, eb - 1, ek); if ek >= eb - 1 { break; }
+          let ek2 = tr_read_id(s, eb - 1, ek, pb, lb);
+          let ip = mem_get_i64(pb, 0); let il = mem_get_i64(lb, 0);
+          if il > 0 {
+            let sb = match_id_tbl(s, ip, il, "io=2|fs_read=4|fs_write=8|shell=16|ffi=32|mem=64");
+            if sb != 0 { sm = bit_or(sm, sb); }
+            else {
+              let ei = eff_find_id(s, mem_get_i64(ec, 2), mem_get_i64(ec, 3), mem_get_i64(ec, 4), ip, il);
+              if ei >= 0 && ei < 60 { um = bit_or(um, shl(1, ei)); }
+            }
+            ek = ek2;
+          } else { ek = ek + 1; }
+        }
+        k = eb;
+      }
+    } else if tr_match_kw(s, lim, k, "requires") != 0 || tr_match_kw(s, lim, k, "ensures") != 0 {
+      while k < lim && mem_get_u8(s, k) != '{' { k = k + 1; }
+      if k < lim { k = tr_skip_balanced(s, lim, k, '{', '}'); }
+    } else { k = k + 1; }
+  }
+  mem_set_i64(osm, 0, sm); mem_set_i64(oum, 0, um);
+  mem_free(pb); mem_free(lb);
+  return k;
+}
+
+fn eff_count_resume(s: i64, bs: i64, be: i64, kp: i64, kl: i64, vbox: i64) -> i64 effects { mem } {
+  let mut seq = 0; let mut k = bs;
+  let pb = mem_alloc(16); let lb = mem_alloc(16);
+  while k < be && mem_get_i64(vbox, 0) < 0 {
+    let sk = eff_skip_lc(s, be, k);
+    if sk >= 0 { k = sk; continue; }
+    if tr_match_kw(s, be, k, "while") != 0 || tr_match_kw(s, be, k, "for") != 0 {
+      let ce = async_scan_to_delim(s, be, k + 3, '{');
+      if ce < be && mem_get_u8(s, ce) == '{' {
+        let le = tr_skip_balanced(s, be, ce, '{', '}');
+        if eff_count_resume(s, ce + 1, le - 1, kp, kl, vbox) > 0 && mem_get_i64(vbox, 0) < 0 {
+          mem_set_i64(vbox, 0, k);
+        }
+        k = le; continue;
+      }
+    }
+    if tr_match_kw(s, be, k, "if") != 0 {
+      let mut cur_if = k; let mut cm = 0; let mut ek = k; let mut done_if = 0;
+      while done_if == 0 && cur_if < be && mem_get_i64(vbox, 0) < 0 {
+        let ce = async_scan_to_delim(s, be, cur_if + 2, '{');
+        if ce >= be || mem_get_u8(s, ce) != '{' { break; }
+        let ie = tr_skip_balanced(s, be, ce, '{', '}');
+        let c1 = eff_count_resume(s, ce + 1, ie - 1, kp, kl, vbox);
+        if c1 > cm { cm = c1; }
+        ek = ie;
+        let af = tr_skip_ws(s, be, ie);
+        if tr_match_kw(s, be, af, "else") != 0 {
+          let es = tr_skip_ws(s, be, af + 4);
+          if tr_match_kw(s, be, es, "if") != 0 { cur_if = es; }
+          else if es < be && mem_get_u8(s, es) == '{' {
+            let ee = tr_skip_balanced(s, be, es, '{', '}');
+            let c2 = eff_count_resume(s, es + 1, ee - 1, kp, kl, vbox);
+            if c2 > cm { cm = c2; }
+            ek = ee; done_if = 1;
+          } else { done_if = 1; }
+        } else { done_if = 1; }
+      }
+      if ek > k {
+        seq = seq + cm;
+        if seq > 1 && mem_get_i64(vbox, 0) < 0 { mem_set_i64(vbox, 0, k); }
+        k = ek; continue;
+      }
+    }
+    if tr_match_kw(s, be, k, "resume") != 0 {
+      let jp = tr_skip_ws(s, be, k + 6);
+      if jp < be && mem_get_u8(s, jp) == '(' {
+        let pe = tr_skip_balanced(s, be, jp, '(', ')');
+        tr_read_id(s, pe - 1, tr_skip_ws(s, pe - 1, jp + 1), pb, lb);
+        if kl <= 0 || mem_get_i64(lb, 0) <= 0 || !eq_slice(s, mem_get_i64(pb, 0), mem_get_i64(lb, 0), kp, kl) {
+          mem_set_i64(vbox, 0, k);
+        } else {
+          seq = seq + 1; if seq > 1 { mem_set_i64(vbox, 0, k); }
+        }
+        k = pe; continue;
+      }
+    }
+    k = k + 1;
+  }
+  mem_free(pb); mem_free(lb);
+  return seq;
+}
+
+fn eff_parse_subcall(ec: i64, s: i64, es: i64, ee: i64) -> i64 effects { mem } {
+  let pb = mem_alloc(16); let lb = mem_alloc(16);
+  let k1 = tr_read_id(s, ee, es, pb, lb);
+  let k2 = tr_skip_ws(s, ee, k1);
+  let mut res = -1;
+  if mem_get_i64(lb, 0) > 0 && k2 < ee && mem_get_u8(s, k2) == '(' {
+    let pe = tr_skip_balanced(s, ee, k2, '(', ')');
+    if tr_skip_ws(s, ee, pe) >= ee {
+      res = eff_find_id(s, mem_get_i64(ec, 12), mem_get_i64(ec, 13), mem_get_i64(ec, 16), mem_get_i64(pb, 0), mem_get_i64(lb, 0));
+    }
+  }
+  mem_free(pb); mem_free(lb);
+  return res;
+}
+
+// async_parse_stmts(ac) 공용 훅: perform E::op(...) 또는 중첩 eff fn 호출을 스텝 1 / 6으로 기록
+pub fn eff_parse_expr_hook(ac: i64, idx: i64, es: i64, ee: i64, vslot: i64) -> i64 effects { mem } {
+  let s = mem_get_i64(ac, 0); let ec = mem_get_i64(ac, 16);
+  let cur_um = mem_get_i64(ac, 17); let st_ex = mem_get_i64(ac, 18);
+  let c = mem_get_i64(ec, 17);
+  if tr_match_kw(s, ee, es, "perform") != 0 {
+    let pb = mem_alloc(16); let lb = mem_alloc(16);
+    let mut k = tr_read_id(s, ee, tr_skip_ws(s, ee, es + 7), pb, lb);
+    let ep = mem_get_i64(pb, 0); let el = mem_get_i64(lb, 0);
+    k = tr_skip_ws(s, ee, k);
+    let mut oi = -1; let mut ps = 0; let mut pe = 0;
+    if el > 0 && k + 1 < ee && mem_get_u8(s, k) == ':' && mem_get_u8(s, k + 1) == ':' {
+      k = tr_read_id(s, ee, tr_skip_ws(s, ee, k + 2), pb, lb);
+      let np = mem_get_i64(pb, 0); let nl = mem_get_i64(lb, 0);
+      k = tr_skip_ws(s, ee, k);
+      if nl > 0 && k < ee && mem_get_u8(s, k) == '(' {
+        ps = k; pe = tr_skip_balanced(s, ee, k, '(', ')');
+        oi = eff_find_op(ec, ep, el, np, nl);
+      }
+    }
+    mem_free(pb); mem_free(lb);
+    if oi < 0 { if cget(c, 30) == 0 { cset(c, 30, 97); cset(c, 129, es); } return 1; }
+    let ei = mem_get_i64(mem_get_i64(ec, 9), oi);
+    if bit_and(cur_um, shl(1, ei)) == 0 && cget(c, 30) == 0 { cset(c, 30, 97); cset(c, 129, es); }
+    mem_set_i64(mem_get_i64(ac, 4), idx, 1); mem_set_i64(mem_get_i64(ac, 5), idx, vslot);
+    mem_set_i64(mem_get_i64(ac, 6), idx, ps); mem_set_i64(mem_get_i64(ac, 7), idx, pe);
+    mem_set_i64(st_ex, idx, oi); mem_set_i64(mem_get_i64(ac, 9), 0, idx + 1);
+    return 1;
+  }
+  if vslot != -2 {
+    let si = eff_parse_subcall(ec, s, es, ee);
+    if si >= 0 {
+      let su = mem_get_i64(mem_get_i64(ec, 14), si);
+      if bit_and(su, bit_xor(cur_um, -1)) != 0 && cget(c, 30) == 0 { cset(c, 30, 97); cset(c, 129, es); }
+      mem_set_i64(mem_get_i64(ac, 4), idx, 6); mem_set_i64(mem_get_i64(ac, 5), idx, vslot);
+      mem_set_i64(mem_get_i64(ac, 6), idx, es); mem_set_i64(mem_get_i64(ac, 7), idx, ee);
+      mem_set_i64(st_ex, idx, si); mem_set_i64(mem_get_i64(ac, 9), 0, idx + 1);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+fn eff_emit_eff(out: i64, op_in: i64, sm: i64) -> i64 effects { mem } {
+  let mut op = b_append_cstr(out, op_in, "effects { mem");
+  if bit_and(sm, 2) != 0 { op = b_append_cstr(out, op, ", io"); }
+  if bit_and(sm, 4) != 0 { op = b_append_cstr(out, op, ", fs_read"); }
+  if bit_and(sm, 8) != 0 { op = b_append_cstr(out, op, ", fs_write"); }
+  if bit_and(sm, 16) != 0 { op = b_append_cstr(out, op, ", shell"); }
+  if bit_and(sm, 32) != 0 { op = b_append_cstr(out, op, ", ffi"); }
+  return b_append_cstr(out, op, " }");
+}
+
+fn eff_lower_fn(ec: i64, efn_idx: i64, fn_s: i64, fp: i64, fl: i64, par_s: i64, par_e: i64, sm: i64, um: i64, bs: i64, be: i64, out: i64, op_in: i64, is_pub: i64) -> i64 effects { mem } {
+  let s = mem_get_i64(ec, 0); let c = mem_get_i64(ec, 17);
+  if async_check_borrow_across_mode(c, s, bs, be, 1) != 0 { return -1; }
+  let plp = mem_alloc(32); let pb = plp; let lb = plp + 16;
+  let ppa = mem_alloc(128); let pla = mem_alloc(128);
+  let mut pc = 0; let mut k = par_s + 1;
+  while k < par_e - 1 && pc < 8 {
+    k = tr_skip_ws(s, par_e - 1, k); if k >= par_e - 1 { break; }
+    k = tr_read_id(s, par_e - 1, k, pb, lb);
+    if mem_get_i64(lb, 0) > 0 { mem_set_i64(ppa, pc, mem_get_i64(pb, 0)); mem_set_i64(pla, pc, mem_get_i64(lb, 0)); pc = pc + 1; }
+    while k < par_e - 1 && mem_get_u8(s, k) != ',' { k = k + 1; }
+    if k < par_e - 1 { k = k + 1; }
+  }
+  let lvp = mem_alloc(1024); let lvl = mem_alloc(1024); let lvcb = mem_alloc(8); mem_set_i64(lvcb, 0, 0);
+  let stk = mem_alloc(1024); let stv = mem_alloc(1024); let ste = mem_alloc(1024); let stf = mem_alloc(1024);
+  let stt = mem_alloc(1024); let stx = mem_alloc(1024); let scb = mem_alloc(8); mem_set_i64(scb, 0, 0);
+  let brk = mem_alloc(512); let brkb = mem_alloc(8); mem_set_i64(brkb, 0, 0);
+  let ovfb = mem_alloc(8); mem_set_i64(ovfb, 0, 0);
+  let ac = mem_alloc(160);
+  mem_set_i64(ac, 0, s); mem_set_i64(ac, 1, lvp); mem_set_i64(ac, 2, lvl); mem_set_i64(ac, 3, lvcb);
+  mem_set_i64(ac, 4, stk); mem_set_i64(ac, 5, stv); mem_set_i64(ac, 6, ste); mem_set_i64(ac, 7, stf);
+  mem_set_i64(ac, 8, stt); mem_set_i64(ac, 9, scb); mem_set_i64(ac, 10, plp); mem_set_i64(ac, 11, -1);
+  mem_set_i64(ac, 12, brk); mem_set_i64(ac, 13, brkb); mem_set_i64(ac, 14, ovfb);
+  mem_set_i64(ac, 15, 1); mem_set_i64(ac, 16, ec); mem_set_i64(ac, 17, um); mem_set_i64(ac, 18, stx);
+  async_parse_stmts(ac, bs + 1, be - 1);
+  mem_free(ac);
+
+  let mut op = -1;
+  if mem_get_i64(ovfb, 0) != 0 || cget(c, 30) != 0 {
+    if cget(c, 30) == 0 { cset(c, 30, 98); cset(c, 129, fn_s); }
+  } else {
+    let lvc = mem_get_i64(lvcb, 0); let scnt = mem_get_i64(scb, 0);
+    let asa = mem_alloc(64); let aea = mem_alloc(64);
+    op = b_append_cstr(out, op_in, "fn __eff_step_");
+    op = b_append_slice(out, op, s, fp, fl);
+    op = b_append_cstr(out, op, "(__ef: i64, __rv: i64) -> i64 ");
+    op = eff_emit_eff(out, op, sm); op = b_append_cstr(out, op, " { ");
+    let mut pi = 0;
+    while pi < pc {
+      op = b_append_cstr(out, op, "let "); op = b_append_slice(out, op, s, mem_get_i64(ppa, pi), mem_get_i64(pla, pi));
+      op = e_su(out, op, " = mem_get_i64(__ef, ", 11 + pi); op = b_append_cstr(out, op, "); ");
+      pi = pi + 1;
+    }
+    let mut vi = 0;
+    while vi < lvc {
+      op = b_append_cstr(out, op, "let mut "); op = b_append_slice(out, op, s, mem_get_i64(lvp, vi), mem_get_i64(lvl, vi));
+      op = e_su(out, op, " = mem_get_i64(__ef, ", 19 + vi); op = b_append_cstr(out, op, "); ");
+      vi = vi + 1;
+    }
+    op = b_append_cstr(out, op, "let mut __ch = 0; let mut __cst = 0; let mut __cr = 0; while 1 != 0 { let __st = mem_get_i64(__ef, 0); ");
+    let mut si = 0; let mut first_br = 1;
+    while si < scnt {
+      let sk = mem_get_i64(stk, si); let vs = mem_get_i64(stv, si);
+      let sa = si * 2; let sb = sa + 1; let sn = sb + 1;
+      let es = mem_get_i64(ste, si); let ee = mem_get_i64(stf, si);
+      if sk == 1 {
+        let oi = mem_get_i64(stx, si); let an = eff_split_args(s, es, ee, asa, aea);
+        if first_br == 0 { op = b_append_cstr(out, op, "else "); } first_br = 0;
+        op = e_su(out, op, "if __st == ", sa);
+        op = e_su(out, op, " { mem_set_i64(__ef, 4, ", oi + 1); op = b_append_cstr(out, op, "); ");
+        let mut ai = 0;
+        while ai < an && ai < 4 {
+          op = e_su(out, op, "mem_set_i64(__ef, ", 5 + ai); op = b_append_cstr(out, op, ", ");
+          op = b_append_slice(out, op, s, mem_get_i64(asa, ai), mem_get_i64(aea, ai) - mem_get_i64(asa, ai));
+          op = b_append_cstr(out, op, "); "); ai = ai + 1;
+        }
+        op = e_su(out, op, "mem_set_i64(__ef, 2, 1); mem_set_i64(__ef, 0, ", sb);
+        op = e_su(out, op, "); return 1; } else if __st == ", sb); op = b_append_cstr(out, op, " { ");
+        if vs == -2 {
+          op = b_append_cstr(out, op, "mem_set_i64(__ef, 1, __rv); mem_set_i64(__ef, 2, 0); mem_set_i64(__ef, 0, -1); return 0; } ");
+        } else {
+          if vs >= 0 {
+            op = b_append_slice(out, op, s, mem_get_i64(lvp, vs), mem_get_i64(lvl, vs));
+            op = e_su(out, op, " = __rv; mem_set_i64(__ef, ", 19 + vs); op = b_append_cstr(out, op, ", __rv); ");
+          }
+          op = e_su(out, op, "mem_set_i64(__ef, 0, ", sn); op = b_append_cstr(out, op, "); } ");
+        }
+      } else if sk == 6 {
+        let sbi = mem_get_i64(stx, si);
+        let sfp = mem_get_i64(mem_get_i64(ec, 12), sbi); let sfl = mem_get_i64(mem_get_i64(ec, 13), sbi);
+        let mut ph = 0;
+        while ph < 2 {
+          if first_br == 0 { op = b_append_cstr(out, op, "else "); } first_br = 0;
+          op = b_append_cstr(out, op, "if __st == ");
+          if ph == 0 { op = b_append_u64(out, op, sa); op = b_append_cstr(out, op, " { __ch = "); op = b_append_slice(out, op, s, es, ee - es); op = b_append_cstr(out, op, "; mem_set_i64(__ef, 9, __ch); __cst = __eff_step_"); }
+          else { op = b_append_u64(out, op, sb); op = b_append_cstr(out, op, " { __ch = mem_get_i64(__ef, 9); __cst = __eff_step_"); }
+          op = b_append_slice(out, op, s, sfp, sfl);
+          if ph == 0 { op = b_append_cstr(out, op, "(__ch, 0); "); } else { op = b_append_cstr(out, op, "(__ch, __rv); "); }
+          op = e_su(out, op, "if __cst != 0 { __eff_copy_sig(__ef, __ch); mem_set_i64(__ef, 0, ", sb);
+          op = b_append_cstr(out, op, "); return 1; } __cr = mem_get_i64(__ch, 1); __eff_free(__ch); mem_set_i64(__ef, 9, 0); ");
+          if vs >= 0 {
+            op = b_append_slice(out, op, s, mem_get_i64(lvp, vs), mem_get_i64(lvl, vs));
+            op = e_su(out, op, " = __cr; mem_set_i64(__ef, ", 19 + vs); op = b_append_cstr(out, op, ", __cr); ");
+          }
+          op = e_su(out, op, "mem_set_i64(__ef, 0, ", sn); op = b_append_cstr(out, op, "); } ");
+          ph = ph + 1;
+        }
+      } else if sk == 2 {
+        if first_br == 0 { op = b_append_cstr(out, op, "else "); } first_br = 0;
+        op = e_su(out, op, "if __st == ", sa); op = b_append_cstr(out, op, " { ");
+        if vs >= 0 {
+          op = b_append_slice(out, op, s, mem_get_i64(lvp, vs), mem_get_i64(lvl, vs)); op = b_append_cstr(out, op, " = ");
+          op = b_append_slice(out, op, s, es, ee - es); op = e_su(out, op, "; mem_set_i64(__ef, ", 19 + vs);
+          op = b_append_cstr(out, op, ", "); op = b_append_slice(out, op, s, mem_get_i64(lvp, vs), mem_get_i64(lvl, vs)); op = b_append_cstr(out, op, "); ");
+        } else {
+          op = b_append_slice(out, op, s, es, ee - es); op = b_append_cstr(out, op, "; ");
+          let mut fi = 0;
+          while fi < lvc {
+            op = e_su(out, op, "mem_set_i64(__ef, ", 19 + fi); op = b_append_cstr(out, op, ", ");
+            op = b_append_slice(out, op, s, mem_get_i64(lvp, fi), mem_get_i64(lvl, fi)); op = b_append_cstr(out, op, "); ");
+            fi = fi + 1;
+          }
+        }
+        op = e_su(out, op, "mem_set_i64(__ef, 0, ", sn); op = b_append_cstr(out, op, "); } ");
+      } else if sk == 4 || sk == 5 {
+        if first_br == 0 { op = b_append_cstr(out, op, "else "); } first_br = 0;
+        op = e_su(out, op, "if __st == ", sa); op = b_append_cstr(out, op, " { ");
+        if sk == 4 {
+          op = b_append_cstr(out, op, "if !("); op = b_append_slice(out, op, s, es, ee - es);
+          op = e_su(out, op, ") { mem_set_i64(__ef, 0, ", mem_get_i64(stt, si) * 2);
+          op = e_su(out, op, "); } else { mem_set_i64(__ef, 0, ", sn); op = b_append_cstr(out, op, "); } } ");
+        } else {
+          op = e_su(out, op, "mem_set_i64(__ef, 0, ", mem_get_i64(stt, si) * 2); op = b_append_cstr(out, op, "); } ");
+        }
+      } else if sk == 7 {
+        if first_br == 0 { op = b_append_cstr(out, op, "else "); } first_br = 0;
+        op = e_su(out, op, "if __st == ", sa); op = b_append_cstr(out, op, " { mem_set_i64(__ef, 1, (");
+        if ee > es { op = b_append_slice(out, op, s, es, ee - es); } else { op = b_ch(out, op, '0'); }
+        op = b_append_cstr(out, op, ")); mem_set_i64(__ef, 2, 0); mem_set_i64(__ef, 0, -1); return 0; } ");
+      }
+      si = si + 1;
+    }
+    if first_br == 0 { op = b_append_cstr(out, op, "else { "); }
+    op = b_append_cstr(out, op, "mem_set_i64(__ef, 1, 0); mem_set_i64(__ef, 2, 0); mem_set_i64(__ef, 0, -1); return 0; ");
+    if first_br == 0 { op = b_append_cstr(out, op, "} "); }
+    op = b_append_cstr(out, op, "} return 0; } ");
+
+    let tsl = 19 + lvc;
+    if is_pub != 0 { op = b_append_cstr(out, op, "pub fn "); } else { op = b_append_cstr(out, op, "fn "); }
+    op = b_append_slice(out, op, s, fp, fl); op = b_append_slice(out, op, s, par_s, par_e - par_s);
+    op = e_su(out, op, " -> i64 effects { mem } { let __f = __eff_alloc(", tsl); op = e_su(out, op, ", ", efn_idx + 1); op = b_append_cstr(out, op, "); ");
+    pi = 0;
+    while pi < pc {
+      op = e_su(out, op, "mem_set_i64(__f, ", 11 + pi); op = b_append_cstr(out, op, ", ");
+      op = b_append_slice(out, op, s, mem_get_i64(ppa, pi), mem_get_i64(pla, pi)); op = b_append_cstr(out, op, "); ");
+      pi = pi + 1;
+    }
+    op = b_append_cstr(out, op, "return __f; }");
+    op = eff_pad_nl(out, op_in, op, s, fn_s, be);
+    mem_free(asa); mem_free(aea);
+  }
+  mem_free(plp); mem_free(ppa); mem_free(pla); mem_free(lvp); mem_free(lvl); mem_free(lvcb);
+  mem_free(stk); mem_free(stv); mem_free(ste); mem_free(stf); mem_free(stt); mem_free(stx);
+  mem_free(scb); mem_free(brk); mem_free(brkb); mem_free(ovfb);
+  return op;
+}
+
+fn eff_rewrite_arm(s: i64, bs: i64, be: i64, is_ms: i64, hid: i64, out: i64, op_in: i64) -> i64 effects { mem } {
+  let mut op = op_in;
+  let b0 = tr_skip_ws(s, be, bs); let b1 = eff_trim(s, b0, be);
+  if b0 >= b1 {
+    if is_ms != 0 { return b_append_cstr(out, op, "__eff_free(__ef); return 0;"); }
+    op = e_su(out, op, "__hres_", hid);
+    return b_append_cstr(out, op, " = 0; __run = 0;");
+  }
+  let mut hres = 0; let mut hst = 0; let mut k = b0;
+  while k < b1 {
+    let sk = eff_skip_lc(s, b1, k); if sk >= 0 { k = sk; continue; }
+    if tr_match_kw(s, b1, k, "resume") != 0 || tr_match_kw(s, b1, k, "resume_clone") != 0 || tr_match_kw(s, b1, k, "abort") != 0 { hres = 1; }
+    if mem_get_u8(s, k) == ';' || mem_get_u8(s, k) == '{' { hst = 1; }
+    k = k + 1;
+  }
+  if hres == 0 && hst == 0 {
+    if is_ms != 0 {
+      op = b_append_cstr(out, op, "let __ab = ("); op = b_append_slice(out, op, s, b0, b1 - b0);
+      return b_append_cstr(out, op, "); __eff_free(__ef); return __ab;");
+    }
+    op = e_su(out, op, "__hres_", hid);
+    op = b_append_cstr(out, op, " = ("); op = b_append_slice(out, op, s, b0, b1 - b0);
+    return b_append_cstr(out, op, "); __run = 0;");
+  }
+  let asa = mem_alloc(64); let aea = mem_alloc(64);
+  if is_ms == 0 { op = b_append_cstr(out, op, "let mut __resumed = 0; "); }
+  k = b0;
+  while k < b1 {
+    let sk = eff_skip_lc(s, b1, k);
+    if sk >= 0 { op = b_append_slice(out, op, s, k, sk - k); k = sk; continue; }
+    let is_rc = tr_match_kw(s, b1, k, "resume_clone") != 0;
+    let is_rs = !is_rc && tr_match_kw(s, b1, k, "resume") != 0;
+    if (is_rc && is_ms != 0) || is_rs {
+      let kwl = 6 + is_rc * 6;
+      let jp = tr_skip_ws(s, b1, k + kwl);
+      if jp < b1 && mem_get_u8(s, jp) == '(' {
+        let pe = tr_skip_balanced(s, b1, jp, '(', ')');
+        let an = eff_split_args(s, jp, pe, asa, aea);
+        if is_ms != 0 {
+          op = e_su(out, op, "__eff_mh_", hid); op = b_append_cstr(out, op, "(__eff_clone(__ef), ");
+          if an >= 2 { op = b_append_slice(out, op, s, mem_get_i64(asa, 1), mem_get_i64(aea, 1) - mem_get_i64(asa, 1)); } else { op = b_ch(out, op, '0'); }
+          op = b_ch(out, op, ')');
+        } else {
+          op = b_append_cstr(out, op, "if 1 != 0 { __rv = (");
+          if an >= 2 { op = b_append_slice(out, op, s, mem_get_i64(asa, 1), mem_get_i64(aea, 1) - mem_get_i64(asa, 1)); } else { op = b_ch(out, op, '0'); }
+          op = b_append_cstr(out, op, "); __resumed = 1; }");
+          let nx = tr_skip_ws(s, b1, pe); if nx < b1 && mem_get_u8(s, nx) == ';' { k = nx + 1; continue; }
+        }
+        k = pe; continue;
+      }
+    }
+    if tr_match_kw(s, b1, k, "abort") != 0 {
+      let jp = tr_skip_ws(s, b1, k + 5);
+      if jp < b1 && mem_get_u8(s, jp) == '(' {
+        let pe = tr_skip_balanced(s, b1, jp, '(', ')');
+        let an = eff_split_args(s, jp, pe, asa, aea);
+        if is_ms != 0 { op = b_append_cstr(out, op, "if 1 != 0 { let __abv = ("); }
+        else { op = e_su(out, op, "if 1 != 0 { __hres_", hid); op = b_append_cstr(out, op, " = ("); }
+        if an >= 1 { op = b_append_slice(out, op, s, mem_get_i64(asa, 0), mem_get_i64(aea, 0) - mem_get_i64(asa, 0)); } else { op = b_ch(out, op, '0'); }
+        if is_ms != 0 { op = b_append_cstr(out, op, "); __eff_free(__ef); return __abv; }"); }
+        else { op = b_append_cstr(out, op, "); __run = 0; __resumed = 1; }"); }
+        let nx = tr_skip_ws(s, b1, pe); if nx < b1 && mem_get_u8(s, nx) == ';' { k = nx + 1; continue; }
+        k = pe; continue;
+      }
+    }
+    if is_ms != 0 && tr_match_kw(s, b1, k, "return") != 0 {
+      let se = async_scan_to_delim(s, b1, k + 6, ';');
+      let rs = tr_skip_ws(s, se, k + 6); let re = eff_trim(s, rs, se);
+      op = b_append_cstr(out, op, "if 1 != 0 { let __mret = (");
+      if re > rs { op = b_append_slice(out, op, s, rs, re - rs); } else { op = b_ch(out, op, '0'); }
+      op = b_append_cstr(out, op, "); __eff_free(__ef); return __mret; }");
+      if se < b1 { k = se + 1; } else { k = b1; }
+      continue;
+    }
+    op = b_ch(out, op, mem_get_u8(s, k)); k = k + 1;
+  }
+  if op > op_in { let lc = mem_get_u8(out, op - 1); if lc != ';' && lc != '}' { op = b_ch(out, op, ';'); } }
+  if is_ms != 0 { op = b_append_cstr(out, op, " __eff_free(__ef); return 0;"); }
+  else { op = b_append_cstr(out, op, " if __resumed == 0 { __run = 0; }"); }
+  mem_free(asa); mem_free(aea);
+  return op;
+}
+
+fn eff_lower_handle(ec: i64, hs: i64, hbs: i64, hbe: i64, wbs: i64, wbe: i64, ls: i64, le: i64, is_ret: i64, out: i64, op_in: i64) -> i64 effects { mem } {
+  let s = mem_get_i64(ec, 0); let c = mem_get_i64(ec, 17);
+  let cs = tr_skip_ws(s, hbe - 1, hbs + 1); let ce = eff_trim(s, cs, hbe - 1);
+  let ei = eff_parse_subcall(ec, s, cs, ce);
+  if ei < 0 { cset(c, 30, 97); cset(c, 129, cs); return -1; }
+  let efp = mem_get_i64(mem_get_i64(ec, 12), ei); let efl = mem_get_i64(mem_get_i64(ec, 13), ei);
+  let rum = mem_get_i64(mem_get_i64(ec, 14), ei); let esm = mem_get_i64(mem_get_i64(ec, 15), ei);
+
+  let pb = mem_alloc(16); let lb = mem_alloc(16);
+  let aop = mem_alloc(256); let abs = mem_alloc(256); let abe = mem_alloc(256);
+  let aap = mem_alloc(1024); let aal = mem_alloc(1024); let aan = mem_alloc(256);
+  let asa = mem_alloc(64); let aea = mem_alloc(64);
+  let hop = mem_alloc(1024);
+  let mut hi0 = 0; while hi0 < 128 { mem_set_i64(hop, hi0, 0); hi0 = hi0 + 1; }
+  let vbox = mem_alloc(8); mem_set_i64(vbox, 0, -1);
+  let mut ac = 0; let mut hum = 0; let mut is_ms = 0;
+  let mut k = wbs + 1;
+  while k < wbe - 1 && ac < 32 {
+    k = tr_skip_ws(s, wbe - 1, k); if k >= wbe - 1 { break; }
+    let sk = eff_skip_lc(s, wbe - 1, k); if sk >= 0 { k = sk; continue; }
+    if mem_get_u8(s, k) == ',' { k = k + 1; continue; }
+    let k1 = tr_read_id(s, wbe - 1, k, pb, lb);
+    let ep = mem_get_i64(pb, 0); let el = mem_get_i64(lb, 0);
+    let k2 = tr_skip_ws(s, wbe - 1, k1);
+    if el == 0 || k2 + 1 >= wbe - 1 || mem_get_u8(s, k2) != ':' || mem_get_u8(s, k2 + 1) != ':' { k = k + 1; continue; }
+    let k3 = tr_read_id(s, wbe - 1, tr_skip_ws(s, wbe - 1, k2 + 2), pb, lb);
+    let np = mem_get_i64(pb, 0); let nl = mem_get_i64(lb, 0);
+    let k4 = tr_skip_ws(s, wbe - 1, k3);
+    if nl == 0 || k4 >= wbe - 1 || mem_get_u8(s, k4) != '(' { k = k3; continue; }
+    let pe = tr_skip_balanced(s, wbe - 1, k4, '(', ')');
+    let oi = eff_find_op(ec, ep, el, np, nl);
+    if oi < 0 { cset(c, 30, 97); cset(c, 129, k); break; }
+    let npar = eff_split_args(s, k4, pe, asa, aea);
+    let mut kp = 0; let mut kl = 0; let mut oac = 0;
+    if npar >= 1 {
+      tr_read_id(s, wbe - 1, mem_get_i64(asa, npar - 1), pb, lb); kp = mem_get_i64(pb, 0); kl = mem_get_i64(lb, 0);
+      oac = npar - 1; let mut j = 0;
+      while j < oac && j < 4 {
+        tr_read_id(s, wbe - 1, mem_get_i64(asa, j), pb, lb);
+        mem_set_i64(aap, ac * 4 + j, mem_get_i64(pb, 0)); mem_set_i64(aal, ac * 4 + j, mem_get_i64(lb, 0)); j = j + 1;
+      }
+    }
+    let ka = tr_skip_ws(s, wbe - 1, pe);
+    if ka + 1 < wbe - 1 && mem_get_u8(s, ka) == '=' && mem_get_u8(s, ka + 1) == '>' {
+      let kb = tr_skip_ws(s, wbe - 1, ka + 2);
+      if kb < wbe - 1 && mem_get_u8(s, kb) == '{' {
+        let ke = tr_skip_balanced(s, wbe - 1, kb, '{', '}');
+        hum = bit_or(hum, shl(1, mem_get_i64(mem_get_i64(ec, 9), oi)));
+        if oi < 128 { mem_set_i64(hop, oi, 1); }
+        mem_set_i64(aop, ac, oi); mem_set_i64(abs, ac, kb + 1); mem_set_i64(abe, ac, ke - 1); mem_set_i64(aan, ac, oac);
+        let mut sck = kb + 1;
+        while sck < ke - 1 {
+          let ssk = eff_skip_lc(s, ke - 1, sck); if ssk >= 0 { sck = ssk; continue; }
+          if tr_match_kw(s, ke - 1, sck, "resume_clone") != 0 { is_ms = 1; sck = sck + 12; continue; }
+          sck = sck + 1;
+        }
+        eff_count_resume(s, kb + 1, ke - 1, kp, kl, vbox);
+        ac = ac + 1; k = ke; continue;
+      }
+    }
+    k = pe;
+  }
+
+  // 요구된 모든 이펙트의 모든 연산이 빠짐없이 처리되었는지 연산 단위 전수 검증 (부분 핸들링 E97 차단!)
+  let mut miss_op = 0;
+  let op_cnt = mem_get_i64(ec, 11);
+  let oei_a = mem_get_i64(ec, 9);
+  let mut oi_i = 0;
+  while oi_i < op_cnt {
+    if bit_and(rum, shl(1, mem_get_i64(oei_a, oi_i))) != 0 && mem_get_i64(hop, oi_i) == 0 { miss_op = 1; break; }
+    oi_i = oi_i + 1;
+  }
+  let mut op = -1;
+  if mem_get_i64(vbox, 0) >= 0 { cset(c, 30, 99); cset(c, 129, mem_get_i64(vbox, 0)); }
+  else if (miss_op != 0 || bit_and(rum, bit_xor(hum, -1)) != 0) && cget(c, 30) == 0 { cset(c, 30, 97); cset(c, 129, hs); }
+  if cget(c, 30) == 0 {
+    let hid = mem_get_i64(ec, 18); mem_set_i64(ec, 18, hid + 1);
+    let mut dst = out; let mut dp = op_in; let mut dlim = 8350000;
+    if is_ms != 0 {
+      dst = mem_get_i64(ec, 19); dp = mem_get_i64(ec, 20); dlim = 1040000;
+      if dp + (wbe - wbs) * 2 + 4096 >= dlim { cset(c, 30, 98); cset(c, 129, hs); }
+    } else if dp + (wbe - wbs) * 2 + 4096 >= dlim {
+      cset(c, 30, 98); cset(c, 129, hs);
+    }
+    if cget(c, 30) == 0 {
+      if is_ms != 0 {
+        dp = e_su(dst, dp, "\nfn __eff_mh_", hid);
+        dp = b_append_cstr(dst, dp, "(__ef: i64, __rv: i64) -> i64 "); dp = eff_emit_eff(dst, dp, esm);
+        dp = b_append_cstr(dst, dp, " { let __st = __eff_step_"); dp = b_append_slice(dst, dp, s, efp, efl);
+        dp = b_append_cstr(dst, dp, "(__ef, __rv); if __st == 0 { let __r = mem_get_i64(__ef, 1); __eff_free(__ef); return __r; } let __tag = mem_get_i64(__ef, 4); ");
+      } else {
+        dp = e_su(dst, dp, "let mut __hres_", hid);
+        dp = b_append_cstr(dst, dp, " = 0; if 1 != 0 { let __ef = "); dp = b_append_slice(dst, dp, s, cs, ce - cs);
+        dp = b_append_cstr(dst, dp, "; let mut __rv = 0; let mut __run = 1; while __run != 0 { let __st = __eff_step_");
+        dp = b_append_slice(dst, dp, s, efp, efl);
+        dp = e_su(dst, dp, "(__ef, __rv); if __st == 0 { __hres_", hid);
+        dp = b_append_cstr(dst, dp, " = mem_get_i64(__ef, 1); __run = 0; } else { let __tag = mem_get_i64(__ef, 4); ");
+      }
+      let mut ai = 0;
+      while ai < ac && dp + 1024 < dlim {
+        if is_ms == 0 && ai > 0 { dp = b_append_cstr(dst, dp, "else "); }
+        dp = e_su(dst, dp, "if __tag == ", mem_get_i64(aop, ai) + 1); dp = b_append_cstr(dst, dp, " { ");
+        let oac = mem_get_i64(aan, ai); let mut pj = 0;
+        while pj < oac && pj < 4 {
+          dp = b_append_cstr(dst, dp, "let "); dp = b_append_slice(dst, dp, s, mem_get_i64(aap, ai * 4 + pj), mem_get_i64(aal, ai * 4 + pj));
+          dp = e_su(dst, dp, " = mem_get_i64(__ef, ", 5 + pj); dp = b_append_cstr(dst, dp, "); ");
+          pj = pj + 1;
+        }
+        dp = eff_rewrite_arm(s, mem_get_i64(abs, ai), mem_get_i64(abe, ai), is_ms, hid, dst, dp);
+        dp = b_append_cstr(dst, dp, " } ");
+        ai = ai + 1;
+      }
+      if ai < ac || dp + 512 >= dlim {
+        cset(c, 30, 98); cset(c, 129, hs);
+      } else if is_ms != 0 {
+        dp = b_append_cstr(dst, dp, "__eff_free(__ef); return 0; }\n");
+        mem_set_i64(ec, 20, dp);
+        op = op_in;
+        if is_ret != 0 { op = b_append_cstr(out, op, "return "); }
+        else if le > ls { op = b_append_slice(out, op, s, ls, le - ls); op = b_append_cstr(out, op, " = "); }
+        op = e_su(out, op, "__eff_mh_", hid); op = b_ch(out, op, '(');
+        op = b_append_slice(out, op, s, cs, ce - cs); op = b_append_cstr(out, op, ", 0);");
+      } else {
+        dp = b_append_cstr(dst, dp, "else { __run = 0; } } } __eff_free(__ef); } ");
+        if is_ret != 0 { dp = e_su(dst, dp, "return __hres_", hid); dp = b_ch(dst, dp, ';'); }
+        else if le > ls { dp = b_append_slice(dst, dp, s, ls, le - ls); dp = e_su(dst, dp, " = __hres_", hid); dp = b_ch(dst, dp, ';'); }
+        op = dp;
+      }
+    }
+  }
+  mem_free(pb); mem_free(lb); mem_free(aop); mem_free(abs); mem_free(abe);
+  mem_free(aap); mem_free(aal); mem_free(aan); mem_free(asa); mem_free(aea); mem_free(hop); mem_free(vbox);
+  return op;
+}
+
+pub fn effects_expand_source(c: i64) -> i64 effects { mem } {
+  let s = cget(c, 0); let n = cget(c, 1);
+  if eff_needs_expand(s, n) == 0 { return 0; }
+
+  let ec = mem_alloc(256);
+  mem_set_i64(ec, 0, s); mem_set_i64(ec, 1, n);
+  mem_set_i64(ec, 2, mem_alloc(512)); mem_set_i64(ec, 3, mem_alloc(512)); mem_set_i64(ec, 4, 0);
+  mem_set_i64(ec, 5, mem_alloc(1024)); mem_set_i64(ec, 6, mem_alloc(1024));
+  mem_set_i64(ec, 7, mem_alloc(1024)); mem_set_i64(ec, 8, mem_alloc(1024));
+  mem_set_i64(ec, 9, mem_alloc(1024)); mem_set_i64(ec, 11, 0);
+  mem_set_i64(ec, 12, mem_alloc(1024)); mem_set_i64(ec, 13, mem_alloc(1024));
+  mem_set_i64(ec, 14, mem_alloc(1024)); mem_set_i64(ec, 15, mem_alloc(1024)); mem_set_i64(ec, 16, 0);
+  mem_set_i64(ec, 17, c); mem_set_i64(ec, 18, 0);
+  let mhb = mem_alloc(1048576); mem_set_i64(ec, 19, mhb); mem_set_i64(ec, 20, 0);
+  let pb = mem_alloc(16); let lb = mem_alloc(16); let smb = mem_alloc(8); let umb = mem_alloc(8);
+
+  // Pass 1: effect 선언 및 eff fn 시그니처 수집
+  let mut i = 0;
+  while i < n {
+    let sk = eff_skip_lc(s, n, i); if sk >= 0 { i = sk; continue; }
+    if tr_match_kw(s, n, i, "effect") != 0 {
+      let j1 = tr_read_id(s, n, tr_skip_ws(s, n, i + 6), pb, lb);
+      let ep = mem_get_i64(pb, 0); let el = mem_get_i64(lb, 0);
+      let jb = tr_skip_ws(s, n, j1);
+      if el > 0 && jb < n && mem_get_u8(s, jb) == '{' {
+        let eb = tr_skip_balanced(s, n, jb, '{', '}');
+        let ei = mem_get_i64(ec, 4);
+        if ei < 60 {
+          mem_set_i64(mem_get_i64(ec, 2), ei, ep); mem_set_i64(mem_get_i64(ec, 3), ei, el); mem_set_i64(ec, 4, ei + 1);
+          let mut ok = jb + 1;
+          while ok < eb - 1 {
+            let ssk = eff_skip_lc(s, eb - 1, ok); if ssk >= 0 { ok = ssk; continue; }
+            if tr_match_kw(s, eb - 1, ok, "fn") != 0 {
+              let o1 = tr_read_id(s, eb - 1, tr_skip_ws(s, eb - 1, ok + 2), pb, lb);
+              let oc = mem_get_i64(ec, 11);
+              if mem_get_i64(lb, 0) > 0 && oc < 126 {
+                mem_set_i64(mem_get_i64(ec, 5), oc, ep); mem_set_i64(mem_get_i64(ec, 6), oc, el);
+                mem_set_i64(mem_get_i64(ec, 7), oc, mem_get_i64(pb, 0)); mem_set_i64(mem_get_i64(ec, 8), oc, mem_get_i64(lb, 0));
+                mem_set_i64(mem_get_i64(ec, 9), oc, ei); mem_set_i64(ec, 11, oc + 1);
+              }
+              ok = o1; continue;
+            }
+            ok = ok + 1;
+          }
+        }
+        i = eb; continue;
+      }
+    }
+    if tr_match_kw(s, n, i, "eff") != 0 && tr_match_kw(s, n, tr_skip_ws(s, n, i + 3), "fn") != 0 {
+      let j1 = tr_read_id(s, n, tr_skip_ws(s, n, tr_skip_ws(s, n, i + 3) + 2), pb, lb);
+      let jp = tr_skip_ws(s, n, j1);
+      if mem_get_i64(lb, 0) > 0 && jp < n && mem_get_u8(s, jp) == '(' {
+        let pend = tr_skip_balanced(s, n, jp, '(', ')');
+        let bs = eff_parse_clause(ec, s, pend, n, smb, umb);
+        let fi = mem_get_i64(ec, 16);
+        if fi < 126 {
+          mem_set_i64(mem_get_i64(ec, 12), fi, mem_get_i64(pb, 0)); mem_set_i64(mem_get_i64(ec, 13), fi, mem_get_i64(lb, 0));
+          mem_set_i64(mem_get_i64(ec, 14), fi, mem_get_i64(umb, 0)); mem_set_i64(mem_get_i64(ec, 15), fi, mem_get_i64(smb, 0));
+          mem_set_i64(ec, 16, fi + 1);
+        }
+        if bs < n && mem_get_u8(s, bs) == '{' { i = tr_skip_balanced(s, n, bs, '{', '}'); continue; }
+      }
+    }
+    i = i + 1;
+  }
+
+  // Pass 2: 소스 변환
+  let out = mem_alloc(8388608); let mut op = 0; let mut any = 0; i = 0;
+  while i < n && cget(c, 30) == 0 {
+    if op >= 8350000 { cset(c, 30, 98); cset(c, 129, i); break; }
+    let sk = eff_skip_lc(s, n, i);
+    if sk >= 0 {
+      if op + (sk - i) + 64 >= 8350000 { cset(c, 30, 98); cset(c, 129, i); break; }
+      op = b_append_slice(out, op, s, i, sk - i); i = sk; continue;
+    }
+    if tr_match_kw(s, n, i, "effect") != 0 {
+      let j1 = tr_read_id(s, n, tr_skip_ws(s, n, i + 6), pb, lb);
+      let jb = tr_skip_ws(s, n, j1);
+      if mem_get_i64(lb, 0) > 0 && jb < n && mem_get_u8(s, jb) == '{' {
+        let eb = tr_skip_balanced(s, n, jb, '{', '}');
+        op = eff_pad_nl(out, op, op, s, i, eb); any = 1; i = eb; continue;
+      }
+    }
+    let mut is_pub = 0; let mut ep0 = i;
+    if tr_match_kw(s, n, i, "pub") != 0 && tr_match_kw(s, n, tr_skip_ws(s, n, i + 3), "eff") != 0 {
+      is_pub = 1; ep0 = tr_skip_ws(s, n, i + 3);
+    }
+    if tr_match_kw(s, n, ep0, "eff") != 0 && tr_match_kw(s, n, tr_skip_ws(s, n, ep0 + 3), "fn") != 0 {
+      let j1 = tr_read_id(s, n, tr_skip_ws(s, n, tr_skip_ws(s, n, ep0 + 3) + 2), pb, lb);
+      let fp = mem_get_i64(pb, 0); let fl = mem_get_i64(lb, 0);
+      let jp = tr_skip_ws(s, n, j1);
+      if fl > 0 && jp < n && mem_get_u8(s, jp) == '(' {
+        let pend = tr_skip_balanced(s, n, jp, '(', ')');
+        let bs = eff_parse_clause(ec, s, pend, n, smb, umb);
+        if bs < n && mem_get_u8(s, bs) == '{' {
+          let be = tr_skip_balanced(s, n, bs, '{', '}');
+          let fi = eff_find_id(s, mem_get_i64(ec, 12), mem_get_i64(ec, 13), mem_get_i64(ec, 16), fp, fl);
+          let op2 = eff_lower_fn(ec, fi, i, fp, fl, jp, pend, mem_get_i64(smb, 0), mem_get_i64(umb, 0), bs, be, out, op, is_pub);
+          if op2 < 0 { break; }
+          op = op2; any = 1; i = be; continue;
+        }
+      }
+    }
+    let mut mh = 0; let mut ls = 0; let mut le = 0; let mut is_ret = 0; let mut hkw = -1;
+    if tr_match_kw(s, n, i, "let") != 0 {
+      let se = async_scan_to_delim(s, n, i, ';'); let mut eq = i + 3;
+      while eq < se && mem_get_u8(s, eq) != '=' { eq = eq + 1; }
+      if eq < se && mem_get_u8(s, eq) == '=' && (eq + 1 >= se || mem_get_u8(s, eq + 1) != '=') {
+        let rhs = tr_skip_ws(s, se, eq + 1);
+        if tr_match_kw(s, se, rhs, "handle") != 0 { ls = i; le = eff_trim(s, i, eq); hkw = rhs; mh = 1; }
+      }
+    } else if tr_match_kw(s, n, i, "return") != 0 && tr_match_kw(s, n, tr_skip_ws(s, n, i + 6), "handle") != 0 {
+      is_ret = 1; hkw = tr_skip_ws(s, n, i + 6); mh = 1;
+    } else if tr_match_kw(s, n, i, "handle") != 0 { hkw = i; mh = 1; }
+    if mh != 0 && hkw >= 0 {
+      let hbs = tr_skip_ws(s, n, hkw + 6);
+      if hbs < n && mem_get_u8(s, hbs) == '{' {
+        let hbe = tr_skip_balanced(s, n, hbs, '{', '}');
+        let wk = tr_skip_ws(s, n, hbe);
+        if tr_match_kw(s, n, wk, "with") != 0 {
+          let wbs = tr_skip_ws(s, n, wk + 4);
+          if wbs < n && mem_get_u8(s, wbs) == '{' {
+            let wbe = tr_skip_balanced(s, n, wbs, '{', '}');
+            let mut ep = wbe; let aw = tr_skip_ws(s, n, wbe);
+            if aw < n && mem_get_u8(s, aw) == ';' { ep = aw + 1; }
+            let op2 = eff_lower_handle(ec, i, hbs, hbe, wbs, wbe, ls, le, is_ret, out, op);
+            if op2 < 0 { break; }
+            op = eff_pad_nl(out, op, op2, s, i, ep); any = 1; i = ep; continue;
+          }
+        }
+      }
+    }
+    if tr_match_kw(s, n, i, "perform") != 0 { cset(c, 30, 97); cset(c, 129, i); break; }
+    op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1;
+  }
+
+  // Pass 3: 공용 런타임 헬퍼 + 멀티샷 부록 주입 (NULL/범위 안전 가드 포함!)
+  if cget(c, 30) == 0 && any != 0 {
+    let mhl = mem_get_i64(ec, 20);
+    if op + mhl + 4096 >= 8350000 { cset(c, 30, 98); cset(c, 129, 0); }
+    else {
+      op = b_append_cstr(out, op, "\n// @sn_file <generated:effects>\nfn __eff_alloc(__sl: i64, __id: i64) -> i64 effects { mem } { let __f = mem_alloc(__sl * 8); let mut __i = 0; while __i < __sl { mem_set_i64(__f, __i, 0); __i = __i + 1; } mem_set_i64(__f, 3, __id); mem_set_i64(__f, 10, __sl); return __f; }\n");
+
+      op = b_append_cstr(out, op, "fn __eff_copy_sig(__d: i64, __s: i64) -> i64 effects { mem } { let mut __i = 4; while __i <= 8 { mem_set_i64(__d, __i, mem_get_i64(__s, __i)); __i = __i + 1; } mem_set_i64(__d, 2, 1); return 0; }\nfn __eff_free(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } let __ch = mem_get_i64(__f, 9); if __ch != 0 { __eff_free(__ch); } mem_free(__f); return 0; }\n");
+
+      op = b_append_cstr(out, op, "fn __eff_clone(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } let __sl = mem_get_i64(__f, 10); if __sl < 19 || __sl > 256 { return 0; } let __nf = mem_alloc(__sl * 8); let mut __i = 0; while __i < __sl { mem_set_i64(__nf, __i, mem_get_i64(__f, __i)); __i = __i + 1; } let __ch = mem_get_i64(__f, 9); if __ch != 0 { mem_set_i64(__nf, 9, __eff_clone(__ch)); } return __nf; }\n");
+      let efnc = mem_get_i64(ec, 16);
+      if efnc > 0 {
+        let mut all_sm = 0; let mut fi = 0;
+        while fi < efnc { all_sm = bit_or(all_sm, mem_get_i64(mem_get_i64(ec, 15), fi)); fi = fi + 1; }
+        op = b_append_cstr(out, op, "pub fn eff_step(__f: i64, __rv: i64) -> i64 ");
+        op = eff_emit_eff(out, op, all_sm); op = b_append_cstr(out, op, " { if __f == 0 { return 0; } let __id = mem_get_i64(__f, 3); ");
+        fi = 0;
+        while fi < efnc {
+          op = e_su(out, op, "if __id == ", fi + 1); op = b_append_cstr(out, op, " { return __eff_step_");
+          op = b_append_slice(out, op, s, mem_get_i64(mem_get_i64(ec, 12), fi), mem_get_i64(mem_get_i64(ec, 13), fi));
+          op = b_append_cstr(out, op, "(__f, __rv); } "); fi = fi + 1;
+        }
+        op = b_append_cstr(out, op, "return 0; }\npub fn eff_free(__f: i64) -> i64 effects { mem } { return __eff_free(__f); }\npub fn eff_clone(__f: i64) -> i64 effects { mem } { return __eff_clone(__f); }\npub fn eff_result(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } return mem_get_i64(__f, 1); }\npub fn eff_tag(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } return mem_get_i64(__f, 4); }\npub fn eff_arg(__f: i64, __i: i64) -> i64 effects { mem } { if __f == 0 || __i < 0 || __i >= 4 { return 0; } return mem_get_i64(__f, 5 + __i); }\n");
+      }
+      if mhl > 0 { op = b_append_slice(out, op, mhb, 0, mhl); }
+      let mut ci = 0; while ci < op { mem_set_u8(s, ci, mem_get_u8(out, ci)); ci = ci + 1; }
+      mem_set_u8(s, op, 0); cset(c, 1, op);
+    }
+  }
+  mem_free(out); mem_free(mhb); mem_free(pb); mem_free(lb); mem_free(smb); mem_free(umb);
+  mem_free(mem_get_i64(ec, 2)); mem_free(mem_get_i64(ec, 3)); mem_free(mem_get_i64(ec, 5)); mem_free(mem_get_i64(ec, 6));
+  mem_free(mem_get_i64(ec, 7)); mem_free(mem_get_i64(ec, 8)); mem_free(mem_get_i64(ec, 9));
+  mem_free(mem_get_i64(ec, 12)); mem_free(mem_get_i64(ec, 13)); mem_free(mem_get_i64(ec, 14)); mem_free(mem_get_i64(ec, 15));
+  mem_free(ec);
+  if cget(c, 30) != 0 { return 1; }
+  return 0;
+}

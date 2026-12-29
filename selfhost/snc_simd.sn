@@ -14,15 +14,15 @@ pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
     e_test_rr(c, 0, 0);
     e_jcc(c, 0x5, l_ret);    // 캐시 히트 시 즉시 반환 (~1ns)
   }
-  e1(c, 0x53); e1(c, 0x51); e1(c, 0x52); // push rbx, rcx, rdx
-  e2(c, 0x41, 0x50); e2(c, 0x41, 0x51);  // push r8, r9
+  e3(c, 0x53, 0x51, 0x52); // push rbx, rcx, rdx
+  e4(c, 0x41, 0x50, 0x41, 0x51);  // push r8, r9
   e2(c, 0x41, 0xB8); e_u32(c, 1);        // mov r8d, 1 (bit0 = SSE2)
   e1(c, 0xB8); e_u32(c, 1);              // mov eax, 1
-  e2(c, 0x31, 0xC9);                     // xor ecx, ecx
-  e2(c, 0x0F, 0xA2);                     // cpuid
+  e4(c, 0x31, 0xC9, 0x0F, 0xA2);
+                     // cpuid
   e3(c, 0x41, 0x89, 0xC9);               // mov r9d, ecx (CPUID.1:ECX)
-  e2(c, 0x89, 0xC8);                     // mov eax, ecx
-  e1(c, 0x25); e_u32(c, 0x18000000);     // and eax, OSXSAVE|AVX
+  e3(c, 0x89, 0xC8, 0x25);
+ e_u32(c, 0x18000000);     // and eax, OSXSAVE|AVX
   e1(c, 0x3D); e_u32(c, 0x18000000);     // cmp eax, OSXSAVE|AVX
   let l_done = new_lbl(c);
   e_jcc(c, 0x5, l_done);                 // jne l_done
@@ -38,15 +38,15 @@ pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
   e4(c, 0x41, 0x83, 0xC8, 4);            // or r8d, 4 (bit2 = FMA3)
   bind_lbl(c, l_nofma);
   e1(c, 0xB8); e_u32(c, 7);              // mov eax, 7
-  e2(c, 0x31, 0xC9);                     // xor ecx, ecx
-  e2(c, 0x0F, 0xA2);                     // cpuid
+  e4(c, 0x31, 0xC9, 0x0F, 0xA2);
+                     // cpuid
   e2(c, 0xF7, 0xC3); e_u32(c, 0x20);     // test ebx, bit5 (AVX2)
   e_jcc(c, 0x4, l_done);
   e4(c, 0x41, 0x83, 0xC8, 8);            // or r8d, 8 (bit3 = AVX2)
   bind_lbl(c, l_done);
   e3(c, 0x4C, 0x89, 0xC0);               // mov rax, r8
-  e2(c, 0x41, 0x59); e2(c, 0x41, 0x58);  // pop r9, r8
-  e1(c, 0x5A); e1(c, 0x59); e1(c, 0x5B); // pop rdx, rcx, rbx
+  e4(c, 0x41, 0x59, 0x41, 0x58);  // pop r9, r8
+  e3(c, 0x5A, 0x59, 0x5B); // pop rdx, rcx, rbx
   if use_pe_cache != 0 {
     e_iat_mem_rax(c, 1, -1);             // mov [rip + cpu_feat_cache], rax
     bind_lbl(c, l_ret);
@@ -56,13 +56,13 @@ pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
 
 // 런타임 CPU 기능 비트 체크 (rax/rcx/rdx/r8/r9/r10/r11 전부 보존, 16B 정렬 유지, 플래그 보존)
 pub fn emit_check_feat_keep_rax(c: i64, mask: i64, lbl_fb: i64) -> i64 effects { mem } {
-  e1(c, 0x50);               // push rax
-  e1(c, 0x50);               // push rax (16B alignment)
+  e2(c, 0x50, 0x50);
+               // push rax (16B alignment)
   e_call(c, cget(c, 128));   // rax = cpu_features()
   e2(c, 0x24, mask);         // and al, mask
   e2(c, 0x3C, mask);         // cmp al, mask
-  e1(c, 0x58);               // pop rax (플래그 불변)
-  e1(c, 0x58);               // pop rax (플래그 불변)
+  e2(c, 0x58, 0x58);
+               // pop rax (플래그 불변)
   return e_jcc(c, 0x5, lbl_fb);
 }
 
@@ -430,8 +430,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e3(c, 0x0F, 0x11, 0x00);
     e4(c, 0x0F, 0x10, 0x41, 16); e4(c, 0x0F, 0x10, 0x4A, 16);
     e3(c, 0x0F, 0x59, 0xC1);
-    e4(c, 0x41, 0x0F, 0x10, 0x50); e1(c, 16); // movups xmm2, [r8+16]
-    e3(c, 0x0F, 0x58, 0xC2);
+    e4(c, 0x41, 0x0F, 0x10, 0x50); e4(c, 16, 0x0F, 0x58, 0xC2);
+
     e4(c, 0x0F, 0x11, 0x40, 16);
     bind_lbl(c, ldn);
     e_xor_rr(c, 0, 0);
@@ -529,8 +529,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     let lret = new_lbl(c);
     emit_check_feat_keep_rax(c, 14, lfb); // AVX(2)+FMA3(4)+AVX2(8)
     e4(c, 0xC5, 0xF9, 0x6E, 0xCA);       // vmovd xmm1, edx
-    e4(c, 0xC4, 0xE2, 0x7D, 0x18); e1(c, 0xC9); // vbroadcastss ymm1, xmm1
-    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    e4(c, 0xC4, 0xE2, 0x7D, 0x18); e4(c, 0xC9, 0x4D, 0x31, 0xC9);
+             // xor r9, r9
     bind_lbl(c, lloop8);
     e4(c, 0x4D, 0x8D, 0x51, 8);          // lea r10, [r9 + 8]
     e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
@@ -629,9 +629,9 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e4(c, 0xC5, 0xFB, 0x10, 0x60); e1(c, 56);
     e4(c, 0xC5, 0xD9, 0x16, 0x60); e1(c, 88);
     e4(c, 0xC5, 0xFB, 0x10, 0x68); e1(c, 64);
-    e4(c, 0xC5, 0xD1, 0x16, 0x68); e1(c, 96);
+    e4(c, 0xC5, 0xD1, 0x16, 0x68); e4(c, 96, 0x4D, 0x31, 0xC0);
 
-    e3(c, 0x4D, 0x31, 0xC0); // xor r8, r8
+ // xor r8, r8
     bind_lbl(c, lloop);
     e4(c, 0xC4, 0xA1, 0x78, 0x5A); e2(c, 0x04, 0xC1); // vcvtps2pd xmm0, [rcx + r8*8]
     e4(c, 0xC5, 0xC9, 0x59, 0xC8);                   // vmulpd xmm1, xmm6, xmm0
@@ -945,8 +945,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_jcc(c, 0xE, lret);                 // jle lret
     emit_check_feat_keep_rax(c, 10, lfb); // AVX(2)+AVX2(8)
     e4(c, 0xC5, 0xF9, 0x6E, 0xC2);       // vmovd xmm0, edx
-    e4(c, 0xC4, 0xE2, 0x7D, 0x18); e1(c, 0xC0); // vbroadcastss ymm0, xmm0
-    e3(c, 0x4D, 0x31, 0xC9);             // xor r9, r9
+    e4(c, 0xC4, 0xE2, 0x7D, 0x18); e4(c, 0xC0, 0x4D, 0x31, 0xC9);
+             // xor r9, r9
     bind_lbl(c, lloop8);
     e4(c, 0x4D, 0x8D, 0x51, 8);          // lea r10, [r9 + 8]
     e3(c, 0x4D, 0x39, 0xC2);             // cmp r10, r8
@@ -1010,8 +1010,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e4(c, 0x66, 0x0F, 0x70, 0xDB); e1(c, 0x00); // pshufd xmm3, xmm3, 0
     e4(c, 0x66, 0x41, 0x0F, 0x6E); e1(c, 0xE2); // movd xmm4, r10d
     e4(c, 0xF2, 0x0F, 0x70, 0xE4); e1(c, 0x00); // pshuflw xmm4, xmm4, 0
-    e4(c, 0x66, 0x0F, 0x70, 0xE4); e1(c, 0x00); // pshufd xmm4, xmm4, 0
-    e2(c, 0x81, 0xCA); e_u32(c, 0xFF000000);    // or edx, 0xFF000000
+    e4(c, 0x66, 0x0F, 0x70, 0xE4); e3(c, 0x00, 0x81, 0xCA);
+ e_u32(c, 0xFF000000);    // or edx, 0xFF000000
     e4(c, 0x66, 0x0F, 0x6E, 0xD2);       // movd xmm2, edx
     e4(c, 0x66, 0x0F, 0x70, 0xD2); e1(c, 0x00); // pshufd xmm2, xmm2, 0
     e4(c, 0x66, 0x0F, 0x60, 0xD5);       // punpcklbw xmm2, xmm5
@@ -1102,8 +1102,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_jmp(c, lloop4);
     bind_lbl(c, lsc1);
     e4(c, 0x4E, 0x8B, 0x14, 0xC9);                    // mov r10, [rcx + r9*8]
-    e4(c, 0x4E, 0x0F, 0xAF, 0x14); e1(c, 0xCA);       // imul r10, [rdx + r9*8]
-    e3(c, 0x4D, 0x01, 0xD3);                          // add r11, r10
+    e4(c, 0x4E, 0x0F, 0xAF, 0x14); e4(c, 0xCA, 0x4D, 0x01, 0xD3);
+                          // add r11, r10
     e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
     e_jmp(c, lloop4);
     bind_lbl(c, lvu);
@@ -1112,16 +1112,16 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
     e4(c, 0xC5, 0xF1, 0x73, 0xD8); e1(c, 8);          // vpsrldq xmm1, xmm0, 8
     e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
-    e4(c, 0xC4, 0xE1, 0xF9, 0x7E); e1(c, 0xC0);       // vmovq rax, xmm0
-    e3(c, 0x49, 0x01, 0xC3);                          // add r11, rax
+    e4(c, 0xC4, 0xE1, 0xF9, 0x7E); e4(c, 0xC0, 0x49, 0x01, 0xC3);
+                          // add r11, rax
     e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
     bind_lbl(c, lfb);
     bind_lbl(c, ltail);
     e3(c, 0x4D, 0x39, 0xC1);                          // cmp r9, r8
     e_jcc(c, 0xD, ldone);                             // jge ldone
     e4(c, 0x4E, 0x8B, 0x14, 0xC9);                    // mov r10, [rcx + r9*8]
-    e4(c, 0x4E, 0x0F, 0xAF, 0x14); e1(c, 0xCA);       // imul r10, [rdx + r9*8]
-    e3(c, 0x4D, 0x01, 0xD3);                          // add r11, r10
+    e4(c, 0x4E, 0x0F, 0xAF, 0x14); e4(c, 0xCA, 0x4D, 0x01, 0xD3);
+                          // add r11, r10
     e4(c, 0x49, 0x83, 0xC1, 1);                       // add r9, 1
     e_jmp(c, ltail);
     bind_lbl(c, ldone);
@@ -1363,8 +1363,8 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
       e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
       e4(c, 0xC5, 0xF1, 0x73, 0xD8); e1(c, 8);          // vpsrldq xmm1, xmm0, 8
       e4(c, 0xC5, 0xF9, 0xD4, 0xC1);                    // vpaddq xmm0, xmm0, xmm1
-      e4(c, 0xC4, 0xE1, 0xF9, 0x7E); e1(c, 0xC0);       // vmovq rax, xmm0
-      e3(c, 0x49, 0x01, 0xC3);                          // add r11, rax
+      e4(c, 0xC4, 0xE1, 0xF9, 0x7E); e4(c, 0xC0, 0x49, 0x01, 0xC3);
+                          // add r11, rax
       e3(c, 0xC5, 0xF8, 0x77);                          // vzeroupper
     }
     bind_lbl(c, lfb);
@@ -1386,88 +1386,44 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 92, 0);
     return 0;
   }
+  // 110..114: 순수 SSE2 128-bit f64x2 (VEX 0바이트! --cpu sse2 100% 호환)
+  if bid >= 110 && bid <= 114 {
+    require_eff(c, 64);
+    parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
+    parse_expr(c);
+    if bid == 114 {
+      expect_sym(c, ')');
+      e_mov_rr(c, 1, 0);      // rcx = src
+      e_mov_rm_rbp(c, 0, d0); // rax = dst
+      cset(c, 28, cget(c, 28) - 1);
+      e4(c, 0x66, 0x0F, 0x10, 0x01); // movupd xmm0, [rcx]
+      sse2_pd_rr(c, 0x51, 0, 0);     // sqrtpd xmm0, xmm0
+      e4(c, 0x66, 0x0F, 0x11, 0x00); // movupd [rax], xmm0
+    } else {
+      let d1 = push_tmp(c, 0); expect_sym(c, ',');
+      parse_expr(c); expect_sym(c, ')');
+      e_mov_rr(c, 2, 0);      // rdx = b
+      e_mov_rm_rbp(c, 1, d1); // rcx = a
+      e_mov_rm_rbp(c, 0, d0); // rax = dst
+      cset(c, 28, cget(c, 28) - 2);
+      e4(c, 0x66, 0x0F, 0x10, 0x01); // movupd xmm0, [rcx]
+      e4(c, 0x66, 0x0F, 0x10, 0x0A); // movupd xmm1, [rdx]
+      let mut sop = 0x58;
+      if bid == 111 { sop = 0x5C; } else if bid == 112 { sop = 0x59; } else if bid == 113 { sop = 0x5E; }
+      sse2_pd_rr(c, sop, 0, 1);
+      e4(c, 0x66, 0x0F, 0x11, 0x00); // movupd [rax], xmm0
+    }
+    e_xor_rr(c, 0, 0);
+    cset(c, 92, 0);
+    return 0;
+  }
   return 0;
 }
 
-// match_builtin 확장: Atomic(70..74) & f32/SIMD(75..84)
+// match_builtin 확장: Atomic(70..74) & f32/f64 SIMD(75..114)
 pub fn match_atomic_simd_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
-  if l == 7 {
-    if eq7(s, p, l, 'f', '6', '4', '_', 'f', 'm', 'a') { return 86; }
-    return 0;
-  }
-  if l == 8 {
-    if eq4(s, p, 4, 'f', '6', '4', '_') && eq4(s, p + 4, 4, 'f', 'n', 'm', 'a') { return 103; }
-    return 0;
-  }
-  if l == 10 {
-    if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' {
-      if eq3(s, p + 7, 3, 'a', 'd', 'd') { return 72; }
-      if eq3(s, p + 7, 3, 'c', 'a', 's') { return 73; }
-    }
-    return 0;
-  }
-  if l == 11 {
-    if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' && eq4(s, p + 7, 4, 'l', 'o', 'a', 'd') { return 70; }
-    if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '3', '2') { return 75; }
-    if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '3', '2') { return 76; }
-    if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'u', '3', '2') { return 75; }
-    if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'u', '3', '2') { return 76; }
-    if eq7(s, p, 7, 'm', 'e', 'm', '_', 'g', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '6', '4') { return 90; }
-    if eq7(s, p, 7, 'm', 'e', 'm', '_', 's', 'e', 't') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'f', '6', '4') { return 91; }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq2(s, p + 5, 2, 'i', '8') && ch_at(s, p + 7) == '_' && eq3(s, p + 8, 3, 'd', 'o', 't') { return bid_simd_i8_dot(); }
-    return 0;
-  }
-  if l == 12 {
-    if eq6(s, p, 6, 'a', 't', 'o', 'm', 'i', 'c') && ch_at(s, p + 6) == '_' {
-      if eq5(s, p + 7, 5, 's', 't', 'o', 'r', 'e') { return 71; }
-      if eq5(s, p + 7, 5, 'f', 'e', 'n', 'c', 'e') { return 74; }
-    }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq3(s, p + 9, 3, 'd', 'o', 't') { return 82; }
-    if eq3(s, p, 3, 'c', 'p', 'u') && ch_at(s, p + 3) == '_' && eq4(s, p + 4, 4, 'f', 'e', 'a', 't') && eq4(s, p + 8, 4, 'u', 'r', 'e', 's') { return 88; }
-    return 0;
-  }
-  if l == 13 {
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq4(s, p + 9, 4, 'g', 'a', 'i', 'n') { return 83; }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'u', '3', '2') && ch_at(s, p + 8) == '_' && eq4(s, p + 9, 4, 'f', 'i', 'l', 'l') { return 96; }
-    return 0;
-  }
-  if l == 14 {
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'u', '3', '2') && ch_at(s, p + 8) == '_' && eq5(s, p + 9, 5, 'b', 'l', 'e', 'n', 'd') { return 97; }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq5(s, p + 5, 5, 'f', '3', '2', 'x', '4') && ch_at(s, p + 10) == '_' {
-      if eq3(s, p + 11, 3, 'a', 'd', 'd') { return 77; }
-      if eq3(s, p + 11, 3, 'm', 'u', 'l') { return 78; }
-    }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq5(s, p + 5, 5, 'f', '3', '2', 'x', '8') && ch_at(s, p + 10) == '_' {
-      if eq3(s, p + 11, 3, 'a', 'd', 'd') { return 79; }
-      if eq3(s, p + 11, 3, 'm', 'u', 'l') { return 80; }
-      if eq3(s, p + 11, 3, 'f', 'm', 'a') { return 81; }
-    }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq2(s, p + 5, 2, 'b', 'm') && ch_at(s, p + 7) == '_' && eq6(s, p + 8, 6, 'a', 'n', 'd', 'n', 'o', 't') {
-      return 102;
-    }
-    return 0;
-  }
-  if l == 16 {
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'f', '3', '2') && ch_at(s, p + 8) == '_' && eq7(s, p + 9, 7, 'm', 'a', 'c', '_', 'b', 'u', 'f') { return 84; }
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'i', '6', '4') && ch_at(s, p + 8) == '_' {
-      if eq3(s, p + 9, 3, 'q', '1', '6') && ch_at(s, p + 12) == '_' && eq3(s, p + 13, 3, 'd', 'o', 't') { return 99; }
-      if eq3(s, p + 9, 3, 'a', 'd', 'd') && ch_at(s, p + 12) == '_' && eq3(s, p + 13, 3, 'v', 'e', 'c') { return 101; }
-    }
-    if eq4(s, p, 4, 'c', 'p', 'u', '_') && eq4(s, p + 4, 4, 's', 'e', 't', '_') && eq4(s, p + 8, 4, 'f', 'e', 'a', 't') && eq4(s, p + 12, 4, 'u', 'r', 'e', 's') { return 89; }
-    return 0;
-  }
-  if l == 17 {
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq3(s, p + 5, 3, 'i', '6', '4') && ch_at(s, p + 8) == '_'
-      && eq3(s, p + 9, 3, 'q', '1', '6') && ch_at(s, p + 12) == '_' && eq4(s, p + 13, 4, 'a', 'x', 'p', 'y') { return 100; }
-    return 0;
-  }
-  if l == 22 {
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq6(s, p + 5, 6, 'b', 'i', 'q', 'u', 'a', 'd') && ch_at(s, p + 11) == '_' && eq6(s, p + 12, 6, 's', 't', 'e', 'r', 'e', 'o') && ch_at(s, p + 18) == '_' && eq3(s, p + 19, 3, 'f', '3', '2') { return 85; }
-    return 0;
-  }
-  if l == 24 {
-    if eq4(s, p, 4, 's', 'i', 'm', 'd') && ch_at(s, p + 4) == '_' && eq6(s, p + 5, 6, 'b', 'i', 'q', 'u', 'a', 'd') && ch_at(s, p + 11) == '_' && eq6(s, p + 12, 6, 's', 't', 'e', 'r', 'e', 'o') && ch_at(s, p + 18) == '_' && eq5(s, p + 19, 5, 'd', 'd', '1', '2', '8') { return 87; }
-    return 0;
-  }
-  return 0;
+  if l < 7 || l > 24 { return 0; }
+  let r1 = match_id_tbl(s, p, l, "f64_fma=86|f64_fnma=103|atomic_add=72|atomic_cas=73|atomic_load=70|atomic_store=71|atomic_fence=74|mem_get_f32=75|mem_set_f32=76|mem_get_u32=75|mem_set_u32=76|mem_get_f64=90|mem_set_f64=91|simd_i8_dot=109|simd_f32_dot=82|cpu_features=88|simd_f32_gain=83|simd_u32_fill=96|simd_u32_blend=97|simd_f32x4_add=77|simd_f32x4_mul=78|simd_f32x8_add=79|simd_f32x8_mul=80|simd_f32x8_fma=81|simd_bm_andnot=102");
+  if r1 != 0 { return r1; }
+  return match_id_tbl(s, p, l, "simd_f32_mac_buf=84|simd_i64_q16_dot=99|simd_i64_add_vec=101|cpu_set_features=89|simd_i64_q16_axpy=100|simd_biquad_stereo_f32=85|simd_biquad_stereo_dd128=87|simd_f64x2_add=110|simd_f64x2_sub=111|simd_f64x2_mul=112|simd_f64x2_div=113|simd_f64x2_sqrt=114");
 }

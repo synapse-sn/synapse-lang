@@ -113,8 +113,10 @@ pub extern "C" fn sn_alloc(len: usize) -> *mut u8 {
     ptr
 }
 
+/// # Safety
+/// 호출자는 `ptr`가 이전에 `sn_alloc(len)`으로 할당된 유효한 포인터이며 중복 해제되지 않았음을 보장해야 합니다.
 #[no_mangle]
-pub extern "C" fn sn_dealloc(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn sn_dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         unsafe {
             let _ = Vec::from_raw_parts(ptr, 0, len);
@@ -122,8 +124,10 @@ pub extern "C" fn sn_dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+/// # Safety
+/// 호출자는 `src_ptr`가 `src_len` 바이트 길이의 읽기 가능한 연속 메모리를 가리킴을 보장해야 합니다.
 #[no_mangle]
-pub extern "C" fn sn_execute(
+pub unsafe extern "C" fn sn_execute(
     src_ptr: *const u8,
     src_len: usize,
     mode: u32,

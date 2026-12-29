@@ -193,13 +193,12 @@ pub fn emit_pe64_exe(module: &MirModule) -> Result<NativeArtifact, String> {
     let iat_off = ilt_off + table_bytes;
     let strings_start = iat_off + table_bytes;
 
-    let mut idata = Vec::new();
-    idata.resize(strings_start as usize, 0);
+    let mut idata = vec![0; strings_start as usize];
 
     let dll_name_rva = idata_rva + idata.len() as u32;
     idata.extend_from_slice(KERNEL32_DLL_NAME.as_bytes());
     idata.push(0);
-    if idata.len() % 2 != 0 {
+    if !idata.len().is_multiple_of(2) {
         idata.push(0);
     }
 
@@ -209,7 +208,7 @@ pub fn emit_pe64_exe(module: &MirModule) -> Result<NativeArtifact, String> {
         push_u16(&mut idata, 0); // hint = 0
         idata.extend_from_slice(sym.as_bytes());
         idata.push(0);
-        if idata.len() % 2 != 0 {
+        if !idata.len().is_multiple_of(2) {
             idata.push(0);
         }
 
@@ -291,8 +290,7 @@ pub fn emit_pe64_dll(module: &MirModule) -> Result<NativeArtifact, String> {
     let ord_off = npt_off + (n as u32) * 4;
     let str_off = ord_off + (n as u32) * 2;
 
-    let mut edata = Vec::new();
-    edata.resize(str_off as usize, 0);
+    let mut edata = vec![0; str_off as usize];
 
     let dll_name = format!("{}.dll", module.name);
     let dll_name_rva = edata_rva + edata.len() as u32;

@@ -99,7 +99,7 @@ fn verify_function(
     // 2) 본문 실행 및 반환 경로 수집
     let mut returns: Vec<(AbsEnv, MirExpr)> = Vec::new();
     let mut div_zero_risks = Vec::new();
-    let mut struct_checks: Vec<(String, AbsEnv, Vec<(String, MirExpr)>)> = Vec::new();
+    let mut struct_checks: Vec<StructInitCheck> = Vec::new();
 
     exec_stmts(
         &f.body,
@@ -107,7 +107,6 @@ fn verify_function(
         &mut returns,
         &mut div_zero_risks,
         &mut struct_checks,
-        struct_map,
     );
 
     for risk in div_zero_risks {
@@ -241,13 +240,14 @@ fn handle_unknown(fn_name: &str, msg: &str, strict: bool, verdict: &mut Verifica
     }
 }
 
+type StructInitCheck = (String, AbsEnv, Vec<(String, MirExpr)>);
+
 fn exec_stmts(
     stmts: &[MirStmt],
     env: &mut AbsEnv,
     returns: &mut Vec<(AbsEnv, MirExpr)>,
     div_zero_risks: &mut Vec<String>,
-    struct_checks: &mut Vec<(String, AbsEnv, Vec<(String, MirExpr)>)>,
-    struct_map: &HashMap<&str, &MirStruct>,
+    struct_checks: &mut Vec<StructInitCheck>,
 ) {
     for st in stmts {
         if env.unreachable {
@@ -305,8 +305,8 @@ fn exec_stmts(
                 let mut e_env = env.clone();
                 assume_constraint(&mut t_env, cond, true);
                 assume_constraint(&mut e_env, cond, false);
-                exec_stmts(then_body, &mut t_env, returns, div_zero_risks, struct_checks, struct_map);
-                exec_stmts(else_body, &mut e_env, returns, div_zero_risks, struct_checks, struct_map);
+                exec_stmts(then_body, &mut t_env, returns, div_zero_risks, struct_checks);
+                exec_stmts(else_body, &mut e_env, returns, div_zero_risks, struct_checks);
                 *env = t_env.join(&e_env);
             }
             MirStmt::While { cond, invariant, body } => {
@@ -343,7 +343,7 @@ fn exec_stmts(
                     let prev = loop_env.clone();
                     let mut body_env = loop_env.clone();
                     assume_constraint(&mut body_env, cond, true);
-                    exec_stmts(body, &mut body_env, returns, div_zero_risks, struct_checks, struct_map);
+                    exec_stmts(body, &mut body_env, returns, div_zero_risks, struct_checks);
                     if let Some((ref ik, ref nk, bc)) = mono_bound {
                         body_env.add_diff(ik, nk, bc);
                     }
@@ -408,7 +408,7 @@ fn loop_has_unit_inc_only(stmts: &[MirStmt], idx: &str, bound: &str) -> bool {
 fn collect_struct_inits(
     expr: &MirExpr,
     env: &AbsEnv,
-    out: &mut Vec<(String, AbsEnv, Vec<(String, MirExpr)>)>,
+    out: &mut Vec<StructInitCheck>,
 ) {
     match expr {
         MirExpr::StructInit(name, fields) => {

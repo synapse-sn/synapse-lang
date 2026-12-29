@@ -496,7 +496,7 @@ fn escape_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn decode_hex_string(hex: &str) -> Result<String, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(format!("16진수 문자열 길이가 홀수입니다: '{hex}'"));
     }
     let bytes_in = hex.as_bytes();

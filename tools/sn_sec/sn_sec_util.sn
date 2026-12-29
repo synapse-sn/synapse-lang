@@ -1,0 +1,332 @@
+// Synapse Lang 공식 보안 검사기 (`sn-sec`) 공용 버퍼 · 문자열 · 진단 저장소 모듈
+// - 0-FFI, 0-unsafe, 0-외부의존성 순수 Synapse Lang (.sn)
+// - 진단 저장소(Findings Context `fc`, 16 * 8 = 128B):
+//   0: cap, 1: cnt, 2: err_cnt, 3: warn_cnt
+//   4: f_rule (i64[cap] - 룰 번호: 1..6, 101..104, 201..203, 301..304)
+//   5: f_sev  (i64[cap] - 2=Warning, 3=Error)
+//   6: f_line (i64[cap] - 1-based 줄 번호)
+//   7: f_path_off (i64[cap] - str_pool 오프셋)
+//   8: f_path_len (i64[cap])
+//   9: f_msg_off  (i64[cap] - str_pool 오프셋)
+//  10: f_msg_len  (i64[cap])
+//  11: pool (u8[1048576]), 12: pool_len, 13: pool_cap
+//  14: files_scanned, 15: bins_scanned
+
+const SEC_MAX_FINDINGS: i64 = 4096;
+const SEC_POOL_CAP: i64 = 1048576;
+const SEC_MAX_FILE_BYTES: i64 = 4194304;
+const SEC_SEV_WARN: i64 = 2;
+const SEC_SEV_ERR: i64 = 3;
+
+// 파일 분류 종류 코드 (공식 .sn* 확장자 레지스트리 포함)
+const FK_UNKNOWN: i64 = 0;
+const FK_SN: i64 = 1;       // .sn (Synapse Lang 소스)
+const FK_WEB: i64 = 2;      // .svelte/.ts/.tsx/.js/.jsx/.mjs/.cjs/.mts/.cts
+const FK_PY: i64 = 3;       // .py
+const FK_YAML_CI: i64 = 4;  // .github/workflows/*.yml|*.yaml
+const FK_TEXT: i64 = 5;     // .rs/.ps1/.sh/.toml/.json/.env/.c/.h/.cpp/.hpp/.snpol/.sns
+const FK_BIN: i64 = 6;      // .exe/.dll/.elf/.so/.wasm/.snb/.snx/.snp
+
+pub fn sec_fc_new() -> i64 effects { mem } {
+  let fc = mem_alloc(128);
+  mem_set_i64(fc, 0, SEC_MAX_FINDINGS);
+  mem_set_i64(fc, 1, 0);
+  mem_set_i64(fc, 2, 0);
+  mem_set_i64(fc, 3, 0);
+  mem_set_i64(fc, 4, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 5, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 6, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 7, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 8, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 9, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 10, mem_alloc(SEC_MAX_FINDINGS * 8));
+  mem_set_i64(fc, 11, mem_alloc(SEC_POOL_CAP));
+  mem_set_i64(fc, 12, 0);
+  mem_set_i64(fc, 13, SEC_POOL_CAP);
+  mem_set_i64(fc, 14, 0);
+  mem_set_i64(fc, 15, 0);
+  return fc;
+}
+
+pub fn sec_fc_free(fc: i64) -> i64 effects { mem } {
+  if fc == 0 { return 0; }
+  let mut i = 4;
+  while i <= 11 {
+    let p = mem_get_i64(fc, i);
+    if p != 0 { mem_free(p); }
+    i = i + 1;
+  }
+  mem_free(fc);
+  return 0;
+}
+
+pub fn sec_cstr_len(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let mut i = 0;
+  while i < 1048576 {
+    if mem_get_u8(s, i) == 0 { return i; }
+    i = i + 1;
+  }
+  return i;
+}
+
+pub fn sec_pool_add(fc: i64, src: i64, slen: i64) -> i64 effects { mem } {
+  let pool = mem_get_i64(fc, 11);
+  let cur = mem_get_i64(fc, 12);
+  let cap = mem_get_i64(fc, 13);
+  if slen <= 0 || cur + slen + 2 >= cap { return -1; }
+  let mut i = 0;
+  while i < slen {
+    mem_set_u8(pool, cur + i, mem_get_u8(src, i));
+    i = i + 1;
+  }
+  mem_set_u8(pool, cur + slen, 0);
+  mem_set_i64(fc, 12, cur + slen + 1);
+  return cur;
+}
+
+pub fn sec_add_finding(fc: i64, rule_id: i64, sev: i64, path: i64, plen: i64, line: i64, msg: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(fc, 1);
+  let cap = mem_get_i64(fc, 0);
+  if cnt >= cap { return 0; }
+  let mlen = sec_cstr_len(msg);
+  let poff = sec_pool_add(fc, path, plen);
+  let moff = sec_pool_add(fc, msg, mlen);
+  if poff < 0 || moff < 0 { return 0; }
+  mem_set_i64(mem_get_i64(fc, 4), cnt, rule_id);
+  mem_set_i64(mem_get_i64(fc, 5), cnt, sev);
+  mem_set_i64(mem_get_i64(fc, 6), cnt, line);
+  mem_set_i64(mem_get_i64(fc, 7), cnt, poff);
+  mem_set_i64(mem_get_i64(fc, 8), cnt, plen);
+  mem_set_i64(mem_get_i64(fc, 9), cnt, moff);
+  mem_set_i64(mem_get_i64(fc, 10), cnt, mlen);
+  mem_set_i64(fc, 1, cnt + 1);
+  if sev >= SEC_SEV_ERR {
+    mem_set_i64(fc, 2, mem_get_i64(fc, 2) + 1);
+  } else {
+    mem_set_i64(fc, 3, mem_get_i64(fc, 3) + 1);
+  }
+  return 1;
+}
+
+pub fn sec_is_ws(ch: i64) -> i64 effects { pure } {
+  return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+}
+
+pub fn sec_is_alnum(ch: i64) -> i64 effects { pure } {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+pub fn sec_is_hex(ch: i64) -> i64 effects { pure } {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+pub fn sec_lower(ch: i64) -> i64 effects { pure } {
+  if ch >= 'A' && ch <= 'Z' { return ch + 32; }
+  return ch;
+}
+
+pub fn sec_slice_eq(buf: i64, off: i64, len: i64, lit: i64) -> i64 effects { mem } {
+  let ll = sec_cstr_len(lit);
+  if len != ll { return 0; }
+  let mut i = 0;
+  while i < len {
+    if mem_get_u8(buf, off + i) != mem_get_u8(lit, i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+pub fn sec_slice_eq_ci(buf: i64, off: i64, len: i64, lit: i64) -> i64 effects { mem } {
+  let ll = sec_cstr_len(lit);
+  if len != ll { return 0; }
+  let mut i = 0;
+  while i < len {
+    if sec_lower(mem_get_u8(buf, off + i)) != sec_lower(mem_get_u8(lit, i)) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+pub fn sec_find_sub(buf: i64, st: i64, en: i64, lit: i64) -> i64 effects { mem } {
+  let ll = sec_cstr_len(lit);
+  if ll <= 0 || st + ll > en { return -1; }
+  let c0 = mem_get_u8(lit, 0);
+  let mut i = st;
+  let lim = en - ll;
+  while i <= lim {
+    if mem_get_u8(buf, i) == c0 {
+      let mut k = 1;
+      while k < ll && mem_get_u8(buf, i + k) == mem_get_u8(lit, k) { k = k + 1; }
+      if k == ll { return i; }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn sec_find_sub_ci(buf: i64, st: i64, en: i64, lit: i64) -> i64 effects { mem } {
+  let ll = sec_cstr_len(lit);
+  if ll <= 0 || st + ll > en { return -1; }
+  let c0 = sec_lower(mem_get_u8(lit, 0));
+  let mut i = st;
+  let lim = en - ll;
+  while i <= lim {
+    if sec_lower(mem_get_u8(buf, i)) == c0 {
+      let mut k = 1;
+      while k < ll && sec_lower(mem_get_u8(buf, i + k)) == sec_lower(mem_get_u8(lit, k)) { k = k + 1; }
+      if k == ll { return i; }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+pub fn sec_find_kw(buf: i64, st: i64, en: i64, lit: i64) -> i64 effects { mem } {
+  let ll = sec_cstr_len(lit);
+  if ll <= 0 || st + ll > en { return -1; }
+  let mut pos = st;
+  while pos + ll <= en {
+    let hit = sec_find_sub(buf, pos, en, lit);
+    if hit < 0 { return -1; }
+    let ok_l = hit == st || sec_is_alnum(mem_get_u8(buf, hit - 1)) == 0;
+    let ok_r = hit + ll >= en || sec_is_alnum(mem_get_u8(buf, hit + ll)) == 0;
+    if ok_l != 0 && ok_r != 0 { return hit; }
+    pos = hit + 1;
+  }
+  return -1;
+}
+
+pub fn sec_ends_with_ci(buf: i64, len: i64, suf: i64) -> i64 effects { mem } {
+  let sl = sec_cstr_len(suf);
+  if sl <= 0 || len < sl { return 0; }
+  return sec_slice_eq_ci(buf, len - sl, sl, suf);
+}
+
+// 경로 기반 파일 분류 (공식 .sn* 확장자 레지스트리 포함)
+pub fn sec_classify_path(path: i64, plen: i64) -> i64 effects { mem } {
+  if sec_ends_with_ci(path, plen, ".sn") != 0 { return FK_SN; }
+  if sec_ends_with_ci(path, plen, ".exe") != 0
+    || sec_ends_with_ci(path, plen, ".dll") != 0
+    || sec_ends_with_ci(path, plen, ".elf") != 0
+    || sec_ends_with_ci(path, plen, ".so") != 0
+    || sec_ends_with_ci(path, plen, ".wasm") != 0
+    || sec_ends_with_ci(path, plen, ".snb") != 0
+    || sec_ends_with_ci(path, plen, ".snx") != 0
+    || sec_ends_with_ci(path, plen, ".snp") != 0
+  { return FK_BIN; }
+  if sec_ends_with_ci(path, plen, ".svelte") != 0
+    || sec_ends_with_ci(path, plen, ".ts") != 0
+    || sec_ends_with_ci(path, plen, ".tsx") != 0
+    || sec_ends_with_ci(path, plen, ".mts") != 0
+    || sec_ends_with_ci(path, plen, ".cts") != 0
+    || sec_ends_with_ci(path, plen, ".js") != 0
+    || sec_ends_with_ci(path, plen, ".jsx") != 0
+    || sec_ends_with_ci(path, plen, ".mjs") != 0
+    || sec_ends_with_ci(path, plen, ".cjs") != 0
+  { return FK_WEB; }
+  if sec_ends_with_ci(path, plen, ".py") != 0 { return FK_PY; }
+  if (sec_ends_with_ci(path, plen, ".yml") != 0 || sec_ends_with_ci(path, plen, ".yaml") != 0)
+    && (sec_find_sub_ci(path, 0, plen, "workflows") >= 0)
+  { return FK_YAML_CI; }
+  if sec_ends_with_ci(path, plen, ".rs") != 0
+    || sec_ends_with_ci(path, plen, ".ps1") != 0
+    || sec_ends_with_ci(path, plen, ".sh") != 0
+    || sec_ends_with_ci(path, plen, ".toml") != 0
+    || sec_ends_with_ci(path, plen, ".json") != 0
+    || sec_ends_with_ci(path, plen, ".env") != 0
+    || sec_ends_with_ci(path, plen, ".yml") != 0
+    || sec_ends_with_ci(path, plen, ".yaml") != 0
+    || sec_ends_with_ci(path, plen, ".c") != 0
+    || sec_ends_with_ci(path, plen, ".h") != 0
+    || sec_ends_with_ci(path, plen, ".cpp") != 0
+    || sec_ends_with_ci(path, plen, ".hpp") != 0
+    || sec_ends_with_ci(path, plen, ".snpol") != 0
+    || sec_ends_with_ci(path, plen, ".sns") != 0
+  { return FK_TEXT; }
+  return FK_UNKNOWN;
+}
+
+pub fn sec_is_test_path(path: i64, plen: i64) -> i64 effects { mem } {
+  if sec_find_sub_ci(path, 0, plen, "_test.") >= 0
+    || sec_find_sub_ci(path, 0, plen, "tests/") >= 0
+    || sec_find_sub_ci(path, 0, plen, "tests\\") >= 0
+    || sec_find_sub_ci(path, 0, plen, ".test.") >= 0
+    || sec_find_sub_ci(path, 0, plen, "fixture") >= 0
+  { return 1; }
+  return 0;
+}
+
+pub fn sec_buf_ch(out: i64, pos: i64, cap: i64, ch: i64) -> i64 effects { mem } {
+  if pos + 1 >= cap { return pos; }
+  mem_set_u8(out, pos, ch);
+  return pos + 1;
+}
+
+pub fn sec_buf_cstr(out: i64, pos: i64, cap: i64, s: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut i = 0;
+  let n = sec_cstr_len(s);
+  while i < n && p + 1 < cap {
+    mem_set_u8(out, p, mem_get_u8(s, i));
+    p = p + 1;
+    i = i + 1;
+  }
+  return p;
+}
+
+pub fn sec_buf_slice(out: i64, pos: i64, cap: i64, src: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut i = 0;
+  while i < len && p + 1 < cap {
+    mem_set_u8(out, p, mem_get_u8(src, off + i));
+    p = p + 1;
+    i = i + 1;
+  }
+  return p;
+}
+
+pub fn sec_buf_u64(out: i64, pos: i64, cap: i64, v0: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut v = v0;
+  if v == 0 { return sec_buf_ch(out, p, cap, '0'); }
+  if v < 0 { p = sec_buf_ch(out, p, cap, '-'); v = 0 - v; }
+  let tmp = mem_alloc(32);
+  let mut d = 0;
+  while v > 0 && d < 24 {
+    mem_set_u8(tmp, d, '0' + (v % 10));
+    v = v / 10;
+    d = d + 1;
+  }
+  while d > 0 {
+    d = d - 1;
+    p = sec_buf_ch(out, p, cap, mem_get_u8(tmp, d));
+  }
+  mem_free(tmp);
+  return p;
+}
+
+pub fn sec_buf_rule_id(out: i64, pos: i64, cap: i64, rid: i64) -> i64 effects { mem } {
+  let mut p = sec_buf_cstr(out, pos, cap, "SN-SEC-");
+  if rid < 10 { p = sec_buf_cstr(out, p, cap, "00"); }
+  else if rid < 100 { p = sec_buf_ch(out, p, cap, '0'); }
+  return sec_buf_u64(out, p, cap, rid);
+}
+
+pub fn sec_u16_le(b: i64, off: i64) -> i64 effects { mem } {
+  return bit_or(mem_get_u8(b, off), shl(mem_get_u8(b, off + 1), 8));
+}
+
+pub fn sec_u32_le(b: i64, off: i64) -> i64 effects { mem } {
+  return bit_or(
+    sec_u16_le(b, off),
+    shl(sec_u16_le(b, off + 2), 16)
+  );
+}
+
+pub fn sec_u64_le(b: i64, off: i64) -> i64 effects { mem } {
+  return bit_or(
+    sec_u32_le(b, off),
+    shl(sec_u32_le(b, off + 4), 32)
+  );
+}

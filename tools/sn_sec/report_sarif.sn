@@ -1,0 +1,113 @@
+// Synapse Lang 보안 검사기 (`sn-sec`): 콘솔 요약 및 SARIF 2.1.0 직렬화기 (tools/sn_sec/report_sarif.sn)
+// - GitHub Code Scanning / VS Code SARIF Viewer 100% 호환 JSON 생성
+
+fn sec_buf_json_esc(out: i64, pos: i64, cap: i64, src: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut i = 0;
+  while i < len && p + 6 < cap {
+    let ch = mem_get_u8(src, off + i);
+    if ch == '"' { p = sec_buf_cstr(out, p, cap, "\\\""); }
+    else if ch == '\\' { p = sec_buf_cstr(out, p, cap, "\\\\"); }
+    else if ch == '\n' { p = sec_buf_cstr(out, p, cap, "\\n"); }
+    else if ch == '\r' { p = sec_buf_cstr(out, p, cap, "\\r"); }
+    else if ch == '\t' { p = sec_buf_cstr(out, p, cap, "\\t"); }
+    else if ch >= 32 { p = sec_buf_ch(out, p, cap, ch); }
+    i = i + 1;
+  }
+  return p;
+}
+
+pub fn sec_print_report(fc: i64) -> i64 effects { io, mem } {
+  let cnt = mem_get_i64(fc, 1);
+  let errs = mem_get_i64(fc, 2);
+  let warns = mem_get_i64(fc, 3);
+  let f_rule = mem_get_i64(fc, 4);
+  let f_sev = mem_get_i64(fc, 5);
+  let f_line = mem_get_i64(fc, 6);
+  let f_po = mem_get_i64(fc, 7);
+  let f_pl = mem_get_i64(fc, 8);
+  let f_mo = mem_get_i64(fc, 9);
+  let f_ml = mem_get_i64(fc, 10);
+  let pool = mem_get_i64(fc, 11);
+
+  let cap = 262144;
+  let out = mem_alloc(cap);
+  let mut p = 0;
+  p = sec_buf_cstr(out, p, cap, "=== sn-sec Synapse Lang 보안 감사 결과 (소스 ");
+  p = sec_buf_u64(out, p, cap, mem_get_i64(fc, 14));
+  p = sec_buf_cstr(out, p, cap, "개 · 바이너리 ");
+  p = sec_buf_u64(out, p, cap, mem_get_i64(fc, 15));
+  p = sec_buf_cstr(out, p, cap, "개) ===\n");
+  p = sec_buf_cstr(out, p, cap, "오류(Error): ");
+  p = sec_buf_u64(out, p, cap, errs);
+  p = sec_buf_cstr(out, p, cap, "건 | 경고(Warning): ");
+  p = sec_buf_u64(out, p, cap, warns);
+  p = sec_buf_cstr(out, p, cap, "건 | 총 항목: ");
+  p = sec_buf_u64(out, p, cap, cnt);
+  p = sec_buf_cstr(out, p, cap, "건\n");
+
+  let mut i = 0;
+  while i < cnt && p + 512 < cap {
+    let sev = mem_get_i64(f_sev, i);
+    if sev >= SEC_SEV_ERR { p = sec_buf_cstr(out, p, cap, "  [ERROR] "); }
+    else { p = sec_buf_cstr(out, p, cap, "  [WARN]  "); }
+    p = sec_buf_rule_id(out, p, cap, mem_get_i64(f_rule, i));
+    p = sec_buf_cstr(out, p, cap, " ");
+    p = sec_buf_slice(out, p, cap, pool, mem_get_i64(f_po, i), mem_get_i64(f_pl, i));
+    p = sec_buf_ch(out, p, cap, ':');
+    p = sec_buf_u64(out, p, cap, mem_get_i64(f_line, i));
+    p = sec_buf_cstr(out, p, cap, " - ");
+    p = sec_buf_slice(out, p, cap, pool, mem_get_i64(f_mo, i), mem_get_i64(f_ml, i));
+    p = sec_buf_ch(out, p, cap, '\n');
+    i = i + 1;
+  }
+  sys_write_buf(out, p);
+  mem_free(out);
+  return 0;
+}
+
+pub fn sec_write_sarif(fc: i64, out_path: i64) -> i64 effects { fs_write, mem } {
+  let cnt = mem_get_i64(fc, 1);
+  let f_rule = mem_get_i64(fc, 4);
+  let f_sev = mem_get_i64(fc, 5);
+  let f_line = mem_get_i64(fc, 6);
+  let f_po = mem_get_i64(fc, 7);
+  let f_pl = mem_get_i64(fc, 8);
+  let f_mo = mem_get_i64(fc, 9);
+  let f_ml = mem_get_i64(fc, 10);
+  let pool = mem_get_i64(fc, 11);
+
+  let cap = 1048576;
+  let out = mem_alloc(cap);
+  let mut p = 0;
+  p = sec_buf_cstr(out, p, cap, "{\"$schema\":\"https://json.schemastore.org/sarif-2.1.0.json\",\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"sn-sec\",\"version\":\"6.2.0\",\"informationUri\":\"https://github.com/synapse-sn/synapse-lang\",\"rules\":[");
+  p = sec_buf_cstr(out, p, cap, "{\"id\":\"SN-SEC-001\"},{\"id\":\"SN-SEC-002\"},{\"id\":\"SN-SEC-003\"},{\"id\":\"SN-SEC-004\"},{\"id\":\"SN-SEC-005\"},{\"id\":\"SN-SEC-006\"},");
+  p = sec_buf_cstr(out, p, cap, "{\"id\":\"SN-SEC-101\"},{\"id\":\"SN-SEC-102\"},{\"id\":\"SN-SEC-103\"},{\"id\":\"SN-SEC-104\"},");
+  p = sec_buf_cstr(out, p, cap, "{\"id\":\"SN-SEC-201\"},{\"id\":\"SN-SEC-202\"},{\"id\":\"SN-SEC-203\"},");
+  p = sec_buf_cstr(out, p, cap, "{\"id\":\"SN-SEC-301\"},{\"id\":\"SN-SEC-302\"},{\"id\":\"SN-SEC-303\"},{\"id\":\"SN-SEC-304\"}]}},\"results\":[");
+
+  let mut i = 0;
+  while i < cnt && p + 2048 < cap {
+    if i > 0 { p = sec_buf_ch(out, p, cap, ','); }
+    p = sec_buf_cstr(out, p, cap, "{\"ruleId\":\"");
+    p = sec_buf_rule_id(out, p, cap, mem_get_i64(f_rule, i));
+    if mem_get_i64(f_sev, i) >= SEC_SEV_ERR {
+      p = sec_buf_cstr(out, p, cap, "\",\"level\":\"error\",\"message\":{\"text\":\"");
+    } else {
+      p = sec_buf_cstr(out, p, cap, "\",\"level\":\"warning\",\"message\":{\"text\":\"");
+    }
+    p = sec_buf_json_esc(out, p, cap, pool, mem_get_i64(f_mo, i), mem_get_i64(f_ml, i));
+    p = sec_buf_cstr(out, p, cap, "\"},\"locations\":[{\"physicalLocation\":{\"artifactLocation\":{\"uri\":\"");
+    p = sec_buf_json_esc(out, p, cap, pool, mem_get_i64(f_po, i), mem_get_i64(f_pl, i));
+    p = sec_buf_cstr(out, p, cap, "\"},\"region\":{\"startLine\":");
+    let mut ln = mem_get_i64(f_line, i);
+    if ln < 1 { ln = 1; }
+    p = sec_buf_u64(out, p, cap, ln);
+    p = sec_buf_cstr(out, p, cap, "}}}]}");
+    i = i + 1;
+  }
+  p = sec_buf_cstr(out, p, cap, "]}]}\n");
+  let rc = fs_write_bytes(out_path, out, p);
+  mem_free(out);
+  return rc;
+}

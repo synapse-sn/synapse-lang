@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v6.1.0
+﻿# ⚡ Synapse Lang (`snc`) v6.2.0
 
 > **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `OWN-ISLAND 5계층 하이브리드 메모리`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz 뉴로모픽 SNN 오디오 DSP`, `Zero-WebView HTML/CSS UI`, `#[cfg(vm|aot)]` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **공식 사이트 & 문서 포털**: [**sn.minseok.online**](https://sn.minseok.online) ([웹 Playground (WASM)](https://sn.minseok.online/playground) · [공식 문서](https://sn.minseok.online/docs/overview) · [설치](https://sn.minseok.online/install) · [벤치마크](https://sn.minseok.online/benchmarks) · [실전 예제](https://sn.minseok.online/examples))  
 > ☁️ **무설치 클라우드 IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v6.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.1.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v6.2.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.2.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -39,19 +39,21 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/6.1.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.1.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/6.2.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.2.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v6.1.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.1.0)에서 `snc.exe` (`2,082,304 B`, AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`2,078,720 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,080,682 B`, 정적 PIE ELF64)를 바로 내려받아 사용할 수 있습니다.
+[v6.2.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.2.0)에서 `snc.exe` (`2,141,184 B`, AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`2,136,576 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,139,202 B`, 정적 PIE ELF64), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`48,128 B`) / `sn-sec-linux-x86_64` (`46,286 B`)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v6.1.0 --release 3-Stage 고정점)
+# SHA-256 무결성 검증 (v6.2.0 --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      5FBBE6429A787621CCF2811BEE2180785DAA40824F30481BE94B9877A024489D
-# snc-sse2.exe (SSE2 0-VEX): A46C345BCFDB6EC008F6D30922BDA11A12CA12D8BECD3D2524D2CDC1F6F22431
-# snc-linux-x86_64 (ELF64): D0E0B27BFE2E21DF40DF585EC883B48F0A91474118B939F5A92154E6ECD52477
+# snc.exe (AVX2/FMA3):      DD4C5423E40245406497AA557FA796461065FDEAE0FCC6ABB8710008F948F709
+# snc-sse2.exe (SSE2 0-VEX): BB846CFCC549E9DB64001DB1D7EA4DC95D1665D0CA2AEDDEFDFF729EBA524A44
+# snc-linux-x86_64 (ELF64): 800DC11CAA99633C220C0EE5400B4CABB529FB8820FA8C0ABD7CED392EE99815
+# sn-sec.exe (Win64 0-dep): 21782EEE99AAB7350687062783607917267E1876C190EFDCF9C8FCC893536A6D
+# sn-sec-linux-x86_64:      C832F9B743BEDD8A48336B0EBB4EF019ACF12046577E739D1762CA383EB57A00
 
 # VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc
@@ -75,6 +77,11 @@ snc run src\main.sn --sandbox --leak-fail
 snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ `v6.2` 주요 개편 사항 (Blood × Rattle 최상위 3대 확장 — 재개 가능 대수적 이펙트 · `const fn` CTFE · `quick-specialize` · ARM64 NEON SLP · WASM SIMD128)
+- **재개 가능한 1급 대수적 이펙트 (`selfhost/snc_effects.sn`, `std/effects.sn`, `E97`–`E99`)**: `effect` · `eff fn` · `perform E::op(...)` · `handle { ... } with { ... }` · 1-shot 무할당 `resume(k, val)` · 0-누수 `abort(val)` · 중첩 `eff fn` 투명 버블링 · 명시적 다중 재개 `resume_clone(k, val)` 백트래킹 · 무-FFI 협력적 파이버 스케줄러(`eff_step`/`eff_free`/`eff_clone`/`eff_arg`/`eff_result`)를 스택리스 상태 머신으로 구현 — x86-64·ARM64·WASM·`--vm`·`--sandbox --leak-fail` 전 타깃 호환, 정적 가드 `E97`(미처리 이펙트)·`E98`(`perform` 경계 차용)·`E99`(선형 `k` 이중 재개) 강제.
+- **내장 `snc_vm` 기반 `const fn` CTFE & `quick-specialize` (`selfhost/snc_ctfe.sn`, `snc_vm.sn`, `E100`–`E101`)**: `effects { mem }` 능력 봉인 바이트코드 샌드박스(`max_steps=2M`, `max_mem=4MiB`, `E100` 비순수 / `E101` 트랩·한도 초과)에서 `const fn`, 스칼라 `const X = expr;`, `const TABLE: [i64|f64; N] = const_table(N, f);`를 컴파일 타임 평가해 8B 정렬 `.rodata` 및 WASM Data Section(ID 11)에 0-초기화로 직결합니다. `quick-specialize`는 `fn_addr(g)` 핫 고차 함수를 직접 호출(`F__qspec_<id>`, 모듈당 최대 32개)로 전문화해 SSA 인라인·자동 벡터화를 연쇄 발동하며 **`8.75×` 실측 가속**(`140ms → 16ms`)을 달성했습니다.
+- **ARM64 NEON `f64x2` SLP & WASM `SIMD128 f64x2` 백엔드 대칭화 (`snc_arm64.sn`, `snc_wasm.sn`, `snc_simd.sn`, `snc_ssa.sn`)**: `ssa_pass_slp_f64` (`max_w=2`)를 ARM64 Linux/macOS에 직결(`FSQRT.2D`/`FMUL.2D`/`FDIV.2D` + 루프 우선 레지스터 할당 — `n-body` 실측 `5× FSQRT.2D/FMUL.2D/FDIV.2D` + `100× FMADD/FMSUB`), WASM Data Section(ID 11) 및 `SIMD128 f64x2`(`0xFD` `f64x2.add/sub/mul/div/sqrt`, Bun 실기 실행 검증), 전 타깃 대칭 `simd_f64x2_*`(x64 0-VEX SSE2/ARM64/WASM/VM)를 완성했습니다 — **전 기능 합산 `+21.0 KB`(`2,103,808 B <= 2,180,000 B`, 1M 토큰 버퍼, 3-Stage SHA-256 비트 동일, `fannkuch`/`n-body` 모두 Rust `-O3` 대비 15/15 전승)**.
 
 ### ✨ `v6.1` 주요 개편 사항 (Zero-Bloat 속도 혁신 — `fannkuch-redux`·`n-body` 모두 Rust `-O3` 추월)
 - **최상단 파이프라이닝 2/4-wide `f64` SLP 벡터화 & 생애구간 분할 클로닝 (`snc_ssa_opt.sn`, `snc_autovec.sn`)**: 독립 `sqrt`/`div`/`x*sqrt(x)` 체인을 256-bit AVX1(`vsqrtpd`/`vmulpd`/`vdivpd`, 4-wide) 및 순수 0-VEX SSE2(`sqrtpd`/`mulpd`/`divpd`, 2-wide)로 동시 스케줄링하고, 다중사용 `FADD/FSUB` 생산자를 복제해 XMM 스필을 원천 제거했습니다.

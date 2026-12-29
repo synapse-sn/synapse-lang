@@ -185,6 +185,7 @@ fn merge_dependency(dst: &mut Program, dep: Program, is_entry: bool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_recursive(
     path: &Path,
     std_dir: Option<&Path>,

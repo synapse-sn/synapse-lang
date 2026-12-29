@@ -105,7 +105,7 @@ impl V55State {
                 }
             }
             "memfs_exists" => {
-                let ok = self.memfs.get(&a0).map_or(false, |fs| fs.contains_key(s1));
+                let ok = self.memfs.get(&a0).is_some_and(|fs| fs.contains_key(s1));
                 Ok(Value::Int(if ok { 1 } else { 0 }))
             }
             "memfs_get" => {
@@ -197,7 +197,7 @@ impl V55State {
                 let ok = self
                     .memfs
                     .get(&p.fs_id)
-                    .map_or(false, |fs| fs.contains_key(s1));
+                    .is_some_and(|fs| fs.contains_key(s1));
                 Ok(Value::Int(if ok { 1 } else { 0 }))
             }
             "svc_fs_read" => {
@@ -584,7 +584,7 @@ fn padic_val_p(x_in: i64, p: i64) -> i64 {
     let mut x = x_in.unsigned_abs() as u128;
     let pu = p as u128;
     let mut v = 0i64;
-    while x > 0 && x % pu == 0 {
+    while x > 0 && x.is_multiple_of(pu) {
         x /= pu;
         v += 1;
     }

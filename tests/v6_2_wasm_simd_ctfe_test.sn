@@ -1,0 +1,69 @@
+// Synapse Lang v6.2 Phase 3 통합 테스트: ARM64 NEON f64x2 SLP + WASM SIMD128 f64x2 + CTFE Data Section LUT
+// 검증 항목:
+//  1) CTFE const_table(8, make_f64_a/b) -> .rodata / WASM Data Section (ID 11) 0-초기화 직접 로드
+//  2) simd_f64x2_add / sub / mul / div / sqrt 5종 (WASM 0xFD f64x2.*, x64 SSE2 VEX-0, ARM64 NEON, VM)
+//  3) 핫 루프 내 독립 2-레인 f64_sqrt / num/(x*sqrt(x)) (ARM64 NEON FSQRT.2D/FMUL.2D/FDIV.2D SLP 트리거!)
+
+const fn make_a(i: i64) -> f64 effects { pure } {
+  let x = f64_from_i64((i + 1) * 4);
+  return x;
+}
+
+const fn make_b(i: i64) -> f64 effects { pure } {
+  return f64_from_i64(i + 2);
+}
+
+const LUT_A: [f64; 8] = const_table(8, make_a);
+const LUT_B: [f64; 8] = const_table(8, make_b);
+
+// ARM64 NEON f64x2 SLP 커널 (n-body 동일 패턴: num / (x * sqrt(x)) 2쌍 + sqrt 2쌍)
+pub fn slp_kernel_f64(xs: i64, n: i64) -> f64 effects { mem } {
+  let mut acc = 0.0;
+  let dt = 0.01;
+  let mut i = 0;
+  while i < n {
+    let x0 = mem_get_f64(xs, 0);
+    let x1 = mem_get_f64(xs, 1);
+    let s0 = f64_sqrt(x0);
+    let s1 = f64_sqrt(x1);
+    let m0 = f64_div(dt, f64_mul(x0, s0));
+    let m1 = f64_div(dt, f64_mul(x1, s1));
+    acc = f64_add(acc, f64_add(m0, m1));
+    i = i + 1;
+  }
+  return acc;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  let out = mem_alloc(64);
+  let tmp = mem_alloc(64);
+  // LUT_A[0..1] = [4.0, 8.0], LUT_B[0..1] = [2.0, 3.0]
+  simd_f64x2_add(out, LUT_A, LUT_B); // [6.0, 11.0]
+  if f64_to_i64(mem_get_f64(out, 0)) != 6 || f64_to_i64(mem_get_f64(out, 1)) != 11 { mem_free(out); mem_free(tmp); print_i64(3001); return 1; }
+
+  simd_f64x2_sub(out, LUT_A, LUT_B); // [2.0, 5.0]
+  if f64_to_i64(mem_get_f64(out, 0)) != 2 || f64_to_i64(mem_get_f64(out, 1)) != 5 { mem_free(out); mem_free(tmp); print_i64(3002); return 2; }
+
+  simd_f64x2_mul(out, LUT_A, LUT_B); // [8.0, 24.0]
+  if f64_to_i64(mem_get_f64(out, 0)) != 8 || f64_to_i64(mem_get_f64(out, 1)) != 24 { mem_free(out); mem_free(tmp); print_i64(3003); return 3; }
+
+  // [4.0, 16.0] -> sqrt -> [2.0, 4.0] -> div by [2.0, 2.0] -> [1.0, 2.0]
+  mem_set_f64(tmp, 0, 4.0); mem_set_f64(tmp, 1, 16.0);
+  simd_f64x2_sqrt(out, tmp); // [2.0, 4.0]
+  if f64_to_i64(mem_get_f64(out, 0)) != 2 || f64_to_i64(mem_get_f64(out, 1)) != 4 { mem_free(out); mem_free(tmp); print_i64(3004); return 4; }
+
+  mem_set_f64(tmp, 0, 2.0); mem_set_f64(tmp, 1, 2.0);
+  simd_f64x2_div(out, out, tmp); // [1.0, 2.0]
+  if f64_to_i64(mem_get_f64(out, 0)) != 1 || f64_to_i64(mem_get_f64(out, 1)) != 2 { mem_free(out); mem_free(tmp); print_i64(3005); return 5; }
+
+  // ARM64 NEON SLP + x64 SLP 커널 검증: x0=4.0 (4*2=8, 0.01/8=0.00125), x1=16.0 (16*4=64, 0.01/64=0.00015625)
+  // sum per iter = 0.00140625 * 1000 = 1.40625 -> * 100000 = 140625
+  mem_set_f64(tmp, 0, 4.0); mem_set_f64(tmp, 1, 16.0);
+  let k = slp_kernel_f64(tmp, 1000);
+  let ki = f64_to_i64(f64_add(f64_mul(k, 100000.0), 0.5));
+  mem_free(out); mem_free(tmp);
+  if ki != 140625 { print_i64(ki); return 6; }
+
+  print_i64(0);
+  return 0;
+}

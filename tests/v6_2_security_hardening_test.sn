@@ -1,0 +1,99 @@
+// Synapse Lang v6.2 보안 하드닝 회귀 테스트 (tests/v6_2_security_hardening_test.sn)
+// 검증 항목 (AOT -O1 / --release / --vm / --sandbox --leak-fail / WASM / ARM64 공용):
+//  1) 다중 연쇄 CTFE 상수 평가 (vp_free 메모리 안정성 검증)
+//  2) const_table 렉시컬 섀도잉 보호 (fn helper_shadow(T1: i64) vs 전역 T1[i], T2[i])
+//  3) 대수적 이펙트 공개 헬퍼(eff_arg 범위 초과/음수, eff_clone/step/result/tag NULL) 안전 0 반환
+//  4) 대수적 이펙트 상호배타적 if / else if / else resume(k, ...) 정밀 E99 통과
+//  5) quick-specialize Pass 3 DCE에서 fn_addr(apply_ho) 참조 원본 보존 + ffi 제거 전문화
+
+use std.effects;
+
+const fn tbl_fn(i: i64) -> i64 effects { pure } {
+  return 1111 + i * 3;
+}
+
+const T1: [i64; 8] = const_table(8, tbl_fn);
+const T2: [i64; 8] = const_table(8, tbl_fn);
+
+const C0: i64 = 10 * 2 + 1;
+const C1: i64 = C0 + 5;
+const C2: i64 = C1 * 2;
+const C3: i64 = C2 - 12;
+
+fn helper_shadow(T1: i64) -> i64 effects { pure } {
+  return T1 * 2 + 5;
+}
+
+eff fn yield_one(x: i64) -> i64 effects { Yield } {
+  let r = perform Yield::emit(x);
+  return r + 1;
+}
+
+fn inc_cb(x: i64) -> i64 effects { pure } {
+  return x + 1;
+}
+
+fn dec_cb(x: i64) -> i64 effects { pure } {
+  return x - 1;
+}
+
+fn apply_ho(f: i64, n: i64) -> i64 effects { ffi } {
+  let mut i = 0;
+  let mut s = 0;
+  while i < n {
+    s = s + dll_call1(f, i);
+    i = i + 1;
+  }
+  return s;
+}
+
+fn defer_write_chk(buf: i64) -> i64 effects { mem } {
+  defer { mem_set_i64(buf, 0, 77); }
+  return 9;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) CTFE 연쇄 상수 검증: C0=21, C1=26, C2=52, C3=40
+  if C3 != 40 { print_i64(6201); return 1; }
+
+  // 2) const_table 렉시컬 섀도잉 검증: helper_shadow(10)=25, T1[2]=1117, T2[3]=1120
+  if helper_shadow(10) != 25 || T1[2] != 1117 || T2[3] != 1120 { print_i64(6202); return 2; }
+
+  // 3) eff_* 공개 헬퍼 NULL & 인덱스 경계 안전 반환 검증
+  let fr = yield_one(7);
+  let st = eff_step(fr, 0);
+  let a0 = eff_arg(fr, 0);
+  let oob_hi = eff_arg(fr, 200);
+  let oob_lo = eff_arg(fr, -3);
+  let n0 = eff_clone(0) + eff_step(0, 0) + eff_result(0) + eff_tag(0) + eff_arg(0, 0);
+  eff_free(fr);
+  if st != 1 || a0 != 7 || oob_hi != 0 || oob_lo != 0 || n0 != 0 { print_i64(6204); return 4; }
+
+  // 4) if / else if / else 상호배타적 resume(k, ...) 검증 (2 -> 20 -> +1 = 21)
+  let r5 = handle {
+    yield_one(2)
+  } with {
+    Yield::emit(v, k) => {
+      if v == 1 { resume(k, 10); }
+      else if v == 2 { resume(k, 20); }
+      else { resume(k, 30); }
+    }
+  };
+  if r5 != 21 { print_i64(6205); return 5; }
+
+  // 5) qspec fn_addr(apply_ho) 참조 시 원본 보존 + 전문화 정상 동작 (sum 1..5 = 15)
+  let fp = fn_addr(apply_ho);
+  let r6 = apply_ho(fn_addr(inc_cb), 5);
+  if fp == 0 || r6 != 15 { print_i64(6206); return 6; }
+
+  // 6) defer 실행 정합성 (AOT / VM / WASM 공통) + qspec 복합 fn_addr 비교 보존
+  let dbuf = mem_alloc(16);
+  mem_set_i64(dbuf, 0, 0);
+  let dr = defer_write_chk(dbuf);
+  let dv = mem_get_i64(dbuf, 0);
+  mem_free(dbuf);
+  if dr != 9 || dv != 77 { print_i64(6208); return 8; }
+
+  print_i64(0);
+  return 0;
+}

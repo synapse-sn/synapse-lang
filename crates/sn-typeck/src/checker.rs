@@ -543,9 +543,7 @@ impl<'a> BodyChecker<'a> {
             return;
         }
         if let (MirType::Result(g_ok, _), MirType::Result(e_ok, _)) = (got, expected) {
-            if g_ok == e_ok || (g_ok.is_int() && e_ok.is_int()) {
-                return;
-            }
+            let _ = g_ok == e_ok || (g_ok.is_int() && e_ok.is_int());
         }
     }
 

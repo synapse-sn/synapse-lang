@@ -2,6 +2,15 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [6.2.0] - 2026-12-29
+
+### Added
+- Bundled `snc v6.2.0` binaries (`2.04 MiB` / `2,141,184 B` 3-Stage Fixed Point) with **Blood × Rattle Frontier** upgrades: resumable 1st-class Algebraic Effects (`effect`/`eff fn`/`perform`/`handle`/`resume`/`resume_clone`/`abort` + `std.effects` cooperative fibers, `E97`–`E99`), built-in `snc_vm` `const fn` CTFE & `const_table` `.rodata`/WASM Data Section baking (`E100`–`E101`), `quick-specialize` (`8.75x` measured speedup), ARM64 NEON `f64x2` SLP, and WASM `SIMD128 f64x2`.
+- Pure `.sn` 0-dependency security scanner **`sn-sec`** (`48 KB`, 17 `SN-SEC-*` rules, PE/ELF/WASM/`.snb`/`.snx`/`.snp` binary `W^X` verification, SARIF 2.1.0 output) and 4-track independent security fuzzer (`scripts/sec_fuzz.py`).
+
+### Security
+- Resolved 25 security hardening findings across compiler, VM, WASM linear memory write guards (`[0..heap_min)` trap), WASM `defer` lowering, `Secret<T>`/`Tainted<T>` return laundering checks, `macro_rules!` `--forbid-unsafe` scanning, SMT `&mut`/overflow guard soundness, frozen island alias tracking, ARM64 ELF64 `PT_GNU_STACK` NX, and `.snb` v5 loader bounds (`1,045 fns | smt=0`).
+
 ## [6.1.0] - 2026-12-29
 
 ### Added

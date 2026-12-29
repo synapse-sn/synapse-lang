@@ -719,14 +719,14 @@ fn check_callee_policies(
 
     // 4) 반환 보안 태그 계산 (Secret/Tainted 무음 세탁 방지!)
     if callee == "sanitize_i32" {
-        if arg_secs.iter().any(|s| *s == SecurityTag::Secret) {
+        if arg_secs.contains(&SecurityTag::Secret) {
             return SecurityTag::Secret;
         }
         return SecurityTag::Trusted;
     }
     if let Some(rsec) = ctx.fn_ret_sec.get(callee) {
         let mut out = rsec.clone();
-        if arg_secs.iter().any(|s| *s == SecurityTag::Secret) {
+        if arg_secs.contains(&SecurityTag::Secret) {
             out = merge_security(out, SecurityTag::Secret);
         }
         return out;
@@ -1360,7 +1360,7 @@ fn check_expr(
                     let proved_nz = match right.as_ref() {
                         Expr::Int { value, .. } => *value != 0,
                         Expr::Ident { name, .. } => ctx.nonzero_vars.contains(name),
-                        _ => eval_const_int(right).map_or(false, |v| v != 0),
+                        _ => eval_const_int(right).is_some_and(|v| v != 0),
                     };
                     if !proved_nz {
                         diags.push(Diagnostic {
@@ -1433,7 +1433,7 @@ fn check_expr(
             if matches!(
                 callee.as_str(),
                 "print_i64" | "print_i32" | "print_f64" | "print_str" | "println" | "sys_write_buf"
-            ) && arg_secs.iter().any(|s| *s == SecurityTag::Secret)
+            ) && arg_secs.contains(&SecurityTag::Secret)
             {
                 diags.push(Diagnostic {
                     code: ERR_SECRET.to_string(),
@@ -1450,7 +1450,7 @@ fn check_expr(
 
             // 3) Tainted<T> 싱크 차단 (E81)
             if matches!(callee.as_str(), "dll_open" | "dll_sym" | "mem_alloc")
-                && arg_secs.iter().any(|s| *s == SecurityTag::Tainted)
+                && arg_secs.contains(&SecurityTag::Tainted)
             {
                 diags.push(Diagnostic {
                     code: ERR_TAINT.to_string(),

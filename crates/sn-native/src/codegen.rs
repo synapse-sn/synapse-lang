@@ -258,10 +258,8 @@ fn stmt_mutates_var(stmts: &[MirStmt], var: &str) -> bool {
                     return true;
                 }
             }
-            MirStmt::While { body, .. } => {
-                if stmt_mutates_var(body, var) {
-                    return true;
-                }
+            MirStmt::While { body, .. } if stmt_mutates_var(body, var) => {
+                return true;
             }
             _ => {}
         }
@@ -2419,7 +2417,7 @@ pub fn compile_module(module: &MirModule, kind: OutputKind) -> Result<CompiledCo
         let frameless_sub = if !has_any_call {
             0
         } else {
-            let need_align_pad = if saved_count % 2 == 0 { 8 } else { 0 };
+            let need_align_pad = if saved_count.is_multiple_of(2) { 8 } else { 0 };
             cc.shadow_space() + need_align_pad
         };
         let extra_stack_args = max_call_args.saturating_sub(regs.len()) as i32;
@@ -2558,8 +2556,8 @@ pub fn compile_module(module: &MirModule, kind: OutputKind) -> Result<CompiledCo
             buf.ret();
         } else {
             // 할당된 Callee-Saved 레지스터 복원
-            for idx in 0..saved_count {
-                buf.mov_rm_rbp(saved_regs[idx], -8 * ((idx + 1) as i32));
+            for (idx, &reg) in saved_regs.iter().enumerate().take(saved_count) {
+                buf.mov_rm_rbp(reg, -8 * ((idx + 1) as i32));
             }
             buf.add_rsp_imm32(frame_size);
             buf.pop_reg(Reg::Rbp);

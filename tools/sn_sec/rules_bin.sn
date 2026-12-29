@@ -1,0 +1,201 @@
+// Synapse Lang 보안 검사기 (`sn-sec`): 멀티타깃 바이너리 & .sn* 포맷 감사 (SN-SEC-301 ~ SN-SEC-304)
+// - SN-SEC-301 (Error): PE32+ / ELF64 실행+쓰기 동시(RWX) W^X 위반 섹션/세그먼트 탐지
+// - SN-SEC-302 (Error): PE32+ 헤더/섹션 경계 및 Authenticode 인증서 테이블(DataDirectory[4]) 손상 탐지
+// - SN-SEC-303 (Error): WASM 매직/버전 검증 및 Data Section(ID 11) [0](heap_base)/[16](heap_min) 정적 .rodata 보호 검증
+// - SN-SEC-304 (Error): Synapse 공식 바이너리 확장자(.snb/.snx/.snp) 매직(SNB5/SNX1/SNP1) 및 헤더 경계 검증 훅
+
+fn sec_read_uleb(buf: i64, pos: i64, lim: i64, out_next: i64) -> i64 effects { mem } {
+  let mut res = 0;
+  let mut sh = 0;
+  let mut p = pos;
+  while p < lim && sh <= 56 {
+    let b = mem_get_u8(buf, p);
+    p = p + 1;
+    res = bit_or(res, shl(bit_and(b, 127), sh));
+    if bit_and(b, 128) == 0 {
+      mem_set_i64(out_next, 0, p);
+      return res;
+    }
+    sh = sh + 7;
+  }
+  mem_set_i64(out_next, 0, -1);
+  return -1;
+}
+
+fn sec_audit_pe(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
+  if n < 128 {
+    sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "PE 바이너리가 최소 헤더 크기(128B)보다 작아 손상되었습니다.");
+    return 1;
+  }
+  let pe_off = sec_u32_le(buf, 60);
+  if pe_off < 64 || pe_off > n - 24 || mem_get_u8(buf, pe_off) != 'P' || mem_get_u8(buf, pe_off + 1) != 'E'
+    || mem_get_u8(buf, pe_off + 2) != 0 || mem_get_u8(buf, pe_off + 3) != 0
+  {
+    sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "유효하지 않은 PE 시그니처 또는 e_lfanew 오프셋입니다.");
+    return 1;
+  }
+  let nsec = sec_u16_le(buf, pe_off + 6);
+  let opt_sz = sec_u16_le(buf, pe_off + 20);
+  let opt_off = pe_off + 24;
+  let sec_off = opt_off + opt_sz;
+  if sec_off > n || nsec * 40 > n - sec_off {
+    sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "PE 섹션 헤더 테이블이 파일 경계를 초과합니다.");
+    return 1;
+  }
+  // 1) W^X 검사: IMAGE_SCN_MEM_EXECUTE(0x20000000) | IMAGE_SCN_MEM_WRITE(0x80000000)
+  let rwx_mask = bit_or(0x20000000, 0x80000000);
+  let mut si = 0;
+  while si < nsec {
+    let sh = sec_off + si * 40;
+    let ch = sec_u32_le(buf, sh + 36);
+    if bit_and(ch, rwx_mask) == rwx_mask {
+      sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "PE 바이너리에 실행+쓰기(RWX) 동시 권한 섹션이 존재합니다(W^X 위반).");
+    }
+    si = si + 1;
+  }
+  // 2) Authenticode 인증서 테이블(DataDirectory[4]) 경계 검증
+  if opt_sz >= 152 {
+    let magic = sec_u16_le(buf, opt_off);
+    let mut num_rva_off = 0;
+    let mut cert_dir_off = 0;
+    if magic == 0x010B { num_rva_off = opt_off + 92; cert_dir_off = opt_off + 128; }
+    else if magic == 0x020B { num_rva_off = opt_off + 108; cert_dir_off = opt_off + 144; }
+    if cert_dir_off > 0 && cert_dir_off + 8 <= n {
+      let nrva = sec_u32_le(buf, num_rva_off);
+      if nrva > 4 {
+        let coff = sec_u32_le(buf, cert_dir_off);
+        let csz = sec_u32_le(buf, cert_dir_off + 4);
+        if (coff != 0 || csz != 0) && (csz < 8 || coff > n || csz > n - coff) {
+          sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "PE Authenticode 인증서 테이블(DataDirectory[4])이 파일 경계를 초과합니다.");
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+fn sec_audit_elf64(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
+  if n < 64 || mem_get_u8(buf, 4) != 2 {
+    sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 헤더가 손상되었거나 64비트 형식이 아닙니다.");
+    return 1;
+  }
+  let phoff = sec_u64_le(buf, 32);
+  let phent = sec_u16_le(buf, 54);
+  let phnum = sec_u16_le(buf, 56);
+  if phent < 56 || phoff < 0 || phoff > n || phnum * phent > n - phoff {
+    sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 프로그램 헤더 테이블이 파일 경계를 초과합니다.");
+    return 1;
+  }
+  let mut i = 0;
+  while i < phnum {
+    let ph = phoff + i * phent;
+    let p_type = sec_u32_le(buf, ph);
+    let p_flags = sec_u32_le(buf, ph + 4);
+    // PT_LOAD(1)에서 PF_X(1) & PF_W(2) 동시 설정 차단!
+    if p_type == 1 && bit_and(p_flags, 3) == 3 {
+      sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 PT_LOAD 세그먼트에 실행+쓰기(PF_W|PF_X) 동시 권한이 있습니다(W^X 위반).");
+    }
+    // PT_GNU_STACK(0x6474E551) 실행 가능 스택 차단!
+    if p_type == 0x6474E551 && bit_and(p_flags, 1) != 0 {
+      sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "ELF64 PT_GNU_STACK에 실행 권한(PF_X)이 허용되어 있습니다.");
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn sec_audit_wasm(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
+  if n < 8 || mem_get_u8(buf, 4) != 1 || mem_get_u8(buf, 5) != 0 || mem_get_u8(buf, 6) != 0 || mem_get_u8(buf, 7) != 0 {
+    sec_add_finding(fc, 303, SEC_SEV_ERR, path, plen, 1, "유효하지 않은 WASM 1.0 버전 헤더입니다.");
+    return 1;
+  }
+  let nxt = mem_alloc(8);
+  let mut p = 8;
+  while p < n {
+    let sid = mem_get_u8(buf, p);
+    p = p + 1;
+    let ssz = sec_read_uleb(buf, p, n, nxt);
+    let sp = mem_get_i64(nxt, 0);
+    if sp < 0 || ssz < 0 || ssz > n - sp {
+      sec_add_finding(fc, 303, SEC_SEV_ERR, path, plen, 1, "WASM 섹션 길이가 파일 경계를 초과하거나 LEB128 인코딩이 손상되었습니다.");
+      break;
+    }
+    // Data Section (ID 11): Synapse .rodata 보호 레이아웃([0]=heap_base, [16]=heap_min >= 64) 검증
+    if sid == 11 && ssz > 4 {
+      let nseg = sec_read_uleb(buf, sp, sp + ssz, nxt);
+      let dp = mem_get_i64(nxt, 0);
+      if nseg >= 2 && dp > 0 && dp + 6 < sp + ssz {
+        // Seg 0: memidx=0, i32.const(0x41), offset=0, end(0x0B), len=24
+        if mem_get_u8(buf, dp) == 0 && mem_get_u8(buf, dp + 1) == 0x41 && mem_get_u8(buf, dp + 2) == 0 && mem_get_u8(buf, dp + 3) == 0x0B {
+          let seg0_len = sec_read_uleb(buf, dp + 4, sp + ssz, nxt);
+          let d0 = mem_get_i64(nxt, 0);
+          if d0 > 0 && seg0_len >= 24 && d0 + 24 <= sp + ssz {
+            let hbase = sec_u64_le(buf, d0);
+            let hmin = sec_u64_le(buf, d0 + 16);
+            if hbase < 64 || hmin < 64 || hmin > hbase {
+              sec_add_finding(fc, 303, SEC_SEV_ERR, path, plen, 1, "WASM Data Section 정적 .rodata 보호 경계(heap_base/heap_min)가 손상되었습니다.");
+            }
+          } else if seg0_len < 24 {
+            sec_add_finding(fc, 303, SEC_SEV_ERR, path, plen, 1, "WASM Data Section Seg 0에 [16] heap_min(.rodata 보호 경계)이 누락되었습니다.");
+          }
+        }
+      }
+    }
+    p = sp + ssz;
+  }
+  mem_free(nxt);
+  return 0;
+}
+
+// Synapse 공식 바이너리 포맷 감사 (.snb / .snx / .snp 확장 훅)
+fn sec_audit_sn_binary(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
+  if sec_ends_with_ci(path, plen, ".snb") != 0 {
+    if n < 64 || mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'B' || mem_get_u8(buf, 3) != 'C' || mem_get_u8(buf, 4) != 5 {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snb 바이트코드 캐시의 SNBC v5 매직 헤더가 손상되었거나 지원되지 않는 버전입니다.");
+      return 1;
+    }
+    let fcnt = sec_u64_le(buf, 24);
+    let bcnt = sec_u64_le(buf, 32);
+    let slen = sec_u64_le(buf, 40);
+    let ecnt = sec_u64_le(buf, 56);
+    if fcnt < 0 || fcnt > 4096 || bcnt < 0 || bcnt > 262144 || slen < 0 || slen > 1048576 || ecnt < 0 || ecnt > 512 {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snb 바이트코드 캐시 헤더의 섹션 카운트가 허용 상한을 초과합니다.");
+      return 1;
+    }
+    let expect_n = 64 + fcnt * 72 + ecnt * 32 + bcnt * 16 + slen;
+    if expect_n != n {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snb 바이트코드 캐시 파일 크기가 헤더 섹션 합계와 불일치합니다(절단/변조 의심).");
+      return 1;
+    }
+    return 0;
+  }
+  if sec_ends_with_ci(path, plen, ".snx") != 0 {
+    if n < 32 || mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'X' || mem_get_u8(buf, 3) != '1' {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snx 컨테이너 번들의 SNX1 매직 헤더가 유효하지 않습니다.");
+      return 1;
+    }
+    return 0;
+  }
+  if sec_ends_with_ci(path, plen, ".snp") != 0 {
+    if n < 32 || mem_get_u8(buf, 0) != 'S' || mem_get_u8(buf, 1) != 'N' || mem_get_u8(buf, 2) != 'P' || mem_get_u8(buf, 3) != '1' {
+      sec_add_finding(fc, 304, SEC_SEV_ERR, path, plen, 1, ".snp 패키지 아카이브의 SNP1 매직 헤더가 유효하지 않습니다.");
+      return 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+pub fn sec_scan_binary(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
+  mem_set_i64(fc, 15, mem_get_i64(fc, 15) + 1);
+  if n >= 4 && mem_get_u8(buf, 0) == 'M' && mem_get_u8(buf, 1) == 'Z' {
+    return sec_audit_pe(fc, path, plen, buf, n);
+  }
+  if n >= 4 && mem_get_u8(buf, 0) == 0x7F && mem_get_u8(buf, 1) == 'E' && mem_get_u8(buf, 2) == 'L' && mem_get_u8(buf, 3) == 'F' {
+    return sec_audit_elf64(fc, path, plen, buf, n);
+  }
+  if n >= 4 && mem_get_u8(buf, 0) == 0 && mem_get_u8(buf, 1) == 'a' && mem_get_u8(buf, 2) == 's' && mem_get_u8(buf, 3) == 'm' {
+    return sec_audit_wasm(fc, path, plen, buf, n);
+  }
+  return sec_audit_sn_binary(fc, path, plen, buf, n);
+}

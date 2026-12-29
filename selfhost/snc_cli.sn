@@ -11,9 +11,9 @@ fn fill_bin_name(b: i64, which: i64) -> i64 effects { mem } {
   // 0=snc[.exe], 1=snc_stage1[.exe], 2=snc_stage2[.exe], 3=snc_stage3[.exe], 4=snc_prev[.exe]
   let is_lin = host_default_target() == 2;
   let mut p = 0;
-  p = b_ch(b, p, 'b'); p = b_ch(b, p, 'i'); p = b_ch(b, p, 'n');
+  p = b_append_cstr(b, p, "bin");
   if is_lin { p = b_ch(b, p, '/'); } else { p = b_ch(b, p, '\\'); }
-  p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c');
+  p = b_append_cstr(b, p, "snc");
   if which == 1 {
     p = b_append_cstr(b, p, "_stage1");
   } else if which == 2 {
@@ -42,22 +42,18 @@ fn fill_tmp_name(b: i64, which: i64, ts: i64) -> i64 effects { mem } {
   let is_lin = host_default_target() == 2;
   let mut p = 0;
   if is_lin && (which == 0 || which == 1) {
-    p = b_ch(b, p, '.'); p = b_ch(b, p, '/');
+    p = b_append_cstr(b, p, "./");
   }
-  p = b_ch(b, p, '_'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '_');
+  p = b_append_cstr(b, p, "_snc_");
   if which == 0 {
-    p = b_ch(b, p, 'r'); p = b_ch(b, p, 'u'); p = b_ch(b, p, 'n'); p = b_ch(b, p, '_');
-    p = b_append_u64(b, p, ts);
-    if !is_lin { p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e'); }
+    p = e_su(b, p, "run_", ts);
+    if !is_lin { p = b_append_cstr(b, p, ".exe"); }
   } else if which == 1 {
-    p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
-    p = b_append_u64(b, p, ts);
-    if !is_lin { p = b_ch(b, p, '.'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e'); }
+    p = e_su(b, p, "test_", ts);
+    if !is_lin { p = b_append_cstr(b, p, ".exe"); }
   } else {
-    p = b_ch(b, p, 't'); p = b_ch(b, p, 'e'); p = b_ch(b, p, 's'); p = b_ch(b, p, 't'); p = b_ch(b, p, '_');
-    p = b_ch(b, p, 's'); p = b_ch(b, p, 'r'); p = b_ch(b, p, 'c'); p = b_ch(b, p, '_');
-    p = b_append_u64(b, p, ts);
-    p = b_ch(b, p, '.'); p = b_ch(b, p, 's'); p = b_ch(b, p, 'n');
+    p = e_su(b, p, "test_src_", ts);
+    p = b_append_cstr(b, p, ".sn");
   }
   mem_set_u8(b, p, 0);
   return p;
@@ -69,11 +65,11 @@ fn fill_default_out_bin(b: i64, out_dir: i64, pkg_name: i64, is_dll: i64) -> i64
   p = b_ch(b, p, '/');
   p = b_append_cstr(b, p, pkg_name);
   if is_dll == 1 {
-    p = b_ch(b, p, '.');
-    p = b_ch(b, p, 'd'); p = b_ch(b, p, 'l'); p = b_ch(b, p, 'l');
+    p = b_append_cstr(b, p, ".dll");
+
   } else if is_dll == 0 {
-    p = b_ch(b, p, '.');
-    p = b_ch(b, p, 'e'); p = b_ch(b, p, 'x'); p = b_ch(b, p, 'e');
+    p = b_append_cstr(b, p, ".exe");
+
   }
   mem_set_u8(b, p, 0);
   return p;
@@ -143,13 +139,7 @@ pub fn cli_cache_record(path: i64) -> i64 effects { fs_read, fs_write, mem } {
 pub fn cli_find_deps_offset(src: i64, full_len: i64, entry_n: i64) -> i64 effects { mem } {
   let mut i = 0;
   while i + 12 < full_len {
-    if mem_get_u8(src, i) == '\n' && mem_get_u8(src, i + 1) == '/' && mem_get_u8(src, i + 2) == '/'
-      && mem_get_u8(src, i + 3) == ' ' && mem_get_u8(src, i + 4) == '@' && mem_get_u8(src, i + 5) == 's'
-      && mem_get_u8(src, i + 6) == 'n' && mem_get_u8(src, i + 7) == '_' && mem_get_u8(src, i + 8) == 'f'
-      && mem_get_u8(src, i + 9) == 'i' && mem_get_u8(src, i + 10) == 'l' && mem_get_u8(src, i + 11) == 'e'
-    {
-      return i;
-    }
+    if eq_cstr(src, i, 12, "\n// @sn_file") { return i; }
     i = i + 1;
   }
   if entry_n < full_len { return entry_n; }
@@ -177,8 +167,7 @@ fn say_check_status(is_hit: i64, strict: i64, in_p: i64, ms: i64) -> i64 effects
   if is_hit != 0 { p = b_append_cstr(b, p, "[cache:b6] HIT | "); }
   else { p = b_append_cstr(b, p, " OK | "); }
   p = b_append_cstr(b, p, in_p);
-  p = b_append_cstr(b, p, " | ");
-  p = b_append_u64(b, p, ms);
+  p = e_su(b, p, " | ", ms);
   p = b_append_cstr(b, p, "ms\n");
   let rc = say_buf(b, p);
   mem_free(b);
@@ -193,23 +182,25 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut strict = 0;
   let mut no_cache = 0;
   let mut json_out = 0;
+  let mut forbid_u = 0;
 
   let mut idx = 2;
   while idx < 10 {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 {
       idx = 10;
-    } else if al == 8 && eq6(arg, 2, 6, 's', 't', 'r', 'i', 'c', 't') && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' {
+    } else if eq_cstr(arg, 0, al, "--strict") || eq_cstr(arg, 0, al, "--own-strict") {
       strict = 1;
       idx = idx + 1;
-    } else if al == 12 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq3(arg, 2, 3, 'o', 'w', 'n') && mem_get_u8(arg, 5) == '-' && eq6(arg, 6, 6, 's', 't', 'r', 'i', 'c', 't') {
-      strict = 1;
+    } else if eq_cstr(arg, 0, al, "--forbid-unsafe") {
+      forbid_u = 1;
+      no_cache = 1;
       idx = idx + 1;
-    } else if al == 6 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'j', 's', 'o', 'n') {
+    } else if eq_cstr(arg, 0, al, "--json") {
       json_out = 1;
       no_cache = 1;
       idx = idx + 1;
-    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'n' && mem_get_u8(arg, 3) == 'o' && mem_get_u8(arg, 4) == '-' && mem_get_u8(arg, 5) == 'c' && mem_get_u8(arg, 6) == 'a' && mem_get_u8(arg, 7) == 'c' && mem_get_u8(arg, 8) == 'h' && mem_get_u8(arg, 9) == 'e' {
+    } else if eq_cstr(arg, 0, al, "--no-cache") {
       no_cache = 1;
       idx = idx + 1;
     } else if mem_get_u8(arg, 0) == '-' {
@@ -238,7 +229,16 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   // - 의존 모듈의 일반 함수 본문만 변경되면 0ms HIT, macro_rules!/시그니처 변경 시 즉시 무효화!
   let entry_sha = mem_alloc(128);
   sha256_hex_buf(cget(c, 0), n, entry_sha);
-  load_uses(c, entry);
+  if load_uses(c, entry) != 0 || cget(c, 30) != 0 {
+    mem_free(entry_sha);
+    say_err_ctx(c, 'C', 5);
+    return 5;
+  }
+  if forbid_u != 0 && cget(c, 182) > 0 {
+    mem_free(entry_sha);
+    say_err_code('C', 85);
+    return 5;
+  }
   let deps_iface_sha = mem_alloc(128);
   let pre_dsha = cget(c, cslot_deps_iface_sha());
   if pre_dsha != 0 && mem_get_u8(pre_dsha, 0) != 0 {
@@ -322,10 +322,8 @@ fn trace_append_event(b: i64, p0: i64, name: i64, ts_us: i64, dur_us: i64, comma
   if comma != 0 { p = b_ch(b, p, ','); }
   p = b_append_cstr(b, p, "{\"name\":\"");
   p = b_append_cstr(b, p, name);
-  p = b_append_cstr(b, p, "\",\"cat\":\"snc\",\"ph\":\"X\",\"ts\":");
-  p = b_append_u64(b, p, ts_us);
-  p = b_append_cstr(b, p, ",\"dur\":");
-  p = b_append_u64(b, p, dur_us);
+  p = e_su(b, p, "\",\"cat\":\"snc\",\"ph\":\"X\",\"ts\":", ts_us);
+  p = e_su(b, p, ",\"dur\":", dur_us);
   p = b_append_cstr(b, p, ",\"pid\":1,\"tid\":1}");
   return p;
 }
@@ -379,6 +377,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   let mut subsys_gui = 0;
   let mut cpu_mode = 0;
   let mut show_notes = 0;
+  let mut forbid_u = 0;
   let pgo_p = mem_alloc(1024);
   mem_set_u8(pgo_p, 0, 0);
   let icon_p = mem_alloc(1024);
@@ -406,78 +405,69 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 {
       idx = 16;
-    } else if al == 2 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == 'o' {
+    } else if eq_cstr(arg, 0, al, "-o") {
       idx = idx + 1;
       if cli_arg_copy(idx, out_p, 1020) > 0 { has_out = 1; }
       idx = idx + 1;
-    } else if al == 8 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 't' && mem_get_u8(arg, 3) == 'a' && mem_get_u8(arg, 4) == 'r' && mem_get_u8(arg, 5) == 'g' && mem_get_u8(arg, 6) == 'e' && mem_get_u8(arg, 7) == 't' {
+    } else if eq_cstr(arg, 0, al, "--target") {
       idx = idx + 1;
       let tl = cli_arg_copy(idx, arg, 1020);
-      if tl == 10 && mem_get_u8(arg, 0) == 'n' && mem_get_u8(arg, 1) == 'a' && mem_get_u8(arg, 2) == 't' && mem_get_u8(arg, 3) == 'i' && mem_get_u8(arg, 4) == 'v' && mem_get_u8(arg, 5) == 'e' && mem_get_u8(arg, 6) == '-' && mem_get_u8(arg, 7) == 'd' && mem_get_u8(arg, 8) == 'l' && mem_get_u8(arg, 9) == 'l' {
-        is_dll = 1;
-      } else if eq5(arg, 0, tl, 'e', 'l', 'f', '6', '4') {
-        is_dll = 2;
-      } else if tl == 9 && eq5(arg, 0, 5, 'e', 'l', 'f', '6', '4') && mem_get_u8(arg, 5) == '-' && eq3(arg, 6, 3, 'd', 'y', 'n') {
-        is_dll = 3;
-      } else if tl == 8 && eq5(arg, 0, 5, 'e', 'l', 'f', '6', '4') && mem_get_u8(arg, 5) == '-' && eq2(arg, 6, 2, 's', 'o') {
-        is_dll = 6;
-      } else if eq4(arg, 0, tl, 'w', 'a', 's', 'm') {
-        is_dll = 4;
-      } else if tl == 8 && eq4(arg, 0, 4, 'b', 'y', 't', 'e') && eq4(arg, 4, 4, 'c', 'o', 'd', 'e') {
-        is_dll = 5;
-      } else if tl == 11 && eq5(arg, 0, 5, 'a', 'r', 'm', '6', '4') && mem_get_u8(arg, 5) == '-' && eq5(arg, 6, 5, 'l', 'i', 'n', 'u', 'x') {
-        is_dll = 7;
-      } else if tl == 11 && eq5(arg, 0, 5, 'a', 'r', 'm', '6', '4') && mem_get_u8(arg, 5) == '-' && eq5(arg, 6, 5, 'm', 'a', 'c', 'o', 's') {
-        is_dll = 8;
-      }
+      if eq_cstr(arg, 0, tl, "native-dll") { is_dll = 1; }
+      else if eq_cstr(arg, 0, tl, "elf64") { is_dll = 2; }
+      else if eq_cstr(arg, 0, tl, "elf64-dyn") { is_dll = 3; }
+      else if eq_cstr(arg, 0, tl, "elf64-so") { is_dll = 6; }
+      else if eq_cstr(arg, 0, tl, "wasm") { is_dll = 4; }
+      else if eq_cstr(arg, 0, tl, "bytecode") { is_dll = 5; }
+      else if eq_cstr(arg, 0, tl, "arm64-linux") { is_dll = 7; }
+      else if eq_cstr(arg, 0, tl, "arm64-macos") { is_dll = 8; }
       idx = idx + 1;
-    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'e', 'm', 'i', 't') && mem_get_u8(arg, 6) == '-' && eq3(arg, 7, 3, 'm', 'a', 'p') {
+    } else if eq_cstr(arg, 0, al, "--emit-map") {
       idx = idx + 1;
       if cli_arg_copy(idx, map_p, 1020) > 0 { has_map = 1; }
       idx = idx + 1;
-    } else if al == 7 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq5(arg, 2, 5, 'd', 'e', 'b', 'u', 'g') {
+    } else if eq_cstr(arg, 0, al, "--debug") {
       has_dbg = 1;
       idx = idx + 1;
-    } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && mem_get_u8(arg, 2) == 'd' && mem_get_u8(arg, 3) == 'l' && mem_get_u8(arg, 4) == 'l' {
+    } else if eq_cstr(arg, 0, al, "--dll") {
       is_dll = 1;
       idx = idx + 1;
-    } else if (al == 9 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (al == 3 && eq3(arg, 0, 3, '-', 'O', '3')) {
+    } else if eq_cstr(arg, 0, al, "--release") || eq_cstr(arg, 0, al, "-O3") {
       opt_lvl = 3;
       idx = idx + 1;
-    } else if al == 3 && eq3(arg, 0, 3, '-', 'O', '1') {
+    } else if eq_cstr(arg, 0, al, "-O1") {
       opt_lvl = 1;
       idx = idx + 1;
-    } else if al == 3 && eq3(arg, 0, 3, '-', 'O', '0') {
+    } else if eq_cstr(arg, 0, al, "-O0") {
       opt_lvl = 0;
       idx = idx + 1;
-    } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq3(arg, 2, 3, 'l', 't', 'o') {
+    } else if eq_cstr(arg, 0, al, "--lto") {
       use_lto = 1;
       idx = idx + 1;
-    } else if al == 9 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'p', 'g', 'o', '-', 'u', 's', 'e') {
+    } else if eq_cstr(arg, 0, al, "--pgo-use") {
       idx = idx + 1;
       cli_arg_copy(idx, pgo_p, 1020);
       idx = idx + 1;
-    } else if al == 9 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'p', 'g', 'o', '-', 'g', 'e', 'n') {
+    } else if eq_cstr(arg, 0, al, "--pgo-gen") {
       use_pgo_gen = 1;
       idx = idx + 1;
-    } else if al == 13 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq7(arg, 2, 7, 'i', 'n', 'c', 'r', 'e', 'm', 'e') {
+    } else if eq_cstr(arg, 0, al, "--incremental") {
       use_inc = 1;
       idx = idx + 1;
-    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'e', 'm', 'i', 't') && mem_get_u8(arg, 6) == '-' && eq3(arg, 7, 3, 'w', 'i', 't') {
+    } else if eq_cstr(arg, 0, al, "--emit-wit") {
       use_wit = 1;
       idx = idx + 1;
-    } else if al == 6 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'i', 'c', 'o', 'n') {
+    } else if eq_cstr(arg, 0, al, "--icon") {
       idx = idx + 1;
       cli_arg_copy(idx, icon_p, 1020);
       idx = idx + 1;
-    } else if al == 7 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq5(arg, 2, 5, 't', 'r', 'a', 'c', 'e') {
+    } else if eq_cstr(arg, 0, al, "--trace") {
       idx = idx + 1;
       cli_arg_copy(idx, trace_p, 1020);
       idx = idx + 1;
-    } else if al == 10 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'h', 'a', 'r', 'd') && eq4(arg, 6, 4, 'e', 'n', 'e', 'd') {
+    } else if eq_cstr(arg, 0, al, "--hardened") {
       if hard_fuel == 0 { hard_fuel = 10000000; }
       idx = idx + 1;
-    } else if al == 6 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 'f', 'u', 'e', 'l') {
+    } else if eq_cstr(arg, 0, al, "--fuel") {
       idx = idx + 1;
       let fbuf = mem_alloc(64);
       let fl = cli_arg_copy(idx, fbuf, 60);
@@ -490,22 +480,22 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       mem_free(fbuf);
       if fv > 0 { hard_fuel = fv; }
       idx = idx + 1;
-    } else if al == 5 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq3(arg, 2, 3, 'c', 'p', 'u') {
+    } else if eq_cstr(arg, 0, al, "--cpu") {
       idx = idx + 1;
       let cl = cli_arg_copy(idx, arg, 1020);
-      if eq4(arg, 0, cl, 's', 's', 'e', '2') || (cl == 8 && eq4(arg, 0, 4, 'b', 'a', 's', 'e') && eq4(arg, 4, 4, 'l', 'i', 'n', 'e')) {
-        cpu_mode = 1;
-      } else {
-        cpu_mode = 0;
-      }
+      if eq_cstr(arg, 0, cl, "sse2") || eq_cstr(arg, 0, cl, "baseline") { cpu_mode = 1; }
+      else { cpu_mode = 0; }
       idx = idx + 1;
-    } else if al == 7 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq5(arg, 2, 5, 'n', 'o', 't', 'e', 's') {
+    } else if eq_cstr(arg, 0, al, "--notes") {
       show_notes = 1;
       idx = idx + 1;
-    } else if al == 11 && mem_get_u8(arg, 0) == '-' && mem_get_u8(arg, 1) == '-' && eq4(arg, 2, 4, 's', 'u', 'b', 's') && eq5(arg, 6, 5, 'y', 's', 't', 'e', 'm') {
+    } else if eq_cstr(arg, 0, al, "--forbid-unsafe") {
+      forbid_u = 1;
+      idx = idx + 1;
+    } else if eq_cstr(arg, 0, al, "--subsystem") {
       idx = idx + 1;
       let sl = cli_arg_copy(idx, arg, 1020);
-      if eq3(arg, 0, sl, 'g', 'u', 'i') { subsys_gui = 1; }
+      if eq_cstr(arg, 0, sl, "gui") { subsys_gui = 1; }
       else { subsys_gui = 0; }
       idx = idx + 1;
     } else if mem_get_u8(arg, 0) == '-' {
@@ -530,6 +520,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   cset(c, 170, opt_lvl);
   cset(c, 180, use_lto);
   cset(c, 184, use_pgo_gen);
+  cset(c, 183, forbid_u);
   cset(c, 185, use_inc);
   cset(c, 200, hard_fuel);
   cset(c, 201, subsys_gui);
@@ -662,14 +653,14 @@ fn cmd_run() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   while ridx < 12 {
     let ral = cli_arg_copy(ridx, rarg, 1020);
     if ral <= 0 { ridx = 12; }
-    else if (ral == 9 && mem_get_u8(rarg, 0) == '-' && mem_get_u8(rarg, 1) == '-' && eq7(rarg, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (ral == 3 && eq3(rarg, 0, 3, '-', 'O', '3')) {
+    else if (ral == 9 && mem_get_u8(rarg, 0) == '-' && mem_get_u8(rarg, 1) == '-' && eq_cstr(rarg, 2, 7, "release")) || (ral == 3 && eq_cstr(rarg, 0, 3, "-O3")) {
       opt_lvl = 3; ridx = ridx + 1;
-    } else if ral == 3 && eq3(rarg, 0, 3, '-', 'O', '0') {
+    } else if ral == 3 && eq_cstr(rarg, 0, 3, "-O0") {
       opt_lvl = 0; ridx = ridx + 1;
-    } else if ral == 5 && mem_get_u8(rarg, 0) == '-' && mem_get_u8(rarg, 1) == '-' && eq3(rarg, 2, 3, 'c', 'p', 'u') {
+    } else if ral == 5 && mem_get_u8(rarg, 0) == '-' && mem_get_u8(rarg, 1) == '-' && eq_cstr(rarg, 2, 3, "cpu") {
       ridx = ridx + 1;
       let rcl = cli_arg_copy(ridx, rarg, 1020);
-      if eq4(rarg, 0, rcl, 's', 's', 'e', '2') || (rcl == 8 && eq4(rarg, 0, 4, 'b', 'a', 's', 'e') && eq4(rarg, 4, 4, 'l', 'i', 'n', 'e')) {
+      if eq_cstr(rarg, 0, rcl, "sse2") || (rcl == 8 && eq_cstr(rarg, 0, 4, "base") && eq_cstr(rarg, 4, 4, "line")) {
         cpu_mode_r = 1;
       } else {
         cpu_mode_r = 0;
@@ -760,13 +751,13 @@ fn cmd_init() -> i64 effects { io, fs_write, mem } {
   let sub = mem_alloc(1024);
   fs_mkdir(dir);
   let mut sp = b_append_cstr(sub, 0, dir);
-  sp = b_ch(sub, sp, '/'); sp = b_ch(sub, sp, 's'); sp = b_ch(sub, sp, 'r'); sp = b_ch(sub, sp, 'c');
+  sp = b_append_cstr(sub, sp, "/src");
   mem_set_u8(sub, sp, 0);
   fs_mkdir(sub);
 
   sp = b_append_cstr(sub, 0, dir);
-  sp = b_ch(sub, sp, '/'); sp = b_ch(sub, sp, 't'); sp = b_ch(sub, sp, 'e'); sp = b_ch(sub, sp, 's');
-  sp = b_ch(sub, sp, 't'); sp = b_ch(sub, sp, 's');
+  sp = b_append_cstr(sub, sp, "/tests");
+
   mem_set_u8(sub, sp, 0);
   fs_mkdir(sub);
 
@@ -829,28 +820,28 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   while tidx < 16 {
     let tal = cli_arg_copy(tidx, targ, 1020);
     if tal <= 0 { tidx = 16; }
-    else if (tal == 9 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq7(targ, 2, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e')) || (tal == 3 && eq3(targ, 0, 3, '-', 'O', '3')) {
+    else if (tal == 9 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq_cstr(targ, 2, 7, "release")) || (tal == 3 && eq_cstr(targ, 0, 3, "-O3")) {
       opt_lvl = 3; tidx = tidx + 1;
-    } else if tal == 13 && eq6(targ, 0, 6, '-', '-', 'i', 'n', 'c', 'r') && eq7(targ, 6, 7, 'e', 'm', 'e', 'n', 't', 'a', 'l') {
+    } else if tal == 13 && eq_cstr(targ, 0, 6, "--incr") && eq_cstr(targ, 6, 7, "emental") {
       use_inc_t = 1; tidx = tidx + 1;
-    } else if tal == 10 && eq5(targ, 0, 5, '-', '-', 'n', 'o', '-') && eq5(targ, 5, 5, 'c', 'a', 'c', 'h', 'e') {
+    } else if tal == 10 && eq_cstr(targ, 0, 5, "--no-") && eq_cstr(targ, 5, 5, "cache") {
       no_cache_t = 1; tidx = tidx + 1;
-    } else if tal == 6 && eq6(targ, 0, 6, '-', '-', 's', 'e', 'e', 'd') {
+    } else if tal == 6 && eq_cstr(targ, 0, 6, "--seed") {
       tidx = tidx + 1;
       if cli_arg_copy(tidx, targ, 1020) > 0 { prop_seed = cli_parse_i64(targ); }
       tidx = tidx + 1;
-    } else if tal == 8 && eq4(targ, 0, 4, '-', '-', 'r', 'e') && eq4(targ, 4, 4, 'p', 'l', 'a', 'y') {
+    } else if tal == 8 && eq_cstr(targ, 0, 4, "--re") && eq_cstr(targ, 4, 4, "play") {
       tidx = tidx + 1;
       if cli_arg_copy(tidx, targ, 1020) > 0 { prop_seed = cli_parse_i64(targ); prop_cases = 1; has_replay = 1; }
       tidx = tidx + 1;
-    } else if tal == 7 && eq7(targ, 0, 7, '-', '-', 'c', 'a', 's', 'e', 's') {
+    } else if tal == 7 && eq_cstr(targ, 0, 7, "--cases") {
       tidx = tidx + 1;
       if cli_arg_copy(tidx, targ, 1020) > 0 { prop_cases = cli_parse_i64(targ); if prop_cases < 1 { prop_cases = 1; } }
       tidx = tidx + 1;
-    } else if tal == 5 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq3(targ, 2, 3, 'c', 'p', 'u') {
+    } else if tal == 5 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq_cstr(targ, 2, 3, "cpu") {
       tidx = tidx + 1;
       let tcl = cli_arg_copy(tidx, targ, 1020);
-      if eq4(targ, 0, tcl, 's', 's', 'e', '2') || (tcl == 8 && eq4(targ, 0, 4, 'b', 'a', 's', 'e') && eq4(targ, 4, 4, 'l', 'i', 'n', 'e')) {
+      if eq_cstr(targ, 0, tcl, "sse2") || (tcl == 8 && eq_cstr(targ, 0, 4, "base") && eq_cstr(targ, 4, 4, "line")) {
         cpu_mode_t = 1;
       } else {
         cpu_mode_t = 0;
@@ -867,21 +858,21 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
     n = fs_read_bytes(tpath, src, 1000000);
   } else {
     let mut p = 0;
-    p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'e'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't');
-    p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, '/');
-    p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'd'); p = b_ch(tpath, p, 'l');
-    p = b_ch(tpath, p, 'i'); p = b_ch(tpath, p, 'b'); p = b_ch(tpath, p, '_'); p = b_ch(tpath, p, 't');
-    p = b_ch(tpath, p, 'e'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, '.');
-    p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 'n'); mem_set_u8(tpath, p, 0);
+    p = b_append_cstr(tpath, p, "tests/stdlib_test.sn");
+
+
+
+
+ mem_set_u8(tpath, p, 0);
     n = fs_read_bytes(tpath, src, 1000000);
     if n <= 0 {
       p = 0;
-      p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'e'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't');
-      p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, '/');
-      p = b_ch(tpath, p, 'b'); p = b_ch(tpath, p, 'a'); p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 'i');
-      p = b_ch(tpath, p, 'c'); p = b_ch(tpath, p, '_'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, 'e');
-      p = b_ch(tpath, p, 's'); p = b_ch(tpath, p, 't'); p = b_ch(tpath, p, '.'); p = b_ch(tpath, p, 's');
-      p = b_ch(tpath, p, 'n'); mem_set_u8(tpath, p, 0);
+      p = b_append_cstr(tpath, p, "tests/basic_test.sn");
+
+
+
+
+ mem_set_u8(tpath, p, 0);
       n = fs_read_bytes(tpath, src, 1000000);
     }
   }
@@ -971,12 +962,10 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let tcnt = cget(tc, 6);
   let mut ti = 0;
   while ti + 3 < tcnt {
-    if tk_kind(tc, ti) == 2 && eq2(tsrc, tk_pos(tc, ti), tk_len(tc, ti), 'f', 'n') && tk_kind(tc, ti + 1) == 2 {
+    if tk_kind(tc, ti) == 2 && eq_cstr(tsrc, tk_pos(tc, ti), tk_len(tc, ti), "fn") && tk_kind(tc, ti + 1) == 2 {
       let ns = tk_pos(tc, ti + 1);
       let nl = tk_len(tc, ti + 1);
-      if nl > 5
-        && mem_get_u8(tsrc, ns) == 't' && mem_get_u8(tsrc, ns + 1) == 'e'
-        && mem_get_u8(tsrc, ns + 2) == 's' && mem_get_u8(tsrc, ns + 3) == 't' && mem_get_u8(tsrc, ns + 4) == '_'
+      if nl > 5 && eq_cstr(tsrc, ns, 5, "test_")
         && tk_kind(tc, ti + 2) == 4 && tk_val(tc, ti + 2) == '('
         && tk_kind(tc, ti + 3) == 4 && tk_val(tc, ti + 3) == ')'
       {
@@ -984,22 +973,15 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
           say_err_code('T', 6);
           return 6;
         }
-        wlen = b_ch(src, wlen, 'i'); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, ' ');
+        wlen = b_append_cstr(src, wlen, "if ");
         wlen = b_append_slice(src, wlen, tsrc, ns, nl);
-        wlen = b_ch(src, wlen, '('); wlen = b_ch(src, wlen, ')'); wlen = b_ch(src, wlen, ' ');
-        wlen = b_ch(src, wlen, '!'); wlen = b_ch(src, wlen, '='); wlen = b_ch(src, wlen, ' ');
-        wlen = b_ch(src, wlen, '0'); wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, '{');
-        wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, '='); wlen = b_ch(src, wlen, 'f');
-        wlen = b_ch(src, wlen, '+'); wlen = b_ch(src, wlen, '1'); wlen = b_ch(src, wlen, ';');
-        wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, '\n');
+        wlen = b_append_cstr(src, wlen, "() != 0 {f=f+1;}\n");
         total = total + 1;
-      } else if nl > 5 && ti + 6 < tcnt
-        && mem_get_u8(tsrc, ns) == 'p' && mem_get_u8(tsrc, ns + 1) == 'r'
-        && mem_get_u8(tsrc, ns + 2) == 'o' && mem_get_u8(tsrc, ns + 3) == 'p' && mem_get_u8(tsrc, ns + 4) == '_'
+      } else if nl > 5 && ti + 6 < tcnt && eq_cstr(tsrc, ns, 5, "prop_")
         && tk_kind(tc, ti + 2) == 4 && tk_val(tc, ti + 2) == '('
         && tk_kind(tc, ti + 3) == 2
         && tk_kind(tc, ti + 4) == 4 && tk_val(tc, ti + 4) == ':'
-        && tk_kind(tc, ti + 5) == 2 && eq3(tsrc, tk_pos(tc, ti + 5), tk_len(tc, ti + 5), 'i', '6', '4')
+        && tk_kind(tc, ti + 5) == 2 && eq_cstr(tsrc, tk_pos(tc, ti + 5), tk_len(tc, ti + 5), "i64")
         && tk_kind(tc, ti + 6) == 4 && tk_val(tc, ti + 6) == ')'
       {
         if wlen + nl * 2 + 128 >= 1048576 {
@@ -1010,20 +992,18 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         wlen = b_append_slice(src, wlen, tsrc, ns, nl);
         wlen = b_append_cstr(src, wlen, "), \"");
         wlen = b_append_slice(src, wlen, tsrc, ns, nl);
-        wlen = b_append_cstr(src, wlen, "\", ");
-        wlen = b_append_u64(src, wlen, prop_seed);
-        wlen = b_append_cstr(src, wlen, ", ");
-        wlen = b_append_u64(src, wlen, prop_cases);
+        wlen = e_su(src, wlen, "\", ", prop_seed);
+        wlen = e_su(src, wlen, ", ", prop_cases);
         wlen = b_append_cstr(src, wlen, ") != 0 { f = f + 1; }\n");
         total = total + 1;
       }
     }
     ti = ti + 1;
   }
-  wlen = b_ch(src, wlen, 'r'); wlen = b_ch(src, wlen, 'e'); wlen = b_ch(src, wlen, 't');
-  wlen = b_ch(src, wlen, 'u'); wlen = b_ch(src, wlen, 'r'); wlen = b_ch(src, wlen, 'n');
-  wlen = b_ch(src, wlen, ' '); wlen = b_ch(src, wlen, 'f'); wlen = b_ch(src, wlen, ';');
-  wlen = b_ch(src, wlen, '\n'); wlen = b_ch(src, wlen, '}'); wlen = b_ch(src, wlen, '\n');
+  wlen = b_append_cstr(src, wlen, "return f;\n}\n");
+
+
+
 
   if total == 0 {
     say_err_code('T', 2);
@@ -1077,8 +1057,7 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   mp = b_append_u64(msg, mp, total - fail_cnt);
   mp = b_ch(msg, mp, '/');
   mp = b_append_u64(msg, mp, total);
-  mp = b_append_cstr(msg, mp, " | ");
-  mp = b_append_u64(msg, mp, dt);
+  mp = e_su(msg, mp, " | ", dt);
   mp = b_append_cstr(msg, mp, "ms\n");
   say_buf(msg, mp);
   mem_free(msg);
@@ -1168,8 +1147,7 @@ fn cmd_bootstrap() -> i64 effects { io, fs_read, fs_write, shell, mem } {
   let msg = mem_alloc(256);
   let mut mp = b_append_cstr(msg, 0, "[bootstrap] FIXED-POINT OK ");
   mp = b_append_u64(msg, mp, n2);
-  mp = b_append_cstr(msg, mp, "B | ");
-  mp = b_append_u64(msg, mp, dt);
+  mp = e_su(msg, mp, "B | ", dt);
   mp = b_append_cstr(msg, mp, "ms\n");
   say_buf(msg, mp);
   mem_free(msg);
@@ -1183,11 +1161,11 @@ fn cmd_clean() -> i64 effects { io, fs_write, mem } {
   fill_tmp_name(p, 2, 0); fs_remove(p);
   fill_bin_name(p, 4); fs_remove(p);
   let mut k = 0;
-  k = b_ch(p, k, 'o'); k = b_ch(p, k, 'u'); k = b_ch(p, k, 't'); k = b_ch(p, k, '/');
-  k = b_ch(p, k, 's'); k = b_ch(p, k, 'y'); k = b_ch(p, k, 'n'); k = b_ch(p, k, 'a');
-  k = b_ch(p, k, 'p'); k = b_ch(p, k, 's'); k = b_ch(p, k, 'e'); k = b_ch(p, k, '-');
-  k = b_ch(p, k, 'l'); k = b_ch(p, k, 'a'); k = b_ch(p, k, 'n'); k = b_ch(p, k, 'g');
-  k = b_ch(p, k, '.'); k = b_ch(p, k, 'e'); k = b_ch(p, k, 'x'); k = b_ch(p, k, 'e');
+  k = b_append_cstr(p, k, "out/synapse-lang.exe");
+
+
+
+
   mem_set_u8(p, k, 0);
   fs_remove(p);
   let ok_lbl = mem_alloc(16);
@@ -1204,8 +1182,8 @@ fn cli_is_safe_cache_path(p: i64, pl: i64) -> i64 effects { mem } {
     if mem_get_u8(p, i) == '.' && mem_get_u8(p, i + 1) == '.' { return 0; }
     i = i + 1;
   }
-  if pl > 11 && eq4(p, 0, 4, '.', 's', 'n', 'c') && eq7(p, 4, 7, '_', 'c', 'a', 'c', 'h', 'e', '/') { return 1; }
-  if pl > 15 && eq7(p, 0, 7, '.', 's', 'y', 'n', 'a', 'p', 's') && eq7(p, 7, 7, 'e', '/', 'c', 'a', 'c', 'h', 'e') && mem_get_u8(p, 14) == '/' { return 1; }
+  if pl > 11 && eq_cstr(p, 0, 4, ".snc") && eq_cstr(p, 4, 7, "_cache/") { return 1; }
+  if pl > 15 && eq_cstr(p, 0, 7, ".synaps") && eq_cstr(p, 7, 7, "e/cache") && mem_get_u8(p, 14) == '/' { return 1; }
   return 0;
 }
 
@@ -1219,13 +1197,13 @@ pub fn cmd_cache() -> i64 effects { io, fs_read, fs_write, mem } {
   while idx < 8 {
     let al = cli_arg_copy(idx, arg, 120);
     if al <= 0 { break; }
-    if al == 9 && eq5(arg, 0, 5, '-', '-', 'd', 'r', 'y') && eq4(arg, 5, 4, '-', 'r', 'u', 'n') {
+    if al == 9 && eq_cstr(arg, 0, 5, "--dry") && eq_cstr(arg, 5, 4, "-run") {
       dry_run = 1;
     }
     idx = idx + 1;
   }
   mem_free(arg);
-  if sl > 0 && !eq5(sub, 0, sl, 'p', 'r', 'u', 'n', 'e') && mem_get_u8(sub, 0) != '-' {
+  if sl > 0 && !eq_cstr(sub, 0, sl, "prune") && mem_get_u8(sub, 0) != '-' {
     mem_free(sub);
     say_err_code('K', 1);
     return 2;
@@ -1273,8 +1251,7 @@ pub fn cmd_cache() -> i64 effects { io, fs_read, fs_write, mem } {
   if dry_run != 0 { op = b_append_cstr(out, 0, "[snc cache prune --dry-run] would_remove="); }
   else { op = b_append_cstr(out, 0, "[snc cache prune] removed="); }
   op = b_append_u64(out, op, removed);
-  op = b_append_cstr(out, op, " files (");
-  op = b_append_u64(out, op, total_b);
+  op = e_su(out, op, " files (", total_b);
   op = b_append_cstr(out, op, "B)\n");
   say_buf(out, op);
   mem_free(out);
@@ -1291,7 +1268,7 @@ pub fn cmd_inspect() -> i64 effects { io, fs_read, mem } {
   while idx < 10 {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 { break; }
-    if al == 11 && eq6(arg, 0, 6, '-', '-', 'w', 'i', 't', 'h') && eq5(arg, 6, 5, '-', 'u', 's', 'e', 's') {
+    if al == 11 && eq_cstr(arg, 0, 6, "--with") && eq_cstr(arg, 6, 5, "-uses") {
       with_uses = 1;
     } else if mem_get_u8(arg, 0) != '-' {
       cstr_copy(entry, arg);
@@ -1313,8 +1290,11 @@ pub fn cmd_inspect() -> i64 effects { io, fs_read, mem } {
     cfg_expand_source(c);
     mac_expand_source(c);
     island_expand_source(c);
+    ctfe_expand_source(c);
+    effects_expand_source(c);
     async_expand_source(c);
     gen_expand_source(c);
+    qspec_expand_source(c);
   }
   say_buf(cget(c, 0), cget(c, 1));
   ctx_free(c);

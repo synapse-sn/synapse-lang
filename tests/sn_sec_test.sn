@@ -1,0 +1,115 @@
+// Synapse Lang 공식 보안 검사기 (`sn-sec`) 16개 룰 단위 회귀 테스트 (tests/sn_sec_test.sn)
+// 검증 대상: SN-SEC-001~006 (언어), SN-SEC-101~104 (시크릿/웹), SN-SEC-201~203 (CI), SN-SEC-301~304 (바이너리/.sn*)
+
+use sn_sec.sn_sec_util;
+use sn_sec.rules_lang;
+use sn_sec.rules_web_ci;
+use sn_sec.rules_bin;
+
+fn has_rule(fc: i64, rid: i64) -> i64 effects { mem } {
+  let cnt = mem_get_i64(fc, 1);
+  let f_rule = mem_get_i64(fc, 4);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(f_rule, i) == rid { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) 정상 코드 -> 오탐 0건 확인
+  let fc_ok = sec_fc_new();
+  let ok_sn = "pub fn safe_add(a: i64, b: i64) -> i64 effects { pure } {\n  return a + b;\n}\n";
+  let p_ok = "src/clean.sn";
+  sec_scan_sn_rules(fc_ok, p_ok, sec_cstr_len(p_ok), ok_sn, sec_cstr_len(ok_sn));
+  sec_scan_web_ci_rules(fc_ok, p_ok, sec_cstr_len(p_ok), FK_SN, ok_sn, sec_cstr_len(ok_sn));
+  let ok_cnt = mem_get_i64(fc_ok, 1);
+  sec_fc_free(fc_ok);
+  if ok_cnt != 0 { print_i64(7001); return 1; }
+
+  // 2) SN-SEC-001 ~ SN-SEC-006 언어 보안 룰 탐지 확인
+  let fc1 = sec_fc_new();
+  let p1 = "app/bad.sn";
+  let bad_sn = "extern \"C\" from \"../evil.dll\" { fn x() -> i64; }\nfn vm_bad(vm: i64, a0: i64, a3: i64) -> i64 effects { mem } {\n  if vm_heap_check(vm, a0, 0, a3 * 4, 1, 1) != 0 { return 0; }\n  mem_set_u8(a0, 0, 1);\n  return 0;\n}\nconst fn bad_cfn() -> i64 effects { io } {\n  return sys_time_ms();\n}\neff fn bad_efn() -> i64 effects { Choice, mem } {\n  let p = mem_alloc(16);\n  let b = perform Choice::flip();\n  return b;\n}\nfn bad_ct(key: Secret<i64>, arr: i64) -> i64 effects { mem } {\n  if key > 0 { return arr[key]; }\n  return 0;\n}\n";
+  sec_scan_sn_rules(fc1, p1, sec_cstr_len(p1), bad_sn, sec_cstr_len(bad_sn));
+  let r001 = has_rule(fc1, 1);
+  let r002 = has_rule(fc1, 2);
+  let r003 = has_rule(fc1, 3);
+  let r004 = has_rule(fc1, 4);
+  let r005 = has_rule(fc1, 5);
+  let r006 = has_rule(fc1, 6);
+  sec_fc_free(fc1);
+  if r001 == 0 || r002 == 0 || r003 == 0 || r004 == 0 || r005 == 0 || r006 == 0 { print_i64(7002); return 2; }
+
+  // 3) SN-SEC-101 ~ SN-SEC-104 시크릿/SQLi/실행/Svelte XSS 탐지 확인
+  let fc2 = sec_fc_new();
+  let p2 = "web/App.svelte";
+  let bad_web = "const k = \"ghp_1234567890abcdef123456\";\nconst q = \"SELECT * FROM users WHERE id = \" + uid;\neval(user_code);\n{@html rawHtml}\n";
+  sec_scan_web_ci_rules(fc2, p2, sec_cstr_len(p2), FK_WEB, bad_web, sec_cstr_len(bad_web));
+  let r101 = has_rule(fc2, 101);
+  let r102 = has_rule(fc2, 102);
+  let r103 = has_rule(fc2, 103);
+  let r104 = has_rule(fc2, 104);
+  sec_fc_free(fc2);
+  if r101 == 0 || r102 == 0 || r103 == 0 || r104 == 0 { print_i64(7003); return 3; }
+
+  // 4) SN-SEC-201 ~ SN-SEC-203 GitHub Actions YAML 공급망 탐지 확인
+  let fc3 = sec_fc_new();
+  let p3 = ".github/workflows/bad.yml";
+  let bad_ci = "on: pull_request_target\npermissions: write-all\nsteps:\n  - uses: actions/checkout@v4\n  - run: echo ${{ github.event.pull_request.title }}\n";
+  sec_scan_web_ci_rules(fc3, p3, sec_cstr_len(p3), FK_YAML_CI, bad_ci, sec_cstr_len(bad_ci));
+  let r201 = has_rule(fc3, 201);
+  let r202 = has_rule(fc3, 202);
+  let r203 = has_rule(fc3, 203);
+  sec_fc_free(fc3);
+  if r201 == 0 || r202 == 0 || r203 == 0 { print_i64(7004); return 4; }
+
+  // 5) SN-SEC-301 ~ SN-SEC-304 바이너리(ELF64 RWX / 손상 PE / 손상 WASM / 손상 .snb & .snx) 탐지 확인
+  let fc4 = sec_fc_new();
+  // 5a) ELF64 PT_LOAD PF_W|PF_X (RWX)
+  let elf = mem_alloc(128);
+  let mut zi = 0; while zi < 128 { mem_set_u8(elf, zi, 0); zi = zi + 1; }
+  mem_set_u8(elf, 0, 0x7F); mem_set_u8(elf, 1, 'E'); mem_set_u8(elf, 2, 'L'); mem_set_u8(elf, 3, 'F'); mem_set_u8(elf, 4, 2);
+  mem_set_u8(elf, 32, 64); mem_set_u8(elf, 54, 56); mem_set_u8(elf, 56, 1);
+  mem_set_u8(elf, 64, 1); mem_set_u8(elf, 68, 7); // PT_LOAD, PF_R|PF_W|PF_X
+  let pe_p = "out/bad.elf";
+  sec_scan_binary(fc4, pe_p, sec_cstr_len(pe_p), elf, 128);
+  mem_free(elf);
+  // 5b) 손상된 PE (MZ이지만 e_lfanew 손상)
+  let bpe = mem_alloc(128);
+  zi = 0; while zi < 128 { mem_set_u8(bpe, zi, 0); zi = zi + 1; }
+  mem_set_u8(bpe, 0, 'M'); mem_set_u8(bpe, 1, 'Z'); mem_set_u8(bpe, 60, 200);
+  let ppe = "out/bad.exe";
+  sec_scan_binary(fc4, ppe, sec_cstr_len(ppe), bpe, 128);
+  mem_free(bpe);
+  // 5c) 손상된 WASM (버전 99)
+  let bw = mem_alloc(16);
+  zi = 0; while zi < 16 { mem_set_u8(bw, zi, 0); zi = zi + 1; }
+  mem_set_u8(bw, 0, 0); mem_set_u8(bw, 1, 'a'); mem_set_u8(bw, 2, 's'); mem_set_u8(bw, 3, 'm'); mem_set_u8(bw, 4, 99);
+  let pw = "out/bad.wasm";
+  sec_scan_binary(fc4, pw, sec_cstr_len(pw), bw, 16);
+  mem_free(bw);
+  // 5d) 손상된 .snx 컨테이너 번들 매직
+  let bsx = "BAD_CONTAINER_HEADER_1234567890123456";
+  let psx = "out/bad.snx";
+  sec_scan_binary(fc4, psx, sec_cstr_len(psx), bsx, sec_cstr_len(bsx));
+  let r301 = has_rule(fc4, 301);
+  let r302 = has_rule(fc4, 302);
+  let r303 = has_rule(fc4, 303);
+  let r304 = has_rule(fc4, 304);
+  sec_fc_free(fc4);
+  if r301 == 0 || r302 == 0 || r303 == 0 || r304 == 0 { print_i64(7005); return 5; }
+
+  // 6) 공식 .sn* 확장자 분류 검증
+  if sec_classify_path("a.sn", 4) != FK_SN
+    || sec_classify_path("a.snb", 5) != FK_BIN
+    || sec_classify_path("a.snx", 5) != FK_BIN
+    || sec_classify_path("a.snp", 5) != FK_BIN
+    || sec_classify_path("a.snpol", 7) != FK_TEXT
+    || sec_classify_path("a.sns", 5) != FK_TEXT
+  { print_i64(7006); return 6; }
+
+  print_i64(0);
+  return 0;
+}

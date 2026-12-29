@@ -1,0 +1,199 @@
+name: Synapse Lang Multi-Layer Security Verification
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SNC_SEED_VERSION: "v6.1.0"
+  SNC_SEED_SHA256: "5fbbe6429a787621ccf2811bee2180785daa40824f30481be94b9877a024489d"
+
+jobs:
+  sn-sec-and-fuzz:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch Pinned Seed & Build snc + Pure .sn sn-sec
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          $seedUrl = "https://github.com/synapse-sn/synapse-lang/releases/download/$($env:SNC_SEED_VERSION)/snc.exe"
+          Invoke-WebRequest -Uri $seedUrl -OutFile build\seed_snc.exe
+          $actual = (Get-FileHash build\seed_snc.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:SNC_SEED_SHA256.ToLowerInvariant()) { throw "Seed SHA-256 mismatch: $actual" }
+          .\build\seed_snc.exe build selfhost\snc_self.sn --release -o build\snc1.exe
+          if ($LASTEXITCODE -ne 0) { throw "snc1 build failed" }
+          .\build\snc1.exe build selfhost\snc_self.sn --release -o build\snc.exe
+          if ($LASTEXITCODE -ne 0) { throw "snc build failed" }
+          .\build\snc.exe verify tools\sn_sec\main.sn --strict --forbid-unsafe
+          if ($LASTEXITCODE -ne 0) { throw "sn-sec strict verify failed" }
+          .\build\snc.exe build tools\sn_sec\main.sn --release -o build\sn-sec.exe
+          if ($LASTEXITCODE -ne 0) { throw "sn-sec build failed" }
+          .\build\snc.exe run tests\sn_sec_test.sn --release
+          if ($LASTEXITCODE -ne 0) { throw "sn_sec_test --release failed" }
+          .\build\snc.exe run tests\sn_sec_test.sn --sandbox --leak-fail --no-cache
+          if ($LASTEXITCODE -ne 0) { throw "sn_sec_test --sandbox failed" }
+          .\build\snc.exe build selfhost\snc_self.sn --target elf64 --release -o build\snc-linux-x86_64
+          if ($LASTEXITCODE -ne 0) { throw "snc-linux-x86_64 build failed" }
+          .\build\snc.exe build tests\v6_2_security_hardening_test.sn --target elf64 --release -o build\sec_x64.elf
+          if ($LASTEXITCODE -ne 0) { throw "sec_x64.elf build failed" }
+          .\build\snc.exe build tests\v6_2_algebraic_effects_test.sn --target elf64 --release -o build\eff_x64.elf
+          if ($LASTEXITCODE -ne 0) { throw "eff_x64.elf build failed" }
+          .\build\snc.exe build tests\v6_2_wasm_simd_ctfe_test.sn --target wasm --release -o build\v62_simd.wasm
+          if ($LASTEXITCODE -ne 0) { throw "v62_simd.wasm build failed" }
+          .\build\snc.exe build tests\v6_2_security_hardening_test.sn --target wasm --release -o build\v62_sec.wasm
+          if ($LASTEXITCODE -ne 0) { throw "v62_sec.wasm build failed" }
+      - name: Run Pure .sn sn-sec Scan & Emit SARIF 2.1.0
+        shell: pwsh
+        run: |
+          $fl = Get-ChildItem selfhost\*.sn, std\*.sn, tools\sn_sec\*.sn, scripts\*, .github\workflows\*.yml | Select-Object -ExpandProperty FullName
+          $fl | Set-Content build\sn_sec_manifest.txt -Encoding UTF8
+          .\build\sn-sec.exe --list build\sn_sec_manifest.txt --bin build\snc.exe --bin build\sn-sec.exe --bin build\snc-linux-x86_64 --bin build\v62_simd.wasm --bin build\v62_sec.wasm --sarif build\sn-sec.sarif
+          if ($LASTEXITCODE -ne 0) { throw "sn-sec scan reported errors" }
+      - name: Upload sn-sec SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        if: always()
+        with:
+          sarif_file: build/sn-sec.sarif
+          category: sn-sec-pure-synapse
+      - name: Run 4-Track Independent Security Fuzzer & Ratchet Gate
+        shell: pwsh
+        run: |
+          python scripts\sec_fuzz.py --snc build\snc.exe --cases 200 --seed 2026
+          if ($LASTEXITCODE -ne 0) { throw "sec_fuzz failed" }
+          python scripts\ratchet_gate.py --snc build\snc.exe --with-security
+          if ($LASTEXITCODE -ne 0) { throw "ratchet_gate --with-security failed" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sec-cross-bins
+          path: |
+            build/snc-linux-x86_64
+            build/sec_x64.elf
+            build/eff_x64.elf
+            build/v62_simd.wasm
+            build/v62_sec.wasm
+
+  linux-valgrind-wasm-checksec:
+    needs: sn-sec-and-fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sec-cross-bins
+          path: cross
+      - name: External Valgrind Memcheck, ELF64 W^X, Radamsa & Bytecode Alliance WASM Validation
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind radamsa binutils curl
+          chmod +x cross/snc-linux-x86_64 cross/sec_x64.elf cross/eff_x64.elf
+          # 1) External ELF64 W^X check (0 RWX PT_LOAD segments)
+          for b in cross/snc-linux-x86_64 cross/sec_x64.elf cross/eff_x64.elf; do
+            if readelf -lW "$b" | grep -E 'LOAD.*RWE'; then
+              echo "FAIL: RWX segment found in $b"
+              exit 1
+            fi
+          done
+          # 2) External Valgrind Memcheck on native ELF64 binaries emitted by snc
+          valgrind --error-exitcode=1 --leak-check=full ./cross/sec_x64.elf
+          valgrind --error-exitcode=1 --leak-check=full ./cross/eff_x64.elf
+          # 3) External Radamsa-backed 4-track security fuzzer on Linux snc
+          python3 scripts/sec_fuzz.py --snc cross/snc-linux-x86_64 --cases 100 --seed 2026 --tracks ABC
+          # 4) External Bytecode Alliance wasm-tools validate + wasmtime cross-execution
+          curl -fsSL https://wasmtime.dev/install.sh | bash
+          export PATH="$HOME/.wasmtime/bin:$PATH"
+          for w in cross/v62_simd.wasm cross/v62_sec.wasm; do
+            out=$(wasmtime run --invoke main "$w")
+            echo "wasmtime $w => $out"
+            test "$out" = "0"
+          done
+
+  supply-chain-and-secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gitleaks Full Git History Secret Scan
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITLEAKS_CONFIG: .gitleaks.toml
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          components: clippy
+      - name: Rust Clippy, cargo-audit & cargo-deny
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo install cargo-audit cargo-deny --locked
+          cargo audit
+          cargo deny check advisories licenses sources
+      - name: Google OSV-Scanner (Cargo.lock)
+        run: |
+          curl -fsSL -o /tmp/osv-scanner https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+          chmod +x /tmp/osv-scanner
+          set +e
+          /tmp/osv-scanner scan source -L Cargo.lock
+          rc=$?
+          set -e
+          if [ "$rc" -eq 128 ] && ! grep -q '^source = ' Cargo.lock; then
+            echo "Cargo.lock has 0 external crates (100% 0-dep workspace verified)"
+          elif [ "$rc" -ne 0 ]; then
+            exit "$rc"
+          fi
+
+  sast-and-codeql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          languages: rust, python, actions
+      - uses: github/codeql-action/autobuild@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+      - uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+      - name: Semgrep SAST + External Generic .sn Cross-Rules
+        run: |
+          pip install --quiet semgrep
+          semgrep scan --config .semgrep/sn-lang.yml --config p/python --config p/github-actions --error --metrics=off
+
+  sbom-and-binary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          format: cyclonedx-json
+          output-file: synapse-lang.sbom.cdx.json
+          upload-artifact: true
+          artifact-name: synapse-lang-sbom

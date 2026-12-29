@@ -516,6 +516,49 @@ pub fn a64_try_emit_neon_sum_loop(c: i64, sc: i64, reg_of: i64, pre_bb: i64, hdr
   return 1;
 }
 
+// v6.2 ARM64 NEON 128-bit f64x2 SLP 그룹 방출 (V0/V1 스크래치 전용, V8..V15 100% 보존!)
+// - kd=0: FSQRT V0.2D | kd=1: num / FSQRT(x) | kd=2: num / (x * FSQRT(x)) (n-body 핵심 커널!)
+fn a64_emit_slp_group(c: i64, sc: i64, reg_of: i64, trig_id: i64) -> i64 effects { mem } {
+  let g = mem_get_i64(mem_get_i64(sc, 84), trig_id);
+  if g < 0 { return 0; }
+  let mb = shl(g, 4);
+  let sm = mem_get_i64(sc, 85);
+  let kd = mem_get_i64(sm, mb + 1);
+  let same_n = mem_get_i64(sm, mb + 15);
+  let x0 = mem_get_i64(sm, mb + 2); let x1 = mem_get_i64(sm, mb + 3);
+  let n0 = mem_get_i64(sm, mb + 6); let n1 = mem_get_i64(sm, mb + 7);
+  let o0 = mem_get_i64(sm, mb + 10); let o1 = mem_get_i64(sm, mb + 11);
+  // 패킹: V0.D[0] = x0, V0.D[1] = x1
+  let rx0 = a64_val_reg(c, sc, reg_of, x0, 9);
+  let rx1 = a64_val_reg(c, sc, reg_of, x1, 10);
+  a64_fmov_dx(c, 0, rx0);
+  a64_emit(c, bit_or(0x4E181C00, shl(bit_and(rx1, 31), 5))); // INS V0.D[1], Xrx1
+  if kd == 0 {
+    a64_emit(c, 0x6EE1F800); // FSQRT V0.2D, V0.2D
+  } else {
+    a64_emit(c, 0x6EE1F801); // FSQRT V1.2D, V0.2D
+    if kd == 2 {
+      a64_emit(c, 0x6E61DC01); // FMUL V1.2D, V0.2D, V1.2D (x * sqrt(x))
+    }
+    let rn0 = a64_val_reg(c, sc, reg_of, n0, 9);
+    if same_n != 0 {
+      a64_emit(c, bit_or(0x4E080C00, shl(bit_and(rn0, 31), 5))); // DUP V0.2D, Xrn0
+    } else {
+      let rn1 = a64_val_reg(c, sc, reg_of, n1, 10);
+      a64_fmov_dx(c, 0, rn0);
+      a64_emit(c, bit_or(0x4E181C00, shl(bit_and(rn1, 31), 5))); // INS V0.D[1], Xrn1
+    }
+    a64_emit(c, 0x6E61FC00); // FDIV V0.2D, V0.2D, V1.2D
+  }
+  // 0-복사 직접 언팩: 레인 0 -> FMOV Xd0, D0 / 레인 1 -> UMOV Xd1, V0.D[1]
+  let mut d0 = mem_get_i64(reg_of, o0); if d0 < 19 || d0 > 28 { d0 = 9; }
+  a64_fmov_xd(c, d0, 0); if d0 == 9 { a64_store_slot(c, o0, 9); }
+  let mut d1 = mem_get_i64(reg_of, o1); if d1 < 19 || d1 > 28 { d1 = 9; }
+  a64_emit(c, bit_or(0x4E183C00, bit_and(d1, 31))); // UMOV Xd1, V0.D[1]
+  if d1 == 9 { a64_store_slot(c, o1, 9); }
+  return 1;
+}
+
 pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
   let ninst = mem_get_i64(sc, 1);
   let nrpo = mem_get_i64(sc, 70);
@@ -551,22 +594,31 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
     }
     ri = ri + 1;
   }
-  // Pass 2: 엔트리 ARG & 기타 생산 명령어
-  ri = 0;
-  while ri < nrpo && next_reg <= 28 {
-    let cbb = mem_get_i64(rpo, ri);
-    let mut id = mem_get_i64(heads, cbb);
-    while id >= 0 && next_reg <= 28 {
-      if bit_and(mem_get_i64(flags, id), 1) == 0 && mem_get_i64(reg_of, id) < 0 {
-        let op = mem_get_i64(ops, id);
-        if op == 3 || op == 6 || (op >= 10 && op <= 39) || op == 40 || op == 42 || op == 44 || op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53 {
-          mem_set_i64(reg_of, id, next_reg);
-          next_reg = next_reg + 1;
+  // Pass 2: 루프 내부 핫 SSA 값 우선(bb_depth >= 1) -> 그 외 엔트리 ARG & 생산 명령어 (SLP 내부 흡수 flags&1024 제외!)
+  let bb_depth = mem_get_i64(sc, 15);
+  let mut dp_pass = 0;
+  while dp_pass < 2 && next_reg <= 28 {
+    ri = 0;
+    while ri < nrpo && next_reg <= 28 {
+      let cbb = mem_get_i64(rpo, ri);
+      let in_lp = mem_get_i64(bb_depth, cbb) >= 1;
+      if (dp_pass == 0 && in_lp != 0) || (dp_pass == 1 && in_lp == 0) {
+        let mut id = mem_get_i64(heads, cbb);
+        while id >= 0 && next_reg <= 28 {
+          let fl = mem_get_i64(flags, id);
+          if bit_and(fl, 1025) == 0 && mem_get_i64(reg_of, id) < 0 {
+            let op = mem_get_i64(ops, id);
+            if op == 3 || op == 6 || (op >= 10 && op <= 39) || op == 40 || op == 42 || op == 44 || op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53 {
+              mem_set_i64(reg_of, id, next_reg);
+              next_reg = next_reg + 1;
+            }
+          }
+          id = mem_get_i64(inext, id);
         }
       }
-      id = mem_get_i64(inext, id);
+      ri = ri + 1;
     }
-    ri = ri + 1;
+    dp_pass = dp_pass + 1;
   }
   let n_saved = next_reg - 19;
 
@@ -609,7 +661,13 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
     bind_lbl(c, mem_get_i64(bb_lbl, cbb));
     id = mem_get_i64(heads, cbb);
     while id >= 0 {
-      if bit_and(mem_get_i64(flags, id), 1) == 0 {
+      let ifl = mem_get_i64(flags, id);
+      if bit_and(ifl, 1) == 0 {
+        if bit_and(ifl, 3072) != 0 {
+          // flags & 1024 (SLP 내부 흡수) 또는 2048 (SLP 보조 레인): NEON 그룹에서 일괄 방출 -> 스킵!
+        } else if bit_and(ifl, 4096) != 0 {
+          a64_emit_slp_group(c, sc, reg_of, id);
+        } else {
         let op = mem_get_i64(ops, id);
         let oa = mem_get_i64(a_arr, id);
         let ob = mem_get_i64(b_arr, id);
@@ -779,6 +837,7 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
         } else if op == 62 {
           a64_load_val(c, sc, reg_of, oa, 0);
           a64_b(c, epi);
+        }
         }
       }
       id = mem_get_i64(inext, id);
@@ -1566,8 +1625,8 @@ pub fn a64_compile_all_fns(c: i64, is_macos: i64) -> i64 effects { mem } {
   cset(c, 7, 0);
   let op_arrow = '-' * 256 + '>';
   while cur_k(c) != 5 && cget(c, 30) == 0 {
-    if is_kw3(c, 'p', 'u', 'b') { adv(c); }
-    if is_kw2(c, 'f', 'n') {
+    if is_kw(c, "pub") { adv(c); }
+    if is_kw(c, "fn") {
       adv(c);
       let fp = cur_p(c); let fl = cur_l(c); adv(c);
       cset(c, 64, fp); cset(c, 65, fl);
@@ -1583,7 +1642,7 @@ pub fn a64_compile_all_fns(c: i64, is_macos: i64) -> i64 effects { mem } {
         while more != 0 {
           mem_set_i64(p_pos, pidx, cur_p(c)); mem_set_i64(p_len, pidx, cur_l(c)); adv(c);
           expect_sym(c, ':');
-          mem_set_i64(p_i32, pidx, is_kw3(c, 'i', '3', '2'));
+          mem_set_i64(p_i32, pidx, is_kw(c, "i32"));
           mem_set_i64(p_ty, pidx, parse_type_code(c));
           pidx = pidx + 1;
           if is_sym(c, ',') { adv(c); } else { more = 0; }
@@ -1593,8 +1652,8 @@ pub fn a64_compile_all_fns(c: i64, is_macos: i64) -> i64 effects { mem } {
       let mut rty = 0;
       if is_sym(c, op_arrow) { adv(c); rty = parse_type_code(c); }
       let mut eff = 1;
-      while is_kw_requires(c) || is_kw7(c, 'e', 'n', 's', 'u', 'r', 'e', 's') || is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') {
-        if is_kw7(c, 'e', 'f', 'f', 'e', 'c', 't', 's') { adv(c); eff = parse_effects_mask(c); }
+      while is_kw_requires(c) || is_kw(c, "ensures") || is_kw(c, "effects") {
+        if is_kw(c, "effects") { adv(c); eff = parse_effects_mask(c); }
         else { adv(c); skip_braces(c); }
       }
       let bt = cget(c, 7);
@@ -1613,13 +1672,19 @@ pub fn a64_compile_all_fns(c: i64, is_macos: i64) -> i64 effects { mem } {
   return a64_patch_labels(c);
 }
 
-// Linux AArch64 정적 ELF64 실행 파일 빌더 (e_machine = 183 = EM_AARCH64, W^X RX + RW .bss 2-segment!)
+// Linux AArch64 정적 ELF64 실행 파일 빌더 (e_machine = 183 = EM_AARCH64, W^X RX + RW .bss + NX GNU_STACK 3-segment!)
 pub fn build_elf64_arm64_exe(c: i64) -> i64 effects { mem } {
   let code = cget(c, 8);
   let clen = cget(c, 9);
   let out = cget(c, 41);
-  let hdr_sz = 192; // 64B Elf64_Ehdr + 2 * 56B Elf64_Phdr + 16B pad
+  let hdr_sz = 240; // 64B Elf64_Ehdr + 3 * 56B Elf64_Phdr + 8B pad (16B aligned)
   let total = hdr_sz + clen;
+  let base_va = 0x400000;
+  // 출력 버퍼 경계(6.2MB) 및 .text(0x400000) / .bss(0x800000) 가상 주소 중첩 원천 차단
+  if clen < 0 || total > 6200000 || base_va + total > 0x800000 {
+    fail_err(c, 50);
+    return 0;
+  }
   let mut i = 0;
   while i < hdr_sz { mem_set_u8(out, i, 0); i = i + 1; }
   // ELF64 Magic + 64-bit LE + Linux/SysV
@@ -1628,12 +1693,11 @@ pub fn build_elf64_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u16(out, 16, 2);   // ET_EXEC
   buf_u16(out, 18, 183); // EM_AARCH64 (0xB7)
   buf_u32(out, 20, 1);   // EV_CURRENT
-  let base_va = 0x400000;
   buf_u64(out, 24, base_va + hdr_sz); // e_entry
   buf_u64(out, 32, 64);               // e_phoff
   buf_u16(out, 52, 64);               // e_ehsize
   buf_u16(out, 54, 56);               // e_phentsize
-  buf_u16(out, 56, 2);                // e_phnum = 2 (RX text + RW bss pool)
+  buf_u16(out, 56, 3);                // e_phnum = 3 (RX text + RW bss pool + NX GNU_STACK)
   // Phdr 0: PT_LOAD (RX)
   buf_u32(out, 64, 1);       // PT_LOAD
   buf_u32(out, 68, 5);       // PF_R | PF_X
@@ -1652,6 +1716,10 @@ pub fn build_elf64_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u64(out, 152, 0);        // p_filesz = 0 (zero-initialized .bss)
   buf_u64(out, 160, 4096);     // p_memsz = 4KB
   buf_u64(out, 168, 0x10000);  // p_align
+  // Phdr 2: PT_GNU_STACK (RW, 비실행 NX 스택 강제)
+  buf_u32(out, 176, 0x6474E551); // PT_GNU_STACK
+  buf_u32(out, 180, 6);          // PF_R | PF_W (NX)
+  buf_u64(out, 224, 16);         // p_align = 16
   i = 0;
   while i < clen { mem_set_u8(out, hdr_sz + i, mem_get_u8(code, i)); i = i + 1; }
   return total;
