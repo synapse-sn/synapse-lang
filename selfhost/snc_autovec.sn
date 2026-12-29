@@ -216,12 +216,106 @@ pub fn av_hsum_ymm0_f64_to_xmm0(c: i64) -> i64 effects { mem } {
   return av_vzeroupper(c);
 }
 
+// 128-bit 비정렬 로드/스토어 (기본: VEX-128 vmovdqu xmm -> 0 vzeroupper, --cpu sse2: 순수 SSE2 movdqu -> 0 VEX!)
+pub fn av_movdqu_xmm_base(c: i64, is_store: i64, reg: i64, base: i64, disp: i64) -> i64 effects { mem } {
+  let mut op = 0x6F;
+  if is_store != 0 { op = 0x7F; }
+  if cget(c, 214) == 1 {
+    e1(c, 0xF3);
+    if base >= 8 { e1(c, 0x41); }
+    e2(c, 0x0F, op);
+    return ra_e_base_disp(c, reg, base, disp);
+  }
+  let b1 = 193 + shl(1 - shr(base, 3), 5); // R=1(reg<8), X=1, B=~base[3], map=0F
+  e4(c, 0xC4, b1, 0x7A, op);               // vvvv=1111, L=0(128b), pp=10(F3)
+  return ra_e_base_disp(c, reg, base, disp);
+}
+
+// 정적 별칭 부재 증명: 동일 함수 내 서로 다른 depth-0 mem_alloc 직접 결과이며 pre_bb 이전 해제/탈출이 없으면 100% No-Alias
+pub fn av_proven_noalias(sc: i64, p1: i64, p2: i64, pre_bb: i64) -> i64 effects { mem } {
+  if p1 < 0 || p2 < 0 || p1 == p2 { return 0; }
+  let ops = mem_get_i64(sc, 2);
+  let a_arr = mem_get_i64(sc, 4);
+  let b_arr = mem_get_i64(sc, 5);
+  let cop_arr = mem_get_i64(sc, 6);
+  let bb_of = mem_get_i64(sc, 8);
+  let flags = mem_get_i64(sc, 9);
+  let bb_depth = mem_get_i64(sc, 15);
+  if mem_get_i64(ops, p1) != 51 || mem_get_i64(a_arr, p1) != 32 || mem_get_i64(cop_arr, p1) != 1 { return 0; }
+  if mem_get_i64(ops, p2) != 51 || mem_get_i64(a_arr, p2) != 32 || mem_get_i64(cop_arr, p2) != 1 { return 0; }
+  if mem_get_i64(bb_depth, mem_get_i64(bb_of, p1)) != 0 || mem_get_i64(bb_depth, mem_get_i64(bb_of, p2)) != 0 { return 0; }
+  let ninst = mem_get_i64(sc, 1);
+  let cargs = mem_get_i64(sc, 31);
+  let bb_rpo = mem_get_i64(sc, 69);
+  let pre_rpo = mem_get_i64(bb_rpo, pre_bb);
+  let mut i = 0;
+  while i < ninst {
+    if bit_and(mem_get_i64(flags, i), 1) == 0 {
+      let op = mem_get_i64(ops, i);
+      if op == 50 || op == 51 {
+        let st = mem_get_i64(b_arr, i);
+        let cnt = mem_get_i64(cop_arr, i);
+        let mut k = 0;
+        while k < cnt {
+          let av = mem_get_i64(cargs, st + k);
+          if av == p1 || av == p2 {
+            let cb = mem_get_i64(bb_of, i);
+            let after_all_loops = mem_get_i64(bb_depth, cb) == 0 && pre_rpo >= 0 && mem_get_i64(bb_rpo, cb) > pre_rpo;
+            if after_all_loops == 0 && (cb == pre_bb || ssa_dom(sc, pre_bb, cb) == 0) { return 0; }
+          }
+          k = k + 1;
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+
+// 호이스팅된 프롤로그 CPU 기능 캐시(sc[82]) 우선 사용 -> 루프 내 cpu_features() 호출 0회!
+pub fn av_emit_feat_guard(c: i64, sc: i64, mask: i64, l_skip: i64) -> i64 effects { mem } {
+  let fdisp = mem_get_i64(sc, 82);
+  if fdisp < 0 {
+    e_mov_rm_rbp(c, 10, fdisp);
+    e3(c, 0x41, 0x80, 0xE2); e1(c, mask); // and r10b, mask
+    e3(c, 0x41, 0x80, 0xFA); e1(c, mask); // cmp r10b, mask
+    return e_jcc(c, 0x5, l_skip);
+  }
+  return emit_check_feat_keep_rax(c, mask, l_skip);
+}
+
+// 공용 Alias 안전 가드: 정적 No-Alias 증명 시 0바이트 생략, 아니면 (dst == src || |dst - src| >= dist) 검사
+pub fn av_emit_alias_guard(c: i64, sc: i64, dst_v: i64, src_v: i64, r_dst: i64, r_src: i64, dist: i64, pre_bb: i64, l_skip: i64) -> i64 effects { mem } {
+  if av_proven_noalias(sc, dst_v, src_v, pre_bb) != 0 { return 0; }
+  e_mov_rr(c, 10, r_dst);
+  e_sub_rr(c, 10, r_src);
+  e_cmp_ri(c, 10, 0);
+  let l_ok = new_lbl(c);
+  e_jcc(c, 0x4, l_ok);
+  e_cmp_ri(c, 10, dist);
+  e_jcc(c, 0xD, l_ok);
+  e_cmp_ri(c, 10, 0 - dist);
+  e_jcc(c, 0xE, l_ok);
+  e_jmp(c, l_skip);
+  return bind_lbl(c, l_ok);
+}
+
 // ===================== 루프 벡터화 패턴 인식 & AVX2 프롤로그 주입 =====================
 
-// 루프 헤더 hdr_bb가 자동 벡터화 적격이면 pre_bb 끝(JMP hdr_bb 직전)에 AVX2 벡터 루프 방출!
-// 반환: 1이면 벡터 프롤로그 방출 성공 (스칼라 hdr_bb가 잔여 0..7 원소 자동 처리!)
+// 루프 헤더 hdr_bb가 자동 벡터화 적격이면 pre_bb 끝(JMP hdr_bb 직전)에 벡터 프롤로그 방출!
+// 반환: 0=미적용, 1=벡터 프롤로그+l_skip 방출, 2=소형 고정 루프 전량 직선 처리 후 exit_bb 점프 완료
+pub fn av_emit_trip_guard(c: i64, r_iv: i64, n_is_const: i64, n_const_v: i64, r_n: i64, step: i64, l_skip: i64) -> i64 effects { mem } {
+  if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
+  e_sub_rr(c, 11, r_iv);
+  e_cmp_ri(c, 11, step);
+  e_jcc(c, 0xC, l_skip);
+  if n_is_const != 0 { return e_mov_imm(c, 11, n_const_v - step); }
+  e_mov_rr(c, 11, r_n);
+  return e_sub_ri32(c, 11, step);
+}
+
 pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64) -> i64 effects { mem } {
-  if cget(c, 214) == 1 { return 0; } // --cpu sse2: AVX2 자동 벡터화 비활성화
+  let is_sse2 = cget(c, 214) == 1;
   let opt_lv = cget(c, 170);
   let cur_fi = mem_get_i64(sc, 60);
   if opt_lv < 2 { return 0; }
@@ -256,6 +350,7 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
   if htm < 0 || mem_get_i64(ops, htm) != 61 { return 0; }
   let hcond = mem_get_i64(a_arr, htm);
   let body_bb = mem_get_i64(b_arr, htm);
+  let exit_bb = mem_get_i64(cop_arr, htm);
   // 단순 단일 바디 루프 (body_bb == back_bb, 내부 분기/호출 없음!)
   if body_bb != back_bb { return 0; }
   if hcond < 0 || mem_get_i64(ops, hcond) != 30 { return 0; }
@@ -272,19 +367,23 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
   if n_is_const != 0 {
     n_const_v = ssa_const_i_val(sc, n_val);
   } else {
-    let n_bb = mem_get_i64(mem_get_i64(sc, 3), n_val);
+    let n_bb = mem_get_i64(mem_get_i64(sc, 8), n_val);
     if n_bb < 0 || ssa_dom(sc, n_bb, pre_bb) == 0 { return 0; }
     r_n = mem_get_i64(reg_of, n_val);
     if r_n < 0 || r_n >= 16 { return 0; }
   }
 
-  // iv_phi의 back_bb 입력이 `iv_next = iv_phi + 1`인지 검증
+  // iv_phi의 pre_bb 초기값 및 back_bb 입력(`iv_next = iv_phi + 1`) 검증
+  let mut iv_init = -1;
   let mut iv_next = -1;
   let mut pc = mem_get_i64(phead, iv_phi);
   while pc >= 0 {
-    if mem_get_i64(pbb_arr, pc) == back_bb { iv_next = mem_get_i64(pval_arr, pc); }
+    let pb = mem_get_i64(pbb_arr, pc);
+    if pb == pre_bb { iv_init = mem_get_i64(pval_arr, pc); }
+    else if pb == back_bb { iv_next = mem_get_i64(pval_arr, pc); }
     pc = mem_get_i64(pnext, pc);
   }
+  let iv_zero_init = iv_init >= 0 && ssa_is_const_i(sc, iv_init) != 0 && ssa_const_i_val(sc, iv_init) == 0;
   if iv_next < 0 || mem_get_i64(ops, iv_next) != 10 { return 0; }
   if mem_get_i64(a_arr, iv_next) != iv_phi || ssa_is_const_i(sc, mem_get_i64(b_arr, iv_next)) == 0 || ssa_const_i_val(sc, mem_get_i64(b_arr, iv_next)) != 1 {
     return 0;
@@ -341,6 +440,76 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
   }
   if other_cnt != 0 { return 0; }
 
+  // ===== 패턴 7-fast: 소형 고정 상수(2..16) 배열 복사/0채우기 — 128-bit XMM 직선 언롤 (CPUID/vzeroupper/루프 0회, SSE2 겸용!) =====
+  if phi_cnt == 1 && store0 >= 0 && load1 < 0 && alu0 < 0 && alu1 < 0 && iv_zero_init != 0 && n_is_const != 0 && n_const_v >= 2 && n_const_v <= 16 {
+    let sop_f = mem_get_i64(ops, store0);
+    if (sop_f == 41 || sop_f == 49) && mem_get_i64(b_arr, store0) == iv_phi {
+      let val_vf = mem_get_i64(cop_arr, store0);
+      let dst_vf = mem_get_i64(a_arr, store0);
+      let r_dstf = mem_get_i64(reg_of, dst_vf);
+      if r_dstf >= 0 && r_dstf < 16 && r_dstf != r_iv {
+        // 7a-fast: dst[i] = src[i] (교대 xmm0/xmm1 128-bit 직선 복사!)
+        if load0 >= 0 && val_vf == load0 && (mem_get_i64(ops, load0) == 40 || mem_get_i64(ops, load0) == 48)
+          && mem_get_i64(b_arr, load0) == iv_phi
+        {
+          let src_vf = mem_get_i64(a_arr, load0);
+          let r_srcf = mem_get_i64(reg_of, src_vf);
+          if r_srcf >= 0 && r_srcf < 16 && r_srcf != r_iv {
+            let noalias_f = av_proven_noalias(sc, dst_vf, src_vf, pre_bb);
+            let mut l_skip_f = -1;
+            if noalias_f == 0 {
+              l_skip_f = new_lbl(c);
+              av_emit_alias_guard(c, sc, dst_vf, src_vf, r_dstf, r_srcf, 16, pre_bb, l_skip_f);
+            }
+            let mut kf = 0;
+            let mut xr = 0;
+            while kf + 2 <= n_const_v {
+              av_movdqu_xmm_base(c, 0, xr, r_srcf, kf * 8);
+              av_movdqu_xmm_base(c, 1, xr, r_dstf, kf * 8);
+              kf = kf + 2;
+              xr = 1 - xr;
+            }
+            if kf < n_const_v {
+              ra_e_mov_rm_base(c, 10, r_srcf, kf * 8);
+              ra_e_mov_mr_base(c, r_dstf, kf * 8, 10);
+            }
+            e_mov_ri32(c, r_iv, n_const_v);
+            let can_jump_exit = exit_bb >= 0 && ra_has_edge_phis(sc, hdr_bb, exit_bb) == 0;
+            if can_jump_exit != 0 { e_jmp(c, mem_get_i64(mem_get_i64(sc, 17), exit_bb)); }
+            if l_skip_f >= 0 { bind_lbl(c, l_skip_f); return 1; }
+            if can_jump_exit != 0 { return 2; }
+            return 1;
+          }
+        }
+        // 7b-fast: dst[i] = 0 (직선 128-bit 0-채우기!)
+        if load0 < 0 && val_vf >= 0 {
+          let is_z_f = (ssa_is_const_i(sc, val_vf) != 0 && ssa_const_i_val(sc, val_vf) == 0)
+            || (mem_get_i64(ops, val_vf) == 2 && mem_get_i64(mem_get_i64(sc, 7), val_vf) == 0);
+          if is_z_f != 0 {
+            if is_sse2 != 0 { e4(c, 0x66, 0x0F, 0xEF, 0xC0); } // pxor xmm0, xmm0
+            else { e4(c, 0xC5, 0xF9, 0xEF, 0xC0); }            // vpxor xmm0, xmm0, xmm0
+            let mut kz = 0;
+            while kz + 2 <= n_const_v {
+              av_movdqu_xmm_base(c, 1, 0, r_dstf, kz * 8);
+              kz = kz + 2;
+            }
+            if kz < n_const_v {
+              e_xor_rr(c, 10, 10);
+              ra_e_mov_mr_base(c, r_dstf, kz * 8, 10);
+            }
+            e_mov_ri32(c, r_iv, n_const_v);
+            if exit_bb >= 0 && ra_has_edge_phis(sc, hdr_bb, exit_bb) == 0 {
+              e_jmp(c, mem_get_i64(mem_get_i64(sc, 17), exit_bb));
+              return 2;
+            }
+            return 1;
+          }
+        }
+      }
+    }
+  }
+  if is_sse2 != 0 { return 0; } // --cpu sse2: 이하 AVX2 256-bit 패턴 비활성화
+
   // ===== 패턴 7: 유도변수 순수 리덕션 (`acc = acc + (i ^ (i << k))`) — AVX2 8-Lane (4x2 언롤)! =====
   if phi_cnt == 2 && acc_phi >= 0 && store0 < 0 && load0 < 0 && load1 < 0 && alu0 >= 0 && alu1 >= 0 && alu2 >= 0 {
     let mut sh_id = -1;
@@ -366,12 +535,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
       if xr_ok != 0 && ad_ok != 0 && acc_next == ad_id && r_acc >= 0 && r_acc < 16 && r_acc != r_iv {
         let l_skip = new_lbl(c);
         let l_vloop = new_lbl(c);
-        emit_check_feat_keep_rax(c, 8, l_skip); // CPUID AVX2 런타임 가드
-        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-        e_sub_rr(c, 11, r_iv);
-        e_cmp_ri(c, 11, 8);
-        e_jcc(c, 0xC, l_skip);
-        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 8); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 8); }
+        av_emit_feat_guard(c, sc, 8, l_skip); // CPUID AVX2 런타임 가드 (프롤로그 호이스팅 우선)
+        av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 8, l_skip);
 
         // ymm2 = [iv, iv+1, iv+2, iv+3], ymm3 = [4, 4, 4, 4] (xmm0..5 caller-saved만 사용, 스택 0!)
         e_movq_xmm_r(c, 2, r_iv);
@@ -429,12 +594,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
       if acc_next == alu0 && ok_ops != 0 && r_acc >= 0 && r_acc < 16 && r_base >= 0 && r_base < 16 && r_base != r_iv && r_base != r_acc {
         let l_skip = new_lbl(c);
         let l_vloop = new_lbl(c);
-        emit_check_feat_keep_rax(c, 8, l_skip); // 런타임 CPUID AVX2 가드 (미지원 CPU 안전 스칼라 폴백)
-        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-        e_sub_rr(c, 11, r_iv);
-        e_cmp_ri(c, 11, 8);
-        e_jcc(c, 0xC, l_skip); // jl l_skip (잔여 < 8이면 스칼라로)
-        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 8); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 8); }
+        av_emit_feat_guard(c, sc, 8, l_skip); // 런타임 CPUID AVX2 가드 (미지원 CPU 안전 스칼라 폴백)
+        av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 8, l_skip);
         // AVX2 2-누산기 8-lane 벡터 루프 (ymm0, ymm1)
         av_vpxor_zero(c, 0);
         av_vpxor_zero(c, 1);
@@ -479,38 +640,12 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
           else if aop == 18 { vop = 0xEF; } // vpxor
           let l_skip = new_lbl(c);
           let l_vloop = new_lbl(c);
-          emit_check_feat_keep_rax(c, 8, l_skip); // 런타임 CPUID AVX2 가드
-          // 1) Alias 안전 검사: dst == a || dst == b 인 경우 중첩 안전성을 위해 스칼라 폴백
-          // (또는 단순 동일 주소 `dst == a`는 in-place 벡터화 안전! dst != a+1..31 바이트 비중첩 검사)
-          e_mov_rr(c, 10, r_dst);
-          e_sub_rr(c, 10, r_la);
-          e_cmp_ri(c, 10, 0);
-          let l_ok1 = new_lbl(c);
-          e_jcc(c, 0x4, l_ok1); // dst == a (in-place 안전)
-          e_cmp_ri(c, 10, 32);
-          e_jcc(c, 0xD, l_ok1); // dst - a >= 32
-          e_cmp_ri(c, 10, -32);
-          e_jcc(c, 0xE, l_ok1); // dst - a <= -32
-          e_jmp(c, l_skip);
-          bind_lbl(c, l_ok1);
-          e_mov_rr(c, 10, r_dst);
-          e_sub_rr(c, 10, r_lb);
-          e_cmp_ri(c, 10, 0);
-          let l_ok2 = new_lbl(c);
-          e_jcc(c, 0x4, l_ok2);
-          e_cmp_ri(c, 10, 32);
-          e_jcc(c, 0xD, l_ok2);
-          e_cmp_ri(c, 10, -32);
-          e_jcc(c, 0xE, l_ok2);
-          e_jmp(c, l_skip);
-          bind_lbl(c, l_ok2);
+          av_emit_feat_guard(c, sc, 8, l_skip); // 런타임 CPUID AVX2 가드
+          av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, lhs_ld), r_dst, r_la, 32, pre_bb, l_skip);
+          av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, rhs_ld), r_dst, r_lb, 32, pre_bb, l_skip);
 
           // 2) 잔여 >= 4 안전 검사 후 r11 = n - 4
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-          e_sub_rr(c, 11, r_iv);
-          e_cmp_ri(c, 11, 4);
-          e_jcc(c, 0xC, l_skip);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+          av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
           ra_e_align16(c);
           bind_lbl(c, l_vloop);
           av_vmovdqu_load_sib(c, 0, r_la, r_iv, 0);
@@ -553,11 +688,7 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
         if r_acc >= 0 && r_acc < 16 && r_a >= 0 && r_a < 16 && r_b >= 0 && r_b < 16 {
           let l_skip = new_lbl(c);
           let l_uloop = new_lbl(c);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-          e_sub_rr(c, 11, r_iv);
-          e_cmp_ri(c, 11, 4);
-          e_jcc(c, 0xC, l_skip);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+          av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
           // 4-way 언롤 (r10 스크래치 + 직접 [base + i*8 + disp] 곱셈 누산 -> 분기 오버헤드 4배 절감!)
           ra_e_align16(c);
           bind_lbl(c, l_uloop);
@@ -607,12 +738,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
         let r_acc_x = r_acc_raw - 100;
         let l_skip = new_lbl(c);
         let l_vloop = new_lbl(c);
-        emit_check_feat_keep_rax(c, 8, l_skip);
-        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-        e_sub_rr(c, 11, r_iv);
-        e_cmp_ri(c, 11, 8);
-        e_jcc(c, 0xC, l_skip);
-        if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 8); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 8); }
+        av_emit_feat_guard(c, sc, 8, l_skip);
+        av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 8, l_skip);
         av_vpxor_zero(c, 0);
         av_vpxor_zero(c, 1);
         ra_e_align16(c);
@@ -656,29 +783,10 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
           else if aop == 23 { vop = 0x59; } // vmulpd
           let l_skip = new_lbl(c);
           let l_vloop = new_lbl(c);
-          emit_check_feat_keep_rax(c, 8, l_skip);
-          // Alias 안전 검사 (dst == a || |dst - a| >= 32)
-          e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_la);
-          e_cmp_ri(c, 10, 0);
-          let l_ok1 = new_lbl(c);
-          e_jcc(c, 0x4, l_ok1);
-          e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok1);
-          e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok1);
-          e_jmp(c, l_skip);
-          bind_lbl(c, l_ok1);
-          e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_lb);
-          e_cmp_ri(c, 10, 0);
-          let l_ok2 = new_lbl(c);
-          e_jcc(c, 0x4, l_ok2);
-          e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok2);
-          e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok2);
-          e_jmp(c, l_skip);
-          bind_lbl(c, l_ok2);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-          e_sub_rr(c, 11, r_iv);
-          e_cmp_ri(c, 11, 4);
-          e_jcc(c, 0xC, l_skip);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+          av_emit_feat_guard(c, sc, 8, l_skip);
+          av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, lhs_ld), r_dst, r_la, 32, pre_bb, l_skip);
+          av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, rhs_ld), r_dst, r_lb, 32, pre_bb, l_skip);
+          av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
           ra_e_align16(c);
           bind_lbl(c, l_vloop);
           av_vmovupd_load_sib(c, 0, r_la, r_iv, 0);
@@ -723,12 +831,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
           let r_acc_x = r_acc_raw - 100;
           let l_skip = new_lbl(c);
           let l_vloop = new_lbl(c);
-          emit_check_feat_keep_rax(c, 12, l_skip); // AVX2(8) | FMA3(4)
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-          e_sub_rr(c, 11, r_iv);
-          e_cmp_ri(c, 11, 4);
-          e_jcc(c, 0xC, l_skip);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+          av_emit_feat_guard(c, sc, 12, l_skip); // AVX2(8) | FMA3(4)
+          av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
           av_vpxor_zero(c, 0);
           ra_e_align16(c);
           bind_lbl(c, l_vloop);
@@ -762,21 +866,9 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
           if r_src >= 0 && r_src < 16 && r_src != r_iv {
             let l_skip = new_lbl(c);
             let l_vloop = new_lbl(c);
-            emit_check_feat_keep_rax(c, 8, l_skip);
-            // Alias 검사 (dst == src || |dst - src| >= 32)
-            e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_src);
-            e_cmp_ri(c, 10, 0);
-            let l_ok = new_lbl(c);
-            e_jcc(c, 0x4, l_ok);
-            e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok);
-            e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok);
-            e_jmp(c, l_skip);
-            bind_lbl(c, l_ok);
-            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-            e_sub_rr(c, 11, r_iv);
-            e_cmp_ri(c, 11, 4);
-            e_jcc(c, 0xC, l_skip);
-            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+            av_emit_feat_guard(c, sc, 8, l_skip);
+            av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, load0), r_dst, r_src, 32, pre_bb, l_skip);
+            av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
             ra_e_align16(c);
             bind_lbl(c, l_vloop);
             av_vmovdqu_load_sib(c, 0, r_src, r_iv, 0);
@@ -797,12 +889,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
           if is_zero_c != 0 || (r_val >= 0 && r_val < 16) {
             let l_skip = new_lbl(c);
             let l_vloop = new_lbl(c);
-            emit_check_feat_keep_rax(c, 8, l_skip);
-            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-            e_sub_rr(c, 11, r_iv);
-            e_cmp_ri(c, 11, 4);
-            e_jcc(c, 0xC, l_skip);
-            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+            av_emit_feat_guard(c, sc, 8, l_skip);
+            av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
             if is_zero_c != 0 {
               av_vpxor_zero(c, 0);
             } else {
@@ -853,21 +941,10 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
             let r_sc_x = r_sc_raw - 100;
             let l_skip = new_lbl(c);
             let l_vloop = new_lbl(c);
-            emit_check_feat_keep_rax(c, 12, l_skip); // AVX2(8) | FMA3(4)
-            // Alias 검사
-            e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_a);
-            e_cmp_ri(c, 10, 0); let l_ok1 = new_lbl(c);
-            e_jcc(c, 0x4, l_ok1); e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok1); e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok1);
-            e_jmp(c, l_skip); bind_lbl(c, l_ok1);
-            e_mov_rr(c, 10, r_dst); e_sub_rr(c, 10, r_b);
-            e_cmp_ri(c, 10, 0); let l_ok2 = new_lbl(c);
-            e_jcc(c, 0x4, l_ok2); e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok2); e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok2);
-            e_jmp(c, l_skip); bind_lbl(c, l_ok2);
-            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-            e_sub_rr(c, 11, r_iv);
-            e_cmp_ri(c, 11, 4);
-            e_jcc(c, 0xC, l_skip);
-            if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+            av_emit_feat_guard(c, sc, 12, l_skip); // AVX2(8) | FMA3(4)
+            av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, ld_a), r_dst, r_a, 32, pre_bb, l_skip);
+            av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, ld_b), r_dst, r_b, 32, pre_bb, l_skip);
+            av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
             // vbroadcastsd ymm1, xmm(r_sc_x) (VEX.256.66.0F38.W0 19 /r: C4 E2 7D 19 modrm(3, 1, r_sc_x))
             let b_inv = 1 - shr(r_sc_x, 3);
             e4(c, 0xC4, 192 + shl(b_inv, 5) + 2, 0x7D, 0x19);
@@ -913,17 +990,9 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
           else if aop9 == 23 { vop9 = 0x59; }
           let l_skip = new_lbl(c);
           let l_vloop = new_lbl(c);
-          emit_check_feat_keep_rax(c, 8, l_skip);
-          // Rattle wide/apart Alias Guard: dst == a (in-place) || |dst - a| >= 32
-          e_mov_rr(c, 10, r_dst9); e_sub_rr(c, 10, r_a9);
-          e_cmp_ri(c, 10, 0); let l_ok9 = new_lbl(c);
-          e_jcc(c, 0x4, l_ok9); e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok9); e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok9);
-          e_jmp(c, l_skip); bind_lbl(c, l_ok9);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
-          e_sub_rr(c, 11, r_iv);
-          e_cmp_ri(c, 11, 4);
-          e_jcc(c, 0xC, l_skip);
-          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+          av_emit_feat_guard(c, sc, 8, l_skip);
+          av_emit_alias_guard(c, sc, mem_get_i64(a_arr, store0), mem_get_i64(a_arr, load0), r_dst9, r_a9, 32, pre_bb, l_skip);
+          av_emit_trip_guard(c, r_iv, n_is_const, n_const_v, r_n, 4, l_skip);
           let b_inv9 = 1 - shr(r_sc9_x, 3);
           e4(c, 0xC4, 192 + shl(b_inv9, 5) + 2, 0x7D, 0x19);
           e1(c, modrm(3, 1, bit_and(r_sc9_x, 7)));
@@ -943,5 +1012,150 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
     }
   }
 
+  return 0;
+}
+
+// ===================== v6.1 2-wide / 4-wide f64 SLP 백엔드 (AVX1 256-bit / SSE2 128-bit) =====================
+
+// vunpcklpd xmm(d), xmm(s1), xmm(s2) (d = 0|1, s1/s2 = 0..15; --cpu sse2 시 순수 SSE2!)
+pub fn av_slp_unpcklpd(c: i64, d: i64, s1: i64, s2: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    if d != s1 { ra_e_vmovapd(c, d, s1); }
+    return sse2_pd_rr(c, 0x14, d, s2);
+  }
+  let b1 = 193 + shl(1 - shr(s2, 3), 5);
+  let b2 = shl(15 - s1, 3) + 1;
+  e4(c, 0xC4, b1, b2, 0x14);
+  return e1(c, modrm(3, d, bit_and(s2, 7)));
+}
+
+// vmovhpd xmm(d), xmm(d), [base + disp] (d = 0|1; --cpu sse2 시 순수 SSE2!)
+pub fn av_slp_movhpd_base(c: i64, d: i64, base: i64, disp: i64) -> i64 effects { mem } {
+  if cget(c, 214) == 1 {
+    e1(c, 0x66);
+    if base >= 8 { e1(c, 0x41); }
+    e2(c, 0x0F, 0x16);
+    return ra_e_base_disp(c, d, base, disp);
+  }
+  let b1 = 193 + shl(1 - shr(base, 3), 5);
+  let b2 = shl(15 - d, 3) + 1;
+  e4(c, 0xC4, b1, b2, 0x16);
+  return ra_e_base_disp(c, d, base, disp);
+}
+
+// 2개 스칼라 f64 (v0, v1)를 xmm(dst_x) (0 또는 1)에 패킹 — 다른 스크래치 XMM(1-dst_x) 절대 비파괴!
+pub fn av_slp_pack2_safe(c: i64, sc: i64, dst_x: i64, v0: i64, v1: i64, ngpr: i64) -> i64 effects { mem } {
+  let reg_of = mem_get_i64(sc, 52);
+  let flags = mem_get_i64(sc, 9);
+  let ops = mem_get_i64(sc, 2);
+  let r0 = mem_get_i64(reg_of, v0);
+  let r1 = mem_get_i64(reg_of, v1);
+  if r0 >= 102 && r1 >= 102 {
+    return av_slp_unpcklpd(c, dst_x, r0 - 100, r1 - 100);
+  }
+  let x0 = ra_load_f_to(c, sc, v0, dst_x, ngpr);
+  if x0 != dst_x { ra_e_vmovapd(c, dst_x, x0); }
+  if r1 >= 102 {
+    return av_slp_unpcklpd(c, dst_x, dst_x, r1 - 100);
+  }
+  if bit_and(mem_get_i64(flags, v1), 512) != 0 {
+    let rb = mem_get_i64(reg_of, mem_get_i64(mem_get_i64(sc, 4), v1));
+    let rd = ssa_const_i_val(sc, mem_get_i64(mem_get_i64(sc, 5), v1)) * 8;
+    return av_slp_movhpd_base(c, dst_x, rb, rd);
+  }
+  if mem_get_i64(ops, v1) == 2 || mem_get_i64(ops, v1) == 1 {
+    e_mov_imm(c, 10, mem_get_i64(mem_get_i64(sc, 7), v1));
+    if cget(c, 214) == 1 {
+      e_movq_xmm_r(c, 1 - dst_x, 10);
+      return sse2_pd_rr(c, 0x14, dst_x, 1 - dst_x);
+    }
+    // vpinsrq xmm(dst_x), xmm(dst_x), r10, 1
+    let b2_p = 128 + shl(15 - dst_x, 3) + 1;
+    e4(c, 0xC4, 0xC3, b2_p, 0x22);
+    return e2(c, modrm(3, dst_x, 2), 1);
+  }
+  let sl1 = mem_get_i64(mem_get_i64(sc, 53), v1);
+  return av_slp_movhpd_base(c, dst_x, 5, ra_spill_disp(sl1, ngpr));
+}
+
+// SLP 그룹 g 방출: 오직 휘발성 스크래치 ymm0/ymm1 (또는 xmm0/xmm1)만 사용 -> XMM2..15 100% 보존!
+pub fn av_emit_slp_group(c: i64, sc: i64, g: i64, ngpr: i64) -> i64 effects { mem } {
+  let meta = mem_get_i64(sc, 85);
+  let mb = shl(g, 4);
+  let w = mem_get_i64(meta, mb);
+  let kd = mem_get_i64(meta, mb + 1);
+  let x0 = mem_get_i64(meta, mb + 2);
+  let x1 = mem_get_i64(meta, mb + 3);
+  let x2 = mem_get_i64(meta, mb + 4);
+  let x3 = mem_get_i64(meta, mb + 5);
+  let n0 = mem_get_i64(meta, mb + 6);
+  let n1 = mem_get_i64(meta, mb + 7);
+  let o0 = mem_get_i64(meta, mb + 10);
+  let o1 = mem_get_i64(meta, mb + 11);
+  let o2 = mem_get_i64(meta, mb + 12);
+  let o3 = mem_get_i64(meta, mb + 13);
+  let same_n = mem_get_i64(meta, mb + 15);
+  let is_sse2 = cget(c, 214) == 1;
+
+  // 1) 입력 x 패킹 -> xmm0 (w==4면 xmm1도 패킹 후 vinsertf128 ymm0, ymm0, xmm1, 1)
+  av_slp_pack2_safe(c, sc, 0, x0, x1, ngpr);
+  if w == 4 {
+    av_slp_pack2_safe(c, sc, 1, x2, x3, ngpr);
+    e4(c, 0xC4, 0xE3, 0x7D, 0x18); e2(c, 0xC1, 0x01); // vinsertf128 ymm0, ymm0, xmm1, 1
+  }
+
+  // 2) Packed IEEE-754 비트정확 sqrt / x*sqrt(x) / num/denom 연산 (ymm0, ymm1만 사용!)
+  let mut vb2 = 0xF9;
+  if w == 4 { vb2 = 0xFD; }
+  if kd == 0 {
+    if is_sse2 != 0 { e4(c, 0x66, 0x0F, 0x51, 0xC0); }        // sqrtpd xmm0, xmm0
+    else { e4(c, 0xC5, vb2, 0x51, 0xC0); }                     // vsqrtpd xmm0/ymm0, xmm0/ymm0
+  } else {
+    if is_sse2 != 0 {
+      e4(c, 0x66, 0x0F, 0x51, 0xC8);                          // sqrtpd xmm1, xmm0
+      if kd == 2 { e4(c, 0x66, 0x0F, 0x59, 0xC8); }           // mulpd xmm1, xmm0
+    } else {
+      e4(c, 0xC5, vb2, 0x51, 0xC8);                           // vsqrtpd xmm1/ymm1, xmm0/ymm0
+      if kd == 2 { e4(c, 0xC5, vb2, 0x59, 0xC9); }            // vmulpd xmm1/ymm1, xmm0/ymm0, xmm1/ymm1
+    }
+    // 분자 num을 xmm0/ymm0에 적재 (ymm1 절대 비파괴!)
+    if same_n != 0 {
+      let xn = ra_load_f_to(c, sc, n0, 0, ngpr);
+      if is_sse2 != 0 {
+        if xn != 0 { ra_e_vmovapd(c, 0, xn); }
+        sse2_pd_rr(c, 0x14, 0, 0);                            // unpcklpd xmm0, xmm0
+      } else {
+        let b1_d = 193 + shl(1 - shr(xn, 3), 5);
+        e4(c, 0xC4, b1_d, 0x7B, 0x12); e1(c, modrm(3, 0, bit_and(xn, 7))); // vmovddup xmm0, xmm(xn)
+        if w == 4 { e4(c, 0xC4, 0xE3, 0x7D, 0x18); e2(c, 0xC0, 0x01); }    // vinsertf128 ymm0, ymm0, xmm0, 1
+      }
+    } else {
+      av_slp_pack2_safe(c, sc, 0, n0, n1, ngpr);
+    }
+    if is_sse2 != 0 { e4(c, 0x66, 0x0F, 0x5E, 0xC1); }        // divpd xmm0, xmm1
+    else { e4(c, 0xC5, vb2, 0x5E, 0xC1); }                     // vdivpd xmm0/ymm0, xmm0/ymm0, xmm1/ymm1
+  }
+
+  // 3) 결과 언팩 -> 각 출력 레인의 물리 XMM/스필 슬롯에 직접 저장 (0-복사 언팩!)
+  let reg_of_s = mem_get_i64(sc, 52);
+  ra_store_f_from(c, sc, o0, 0, ngpr);
+  let ro1 = mem_get_i64(reg_of_s, o1);
+  if is_sse2 != 0 {
+    e3(c, 0x0F, 0x12, 0xC8);                                  // movhlps xmm1, xmm0
+    ra_store_f_from(c, sc, o1, 1, ngpr);
+  } else if ro1 >= 102 && ro1 < 116 {
+    let rx1 = ro1 - 100;
+    let b1_u = 97 + shl(1 - shr(rx1, 3), 7);
+    e4(c, 0xC4, b1_u, 0x79, 0x15); e1(c, modrm(3, rx1, 0));   // vunpckhpd xmm(rx1), xmm0, xmm0 (0-복사!)
+  } else {
+    e4(c, 0xC5, 0xF9, 0x15, 0xC8);                            // vunpckhpd xmm1, xmm0, xmm0
+    ra_store_f_from(c, sc, o1, 1, ngpr);
+  }
+  if w == 4 {
+    e4(c, 0xC4, 0xE3, 0x7D, 0x19); e2(c, 0xC0, 0x01);         // vextractf128 xmm0, ymm0, 1
+    ra_store_f_from(c, sc, o2, 0, ngpr);
+    e4(c, 0xC5, 0xF9, 0x15, 0xC8);                            // vunpckhpd xmm1, xmm0, xmm0
+    ra_store_f_from(c, sc, o3, 1, ngpr);
+  }
   return 0;
 }

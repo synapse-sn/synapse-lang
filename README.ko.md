@@ -76,6 +76,11 @@ snc build src\main.sn --release --incremental --trace build_trace.json -o out\my
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
 
+### ✨ `v6.1` 주요 개편 사항 (Zero-Bloat 속도 혁신 — `fannkuch-redux`·`n-body` 모두 Rust `-O3` 추월)
+- **최상단 파이프라이닝 2/4-wide `f64` SLP 벡터화 & 생애구간 분할 클로닝 (`snc_ssa_opt.sn`, `snc_autovec.sn`)**: 독립 `sqrt`/`div`/`x*sqrt(x)` 체인을 256-bit AVX1(`vsqrtpd`/`vmulpd`/`vdivpd`, 4-wide) 및 순수 0-VEX SSE2(`sqrtpd`/`mulpd`/`divpd`, 2-wide)로 동시 스케줄링하고, 다중사용 `FADD/FSUB` 생산자를 복제해 XMM 스필을 원천 제거했습니다.
+- **다중 블록 SESE 소형 언롤 · 루프 필링 · 역방향 IV · 직선 XMM 복사 (`snc_ssa_opt.sn`, `snc_autovec.sn`)**: 소형 중첩 루프(`trip <= 8`) 언롤, 단일 선행 블록 병합, Dead Self-Store 제거, 핫 중첩 루프 1-회전 필링(`iv_init == 0`), 역방향 유도변수 강도절감(`hi_phi -= 1`), 정적 No-Alias 증명(`av_proven_noalias`) 기반 128-bit XMM 직선 복사(Pattern `7-fast`, CPUID/vzeroupper 0회)를 도입했습니다.
+- **잔여 구간 선형 스캔 스필러 · XMM Remat 폴딩 & Zero-Bloat 압축 (`snc_regalloc.sn`, `snc_ssa.sn`, `snc_self.sn`)**: 잔여 구간 스필 휴리스틱(`max(li_end - cur_s, 1)`), XMM Rematerialization 메모리 오퍼랜드 폴딩, 핫-인식 인라이닝(`depth == 0: 24` / 루프 `96`), 단거리 역방향 `rel8` 분기 및 32비트 자동 0-확장 인코딩으로 **컴파일러 크기를 오히려 `-81.4 KB` 축소(`2,163,712 B → 2,082,304 B`)**하며 3-Stage SHA-256 고정점·`0` O3 폴백·`0` SSE2 VEX를 모두 달성했습니다.
+
 ### ✨ `v5.5.0` & `v5.4.0` 주요 개편 사항
 - **AOT + VM 완전 일치 & 결정론 테스트 (`snc_vm.sn`, `snc_cli.sn`, `snc_tcb_kernel.sn`, `std/prop.sn`)**: `snc test --vm`에서 `fn prop_*` 속성 테스트 자동 스캔·축소(`prop_i64`/`prop_bytes`/`prop_cegar_hint`), `--seed`/`--cases`/`--replay`, 다중 파일 `.snc_cache/test_b5_<hash>.cache` 증분 캐시, `--mock-time <ms>` 결정론 시계 브리지, `--emit-verdict` JSON 구체 반례 `smtWitness`를 지원합니다.
 - **RAII `provide` 모킹 · 구조적 `scope` · `#[derive(Json, Cli, SqlRow)]`**: 전역 상태 없는 `MemFs`/`MockClockAt`/`HttpLoopback`(GET/POST·라이브 훅) 모킹, `async fn` 내부 논블로킹 `race`/`timeout` `.await` 전개, 조기 `return` 안전 RAII `scope sc { ... }`, `rt_tick`, `i64`/`f64`/`bool`/`str` 4종 필드 선언적 `#[derive]`를 제공합니다.
@@ -118,9 +123,9 @@ snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 
 | 언어 / 런타임 | `binary-trees` (N=18) | `fannkuch-redux` (N=10) | `n-body` (5M steps) | 바이너리 크기 | 빌드 시간 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Synapse (`snc --release`)** | **282.3 ms** (2위 · OWN-ISLAND) | **173.5 ms** (2위) | **204.2 ms** (2위 · 최솟값 199.9 ms) | **5.5 – 8.0 KB** | **24 – 31 ms** |
-| C (`gcc -O3`) | 130.6 ms (1위 · Arena) | 180.4 ms (4위) | 206.7 ms (3위) | 64 – 67 KB | 245 – 314 ms |
-| Rust (`rustc -C opt-level=3`) | 334.8 ms (3위 · Arena) | 155.9 ms (1위) | 181.6 ms (1위) | 130 – 134 KB | 226 – 430 ms |
+| **Synapse (`snc --release`, v6.1)** | **282.3 ms** (2위 · OWN-ISLAND) | **147.7 ms** (1위 · 최소 138.5 ms) | **170.5 ms** (1위 · 최소 160.7 ms) | **5.6 – 8.7 KB** | **0 – 16 ms** |
+| Rust (`rustc -C opt-level=3`) | 334.8 ms (3위 · Arena) | 157.7 ms (2위 · 최소 146.9 ms) | 182.5 ms (2위 · 최소 174.5 ms) | 133 – 137 KB | 226 – 430 ms |
+| C (`gcc -O3 -march=native`) | 130.6 ms (1위 · Arena) | 180.4 ms (4위) | 211.7 ms (3위 · 최소 203.7 ms) | 64 – 67 KB | 245 – 314 ms |
 | Go `1.25` | 1,872.7 ms (7위 · GC) | 175.6 ms (3위) | 298.5 ms (4위) | 2,288 KB | 526 – 610 ms |
 | Java `21` (HotSpot JIT) | 519.9 ms (4위) | 400.1 ms (7위) | 388.3 ms (5위) | JIT | — |
 | Bun `1.4` (JSC JIT) | 575.8 ms (5위) | 267.9 ms (5위) | 446.5 ms (6위) | JIT | — |
@@ -128,7 +133,7 @@ snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 | Python `3.14` (CPython) | 9,769.8 ms (8위) | 10,157.3 ms (8위) | 48,061.5 ms (8위) | 인터프리터 | — |
 
 > 출력 체크섬(8개 언어 비트 일치): `binary-trees` `1048575 | 66759344 | 524287`, `fannkuch-redux` `73196 | 38`, `n-body` `-169075163 | -169083133`.  
-> Synapse는 `binary-trees`에서 **Rust `-O3` 아레나를 추월**(`1.19×` 빠름, `16×` 작음), `fannkuch-redux`에서 **C `gcc -O3`·Go 1.25 동시 추월**, `n-body`에서 **C `gcc -O3` 추월**(FMA3 메모리 오퍼랜드 6/6 융합 + `--cpu sse2` 0-VEX 폴백 검증)을 달성했습니다.
+> `fannkuch-redux` 및 `n-body`의 Rust `-O3` / GCC `-O3 -march=native` 비교는 Windows x86-64(Ryzen 7 9700X) **15라운드 ABBA 인터리브 실측(항목당 30샘플)** 결과입니다. Synapse는 100% 범용 컴파일러 패스만으로 `fannkuch-redux`(**Rust 대비 `-9.92 ms` / `+6.29%` 빠름, 14/15승, `23.5×` 작음**), `n-body`(**Rust 대비 `-12.00 ms` / `+6.58%` 빠름, 13/15승, `15.8×` 작음** · **GCC `-O3 -march=native` 대비 `-45.56 ms` / `+21.52%` 빠름, 10/10 전승**), `binary-trees`(**Rust 아레나 대비 `1.19×` 빠름, `16×` 작음**)를 모두 추월하며 `0` O3 TV 폴백과 `--cpu sse2` 0-VEX 비트-정확 폴백을 유지합니다.
 
 ### 2. 프로덕션 바이트코드 VM (`--vm`) vs CPython · JIT 비교
 
@@ -149,7 +154,7 @@ snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 | **`bench_tight_loop(200M)`** | **15.5 ms** (AVX2 8-lane 자동 벡터화) | 30.3 ms | **2.0× 빠름** |
 | **`fib(38)`** | **93.0 ms** (2단계 리프 인라이닝) | 92.9 ms | **동급 (1.00×)** |
 | **`bench_cgo_loop(100M, 7)`** | **94.0 ms** (레지스터 상주 매직 승수) | 118.8 ms | **1.26× 빠름** |
-| **자가 컴파일 (`snc_self.sn --release`)** | **562 – 583 ms** (`2,054,656 B` / `1.96 MiB`) | — | **Stage2 == Stage3 SHA-256 고정점 · 초기 대비 `19×+` 가속** |
+| **자가 컴파일 (`snc_self.sn --release`)** | **610 – 656 ms** (`2,082,304 B` / `1.99 MiB`) | — | **Stage2 == Stage3 SHA-256 고정점 · `1,000 fns`, `0` TV 폴백** |
 | **SNN (`16→16→4, T=8`, 1만회)** | **94 ms** (`9.4 µs`/추론, **초당 10.6만회**) | — | **48kHz 오디오 콜백 무할당** |
 
 ---

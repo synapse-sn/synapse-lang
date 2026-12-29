@@ -666,24 +666,20 @@ fn e_sar_ri8(c: i64, dst: i64, imm: i64) -> i64 effects { mem } {
 }
 
 fn e_add_m_rbp_ri32(c: i64, disp: i64, imm: i64) -> i64 effects { mem } {
-  if imm >= -128 && imm <= 127 {
-    e3(c, 0x48, 0x83, 0x85);
-    e_u32(c, disp);
-    return e1(c, imm);
-  }
-  e3(c, 0x48, 0x81, 0x85);
-  e_u32(c, disp);
+  let is8 = imm >= -128 && imm <= 127;
+  let opc = 0x81 + is8 * 2;
+  if disp >= -128 && disp <= 127 { e4(c, 0x48, opc, 0x45, disp); }
+  else { e3(c, 0x48, opc, 0x85); e_u32(c, disp); }
+  if is8 != 0 { return e1(c, imm); }
   return e_u32(c, imm);
 }
 
 fn e_sub_m_rbp_ri32(c: i64, disp: i64, imm: i64) -> i64 effects { mem } {
-  if imm >= -128 && imm <= 127 {
-    e3(c, 0x48, 0x83, 0xAD);
-    e_u32(c, disp);
-    return e1(c, imm);
-  }
-  e3(c, 0x48, 0x81, 0xAD);
-  e_u32(c, disp);
+  let is8 = imm >= -128 && imm <= 127;
+  let opc = 0x81 + is8 * 2;
+  if disp >= -128 && disp <= 127 { e4(c, 0x48, opc, 0x6D, disp); }
+  else { e3(c, 0x48, opc, 0xAD); e_u32(c, disp); }
+  if is8 != 0 { return e1(c, imm); }
   return e_u32(c, imm);
 }
 
@@ -755,6 +751,11 @@ fn e_neg(c: i64, r: i64) -> i64 effects { mem } {
 }
 
 fn e_xor_rr(c: i64, dst: i64, src: i64) -> i64 effects { mem } {
+  if dst == src {
+    if dst >= 8 { e1(c, 0x45); }
+    e1(c, 0x31);
+    return e1(c, modrm(3, dst, dst));
+  }
   e_rex(c, 1, shr(src, 3), 0, shr(dst, 3));
   e1(c, 0x31);
   return e1(c, modrm(3, src, dst));
@@ -811,10 +812,17 @@ fn e_test_rr(c: i64, a: i64, b: i64) -> i64 effects { mem } {
 
 fn e_setcc_rax(c: i64, cc: i64) -> i64 effects { mem } {
   e3(c, 0x0F, 0x90 + cc, 0xC0);
-  return e4(c, 0x48, 0x0F, 0xB6, 0xC0);
+  return e3(c, 0x0F, 0xB6, 0xC0);
 }
 
 fn e_jmp(c: i64, lbl: i64) -> i64 effects { mem } {
+  if lbl >= 0 && lbl < 131000 {
+    let lp = mem_get_i64(cget(c, 10), lbl);
+    if lp >= 0 {
+      let rel = lp - (cget(c, 9) + 2);
+      if rel >= -128 && rel <= 127 { return e2(c, 0xEB, rel); }
+    }
+  }
   e1(c, 0xE9);
   let p = cget(c, 9);
   e_u32(c, 0);
@@ -822,6 +830,13 @@ fn e_jmp(c: i64, lbl: i64) -> i64 effects { mem } {
 }
 
 fn e_jcc(c: i64, cc: i64, lbl: i64) -> i64 effects { mem } {
+  if lbl >= 0 && lbl < 131000 {
+    let lp = mem_get_i64(cget(c, 10), lbl);
+    if lp >= 0 {
+      let rel = lp - (cget(c, 9) + 2);
+      if rel >= -128 && rel <= 127 { return e2(c, 0x70 + cc, rel); }
+    }
+  }
   e2(c, 0x0F, 0x80 + cc);
   let p = cget(c, 9);
   e_u32(c, 0);
@@ -1967,7 +1982,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         if bid == 7 { return e_and_rr(c, 0, 1); }
         if bid == 8 { return e_xor_rr(c, 0, 1); }
         if bid == 9 { return e_or_rr(c, 0, 1); }
-        if bid == 13 { e4(c, 0x48, 0x0F, 0xB6, 0x04); return e1(c, 0x08); } // mem_get_u8
+        if bid == 13 { return e4(c, 0x0F, 0xB6, 0x04, 0x08); } // mem_get_u8
         return e4(c, 0x48, 0x8B, 0x04, 0xC8); // mem_get_i64
       }
       if bid == 6 || bid == 17 { // clamp / sanitize_i32
@@ -2886,13 +2901,13 @@ fn parse_cmp(c: i64) -> i64 effects { mem } {
         e3(c, 0x0F, 0x94, 0xC0);                 // sete al
         e3(c, 0x0F, 0x9B, 0xC1);                 // setnp cl
         e2(c, 0x20, 0xC8);                       // and al, cl
-        e4(c, 0x48, 0x0F, 0xB6, 0xC0);           // movzx rax, al
+        e3(c, 0x0F, 0xB6, 0xC0);                 // movzx eax, al
       } else {
         e4(c, 0x66, 0x0F, 0x2E, 0xC1);           // ucomisd xmm0, xmm1
         e3(c, 0x0F, 0x95, 0xC0);                 // setne al
         e3(c, 0x0F, 0x9A, 0xC1);                 // setp cl
         e2(c, 0x08, 0xC8);                       // or al, cl
-        e4(c, 0x48, 0x0F, 0xB6, 0xC0);           // movzx rax, al
+        e3(c, 0x0F, 0xB6, 0xC0);                 // movzx eax, al
       }
     } else {
       e_cmp_rr(c, 0, 1);
