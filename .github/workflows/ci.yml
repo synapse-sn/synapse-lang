@@ -109,15 +109,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed building dll_runtime_lib.dll" }
           $httpSrv = Start-Process python -ArgumentList 'scripts\test_http_fixture.py', '--port', '18923' -PassThru
           try {
-            Start-Sleep -Milliseconds 500
+            $ready = $false
+            for ($w = 0; $w -lt 40 -and -not $ready; $w++) {
+              try {
+                $tc = New-Object System.Net.Sockets.TcpClient
+                $tc.Connect('127.0.0.1', 18923)
+                $tc.Close()
+                $ready = $true
+              } catch {
+                Start-Sleep -Milliseconds 250
+              }
+            }
+            if (-not $ready) { throw "HTTP fixture server did not listen on 127.0.0.1:18923 within 10s" }
             .\build\snc3.exe run tests\dll_runtime_host_test.sn --release
-            if ($LASTEXITCODE -ne 0) { throw "Failed AOT dll_runtime_host_test.sn" }
+            if ($LASTEXITCODE -ne 0) { throw "Failed AOT dll_runtime_host_test.sn (rc=$LASTEXITCODE)" }
             .\build\snc3.exe run tests\dll_runtime_host_test.sn --vm --no-cache
-            if ($LASTEXITCODE -ne 0) { throw "Failed VM dll_runtime_host_test.sn" }
+            if ($LASTEXITCODE -ne 0) { throw "Failed VM dll_runtime_host_test.sn (rc=$LASTEXITCODE)" }
             .\build\snc3.exe run tests\runtime_ext_test.sn --release
-            if ($LASTEXITCODE -ne 0) { throw "Failed AOT runtime_ext_test.sn" }
+            if ($LASTEXITCODE -ne 0) { throw "Failed AOT runtime_ext_test.sn (rc=$LASTEXITCODE)" }
             .\build\snc3.exe run tests\runtime_ext_test.sn --vm --no-cache
-            if ($LASTEXITCODE -ne 0) { throw "Failed VM runtime_ext_test.sn" }
+            if ($LASTEXITCODE -ne 0) { throw "Failed VM runtime_ext_test.sn (rc=$LASTEXITCODE)" }
           } finally {
             if ($httpSrv -and -not $httpSrv.HasExited) { Stop-Process -Id $httpSrv.Id -Force -ErrorAction SilentlyContinue }
             Remove-Item -Force tests\dll_runtime_lib.dll -ErrorAction SilentlyContinue
