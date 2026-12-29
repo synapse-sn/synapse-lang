@@ -150,7 +150,12 @@ pub enum Stmt {
     While {
         cond: Expr,
         invariant: Option<Expr>,
+        decreases: Option<Expr>,
         body: Vec<Stmt>,
+        span: Span,
+    },
+    Prove {
+        expr: Expr,
         span: Span,
     },
     Loop {
@@ -191,6 +196,8 @@ pub struct Param {
 pub struct FnDecl {
     pub name: String,
     pub is_pub: bool,
+    pub is_never_panics: bool,
+    pub is_total: bool,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeRef>,
     pub requires: Vec<Expr>,

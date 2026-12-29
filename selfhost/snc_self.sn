@@ -287,6 +287,8 @@ pub fn ctx_free(c: i64) -> i64 effects { mem } {
   if mem_get_i64(c, 186) != 0 { mem_free(mem_get_i64(c, 186)); }
   if mem_get_i64(c, 188) != 0 { mem_free(mem_get_i64(c, 188)); }
   if mem_get_i64(c, 189) != 0 { mem_free(mem_get_i64(c, 189)); }
+  if mem_get_i64(c, cslot_smt_proved_map()) != 0 { mem_free(mem_get_i64(c, cslot_smt_proved_map())); }
+  if mem_get_i64(c, cslot_smt_facts_buf()) != 0 { mem_free(mem_get_i64(c, cslot_smt_facts_buf())); }
   mem_free(c);
   return 0;
 }
@@ -310,6 +312,16 @@ pub fn ctx_reset(c: i64) -> i64 effects { mem } {
   cset(c, 175, 0); cset(c, 176, 0); cset(c, 182, 0); cset(c, 187, 0);
   cset(c, 201, 0);
   cset(c, 216, 0);
+  cset(c, cslot_o3_fallbacks(), 0);
+  cset(c, cslot_single_threaded(), 0);
+  if mem_get_i64(c, cslot_smt_proved_map()) != 0 {
+    mem_free(mem_get_i64(c, cslot_smt_proved_map()));
+    cset(c, cslot_smt_proved_map(), 0);
+  }
+  if mem_get_i64(c, cslot_smt_facts_buf()) != 0 {
+    mem_free(mem_get_i64(c, cslot_smt_facts_buf()));
+    cset(c, cslot_smt_facts_buf(), 0);
+  }
   let fht = cget(c, 186);
   if fht != 0 {
     let mut hi = 0;
@@ -1871,12 +1883,17 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
           }
         }
         parse_expr(c);
+        let a0_sec = cget(c, 134);
         // 교환 가능 비트 연산 우측 레지스터 무스필 패스트패스 (bit_xor(expr, reg))
         if bid == 7 || bid == 8 || bid == 9 {
           let rti = cget(c, 7);
           if is_sym(c, ',') && tk_kind(c, rti + 1) == 2 && tk_kind(c, rti + 2) == 4 && tk_val(c, rti + 2) == ')' {
             let rr = loc_reg_at(c, tk_pos(c, rti + 1), tk_len(c, rti + 1));
             if rr >= 0 {
+              let rlidx_b = find_loc_idx(c, tk_pos(c, rti + 1), tk_len(c, rti + 1));
+              let mut rsec_b = 0;
+              if rlidx_b >= 0 { rsec_b = mem_get_i64(cget(c, 133), rlidx_b); }
+              cset(c, 134, merge_sec(a0_sec, rsec_b));
               adv(c); adv(c); adv(c);
               if bid == 7 { return e_and_rr(c, 0, rr); }
               if bid == 8 { return e_xor_rr(c, 0, rr); }
@@ -1889,12 +1906,14 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
           if is_sym(c, ',') && tk_kind(c, ti + 1) == 1 && tk_kind(c, ti + 2) == 4 && tk_val(c, ti + 2) == ')' {
             let kv = tk_val(c, ti + 1);
             if (bid == 4 || bid == 5 || bid == 98) && kv >= 0 && kv < 64 {
+              cset(c, 134, a0_sec);
               adv(c); adv(c); adv(c);
               if bid == 4 { return e_shl_ri8(c, 0, kv); }
               if bid == 98 { return e_sar_ri8(c, 0, kv); }
               return e_shr_ri8(c, 0, kv);
             }
             if (bid == 7 || bid == 9) && kv >= -2147483648 && kv <= 2147483647 {
+              cset(c, 134, a0_sec);
               adv(c); adv(c); adv(c);
               if bid == 7 { return e_and_ri32(c, 0, kv); }
               return e_or_ri32(c, 0, kv);
@@ -1902,8 +1921,13 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
           }
         }
         push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); expect_sym(c, ')');
+        parse_expr(c);
+        let a1_sec = cget(c, 134);
+        if (bid == 13 || bid == 15) && a1_sec == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 메모리 인덱스 차단
+        expect_sym(c, ')');
         e_mov_rr(c, 1, 0); pop_tmp(c, 0);
+        if bid == 13 || bid == 15 { cset(c, 134, a0_sec); }
+        else { cset(c, 134, merge_sec(a0_sec, a1_sec)); }
         if bid == 4 { return e3(c, 0x48, 0xD3, 0xE0); } // shl
         if bid == 5 { return e3(c, 0x48, 0xD3, 0xE8); } // shr
         if bid == 98 { return e3(c, 0x48, 0xD3, 0xF8); } // sar
@@ -1949,7 +1973,9 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       if bid == 14 || bid == 16 { // mem_set_u8 / mem_set_i64
         require_eff(c, 64);
         parse_expr(c); let dp = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let di = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c);
+        if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 메모리 쓰기 인덱스 차단
+        let di = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); expect_sym(c, ')');
         e_mov_rr(c, 2, 0); // rdx = val
         e_mov_rm_rbp(c, 1, di); // rcx = idx
@@ -2490,6 +2516,10 @@ fn parse_mul(c: i64) -> i64 effects { mem } {
     if (op == '/' || op == '%') && cur_k(c) == 1 && cur_v(c) == 0 {
       return fail_err(c, 46);
     }
+    // SN-CT-001: Secret 피연산자의 가변-시간 나눗셈/나머지 차단
+    if (op == '/' || op == '%') && lsec == 2 {
+      return fail_err(c, 88);
+    }
     if lty == 1 { // f64 SSE2 곱셈/나눗셈 (v1.5.0 로컬 직결 무스필)
       let mut fop_m = 0x59;
       if op != '*' { fop_m = 0x5E; }
@@ -2601,10 +2631,19 @@ fn parse_mul(c: i64) -> i64 effects { mem } {
     if fast_done == 0 {
       push_tmp(c, 0);
       parse_unary(c);
+      if (op == '/' || op == '%') && (lsec == 2 || cget(c, 134) == 2) {
+        cset(c, 28, cget(c, 28) - 1);
+        return fail_err(c, 88);
+      }
       e_mov_rr(c, 1, 0);
       pop_tmp(c, 0);
       if op == '*' { e_imul_rr(c, 0, 1); }
-      else {
+      else if smt_proved_is_set(c, op_ti) != 0 {
+        // Proof->Optimization: SMT가 제수 d > 0 || d < -1을 증명 -> 0/-1 런타임 분기 가드 제거!
+        e2(c, 0x48, 0x99); // cqo
+        e3(c, 0x48, 0xF7, 0xF9); // idiv rcx
+        if op == '%' { e_mov_rr(c, 0, 2); }
+      } else {
         let lok = new_lbl(c);
         let ldo_div = new_lbl(c);
         let ldn = new_lbl(c);
@@ -2717,6 +2756,8 @@ fn parse_cmp(c: i64) -> i64 effects { mem } {
   let op_ge = '>' * 256 + '=';
   while is_sym(c, op_eq) || is_sym(c, op_ne) || is_sym(c, '<') || is_sym(c, op_le) || is_sym(c, '>') || is_sym(c, op_ge) {
     let lty = cget(c, 92);
+    let lsec_c = cget(c, 134);
+    let mut rsec_c = 0;
     let op = cur_v(c); adv(c);
     // 정수 즉치/레지스터 비교 무스필 패스트패스
     let mut cmp_fast = 0;
@@ -2738,6 +2779,8 @@ fn parse_cmp(c: i64) -> i64 effects { mem } {
       if !is_post {
         let rr = loc_reg_at(c, cur_p(c), cur_l(c));
         if rr >= 0 {
+          let rlidx_c = find_loc_idx(c, cur_p(c), cur_l(c));
+          if rlidx_c >= 0 { rsec_c = mem_get_i64(cget(c, 133), rlidx_c); }
           adv(c);
           e_cmp_rr(c, 0, rr);
           cmp_fast = 1;
@@ -2752,9 +2795,11 @@ fn parse_cmp(c: i64) -> i64 effects { mem } {
       else if op == '>' { e_setcc_rax(c, 0xF); }
       else { e_setcc_rax(c, 0xD); }
       cset(c, 92, 0);
+      cset(c, 134, merge_sec(lsec_c, rsec_c));
     } else {
     push_tmp(c, 0);
     parse_add(c);
+    rsec_c = cget(c, 134);
     e_mov_rr(c, 1, 0);
     pop_tmp(c, 0);
     if lty == 1 {
@@ -2795,6 +2840,7 @@ fn parse_cmp(c: i64) -> i64 effects { mem } {
       else { e_setcc_rax(c, 0xD); }
     }
     cset(c, 92, 0);
+    cset(c, 134, merge_sec(lsec_c, rsec_c));
     }
   }
   return 0;
@@ -2804,11 +2850,13 @@ fn parse_and(c: i64) -> i64 effects { mem } {
   parse_cmp(c);
   let op_and = '&' * 256 + '&';
   while is_sym(c, op_and) {
+    if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 단락평가 분기 차단
     adv(c);
     let lf = new_lbl(c);
     let ld = new_lbl(c);
     e_test_rr(c, 0, 0); e_jcc(c, 0x4, lf);
     parse_cmp(c);
+    if cget(c, 134) == 2 { fail_err(c, 88); return 0; }
     e_test_rr(c, 0, 0); e_setcc_rax(c, 0x5); e_jmp(c, ld);
     bind_lbl(c, lf);
     e_xor_rr(c, 0, 0);
@@ -2821,11 +2869,13 @@ fn parse_expr(c: i64) -> i64 effects { mem } {
   parse_and(c);
   let op_or = '|' * 256 + '|';
   while is_sym(c, op_or) {
+    if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 단락평가 분기 차단
     adv(c);
     let lt = new_lbl(c);
     let ld = new_lbl(c);
     e_test_rr(c, 0, 0); e_jcc(c, 0x5, lt);
     parse_and(c);
+    if cget(c, 134) == 2 { fail_err(c, 88); return 0; }
     e_test_rr(c, 0, 0); e_setcc_rax(c, 0x5); e_jmp(c, ld);
     bind_lbl(c, lt);
     e_mov_ri32(c, 0, 1);
@@ -2854,9 +2904,12 @@ fn try_emit_fused_cond(c: i64, cond_tok: i64, jump_on_true: i64, target: i64) ->
   if lr < 0 { return 0; }
   let lidx_f = find_loc_idx(c, tk_pos(c, cond_tok), tk_len(c, cond_tok));
   if lidx_f >= 0 && mem_get_i64(cget(c, 90), lidx_f) != 0 { return 0; }
+  if lidx_f >= 0 && mem_get_i64(cget(c, 133), lidx_f) == 2 { return 0; } // Secret은 일반 경로에서 E88 검출
   let mut cc = base_cc;
   if jump_on_true == 0 { cc = bit_xor(base_cc, 1); }
   if tk_kind(c, cond_tok + 2) == 2 {
+    let ridx_f = find_loc_idx(c, tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2));
+    if ridx_f >= 0 && mem_get_i64(cget(c, 133), ridx_f) == 2 { return 0; }
     let rr = loc_reg_at(c, tk_pos(c, cond_tok + 2), tk_len(c, cond_tok + 2));
     if rr >= 0 {
       e_cmp_rr(c, lr, rr);
@@ -3190,8 +3243,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     if has_decl_ty != 0 && expr_sec == 1 && decl_sec != 1 { fail_err(c, 81); return 0; }
     let mut final_ty = expr_ty;
     if decl_ty != 0 { final_ty = decl_ty; }
-    let mut final_sec = expr_sec;
-    if decl_sec != 0 { final_sec = decl_sec; }
+    let mut final_sec = merge_sec(decl_sec, expr_sec);
     expect_sym(c, ';');
     let lidx = add_loc_idx(c, np, nl, is_mut);
     mem_set_i64(cget(c, 90), lidx, final_ty);
@@ -3211,6 +3263,12 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
         cset(c, 120, dcnt + 1);
       }
     }
+    return 0;
+  }
+  if is_kw5(c, 'p', 'r', 'o', 'v', 'e') && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+    adv(c);
+    skip_braces(c);
+    if is_sym(c, ';') { adv(c); }
     return 0;
   }
   if is_kw5(c, 'd', 'e', 'f', 'e', 'r') {
@@ -3331,6 +3389,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       cset(c, 7, cond_tok + 3);
     } else {
       parse_expr(c);
+      if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 분기 차단
       e_test_rr(c, 0, 0);
       e_jcc(c, 0x4, lel);
     }
@@ -3351,7 +3410,9 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     let cond_tok = cget(c, 7);
     let mut body_tok = cond_tok;
     while tk_kind(c, body_tok) != 5 && !(tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{') {
-      if tk_kind(c, body_tok) == 2 && tk_len(c, body_tok) == 9 && eq4(cget(c, 0), tk_pos(c, body_tok), 4, 'i', 'n', 'v', 'a') {
+      if tk_kind(c, body_tok) == 2 && tk_len(c, body_tok) == 9
+        && (eq4(cget(c, 0), tk_pos(c, body_tok), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), tk_pos(c, body_tok), 4, 'd', 'e', 'c', 'r'))
+      {
         body_tok = body_tok + 1;
         if tk_kind(c, body_tok) == 4 && tk_val(c, body_tok) == '{' {
           let mut bd_inv = 1;
@@ -3495,7 +3556,8 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     if try_emit_fused_cond(c, cond_tok, 1, lbody) == 0 {
       cset(c, 7, cond_tok);
       parse_expr(c);
-      if cur_k(c) == 2 && cur_l(c) == 9 && eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') {
+      if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 루프 분기 차단
+      while cur_k(c) == 2 && cur_l(c) == 9 && (eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), cur_p(c), 4, 'd', 'e', 'c', 'r')) {
         adv(c);
         skip_braces(c);
       }
@@ -3661,9 +3723,8 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     }
     parse_expr(c);
     if types_compat(lty_a, cget(c, 92)) == 0 { fail_err(c, 49); return 0; }
-    if cget(c, 134) == 1 && mem_get_i64(cget(c, 133), lidx) != 1 {
-      mem_set_i64(cget(c, 133), lidx, 1);
-    }
+    let msec_a = merge_sec(mem_get_i64(cget(c, 133), lidx), cget(c, 134));
+    mem_set_i64(cget(c, 133), lidx, msec_a);
     expect_sym(c, ';');
     return store_loc(c, lidx, 0);
   }
@@ -4440,11 +4501,17 @@ fn err_code_desc(code: i64) -> i64 effects { mem } {
   if code == 71 { return "SN-DIV0-001: static division by zero"; }
   if code == 72 { return "SN-CONTRACT-001: ensures postcondition violation or unproved"; }
   if code == 73 { return "SN-CONTRACT-002: requires precondition violation at call site"; }
+  if code == 74 { return "SN-INV-001: loop invariant violation or unproved"; }
+  if code == 75 { return "SN-TOTAL-001: #[never_panics] violation (panic/assert, unproven div, or non-never_panics callee)"; }
+  if code == 76 { return "SN-TOTAL-002: #[total] violation (forbidden effect, unbounded loop, or non-total callee)"; }
+  if code == 77 { return "SN-PROVE-001: prove lemma could not be statically proved"; }
   if code == 81 { return "SN-TAINT-001: tainted value flows to sensitive sink without sanitization"; }
   if code == 82 { return "SN-SECRET-001: secret value flows to output/log sink"; }
   if code == 83 { return "SN-MATCH-001: non-exhaustive enum match (missing variant or _)"; }
   if code == 84 { return "SN-TRAIT-001: impl missing required trait method"; }
   if code == 87 { return "SN-ASYNC-001: borrow cannot live across .await suspension point"; }
+  if code == 88 { return "SN-CT-001: secret value used in branch condition, memory index, or variable-time division"; }
+  if code == 89 { return "SN-DEADLOCK-001: leveled lock acquisition order violation"; }
   if code == 90 { return "E_OWN_ISLAND_ESCAPE: short-lived island pointer escapes outer scope"; }
   if code == 91 { return "E_OWN_FROZEN_MUTATE: cannot mutate or allocate inside frozen island"; }
   if code == 92 { return "E_OWN_GC_EFFECT_MISSING: cyclic GC requires effects { gc }"; }
@@ -4602,7 +4669,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(256);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v5.5.0 (self-hosting, 0-dep, OWN-ISLAND+ProdVM+CfgEngine+SNNv5+MDWv2+SNJVv2+Ed25519+UIDSP+PureVEX+FMA3+CpuTarget+PanicTrace)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.0.0 (self-hosting, 0-dep, OWN-ISLAND+BloodRattle+TV+SecretCT+ProofBCE+ModelCheck+b6Cache+SeededVM)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4611,16 +4678,18 @@ fn say_cli_version() -> i64 effects { io, mem } {
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = 0;
-  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v5.5.0 (self-hosting, 0-dep, OWN-ISLAND+ProdVM+CfgEngine+SNNv5+MDWv2+SNJVv2+Ed25519+UIDSP+PureVEX+FMA3+CpuTarget+PanicTrace)\n");
+  p = b_append_cstr(b, p, "Synapse Lang Compiler snc v6.0.0 (self-hosting, 0-dep, OWN-ISLAND+BloodRattle+TV+SecretCT+ProofBCE+ModelCheck+b6Cache+SeededVM)\n");
   p = b_append_cstr(b, p, "Usage: snc <command> [options]\n\n");
   p = b_append_cstr(b, p, "Commands:\n");
   p = b_append_cstr(b, p, "  init [dir]                              Initialize a new Synapse project\n");
-  p = b_append_cstr(b, p, "  build <in.sn> [--release|-O3] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n");
+  p = b_append_cstr(b, p, "  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n");
   p = b_append_cstr(b, p, "        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n");
-  p = b_append_cstr(b, p, "  run <in.sn> [--release|-O3] [--cpu sse2|avx2] [--vm] [--mock-time N] Run native or generational-heap VM\n");
-  p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--no-cache]   Opaque dual-hash check (type/effect/taint/ownership v2)\n");
-  p = b_append_cstr(b, p, "  verify <in.sn> [--strict] [--emit-verdict <p>] Micro-TCB independent verification & verdict JSON\n");
+  p = b_append_cstr(b, p, "  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n");
+  p = b_append_cstr(b, p, "  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n");
+  p = b_append_cstr(b, p, "  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
   p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n");
+  p = b_append_cstr(b, p, "  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/async/gen expanded source\n");
+  p = b_append_cstr(b, p, "  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n");
   p = b_append_cstr(b, p, "  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n");
   p = b_append_cstr(b, p, "  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n");
   p = b_append_cstr(b, p, "  evolve | snn                            Time-series regression engine / Q16.16 SNN\n");
@@ -4960,6 +5029,11 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
   if tokenize(c) != 0 { return 5; }
   if tr_on != 0 { cset(c, 194, sys_time_ms()); }
   if own_check_tokens(c, 0, 0) != 0 { return 7; }
+  let smt_rc_b = smt_verify_contracts_strict(c, 0, -1);
+  if smt_rc_b != 0 {
+    if cget(c, 30) == 0 { cset(c, 30, smt_rc_b); }
+    return 7;
+  }
   init_rt_labels(c);
   if tr_on != 0 { cset(c, 195, sys_time_ms()); }
 
@@ -5124,6 +5198,12 @@ pub fn main() -> i32
   }
   if eq5(a1, 0, n1, 'c', 'l', 'e', 'a', 'n') {
     return cmd_clean();
+  }
+  if eq5(a1, 0, n1, 'c', 'a', 'c', 'h', 'e') {
+    return cmd_cache();
+  }
+  if eq7(a1, 0, n1, 'i', 'n', 's', 'p', 'e', 'c', 't') {
+    return cmd_inspect();
   }
   if eq5(a1, 0, n1, 't', 'r', 'a', 'c', 'e') {
     return cmd_trace();

@@ -1482,6 +1482,7 @@ pub fn ssa_lower_mul(sc: i64) -> i64 effects { mem } {
   let c = mem_get_i64(sc, 0);
   let mut lhs = ssa_lower_unary(sc);
   while is_sym(c, '*') || is_sym(c, '/') || is_sym(c, '%') {
+    let op_ti = cget(c, 7);
     let op = cur_v(c); adv(c);
     let rhs = ssa_lower_unary(sc);
     if ssa_val_ty(sc, lhs) == 1 || ssa_val_ty(sc, rhs) == 1 {
@@ -1490,8 +1491,17 @@ pub fn ssa_lower_mul(sc: i64) -> i64 effects { mem } {
       else { return ssa_fail(sc, 117); }
     } else {
       if op == '*' { lhs = ssa_emit(sc, 12, 0, lhs, rhs, 0, 0); }
-      else if op == '/' { lhs = ssa_emit(sc, 13, 0, lhs, rhs, 0, 0); }
-      else { lhs = ssa_emit(sc, 14, 0, lhs, rhs, 0, 0); }
+      else if op == '/' {
+        lhs = ssa_emit(sc, 13, 0, lhs, rhs, 0, 0);
+        if lhs >= 0 && smt_proved_is_set(c, op_ti) != 0 {
+          mem_set_i64(mem_get_i64(sc, 9), lhs, bit_or(mem_get_i64(mem_get_i64(sc, 9), lhs), 2));
+        }
+      } else {
+        lhs = ssa_emit(sc, 14, 0, lhs, rhs, 0, 0);
+        if lhs >= 0 && smt_proved_is_set(c, op_ti) != 0 {
+          mem_set_i64(mem_get_i64(sc, 9), lhs, bit_or(mem_get_i64(mem_get_i64(sc, 9), lhs), 2));
+        }
+      }
     }
   }
   return lhs;
@@ -1646,6 +1656,13 @@ pub fn ssa_emit_own_drops(sc: i64) -> i64 effects { mem } {
 pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
   let c = mem_get_i64(sc, 0);
   if mem_get_i64(sc, 40) != 0 { return 0; }
+  // 0) prove { ... }; (정적 증명 전용 0-바이트 문장)
+  if is_kw5(c, 'p', 'r', 'o', 'v', 'e') && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+    adv(c);
+    skip_braces(c);
+    if is_sym(c, ';') { adv(c); }
+    return 0;
+  }
   // 1) let [own|owned] [mut] name [: ty] = expr;
   if is_kw3(c, 'l', 'e', 't') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') {
     let mut is_own = 0;
@@ -1926,8 +1943,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     // hdr_bb는 back-edge 연결 전까지 미봉인(unsealed) 유지!
     mem_set_i64(sc, 18, hdr_bb);
     let cond = ssa_lower_expr(sc);
-    // 선택적 `invariant { ... }` 절 스킵 (snc_verify_smt에서 기저/귀납 증명 완료)
-    if cur_k(c) == 2 && cur_l(c) == 9 && eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') {
+    // 선택적 `invariant { ... }` / `decreases { ... }` 절 스킵 (snc_verify_smt에서 기저/귀납/종료 증명 완료)
+    while cur_k(c) == 2 && cur_l(c) == 9 && (eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), cur_p(c), 4, 'd', 'e', 'c', 'r')) {
       adv(c);
       skip_braces(c);
     }

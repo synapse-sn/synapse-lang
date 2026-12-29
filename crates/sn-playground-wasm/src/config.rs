@@ -36,10 +36,15 @@ pub const ERR_MUT: &str = "E45";
 pub const ERR_EFFECT: &str = "E47";
 pub const ERR_CONTRACT_REQ: &str = "E72";
 pub const ERR_CONTRACT_ENS: &str = "E73";
+pub const ERR_NEVER_PANICS: &str = "E75";
+pub const ERR_TOTAL: &str = "E76";
+pub const ERR_PROVE: &str = "E77";
 pub const ERR_TAINT: &str = "E81";
 pub const ERR_SECRET: &str = "E82";
 pub const ERR_MATCH_EXHAUSTIVE: &str = "E83";
 pub const ERR_UNSAFE_FORBIDDEN: &str = "E86";
+pub const ERR_CONSTANT_TIME: &str = "E88";
+pub const ERR_DEADLOCK: &str = "E89";
 pub const ERR_FROZEN_MUTATE: &str = "E91";
 pub const ERR_GC_EFFECT_MISSING: &str = "E92";
 
@@ -56,6 +61,7 @@ pub const TRAP_OOB: i32 = 109;
 pub const TRAP_OOM: i32 = 110;
 pub const TRAP_LEAK: i32 = 111;
 pub const TRAP_FROZEN_WRITE: i32 = 113;
+pub const TRAP_CT_VIOLATION: i32 = 114;
 
 // 이펙트 비트마스크
 pub const EFF_PURE: u32 = 0;

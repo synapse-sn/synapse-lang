@@ -43,6 +43,7 @@ pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64
   let mut has_json = 0;
   let mut has_cli = 0;
   let mut has_sql = 0;
+  let mut has_http = 0;
   let mut k = drv_s;
   while k < drv_e {
     if tr_match_kw(s, drv_e, k, "Clone") != 0 { has_clone = 1; k = k + 5; }
@@ -54,9 +55,10 @@ pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64
     else if tr_match_kw(s, drv_e, k, "Json") != 0 { has_json = 1; k = k + 4; }
     else if tr_match_kw(s, drv_e, k, "Cli") != 0 { has_cli = 1; k = k + 3; }
     else if tr_match_kw(s, drv_e, k, "SqlRow") != 0 { has_sql = 1; k = k + 6; }
+    else if tr_match_kw(s, drv_e, k, "HttpApi") != 0 { has_http = 1; k = k + 7; }
     else { k = k + 1; }
   }
-  if has_clone == 0 && has_eq == 0 && has_def == 0 && has_copy == 0 && has_hash == 0 && has_dbg == 0 && has_json == 0 && has_cli == 0 && has_sql == 0 { return op; }
+  if has_clone == 0 && has_eq == 0 && has_def == 0 && has_copy == 0 && has_hash == 0 && has_dbg == 0 && has_json == 0 && has_cli == 0 && has_sql == 0 && has_http == 0 { return op; }
 
   // 필드 이름 및 타입(0=i64, 1=f64, 2=bool, 3=str) 수집
   let fp_arr = mem_alloc(256);
@@ -399,6 +401,64 @@ pub fn mac_emit_derives(s: i64, n: i64, drv_s: i64, drv_e: i64, sp: i64, sl: i64
     }
     op = b_append_cstr(out, op, " }; }\n");
   }
+  if has_http != 0 {
+    // HttpApi: std.provide HttpLoopback 0-소켓 라우터 등록기 + 직접 디스패처 + 타입 안전 클라이언트 자동 생성
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_http_register(lb: i64) -> i64 effects { mem } { ");
+    let mut fi = 0;
+    while fi < fc {
+      op = b_append_cstr(out, op, "loopback_register(lb, \"/");
+      op = b_append_slice(out, op, s, sp, sl);
+      op = b_ch(out, op, '/');
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "\", fn_addr(");
+      op = b_append_slice(out, op, s, sp, sl);
+      op = b_append_cstr(out, op, "_handle_");
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, ")); ");
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "return ");
+    op = b_append_u64(out, op, fc);
+    op = b_append_cstr(out, op, "; }\n");
+
+    op = b_append_cstr(out, op, "\nfn ");
+    op = b_append_slice(out, op, s, sp, sl);
+    op = b_append_cstr(out, op, "_http_dispatch(path: i64, out_buf: i64, cap: i64) -> i64 effects { mem } { if path == 0 { return -400; } let mut __i = 0; let mut __eq = 1; ");
+    fi = 0;
+    while fi < fc {
+      op = b_append_cstr(out, op, "let __r");
+      op = b_append_u64(out, op, fi);
+      op = b_append_cstr(out, op, " = \"/");
+      op = b_append_slice(out, op, s, sp, sl);
+      op = b_ch(out, op, '/');
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "\"; __i = 0; __eq = 1; while __eq != 0 { let __a = mem_get_u8(path, __i); let __b = mem_get_u8(__r");
+      op = b_append_u64(out, op, fi);
+      op = b_append_cstr(out, op, ", __i); if __a != __b { __eq = 0; } else if __a == 0 { break; } __i = __i + 1; } if __eq != 0 { return ");
+      op = b_append_slice(out, op, s, sp, sl);
+      op = b_append_cstr(out, op, "_handle_");
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "(path, out_buf, cap); } ");
+      fi = fi + 1;
+    }
+    op = b_append_cstr(out, op, "return -404; }\n");
+
+    fi = 0;
+    while fi < fc {
+      op = b_append_cstr(out, op, "\nfn ");
+      op = b_append_slice(out, op, s, sp, sl);
+      op = b_append_cstr(out, op, "_client_");
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "(prov: i64, out_buf: i64, cap: i64) -> i64 effects { mem, ffi } { return svc_http_get(prov, \"/");
+      op = b_append_slice(out, op, s, sp, sl);
+      op = b_ch(out, op, '/');
+      op = b_append_slice(out, op, s, mem_get_i64(fp_arr, fi), mem_get_i64(fl_arr, fi));
+      op = b_append_cstr(out, op, "\", out_buf, cap); }\n");
+      fi = fi + 1;
+    }
+  }
   mem_free(fp_arr); mem_free(fl_arr); mem_free(ff_arr);
   return op;
 }
@@ -543,9 +603,15 @@ pub fn mac_expand_source(c: i64) -> i64 effects { mem } {
       continue;
     }
 
-    // #[derive(...)] [pub] struct S { ... }
+    // #[derive(...)] [pub] struct S { ... } 및 검증 속성(#[never_panics], #[total]) 보존
     if ch == '#' && i + 1 < n && mem_get_u8(s, i + 1) == '[' {
       let aend = tr_skip_balanced(s, n, i + 1, '[', ']');
+      let aj = tr_skip_ws(s, n, i + 2);
+      if tr_match_kw(s, n, aj, "never_panics") != 0 || tr_match_kw(s, n, aj, "total") != 0 {
+        op = b_append_slice(out, op, s, i, aend - i);
+        i = aend;
+        continue;
+      }
       let mut j1 = tr_skip_ws(s, n, aend);
       if tr_match_kw(s, n, j1, "pub") != 0 { j1 = tr_skip_ws(s, n, j1 + 3); }
       if tr_match_kw(s, n, j1, "struct") != 0 {

@@ -230,29 +230,42 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 92, 0);
     return 0;
   }
-  // 71: atomic_store(ptr, val) -> xchg [rcx], rax (SeqCst, 이전 값 반환)
+  // 71: atomic_store(ptr, val) -> xchg [rcx], rax (단일스레드 확정 시 비잠금 mov 치환!)
   if bid == 71 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
     parse_expr(c); expect_sym(c, ')');
     e_mov_rm_rbp(c, 1, d0); // rcx = ptr, rax = val
     cset(c, 28, cget(c, 28) - 1);
-    e3(c, 0x48, 0x87, 0x01); // xchg [rcx], rax
+    if cget(c, cslot_single_threaded()) != 0 {
+      e3(c, 0x48, 0x8B, 0x11); // mov rdx, [rcx]
+      e3(c, 0x48, 0x89, 0x01); // mov [rcx], rax
+      e_mov_rr(c, 0, 2);       // mov rax, rdx
+    } else {
+      e3(c, 0x48, 0x87, 0x01); // xchg [rcx], rax
+    }
     cset(c, 92, 0);
     return 0;
   }
-  // 72: atomic_add(ptr, delta) -> lock xadd [rcx], rax (원자 fetch-add, 이전 값 반환)
+  // 72: atomic_add(ptr, delta) -> lock xadd [rcx], rax (단일스레드 확정 시 비잠금 load/add/store 치환!)
   if bid == 72 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
     parse_expr(c); expect_sym(c, ')');
     e_mov_rm_rbp(c, 1, d0); // rcx = ptr, rax = delta
     cset(c, 28, cget(c, 28) - 1);
-    e4(c, 0xF0, 0x48, 0x0F, 0xC1); e1(c, 0x01); // lock xadd [rcx], rax
+    if cget(c, cslot_single_threaded()) != 0 {
+      e3(c, 0x48, 0x8B, 0x11); // mov rdx, [rcx] (old)
+      e_add_rr(c, 0, 2);       // rax = delta + old
+      e3(c, 0x48, 0x89, 0x01); // mov [rcx], rax
+      e_mov_rr(c, 0, 2);       // rax = old
+    } else {
+      e4(c, 0xF0, 0x48, 0x0F, 0xC1); e1(c, 0x01); // lock xadd [rcx], rax
+    }
     cset(c, 92, 0);
     return 0;
   }
-  // 73: atomic_cas(ptr, expected, desired) -> lock cmpxchg [rcx], rdx; sete al -> 0|1
+  // 73: atomic_cas(ptr, expected, desired) -> lock cmpxchg [rcx], rdx (단일스레드 시 LOCK 제거!)
   if bid == 73 {
     require_eff(c, 64);
     parse_expr(c); let d0 = push_tmp(c, 0); expect_sym(c, ',');
@@ -262,14 +275,20 @@ pub fn emit_atomic_simd_builtin(c: i64, bid: i64) -> i64 effects { mem } {
     e_mov_rm_rbp(c, 0, d1); // rax = expected
     e_mov_rm_rbp(c, 1, d0); // rcx = ptr
     cset(c, 28, cget(c, 28) - 2);
-    e4(c, 0xF0, 0x48, 0x0F, 0xB1); e1(c, 0x11); // lock cmpxchg [rcx], rdx
+    if cget(c, cslot_single_threaded()) != 0 {
+      e4(c, 0x48, 0x0F, 0xB1, 0x11); // cmpxchg [rcx], rdx (no LOCK!)
+    } else {
+      e4(c, 0xF0, 0x48, 0x0F, 0xB1); e1(c, 0x11); // lock cmpxchg [rcx], rdx
+    }
     cset(c, 92, 0);
     return e_setcc_rax(c, 0x4);
   }
-  // 74: atomic_fence() -> mfence
+  // 74: atomic_fence() -> mfence (단일스레드 확정 시 0-사이클 소거!)
   if bid == 74 {
     expect_sym(c, ')');
-    e3(c, 0x0F, 0xAE, 0xF0);
+    if cget(c, cslot_single_threaded()) == 0 {
+      e3(c, 0x0F, 0xAE, 0xF0);
+    }
     e_xor_rr(c, 0, 0);
     cset(c, 92, 0);
     return 0;

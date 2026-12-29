@@ -80,7 +80,10 @@ jobs:
             'v5_3_0_prod_hardening_test.sn','vm_prod_interpreter_test.sn','provide_mocking_test.sn',
             'snn_v4_deep_rsnn_test.sn','snn_v4_simd_test.sn','v3_1_0_frontend_autovec_test.sn',
             'v3_3_0_cross_dwarf_macro_test.sn','v4_3_0_snn_v2_test.sn','v5_0_p1_test.sn',
-            'v5_0_p2_test.sn','v5_0_p3_test.sn','v5_1_arm64_test.sn','v5_1_p1_test.sn','v5_1_p2_test.sn'
+            'v5_0_p2_test.sn','v5_0_p3_test.sn','v5_1_arm64_test.sn','v5_1_p1_test.sn','v5_1_p2_test.sn',
+            'translation_validation_test.sn','secret_constant_time_test.sn','rattle_o3_passes_test.sn',
+            'prove_total_bce_test.sn','model_checker_verify_test.sn','derive_http_api_test.sn',
+            'sandbox_seed_trace_test.sn'
           )
           foreach ($t in $vmRun) {
             Write-Host "VM Integration Testing $t..."
@@ -142,8 +145,22 @@ jobs:
           Set-Content build\_vm_t_leak.sn 'pub fn main() -> i64 effects { mem } { let p = mem_alloc(32); mem_set_i64(p, 0, 1); return 0; }'
           .\build\snc3.exe run build\_vm_t_leak.sn --vm --leak-fail --no-cache
           if ($LASTEXITCODE -ne 111) { throw "Expected E_VM_LEAK(111), got $LASTEXITCODE" }
+          Set-Content build\_vm_t_ct.sn 'fn bad_ct(k: Secret<i64>) -> i64 effects { pure } { if k > 0 { return 1; } return 0; } pub fn main() -> i64 effects { pure } { return bad_ct(1); }'
+          .\build\snc3.exe run build\_vm_t_ct.sn --vm --check-ct --no-cache
+          if ($LASTEXITCODE -ne 114) { throw "Expected E_VM_CT_VIOLATION(114), got $LASTEXITCODE" }
+          .\build\snc3.exe run tests\sandbox_seed_trace_test.sn --vm --sandbox --seed 42 --trace-tail --leak-fail --json --no-cache | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed seeded trace-tail sandbox run" }
+          .\build\snc3.exe verify tests\prove_total_bce_test.sn --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed verify --json" }
+          .\build\snc3.exe inspect --expanded tests\derive_http_api_test.sn | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed inspect --expanded" }
+          .\build\snc3.exe cache prune --dry-run | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "Failed cache prune --dry-run" }
           Write-Host "VM_PROD_AND_SANDBOX_SUITE_PASSED=True"
           exit 0
+      - name: "Monotonic Quality Ratchet Gate (Size <= 2.18MB, 0 Fallbacks, 0-VEX SSE2)"
+        shell: pwsh
+        run: python scripts\ratchet_gate.py --snc build\snc3.exe
       - name: "Differential Fuzzing (5-Mode -O0 vs -O1 vs avx2 vs sse2 vs --vm)"
         shell: pwsh
         run: python scripts\diff_fuzz.py --snc build\snc3.exe --cases 50

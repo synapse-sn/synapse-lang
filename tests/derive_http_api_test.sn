@@ -1,0 +1,56 @@
+// Phase 4 테스트: 선언형 #[derive(HttpApi)] + std.provide HttpLoopback 0-소켓 라우팅 & 클라이언트
+use std.provide;
+
+#[derive(HttpApi)]
+struct CalcApi {
+  ping: i64,
+  version: str,
+}
+
+fn CalcApi_handle_ping(path: i64, out_buf: i64, cap: i64) -> i64 effects { mem } {
+  if cap < 5 { return -1; }
+  mem_set_u8(out_buf, 0, 'P');
+  mem_set_u8(out_buf, 1, 'O');
+  mem_set_u8(out_buf, 2, 'N');
+  mem_set_u8(out_buf, 3, 'G');
+  mem_set_u8(out_buf, 4, 0);
+  return 4;
+}
+
+fn CalcApi_handle_version(path: i64, out_buf: i64, cap: i64) -> i64 effects { mem } {
+  if cap < 3 { return -1; }
+  mem_set_u8(out_buf, 0, 'v');
+  mem_set_u8(out_buf, 1, '6');
+  mem_set_u8(out_buf, 2, 0);
+  return 2;
+}
+
+pub fn main() -> i32 effects { io, mem, ffi } {
+  let mut score = 0;
+  let buf = mem_alloc(128);
+
+  // 1) 독립 0-소켓 직접 디스패치 (CalcApi_http_dispatch)
+  let r1 = CalcApi_http_dispatch("/CalcApi/ping", buf, 128);
+  if r1 == 4 && mem_get_u8(buf, 0) == 'P' && mem_get_u8(buf, 3) == 'G' { score = score + 250; }
+  let r404 = CalcApi_http_dispatch("/CalcApi/missing", buf, 128);
+  if r404 == -404 { score = score + 250; }
+
+  // 2) std.provide HttpLoopback 등록 + 타입 안전 클라이언트 호출
+  let lb = loopback_new();
+  let reg_cnt = CalcApi_http_register(lb);
+  let prov = prov_new();
+  prov_set_http(prov, lb, 1);
+
+  if reg_cnt == 2 {
+    let r2 = CalcApi_client_ping(prov, buf, 128);
+    if r2 == 4 && mem_get_u8(buf, 1) == 'O' { score = score + 250; }
+    let r3 = CalcApi_client_version(prov, buf, 128);
+    if r3 == 2 && mem_get_u8(buf, 0) == 'v' && mem_get_u8(buf, 1) == '6' { score = score + 250; }
+  }
+
+  prov_drop(prov);
+  mem_free(buf);
+  print_i64(score);
+  if score == 1000 { return 0; }
+  return 1;
+}

@@ -1,0 +1,168 @@
+// Phase 2 검증 테스트: Rattle O3 제로-블로트 4대 속도 패스 + 단일스레드 원자적 평탄화
+// 1) Accumulator TCO 일반화 (MUL 팩토리얼, XOR 누적, ADD 합 — 깊은 재귀 O(1) 스택!)
+// 2) 단일 스레드 전체 프로그램 원자적 연산 평탄화 (atomic_load/store/add/cas/fence)
+// 3) Granlund-Montgomery 범용 64비트 상수 나눗셈/나머지 (양수/음수/INT64_MIN/대소수)
+// 4) Jump Threading & 상수 분기 소거
+// 5) Rattle columns O(1) 밀집 상수 match LUT (return 형태 + 대입 형태)
+// 6) AVX2 패턴 9 (f64 스칼라 스케일/오프셋 + wide/apart Alias Guard)
+
+fn rec_mul_fact(n: i64) -> i64 effects { pure } {
+  if n <= 1 { return 1; }
+  return n * rec_mul_fact(n - 1);
+}
+
+fn rec_xor_deep(n: i64) -> i64 effects { pure } {
+  if n <= 0 { return 0; }
+  return bit_xor(n, rec_xor_deep(n - 1));
+}
+
+fn rec_add_deep(n: i64) -> i64 effects { pure } {
+  if n <= 0 { return 0; }
+  return n + rec_add_deep(n - 1);
+}
+
+fn magic_div_rem_check(x: i64) -> i64 effects { pure } {
+  let q2 = x / 2; let r2 = x % 2;
+  let q3 = x / 3; let r3 = x % 3;
+  let q7 = x / 7; let r7 = x % 7;
+  let q10 = x / 10; let r10 = x % 10;
+  let q25 = x / 25; let r25 = x % 25;
+  let q100 = x / 100; let r100 = x % 100;
+  let qp = x / 1000000007; let rp = x % 1000000007;
+  // 항등식 검증: q * d + r == x
+  assert(q2 * 2 + r2 == x);
+  assert(q3 * 3 + r3 == x);
+  assert(q7 * 7 + r7 == x);
+  assert(q10 * 10 + r10 == x);
+  assert(q25 * 25 + r25 == x);
+  assert(q100 * 100 + r100 == x);
+  assert(qp * 1000000007 + rp == x);
+  return q3 + r7 + q10 + r25 + q100;
+}
+
+fn columns_lut_ret(k: i64) -> i64 effects { pure } {
+  match k {
+    0 => { return 101; },
+    1 => { return -202; },
+    2 => { return 303; },
+    3 => { return 404; },
+    4 => { return 505; },
+    5 => { return 606; },
+    _ => { return 999; },
+  }
+  return 0;
+}
+
+fn columns_lut_assign(k: i64) -> i64 effects { pure } {
+  let mut out = 0;
+  match k {
+    0 => { out = 11; },
+    1 => { out = 22; },
+    2 => { out = 33; },
+    3 => { out = 44; },
+    _ => { out = -7; },
+  }
+  return out;
+}
+
+fn jump_thread_const(x: i64) -> i64 effects { pure } {
+  let flag = 1;
+  let mut acc = x;
+  if flag == 1 {
+    acc = acc + 10;
+  } else {
+    acc = acc - 9999;
+  }
+  if flag == 0 {
+    acc = acc + 8888;
+  }
+  return acc;
+}
+
+fn f64_scale_vec(dst: i64, src: i64, n: i64, scale: f64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    let v = mem_get_f64(src, i);
+    mem_set_f64(dst, i, f64_mul(v, scale));
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn test_rattle_o3_passes() -> i32 effects { mem } {
+  // 1) MUL / XOR / ADD Accumulator TCO
+  assert(rec_mul_fact(10) == 3628800);
+  assert(rec_mul_fact(12) == 479001600);
+  // 1^2^3^...^400 == 400 (4의 배수 XOR 항등식!) — AOT TCO O(1) 스택 + VM 공통 통과
+  assert(rec_xor_deep(400) == 400);
+  assert(rec_add_deep(400) == 80200);
+
+  // 2) 단일 스레드 원자적 연산 평탄화 의미 보존 검증
+  let cell = mem_alloc(16);
+  mem_set_i64(cell, 0, 10);
+  assert(atomic_load(cell) == 10);
+  let old1 = atomic_store(cell, 25);
+  assert(old1 == 10 && atomic_load(cell) == 25);
+  let old2 = atomic_add(cell, 17);
+  assert(old2 == 25 && atomic_load(cell) == 42);
+  assert(atomic_cas(cell, 99, 100) == 0 && atomic_load(cell) == 42);
+  assert(atomic_cas(cell, 42, 77) == 1 && atomic_load(cell) == 77);
+  atomic_fence();
+  mem_free(cell);
+
+  // 3) Granlund-Montgomery 범용 상수 나눗셈/나머지 경계값 전수 검증
+  let c1 = magic_div_rem_check(0);
+  let c2 = magic_div_rem_check(1);
+  let c3 = magic_div_rem_check(-1);
+  let c4 = magic_div_rem_check(1234567890123);
+  let c5 = magic_div_rem_check(-1234567890123);
+  let c6 = magic_div_rem_check(-9223372036854775807 - 1); // INT64_MIN
+  let c7 = magic_div_rem_check(9223372036854775807);      // INT64_MAX
+  assert(c1 == 0 && c2 == 2 && c3 == -2);
+  assert(c4 + c5 == 0);
+  assert(c6 != 0 && c7 != 0);
+
+  // 4) Jump Threading
+  assert(jump_thread_const(32) == 42);
+
+  // 5) columns O(1) LUT match
+  assert(columns_lut_ret(0) == 101);
+  assert(columns_lut_ret(1) == -202);
+  assert(columns_lut_ret(5) == 606);
+  assert(columns_lut_ret(-1) == 999);
+  assert(columns_lut_ret(6) == 999);
+  assert(columns_lut_assign(0) == 11);
+  assert(columns_lut_assign(3) == 44);
+  assert(columns_lut_assign(99) == -7);
+  assert(columns_lut_assign(-5) == -7);
+
+  // 6) AVX2 Pattern 9 f64 scale (비겹침 + in-place + 근접 겹침 스칼라 폴백 검증)
+  let src = mem_alloc(128);
+  let dst = mem_alloc(128);
+  let mut i = 0;
+  while i < 11 {
+    mem_set_f64(src, i, f64_from_i64(i + 1));
+    i = i + 1;
+  }
+  f64_scale_vec(dst, src, 11, f64_from_i64(3));
+  assert(f64_to_i64(mem_get_f64(dst, 0)) == 3);
+  assert(f64_to_i64(mem_get_f64(dst, 10)) == 33);
+  // in-place (dst == src)
+  f64_scale_vec(src, src, 11, f64_from_i64(2));
+  assert(f64_to_i64(mem_get_f64(src, 0)) == 2);
+  assert(f64_to_i64(mem_get_f64(src, 10)) == 22);
+  // 근접 겹침 (dst = src + 8 -> Alias Guard가 스칼라 폴백해야 정확!)
+  mem_set_f64(src, 0, f64_from_i64(1));
+  f64_scale_vec(src + 8, src, 8, f64_from_i64(2));
+  // 스칼라: src[1]=2, src[2]=4, src[3]=8, ..., src[8]=256!
+  assert(f64_to_i64(mem_get_f64(src, 8)) == 256);
+  mem_free(src);
+  mem_free(dst);
+  return 0;
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  test_rattle_o3_passes();
+  print_i64(rec_mul_fact(10) + rec_xor_deep(400) + columns_lut_ret(3));
+  return 0;
+}

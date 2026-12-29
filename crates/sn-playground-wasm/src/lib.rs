@@ -857,5 +857,86 @@ pub fn main() -> i64 effects { pure } {
         assert!(out_w.contains("\"ok\":false"), "out_w={out_w}");
         assert!(out_w.contains("\"smtWitness\":{\"kind\":\"requires\""), "out_w={out_w}");
         assert!(out_w.contains("\"counterexample\":2,\"bound\":5"), "out_w={out_w}");
+        assert!(out_w.contains("\"suggestedContract\":"), "out_w={out_w}");
+    }
+
+    #[test]
+    fn test_v6_prove_total_secret_ct_and_leveled_locks() {
+        // 1) Valid #[never_panics] + #[total] + prove + decreasing leveled locks
+        let ok_src = r#"
+use std.verify;
+
+#[total]
+fn sum_down(n: i64) -> i64
+  requires { n >= 0 }
+  effects { pure }
+{
+  let mut i = n;
+  let mut acc = 0;
+  while i > 0 decreases { i } {
+    acc = acc + i;
+    i = i - 1;
+  }
+  prove { acc >= 0 };
+  return acc;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  let l1 = lock_new(10);
+  let l2 = lock_new(5);
+  lock_acquire_level(l1, 10);
+  lock_acquire_level(l2, 5);
+  let s = sum_down(10);
+  lock_release_level(l2, 5);
+  lock_release_level(l1, 10);
+  lock_free(l2);
+  lock_free(l1);
+  print_i64(s);
+  return 0;
+}
+"#;
+        let out_ok = execute_source(ok_src, 0, 3, 100_000);
+        assert!(out_ok.contains("\"ok\":true"), "out_ok={out_ok}");
+        assert!(out_ok.contains("\"stdout\":\"55\\n\""), "out_ok={out_ok}");
+
+        // 2) Constant-time Secret<T> branch violation -> E88
+        let ct_bad = r#"
+fn bad_ct(key: Secret<i64>) -> i64 effects { pure } {
+  if key > 0 { return 1; }
+  return 0;
+}
+pub fn main() -> i64 effects { pure } { return bad_ct(1); }
+"#;
+        let out_ct = execute_source(ct_bad, 1, 1, 0);
+        assert!(out_ct.contains("\"code\":\"E88\""), "out_ct={out_ct}");
+
+        // 3) Leveled lock order inversion -> E89
+        let lk_bad = r#"
+use std.verify;
+pub fn main() -> i64 effects { mem } {
+  let l1 = lock_new(5);
+  let l2 = lock_new(10);
+  lock_acquire_level(l1, 5);
+  lock_acquire_level(l2, 10);
+  return 0;
+}
+"#;
+        let out_lk = execute_source(lk_bad, 1, 1, 0);
+        assert!(out_lk.contains("\"code\":\"E89\""), "out_lk={out_lk}");
+
+        // 4) #[never_panics] calling panic -> E75; #[total] using loop -> E76
+        let np_bad = r#"
+#[never_panics]
+fn bad_np() -> i64 effects { pure } { panic("boom"); return 0; }
+pub fn main() -> i64 effects { pure } { return bad_np(); }
+"#;
+        assert!(execute_source(np_bad, 1, 1, 0).contains("\"code\":\"E75\""));
+
+        let tot_bad = r#"
+#[total]
+fn bad_tot() -> i64 effects { pure } { loop { break; } return 0; }
+pub fn main() -> i64 effects { pure } { return bad_tot(); }
+"#;
+        assert!(execute_source(tot_bad, 1, 1, 0).contains("\"code\":\"E76\""));
     }
 }

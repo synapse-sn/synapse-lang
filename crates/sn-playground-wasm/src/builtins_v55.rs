@@ -390,6 +390,11 @@ impl V55State {
                     Ok(Value::Int(gf256_mul((a0 & 0xFF) as u8, gf256_pow(b, 254)) as i64))
                 }
             }
+            // std.verify Leveled Lock 스텁 (정적 E89 검증과 연동)
+            "lock_new" => Ok(Value::Int(a0.max(1))),
+            "lock_free" => Ok(Value::Int(0)),
+            "lock_acquire_level" => Ok(Value::Int(1)),
+            "lock_release_level" => Ok(Value::Int(1)),
             _ => return None,
         };
         Some(res)

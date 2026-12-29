@@ -35,7 +35,10 @@ pub enum TokenKind {
     Requires,
     Ensures,
     Invariant,
+    Decreases,
+    Prove,
     Effects,
+    Attr(String),
     True,
     False,
     As,
@@ -290,6 +293,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "requires" => TokenKind::Requires,
                 "ensures" => TokenKind::Ensures,
                 "invariant" => TokenKind::Invariant,
+                "decreases" => TokenKind::Decreases,
+                "prove" => TokenKind::Prove,
                 "effects" => TokenKind::Effects,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
@@ -349,8 +354,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             b'|' => TokenKind::Pipe,
             b'^' => TokenKind::Caret,
             b'#' => {
-                // Skip non-cfg attribute `#[...]`
+                // Preserve `#[never_panics]` / `#[total]` attributes; skip others
                 if next == b'[' {
+                    let content_start = i + 2;
                     i += 2;
                     col += 2;
                     let mut depth = 1i32;
@@ -360,6 +366,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                         else if bytes[i] == b'\n' { line += 1; col = 0; }
                         i += 1;
                         col += 1;
+                    }
+                    let content_end = i.saturating_sub(1);
+                    if content_end > content_start {
+                        let attr_txt = src[content_start..content_end].trim();
+                        if attr_txt == "never_panics" || attr_txt == "total" {
+                            tokens.push(Token {
+                                kind: TokenKind::Attr(attr_txt.to_string()),
+                                span,
+                            });
+                        }
                     }
                     continue;
                 }

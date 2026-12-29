@@ -1,0 +1,1071 @@
+// Synapse Lang 0-Dep 형식 검증 & 동시성 모델 체커 표준 라이브러리 (std/verify.sn)
+// - 컴파일러 바이너리 증량 +0 B (사용 프로그램에만 링크)
+// - 구성:
+//   1) Leveled Lock 정적 데드락 자유 원자 락 (`lock_new`/`lock_free`/`lock_acquire_level`/`lock_release_level`)
+//   2) 명시 상태 공간 BFS 모델 체커 (`mc_explore`, 대칭 축소, 데드락 탐지, 최단 반례 Trace, 엄격 판정 PROVED/BOUNDED/VIOLATED)
+//   3) Liveness 모델 체커 (`mc_liveness`, 반복 Tarjan SCC + Lasso stem+cycle 반례)
+//   4) 동시 이력 선형화성 검증기 (`mc_linearizable`, Wing-Gong 메모이즈 DP)
+//   5) Antithesis 스타일 도달성·불변식 추적기 (`ReachTracker`: always/sometimes/reachable/unreachable/expect)
+//   6) Fail-First 변이 게이트 (`verify_breaks`) 및 결정론적 리플레이 토큰 (`bt1_encode`/`bt1_decode`)
+
+// ===================== 판정 및 속성 상수 =====================
+
+pub fn mc_verdict_proved() -> i64 effects { pure } { return 1; }
+pub fn mc_verdict_bounded() -> i64 effects { pure } { return 2; }
+pub fn mc_verdict_violated() -> i64 effects { pure } { return 3; }
+
+pub fn mc_viol_none() -> i64 effects { pure } { return 0; }
+pub fn mc_viol_invariant() -> i64 effects { pure } { return 1; }
+pub fn mc_viol_deadlock() -> i64 effects { pure } { return 2; }
+pub fn mc_viol_liveness() -> i64 effects { pure } { return 3; }
+
+pub fn mc_prop_eventually() -> i64 effects { pure } { return 1; }
+pub fn mc_prop_always_eventually() -> i64 effects { pure } { return 2; }
+pub fn mc_prop_leads_to() -> i64 effects { pure } { return 3; }
+
+fn vfy_max_nexts() -> i64 effects { pure } { return 32; }
+fn vfy_hash_mul() -> i64 effects { pure } { return -7046029254386353131; }
+fn vfy_rt_kind_expect() -> i64 effects { pure } { return 1; }
+fn vfy_rt_kind_always() -> i64 effects { pure } { return 2; }
+fn vfy_rt_kind_sometimes() -> i64 effects { pure } { return 3; }
+fn vfy_rt_kind_reachable() -> i64 effects { pure } { return 4; }
+fn vfy_rt_kind_unreachable() -> i64 effects { pure } { return 5; }
+
+// ===================== 1. 계층 락(Leveled Lock) 런타임 =====================
+// 컴파일러 `snc_verify_smt.sn`가 `lock_acquire_level` / `lock_release_level`의
+// 정적 레벨 단조 감소(new_level < top_held_level)를 검증하며 위반 시 E89(SN-DEADLOCK-001)로 차단
+
+pub fn lock_new() -> i64 effects { mem } {
+  let mtx = mem_alloc(8);
+  if mtx != 0 { mem_set_i64(mtx, 0, 0); }
+  return mtx;
+}
+
+pub fn lock_free(mtx: i64) -> i64 effects { mem } {
+  if mtx != 0 { mem_free(mtx); }
+  return 0;
+}
+
+pub fn lock_acquire_level(mtx: i64, level: i64) -> i64 effects { mem } {
+  if mtx == 0 { return -1; }
+  let mut spins = 0;
+  while atomic_cas(mtx, 0, 1) == 0 {
+    spins = spins + 1;
+    if spins > 10000000 { return -1; }
+  }
+  return level;
+}
+
+pub fn lock_release_level(mtx: i64, level: i64) -> i64 effects { mem } {
+  if mtx == 0 { return -1; }
+  atomic_store(mtx, 0);
+  return level;
+}
+
+// ===================== 내부 오픈-어드레싱 해시 테이블 헬퍼 =====================
+
+fn vfy_pow2_cap(need: i64) -> i64 effects { pure } {
+  let mut c = 16;
+  while c < need && c < 1048576 { c = c * 2; }
+  return c;
+}
+
+fn vfy_hash64(x: i64) -> i64 effects { pure } {
+  let mut h = bit_xor(x, shr(x, 30)) * vfy_hash_mul();
+  h = bit_xor(h, shr(h, 27));
+  return bit_and(h, 9223372036854775807);
+}
+
+// 키 `key` 조회: 존재하면 저장된 id(>=0), 없으면 -1
+fn vfy_ht_get(keys: i64, vals: i64, used: i64, mask: i64, key: i64) -> i64 effects { mem } {
+  let mut slot = bit_and(vfy_hash64(key), mask);
+  let mut probes = 0;
+  while probes <= mask {
+    if mem_get_u8(used, slot) == 0 { return -1; }
+    if mem_get_i64(keys, slot) == key { return mem_get_i64(vals, slot); }
+    slot = bit_and(slot + 1, mask);
+    probes = probes + 1;
+  }
+  return -1;
+}
+
+fn vfy_ht_put(keys: i64, vals: i64, used: i64, mask: i64, key: i64, val: i64) -> i64 effects { mem } {
+  let mut slot = bit_and(vfy_hash64(key), mask);
+  let mut probes = 0;
+  while probes <= mask {
+    if mem_get_u8(used, slot) == 0 {
+      mem_set_u8(used, slot, 1);
+      mem_set_i64(keys, slot, key);
+      mem_set_i64(vals, slot, val);
+      return 1;
+    }
+    if mem_get_i64(keys, slot) == key {
+      mem_set_i64(vals, slot, val);
+      return 0;
+    }
+    slot = bit_and(slot + 1, mask);
+    probes = probes + 1;
+  }
+  return 0;
+}
+
+// ===================== 2. 명시 상태 공간 BFS 모델 체커 (`mc_explore`) =====================
+// - step_fn: fn(state: i64, out_nexts: i64, max_nexts: i64) -> count
+// - inv_fn:  fn(state: i64) -> 1(만족) | 0(위반)
+// - canon_fn: 0이면 대칭 축소 미사용, 아니면 fn(state: i64) -> canonical_state
+// - check_deadlock: 1이면 후속 상태 0개인 터미널 상태를 데드락 위반으로 판정
+// - out_res8 (64B): [0]=verdict(1/2/3), [1]=states, [2]=transitions, [3]=viol_kind,
+//                   [4]=fail_state, [5]=trace_len, [6]=max_depth, [7]=sym_hits
+// - out_trace (trace_cap * 8B, 0 허용): 최단 BFS 반례 상태 경로 [init, ..., fail]
+
+pub fn mc_explore(
+  init_state: i64,
+  step_fn: i64,
+  inv_fn: i64,
+  canon_fn: i64,
+  max_states_in: i64,
+  check_deadlock: i64,
+  out_res8: i64,
+  out_trace: i64,
+  trace_cap: i64
+) -> i64 effects { mem, ffi } {
+  let mut max_states = max_states_in;
+  if max_states < 4 { max_states = 4; }
+  if max_states > 65536 { max_states = 65536; }
+
+  let ht_cap = vfy_pow2_cap(max_states * 2 + 8);
+  let ht_mask = ht_cap - 1;
+  let ht_keys = mem_alloc(ht_cap * 8);
+  let ht_vals = mem_alloc(ht_cap * 8);
+  let ht_used = mem_alloc(ht_cap);
+  let q_state = mem_alloc(max_states * 8);
+  let q_parent = mem_alloc(max_states * 8);
+  let q_depth = mem_alloc(max_states * 8);
+  let next_buf = mem_alloc(vfy_max_nexts() * 8);
+
+  if ht_keys == 0 || ht_vals == 0 || ht_used == 0 || q_state == 0 || q_parent == 0 || q_depth == 0 || next_buf == 0 {
+    if ht_keys != 0 { mem_free(ht_keys); }
+    if ht_vals != 0 { mem_free(ht_vals); }
+    if ht_used != 0 { mem_free(ht_used); }
+    if q_state != 0 { mem_free(q_state); }
+    if q_parent != 0 { mem_free(q_parent); }
+    if q_depth != 0 { mem_free(q_depth); }
+    if next_buf != 0 { mem_free(next_buf); }
+    return 0;
+  }
+
+  let mut zi = 0;
+  while zi < ht_cap { mem_set_u8(ht_used, zi, 0); zi = zi + 1; }
+
+  let mut init_key = init_state;
+  if canon_fn != 0 { init_key = dll_call1(canon_fn, init_state); }
+  vfy_ht_put(ht_keys, ht_vals, ht_used, ht_mask, init_key, 0);
+  mem_set_i64(q_state, 0, init_state);
+  mem_set_i64(q_parent, 0, -1);
+  mem_set_i64(q_depth, 0, 0);
+
+  let mut head = 0;
+  let mut tail = 1;
+  let mut trans_cnt = 0;
+  let mut max_d = 0;
+  let mut sym_hits = 0;
+  let mut verdict = mc_verdict_proved();
+  let mut viol_kind = mc_viol_none();
+  let mut fail_idx = -1;
+  let mut truncated = 0;
+
+  while head < tail && fail_idx < 0 {
+    let cur_s = mem_get_i64(q_state, head);
+    let cur_d = mem_get_i64(q_depth, head);
+    if cur_d > max_d { max_d = cur_d; }
+
+    // 1) 불변식 검사
+    if inv_fn != 0 && dll_call1(inv_fn, cur_s) == 0 {
+      verdict = mc_verdict_violated();
+      viol_kind = mc_viol_invariant();
+      fail_idx = head;
+      break;
+    }
+
+    // 2) 후속 상태 전개
+    let ncnt = dll_call3(step_fn, cur_s, next_buf, vfy_max_nexts());
+    if ncnt <= 0 && check_deadlock != 0 {
+      verdict = mc_verdict_violated();
+      viol_kind = mc_viol_deadlock();
+      fail_idx = head;
+      break;
+    }
+
+    let mut ni = 0;
+    while ni < ncnt && ni < vfy_max_nexts() {
+      let ns = mem_get_i64(next_buf, ni);
+      trans_cnt = trans_cnt + 1;
+      let mut nkey = ns;
+      if canon_fn != 0 {
+        nkey = dll_call1(canon_fn, ns);
+        if nkey != ns { sym_hits = sym_hits + 1; }
+      }
+      if vfy_ht_get(ht_keys, ht_vals, ht_used, ht_mask, nkey) < 0 {
+        if tail < max_states {
+          vfy_ht_put(ht_keys, ht_vals, ht_used, ht_mask, nkey, tail);
+          mem_set_i64(q_state, tail, ns);
+          mem_set_i64(q_parent, tail, head);
+          mem_set_i64(q_depth, tail, cur_d + 1);
+          tail = tail + 1;
+        } else {
+          truncated = 1;
+        }
+      }
+      ni = ni + 1;
+    }
+    head = head + 1;
+  }
+
+  // 예산 절단 시 절대로 PROVED를 반환하지 않고 BOUNDED로 엄격 강등
+  if fail_idx < 0 && truncated != 0 {
+    verdict = mc_verdict_bounded();
+  }
+
+  // 최단 BFS 반례 경로 복원 (fail_idx -> ... -> 0 역추적 후 정순 반전)
+  let mut tlen = 0;
+  let mut fail_s = 0;
+  if fail_idx >= 0 {
+    fail_s = mem_get_i64(q_state, fail_idx);
+    let mut cur = fail_idx;
+    let mut path_len = 0;
+    while cur >= 0 && path_len < max_states {
+      path_len = path_len + 1;
+      cur = mem_get_i64(q_parent, cur);
+    }
+    tlen = path_len;
+    if out_trace != 0 && trace_cap > 0 {
+      let mut store_n = path_len;
+      if store_n > trace_cap { store_n = trace_cap; }
+      let rev = mem_alloc(path_len * 8);
+      if rev != 0 {
+        let mut idx = path_len - 1;
+        cur = fail_idx;
+        while cur >= 0 && idx >= 0 {
+          mem_set_i64(rev, idx, mem_get_i64(q_state, cur));
+          cur = mem_get_i64(q_parent, cur);
+          idx = idx - 1;
+        }
+        let mut ri = 0;
+        while ri < store_n {
+          mem_set_i64(out_trace, ri, mem_get_i64(rev, ri));
+          ri = ri + 1;
+        }
+        mem_free(rev);
+      }
+    }
+  }
+
+  if out_res8 != 0 {
+    mem_set_i64(out_res8, 0, verdict);
+    mem_set_i64(out_res8, 1, tail);
+    mem_set_i64(out_res8, 2, trans_cnt);
+    mem_set_i64(out_res8, 3, viol_kind);
+    mem_set_i64(out_res8, 4, fail_s);
+    mem_set_i64(out_res8, 5, tlen);
+    mem_set_i64(out_res8, 6, max_d);
+    mem_set_i64(out_res8, 7, sym_hits);
+  }
+
+  mem_free(ht_keys);
+  mem_free(ht_vals);
+  mem_free(ht_used);
+  mem_free(q_state);
+  mem_free(q_parent);
+  mem_free(q_depth);
+  mem_free(next_buf);
+  return verdict;
+}
+
+// ===================== 3. Liveness 모델 체커 (`mc_liveness`, 반복 Tarjan SCC + Lasso) =====================
+// - prop_kind: 1=Eventually(<>P), 2=AlwaysEventually([]<>P), 3=LeadsTo(P ~> Q)
+// - pred_p_fn: fn(state) -> 0|1 (Eventually/AlwaysEventually의 P, LeadsTo의 트리거 P)
+// - pred_q_fn: LeadsTo의 목표 Q (다른 속성에서는 0)
+// - out_res8: [0]=verdict(1/2/3), [1]=states, [2]=scc_count, [3]=viol_kind,
+//             [4]=bad_scc_entry_state, [5]=stem_len, [6]=cycle_len, [7]=total_lasso_len
+// - out_trace (trace_cap * 8B): [stem..., cycle...] Lasso 반례 경로
+
+pub fn mc_liveness(
+  init_state: i64,
+  step_fn: i64,
+  prop_kind: i64,
+  pred_p_fn: i64,
+  pred_q_fn: i64,
+  max_states_in: i64,
+  out_res8: i64,
+  out_trace: i64,
+  trace_cap: i64
+) -> i64 effects { mem, ffi } {
+  let mut max_states = max_states_in;
+  if max_states < 4 { max_states = 4; }
+  if max_states > 4096 { max_states = 4096; }
+
+  // 1) 도달 상태 그래프 구축 (BFS로 최단 stem 부모 기록 + CSR 인접 리스트)
+  let ht_cap = vfy_pow2_cap(max_states * 2 + 8);
+  let ht_mask = ht_cap - 1;
+  let ht_keys = mem_alloc(ht_cap * 8);
+  let ht_vals = mem_alloc(ht_cap * 8);
+  let ht_used = mem_alloc(ht_cap);
+  let states = mem_alloc(max_states * 8);
+  let parent = mem_alloc(max_states * 8);
+  let edge_off = mem_alloc((max_states + 1) * 8);
+  let max_edges = max_states * vfy_max_nexts();
+  let edge_dst = mem_alloc(max_edges * 8);
+  let next_buf = mem_alloc(vfy_max_nexts() * 8);
+
+  let mut zi = 0;
+  while zi < ht_cap { mem_set_u8(ht_used, zi, 0); zi = zi + 1; }
+
+  vfy_ht_put(ht_keys, ht_vals, ht_used, ht_mask, init_state, 0);
+  mem_set_i64(states, 0, init_state);
+  mem_set_i64(parent, 0, -1);
+
+  let mut head = 0;
+  let mut n_states = 1;
+  let mut n_edges = 0;
+  let mut truncated = 0;
+
+  while head < n_states {
+    mem_set_i64(edge_off, head, n_edges);
+    let cur_s = mem_get_i64(states, head);
+    let ncnt = dll_call3(step_fn, cur_s, next_buf, vfy_max_nexts());
+    let mut ni = 0;
+    while ni < ncnt && ni < vfy_max_nexts() {
+      let ns = mem_get_i64(next_buf, ni);
+      let mut dst_id = vfy_ht_get(ht_keys, ht_vals, ht_used, ht_mask, ns);
+      if dst_id < 0 {
+        if n_states < max_states {
+          dst_id = n_states;
+          vfy_ht_put(ht_keys, ht_vals, ht_used, ht_mask, ns, dst_id);
+          mem_set_i64(states, dst_id, ns);
+          mem_set_i64(parent, dst_id, head);
+          n_states = n_states + 1;
+        } else {
+          truncated = 1;
+        }
+      }
+      if dst_id >= 0 && n_edges < max_edges {
+        mem_set_i64(edge_dst, n_edges, dst_id);
+        n_edges = n_edges + 1;
+      }
+      ni = ni + 1;
+    }
+    head = head + 1;
+  }
+  mem_set_i64(edge_off, n_states, n_edges);
+
+  // 각 상태의 P / Q 진리값 및 LeadsTo의 경우 P 이후 도달 가능 여부 계산
+  let has_p = mem_alloc(n_states);
+  let has_q = mem_alloc(n_states);
+  let after_p = mem_alloc(n_states);
+  let mut si = 0;
+  while si < n_states {
+    let st = mem_get_i64(states, si);
+    let mut pv = 0;
+    if pred_p_fn != 0 && dll_call1(pred_p_fn, st) != 0 { pv = 1; }
+    let mut qv = 0;
+    if pred_q_fn != 0 && dll_call1(pred_q_fn, st) != 0 { qv = 1; }
+    mem_set_u8(has_p, si, pv);
+    mem_set_u8(has_q, si, qv);
+    mem_set_u8(after_p, si, 0);
+    si = si + 1;
+  }
+
+  // LeadsTo(P ~> Q): P가 성립하고 아직 Q가 미성립인 노드들로부터 Q를 거치지 않고 도달 가능한 상태 마킹
+  if prop_kind == mc_prop_leads_to() {
+    let bfs_q = mem_alloc(n_states * 8);
+    let mut bh = 0;
+    let mut bt = 0;
+    si = 0;
+    while si < n_states {
+      if mem_get_u8(has_p, si) != 0 && mem_get_u8(has_q, si) == 0 {
+        mem_set_u8(after_p, si, 1);
+        mem_set_i64(bfs_q, bt, si);
+        bt = bt + 1;
+      }
+      si = si + 1;
+    }
+    while bh < bt {
+      let u = mem_get_i64(bfs_q, bh);
+      bh = bh + 1;
+      let es = mem_get_i64(edge_off, u);
+      let ee = mem_get_i64(edge_off, u + 1);
+      let mut ei = es;
+      while ei < ee {
+        let v = mem_get_i64(edge_dst, ei);
+        if mem_get_u8(has_q, v) == 0 && mem_get_u8(after_p, v) == 0 {
+          mem_set_u8(after_p, v, 1);
+          mem_set_i64(bfs_q, bt, v);
+          bt = bt + 1;
+        }
+        ei = ei + 1;
+      }
+    }
+    mem_free(bfs_q);
+  }
+
+  // 2) Büchi 비수용(!P 또는 LeadsTo의 after_p && !Q) 서브그래프 상의 반복 Tarjan SCC
+  // 공정 경로가 별도로 존재하더라도 !P 내부에 무한 기아 사이클(예: 1 -> 1)이나 터미널 싱크가 있으면 즉시 Lasso 반례 검출!
+  let is_bad_node = mem_alloc(n_states);
+  si = 0;
+  while si < n_states {
+    let mut bn = 0;
+    if prop_kind == mc_prop_leads_to() {
+      if mem_get_u8(after_p, si) != 0 && mem_get_u8(has_q, si) == 0 { bn = 1; }
+    } else {
+      if mem_get_u8(has_p, si) == 0 { bn = 1; }
+    }
+    mem_set_u8(is_bad_node, si, bn);
+    si = si + 1;
+  }
+
+  let disc = mem_alloc(n_states * 8);
+  let low = mem_alloc(n_states * 8);
+  let on_stk = mem_alloc(n_states);
+  let scc_id = mem_alloc(n_states * 8);
+  let t_stk = mem_alloc(n_states * 8);
+  let dfs_u = mem_alloc(n_states * 8);
+  let dfs_ei = mem_alloc(n_states * 8);
+  let scc_members = mem_alloc(n_states * 8);
+
+  si = 0;
+  while si < n_states {
+    mem_set_i64(disc, si, -1);
+    mem_set_i64(low, si, 0);
+    mem_set_u8(on_stk, si, 0);
+    mem_set_i64(scc_id, si, -1);
+    si = si + 1;
+  }
+
+  let mut timer = 0;
+  let mut t_top = 0;
+  let mut scc_cnt = 0;
+  let mut bad_entry = -1;
+  let mut bad_is_cycle = 0;
+  let mut bad_scc_num = -1;
+
+  let mut root = 0;
+  while root < n_states && bad_entry < 0 {
+    if mem_get_u8(is_bad_node, root) != 0 && mem_get_i64(disc, root) < 0 {
+      let mut sp = 0;
+      mem_set_i64(dfs_u, 0, root);
+      mem_set_i64(dfs_ei, 0, mem_get_i64(edge_off, root));
+      mem_set_i64(disc, root, timer);
+      mem_set_i64(low, root, timer);
+      timer = timer + 1;
+      mem_set_i64(t_stk, t_top, root);
+      mem_set_u8(on_stk, root, 1);
+      t_top = t_top + 1;
+      sp = 1;
+
+      while sp > 0 && bad_entry < 0 {
+        let u = mem_get_i64(dfs_u, sp - 1);
+        let ei = mem_get_i64(dfs_ei, sp - 1);
+        let ee = mem_get_i64(edge_off, u + 1);
+        if ei < ee {
+          mem_set_i64(dfs_ei, sp - 1, ei + 1);
+          let v = mem_get_i64(edge_dst, ei);
+          if mem_get_u8(is_bad_node, v) != 0 {
+            if mem_get_i64(disc, v) < 0 {
+              mem_set_i64(disc, v, timer);
+              mem_set_i64(low, v, timer);
+              timer = timer + 1;
+              mem_set_i64(t_stk, t_top, v);
+              mem_set_u8(on_stk, v, 1);
+              t_top = t_top + 1;
+              mem_set_i64(dfs_u, sp, v);
+              mem_set_i64(dfs_ei, sp, mem_get_i64(edge_off, v));
+              sp = sp + 1;
+            } else if mem_get_u8(on_stk, v) != 0 {
+              let dv = mem_get_i64(disc, v);
+              if dv < mem_get_i64(low, u) { mem_set_i64(low, u, dv); }
+            }
+          }
+        } else {
+          // u 완료 -> 비수용 서브그래프 SCC 루트 여부 판별
+          if mem_get_i64(low, u) == mem_get_i64(disc, u) {
+            let mut mcnt = 0;
+            let mut done_pop = 0;
+            while done_pop == 0 && t_top > 0 {
+              t_top = t_top - 1;
+              let w = mem_get_i64(t_stk, t_top);
+              mem_set_u8(on_stk, w, 0);
+              mem_set_i64(scc_id, w, scc_cnt);
+              mem_set_i64(scc_members, mcnt, w);
+              mcnt = mcnt + 1;
+              if w == u { done_pop = 1; }
+            }
+            let mut has_cycle = mcnt > 1;
+            let mut is_sink = 0;
+            if mcnt == 1 {
+              let m0 = mem_get_i64(scc_members, 0);
+              let es0 = mem_get_i64(edge_off, m0);
+              let ee0 = mem_get_i64(edge_off, m0 + 1);
+              if es0 == ee0 { is_sink = 1; }
+              let mut ek = es0;
+              while ek < ee0 {
+                if mem_get_i64(edge_dst, ek) == m0 { has_cycle = 1; }
+                ek = ek + 1;
+              }
+            }
+            if has_cycle != 0 || is_sink != 0 {
+              let mut best_m = mem_get_i64(scc_members, 0);
+              let mut mi2 = 1;
+              while mi2 < mcnt {
+                let cm = mem_get_i64(scc_members, mi2);
+                if cm < best_m { best_m = cm; }
+                mi2 = mi2 + 1;
+              }
+              bad_entry = best_m;
+              bad_is_cycle = has_cycle;
+              bad_scc_num = scc_cnt;
+            }
+            scc_cnt = scc_cnt + 1;
+          }
+          sp = sp - 1;
+          if sp > 0 {
+            let par = mem_get_i64(dfs_u, sp - 1);
+            let lu = mem_get_i64(low, u);
+            if lu < mem_get_i64(low, par) { mem_set_i64(low, par, lu); }
+          }
+        }
+      }
+    }
+    root = root + 1;
+  }
+  mem_free(is_bad_node);
+
+  let mut verdict = mc_verdict_proved();
+  let mut viol_kind = mc_viol_none();
+  let mut stem_len = 0;
+  let mut cycle_len = 0;
+  let mut bad_state = 0;
+
+  if bad_entry >= 0 {
+    verdict = mc_verdict_violated();
+    viol_kind = mc_viol_liveness();
+    bad_state = mem_get_i64(states, bad_entry);
+    // Stem 복원: init(0) -> ... -> bad_entry
+    let mut cur = bad_entry;
+    while cur >= 0 && stem_len < n_states {
+      stem_len = stem_len + 1;
+      cur = mem_get_i64(parent, cur);
+    }
+    let stem_arr = mem_alloc(stem_len * 8 + 8);
+    let mut idx = stem_len - 1;
+    cur = bad_entry;
+    while cur >= 0 && idx >= 0 {
+      mem_set_i64(stem_arr, idx, mem_get_i64(states, cur));
+      cur = mem_get_i64(parent, cur);
+      idx = idx - 1;
+    }
+    // Cycle 복원 (bad_is_cycle != 0인 경우 bad_entry -> ... -> bad_entry 최단 사이클 BFS)
+    let cyc_arr = mem_alloc(n_states * 8 + 8);
+    if bad_is_cycle != 0 {
+      let c_par = mem_alloc(n_states * 8);
+      let c_q = mem_alloc(n_states * 8);
+      let mut ci = 0;
+      while ci < n_states { mem_set_i64(c_par, ci, -2); ci = ci + 1; }
+      let mut ch = 0;
+      let mut ct = 0;
+      let es_b = mem_get_i64(edge_off, bad_entry);
+      let ee_b = mem_get_i64(edge_off, bad_entry + 1);
+      let mut eb = es_b;
+      let mut found_back = -1;
+      while eb < ee_b && found_back < 0 {
+        let nb = mem_get_i64(edge_dst, eb);
+        if nb == bad_entry {
+          found_back = bad_entry;
+        } else if mem_get_i64(scc_id, nb) == bad_scc_num && mem_get_i64(c_par, nb) == -2 {
+          mem_set_i64(c_par, nb, bad_entry);
+          mem_set_i64(c_q, ct, nb);
+          ct = ct + 1;
+        }
+        eb = eb + 1;
+      }
+      while ch < ct && found_back < 0 {
+        let u = mem_get_i64(c_q, ch);
+        ch = ch + 1;
+        let esu = mem_get_i64(edge_off, u);
+        let eeu = mem_get_i64(edge_off, u + 1);
+        let mut eu = esu;
+        while eu < eeu && found_back < 0 {
+          let v = mem_get_i64(edge_dst, eu);
+          if v == bad_entry {
+            found_back = u;
+          } else if mem_get_i64(scc_id, v) == bad_scc_num && mem_get_i64(c_par, v) == -2 {
+            mem_set_i64(c_par, v, u);
+            mem_set_i64(c_q, ct, v);
+            ct = ct + 1;
+          }
+          eu = eu + 1;
+        }
+      }
+      if found_back == bad_entry {
+        mem_set_i64(cyc_arr, 0, mem_get_i64(states, bad_entry));
+        cycle_len = 1;
+      } else if found_back >= 0 {
+        let mut tmp_c = found_back;
+        let mut cl = 1; // 마지막 bad_entry 포함
+        while tmp_c != bad_entry && cl < n_states {
+          cl = cl + 1;
+          tmp_c = mem_get_i64(c_par, tmp_c);
+        }
+        cycle_len = cl;
+        mem_set_i64(cyc_arr, cl - 1, mem_get_i64(states, bad_entry));
+        let mut wi = cl - 2;
+        tmp_c = found_back;
+        while wi >= 0 {
+          mem_set_i64(cyc_arr, wi, mem_get_i64(states, tmp_c));
+          tmp_c = mem_get_i64(c_par, tmp_c);
+          wi = wi - 1;
+        }
+      }
+      mem_free(c_par);
+      mem_free(c_q);
+    }
+    if out_trace != 0 && trace_cap > 0 {
+      let mut wp = 0;
+      let mut k1 = 0;
+      while k1 < stem_len && wp < trace_cap {
+        mem_set_i64(out_trace, wp, mem_get_i64(stem_arr, k1));
+        wp = wp + 1;
+        k1 = k1 + 1;
+      }
+      let mut k2 = 0;
+      while k2 < cycle_len && wp < trace_cap {
+        mem_set_i64(out_trace, wp, mem_get_i64(cyc_arr, k2));
+        wp = wp + 1;
+        k2 = k2 + 1;
+      }
+    }
+    mem_free(stem_arr);
+    mem_free(cyc_arr);
+  } else if truncated != 0 {
+    verdict = mc_verdict_bounded();
+  }
+
+  if out_res8 != 0 {
+    mem_set_i64(out_res8, 0, verdict);
+    mem_set_i64(out_res8, 1, n_states);
+    mem_set_i64(out_res8, 2, scc_cnt);
+    mem_set_i64(out_res8, 3, viol_kind);
+    mem_set_i64(out_res8, 4, bad_state);
+    mem_set_i64(out_res8, 5, stem_len);
+    mem_set_i64(out_res8, 6, cycle_len);
+    mem_set_i64(out_res8, 7, stem_len + cycle_len);
+  }
+
+  mem_free(ht_keys); mem_free(ht_vals); mem_free(ht_used);
+  mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf);
+  mem_free(has_p); mem_free(has_q); mem_free(after_p);
+  mem_free(disc); mem_free(low); mem_free(on_stk); mem_free(scc_id);
+  mem_free(t_stk); mem_free(dfs_u); mem_free(dfs_ei); mem_free(scc_members);
+  return verdict;
+}
+
+// ===================== 4. Wing-Gong 선형화성 검증기 (`mc_linearizable`) =====================
+// - ops_buf: 연산당 5 * i64 = 40B ([0]=call_t, [1]=ret_t, [2]=op_kind, [3]=arg, [4]=ret_val)
+// - n_ops: 최대 16개 동시 연산
+// - spec_fn: fn(state: i64, op_kind: i64, arg: i64, out_ret_box: i64) -> next_state
+// - 반환: 1=선형화 가능(out_order[0..n_ops-1]에 순차 실행 순서 기록), 0=비선형화
+
+pub fn mc_linearizable(
+  init_state: i64,
+  ops_buf: i64,
+  n_ops: i64,
+  spec_fn: i64,
+  out_order: i64
+) -> i64 effects { mem, ffi } {
+  if n_ops <= 0 { return 1; }
+  if n_ops > 16 || ops_buf == 0 || spec_fn == 0 { return 0; }
+
+  let full_mask = shl(1, n_ops) - 1;
+  // 메모이즈 테이블: 실패 확정된 (mask, state) 쌍 캐싱 -> 지수적 중복 탐색 제거
+  let memo_cap = 4096;
+  let memo_mask = memo_cap - 1;
+  let memo_k1 = mem_alloc(memo_cap * 8);
+  let memo_k2 = mem_alloc(memo_cap * 8);
+  let memo_used = mem_alloc(memo_cap);
+  let mut zi = 0;
+  while zi < memo_cap { mem_set_u8(memo_used, zi, 0); zi = zi + 1; }
+
+  // 반복 DFS 스택 (깊이 최대 n_ops + 1)
+  let stk_mask = mem_alloc((n_ops + 2) * 8);
+  let stk_state = mem_alloc((n_ops + 2) * 8);
+  let stk_next_i = mem_alloc((n_ops + 2) * 8);
+  let stk_pick = mem_alloc((n_ops + 2) * 8);
+  let ret_box = mem_alloc(8);
+
+  mem_set_i64(stk_mask, 0, 0);
+  mem_set_i64(stk_state, 0, init_state);
+  mem_set_i64(stk_next_i, 0, 0);
+  mem_set_i64(stk_pick, 0, -1);
+  let mut sp = 1;
+  let mut found = 0;
+
+  while sp > 0 && found == 0 {
+    let top = sp - 1;
+    let cur_m = mem_get_i64(stk_mask, top);
+    if cur_m == full_mask {
+      found = 1;
+      break;
+    }
+    let cur_st = mem_get_i64(stk_state, top);
+    let mut i = mem_get_i64(stk_next_i, top);
+    let mut pushed = 0;
+
+    while i < n_ops && pushed == 0 {
+      let bit_i = shl(1, i);
+      if bit_and(cur_m, bit_i) == 0 {
+        // Wing-Gong 최소 원소 조건: 미완료 연산 j 중 ret_t[j] < call_t[i]가 없어야 함
+        let call_i = mem_get_i64(ops_buf, i * 5 + 0);
+        let mut is_min = 1;
+        let mut j = 0;
+        while j < n_ops && is_min != 0 {
+          if bit_and(cur_m, shl(1, j)) == 0 && mem_get_i64(ops_buf, j * 5 + 1) < call_i {
+            is_min = 0;
+          }
+          j = j + 1;
+        }
+        if is_min != 0 {
+          let op_k = mem_get_i64(ops_buf, i * 5 + 2);
+          let op_a = mem_get_i64(ops_buf, i * 5 + 3);
+          let exp_r = mem_get_i64(ops_buf, i * 5 + 4);
+          mem_set_i64(ret_box, 0, 0);
+          let nxt_st = dll_call4(spec_fn, cur_st, op_k, op_a, ret_box);
+          if mem_get_i64(ret_box, 0) == exp_r {
+            let nxt_m = bit_or(cur_m, bit_i);
+            // 메모 테이블에서 이미 실패 확정인지 확인
+            let h0 = bit_and(vfy_hash64(bit_xor(nxt_m * 1315423911, nxt_st)), memo_mask);
+            let mut slot = h0;
+            let mut seen_fail = 0;
+            let mut pr = 0;
+            while pr < 32 {
+              if mem_get_u8(memo_used, slot) == 0 { break; }
+              if mem_get_i64(memo_k1, slot) == nxt_m && mem_get_i64(memo_k2, slot) == nxt_st {
+                seen_fail = 1;
+                break;
+              }
+              slot = bit_and(slot + 1, memo_mask);
+              pr = pr + 1;
+            }
+            if seen_fail == 0 {
+              mem_set_i64(stk_next_i, top, i + 1);
+              mem_set_i64(stk_pick, top, i);
+              mem_set_i64(stk_mask, sp, nxt_m);
+              mem_set_i64(stk_state, sp, nxt_st);
+              mem_set_i64(stk_next_i, sp, 0);
+              mem_set_i64(stk_pick, sp, -1);
+              sp = sp + 1;
+              pushed = 1;
+            }
+          }
+        }
+      }
+      i = i + 1;
+    }
+
+    if pushed == 0 {
+      // 이 (cur_m, cur_st)에서는 선형화 불가 -> 메모 등록 후 백트랙
+      let h1 = bit_and(vfy_hash64(bit_xor(cur_m * 1315423911, cur_st)), memo_mask);
+      let mut slot2 = h1;
+      let mut pr2 = 0;
+      while pr2 < 32 {
+        if mem_get_u8(memo_used, slot2) == 0 {
+          mem_set_u8(memo_used, slot2, 1);
+          mem_set_i64(memo_k1, slot2, cur_m);
+          mem_set_i64(memo_k2, slot2, cur_st);
+          break;
+        }
+        slot2 = bit_and(slot2 + 1, memo_mask);
+        pr2 = pr2 + 1;
+      }
+      sp = sp - 1;
+    }
+  }
+
+  if found != 0 && out_order != 0 {
+    let mut k = 0;
+    while k < n_ops {
+      mem_set_i64(out_order, k, mem_get_i64(stk_pick, k));
+      k = k + 1;
+    }
+  }
+
+  mem_free(memo_k1); mem_free(memo_k2); mem_free(memo_used);
+  mem_free(stk_mask); mem_free(stk_state); mem_free(stk_next_i); mem_free(stk_pick);
+  mem_free(ret_box);
+  return found;
+}
+
+// ===================== 5. Antithesis 도달성 & 단언 추적기 (`ReachTracker`) =====================
+// 레이아웃: rt[0]=cap, rt[1]=cnt, rt[2]=entries_ptr
+// 각 엔트리 (5 * i64 = 40B): [0]=id, [1]=kind(1..5), [2]=hits, [3]=trues, [4]=falses
+
+pub fn rt_new(cap_in: i64) -> i64 effects { mem } {
+  let mut cap = cap_in;
+  if cap < 8 { cap = 8; }
+  if cap > 1024 { cap = 1024; }
+  let rt = mem_alloc(24);
+  if rt == 0 { return 0; }
+  let ent = mem_alloc(cap * 40);
+  if ent == 0 { mem_free(rt); return 0; }
+  mem_set_i64(rt, 0, cap);
+  mem_set_i64(rt, 1, 0);
+  mem_set_i64(rt, 2, ent);
+  return rt;
+}
+
+pub fn rt_free(rt: i64) -> i64 effects { mem } {
+  if rt == 0 { return 0; }
+  let ent = mem_get_i64(rt, 2);
+  if ent != 0 { mem_free(ent); }
+  mem_free(rt);
+  return 0;
+}
+
+fn rt_find_or_add(rt: i64, id: i64, kind: i64) -> i64 effects { mem } {
+  if rt == 0 { return -1; }
+  let cap = mem_get_i64(rt, 0);
+  let cnt = mem_get_i64(rt, 1);
+  let ent = mem_get_i64(rt, 2);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(ent, i * 5) == id { return i; }
+    i = i + 1;
+  }
+  if cnt >= cap { return -1; }
+  let b = cnt * 5;
+  mem_set_i64(ent, b + 0, id);
+  mem_set_i64(ent, b + 1, kind);
+  mem_set_i64(ent, b + 2, 0);
+  mem_set_i64(ent, b + 3, 0);
+  mem_set_i64(ent, b + 4, 0);
+  mem_set_i64(rt, 1, cnt + 1);
+  return cnt;
+}
+
+pub fn rt_expect(rt: i64, id: i64, cond: i64) -> i64 effects { mem } {
+  let idx = rt_find_or_add(rt, id, vfy_rt_kind_expect());
+  if idx < 0 { return 0; }
+  let ent = mem_get_i64(rt, 2);
+  let b = idx * 5;
+  mem_set_i64(ent, b + 2, mem_get_i64(ent, b + 2) + 1);
+  if cond != 0 { mem_set_i64(ent, b + 3, mem_get_i64(ent, b + 3) + 1); return 1; }
+  mem_set_i64(ent, b + 4, mem_get_i64(ent, b + 4) + 1);
+  return 0;
+}
+
+pub fn rt_always(rt: i64, id: i64, cond: i64) -> i64 effects { mem } {
+  let idx = rt_find_or_add(rt, id, vfy_rt_kind_always());
+  if idx < 0 { return 0; }
+  let ent = mem_get_i64(rt, 2);
+  let b = idx * 5;
+  mem_set_i64(ent, b + 2, mem_get_i64(ent, b + 2) + 1);
+  if cond != 0 { mem_set_i64(ent, b + 3, mem_get_i64(ent, b + 3) + 1); return 1; }
+  mem_set_i64(ent, b + 4, mem_get_i64(ent, b + 4) + 1);
+  return 0;
+}
+
+pub fn rt_sometimes(rt: i64, id: i64, cond: i64) -> i64 effects { mem } {
+  let idx = rt_find_or_add(rt, id, vfy_rt_kind_sometimes());
+  if idx < 0 { return 0; }
+  let ent = mem_get_i64(rt, 2);
+  let b = idx * 5;
+  mem_set_i64(ent, b + 2, mem_get_i64(ent, b + 2) + 1);
+  if cond != 0 { mem_set_i64(ent, b + 3, mem_get_i64(ent, b + 3) + 1); return 1; }
+  mem_set_i64(ent, b + 4, mem_get_i64(ent, b + 4) + 1);
+  return 0;
+}
+
+pub fn rt_register_reachable(rt: i64, id: i64) -> i64 effects { mem } {
+  return rt_find_or_add(rt, id, vfy_rt_kind_reachable());
+}
+
+pub fn rt_reachable(rt: i64, id: i64) -> i64 effects { mem } {
+  let idx = rt_find_or_add(rt, id, vfy_rt_kind_reachable());
+  if idx < 0 { return 0; }
+  let ent = mem_get_i64(rt, 2);
+  let b = idx * 5;
+  mem_set_i64(ent, b + 2, mem_get_i64(ent, b + 2) + 1);
+  mem_set_i64(ent, b + 3, mem_get_i64(ent, b + 3) + 1);
+  return 1;
+}
+
+pub fn rt_unreachable(rt: i64, id: i64) -> i64 effects { mem } {
+  let idx = rt_find_or_add(rt, id, vfy_rt_kind_unreachable());
+  if idx < 0 { return 0; }
+  let ent = mem_get_i64(rt, 2);
+  let b = idx * 5;
+  mem_set_i64(ent, b + 2, mem_get_i64(ent, b + 2) + 1);
+  mem_set_i64(ent, b + 4, mem_get_i64(ent, b + 4) + 1);
+  return 0;
+}
+
+// 모든 추적 속성 평가 -> 실패한 속성 수 반환 (0이면 100% 통과!)
+// out_stats4 (32B, 0 허용): [0]=total_props, [1]=passed_props, [2]=failed_props, [3]=total_hits
+pub fn rt_check_all(rt: i64, out_stats4: i64) -> i64 effects { mem } {
+  if rt == 0 { return 0; }
+  let cnt = mem_get_i64(rt, 1);
+  let ent = mem_get_i64(rt, 2);
+  let mut passed = 0;
+  let mut failed = 0;
+  let mut hits_sum = 0;
+  let mut i = 0;
+  while i < cnt {
+    let b = i * 5;
+    let kind = mem_get_i64(ent, b + 1);
+    let hits = mem_get_i64(ent, b + 2);
+    let trues = mem_get_i64(ent, b + 3);
+    let falses = mem_get_i64(ent, b + 4);
+    hits_sum = hits_sum + hits;
+    let mut ok = 0;
+    if kind == vfy_rt_kind_expect() {
+      if falses == 0 { ok = 1; }
+    } else if kind == vfy_rt_kind_always() {
+      if hits > 0 && falses == 0 { ok = 1; }
+    } else if kind == vfy_rt_kind_sometimes() {
+      if trues > 0 { ok = 1; }
+    } else if kind == vfy_rt_kind_reachable() {
+      if hits > 0 { ok = 1; }
+    } else if kind == vfy_rt_kind_unreachable() {
+      if hits == 0 { ok = 1; }
+    }
+    if ok != 0 { passed = passed + 1; } else { failed = failed + 1; }
+    i = i + 1;
+  }
+  if out_stats4 != 0 {
+    mem_set_i64(out_stats4, 0, cnt);
+    mem_set_i64(out_stats4, 1, passed);
+    mem_set_i64(out_stats4, 2, failed);
+    mem_set_i64(out_stats4, 3, hits_sum);
+  }
+  return failed;
+}
+
+// ===================== 6. Fail-First 변이 게이트 & 결정론적 리플레이 토큰 (`bt1`) =====================
+
+// 주입된 버그(buggy_arg)를 check_fn이 실제로 검출(0 이외 반환)하면 1, 놓치면 0 반환
+pub fn verify_breaks(check_fn: i64, buggy_arg: i64) -> i64 effects { mem, ffi } {
+  if check_fn == 0 { return 0; }
+  if dll_call1(check_fn, buggy_arg) != 0 { return 1; }
+  return 0;
+}
+
+fn vfy_hex_ch(nib: i64) -> i64 effects { pure } {
+  let n = bit_and(nib, 15);
+  if n < 10 { return '0' + n; }
+  return 'a' + (n - 10);
+}
+
+fn vfy_hex_val(ch: i64) -> i64 effects { pure } {
+  if ch >= '0' && ch <= '9' { return ch - '0'; }
+  if ch >= 'a' && ch <= 'f' { return 10 + (ch - 'a'); }
+  if ch >= 'A' && ch <= 'F' { return 10 + (ch - 'A'); }
+  return -1;
+}
+
+fn vfy_put_hex64(buf: i64, pos0: i64, cap: i64, val: i64) -> i64 effects { mem } {
+  let mut p = pos0;
+  let mut sh = 60;
+  let mut started = 0;
+  while sh >= 0 {
+    let nib = bit_and(shr(val, sh), 15);
+    if nib != 0 || started != 0 || sh == 0 {
+      if p + 1 < cap {
+        mem_set_u8(buf, p, vfy_hex_ch(nib));
+        p = p + 1;
+      }
+      started = 1;
+    }
+    sh = sh - 4;
+  }
+  return p;
+}
+
+fn vfy_crc16(buf: i64, len: i64) -> i64 effects { mem } {
+  let mut crc = 0xFFFF;
+  let mut i = 0;
+  while i < len {
+    crc = bit_xor(crc, mem_get_u8(buf, i));
+    let mut b = 0;
+    while b < 8 {
+      if bit_and(crc, 1) != 0 { crc = bit_xor(shr(crc, 1), 0xA001); }
+      else { crc = shr(crc, 1); }
+      b = b + 1;
+    }
+    i = i + 1;
+  }
+  return bit_and(crc, 0xFFFF);
+}
+
+// `bt1:<hex_seed>:<hex_depth>:<hex_state>:<crc16>` 인코딩 -> 길이 반환
+pub fn bt1_encode(seed: i64, depth: i64, state: i64, out_buf: i64, cap: i64) -> i64 effects { mem } {
+  if out_buf == 0 || cap < 24 { return 0; }
+  let mut p = 0;
+  mem_set_u8(out_buf, p, 'b'); p = p + 1;
+  mem_set_u8(out_buf, p, 't'); p = p + 1;
+  mem_set_u8(out_buf, p, '1'); p = p + 1;
+  mem_set_u8(out_buf, p, ':'); p = p + 1;
+  p = vfy_put_hex64(out_buf, p, cap, seed);
+  if p + 1 < cap { mem_set_u8(out_buf, p, ':'); p = p + 1; }
+  p = vfy_put_hex64(out_buf, p, cap, depth);
+  if p + 1 < cap { mem_set_u8(out_buf, p, ':'); p = p + 1; }
+  p = vfy_put_hex64(out_buf, p, cap, state);
+  let crc = vfy_crc16(out_buf, p);
+  if p + 1 < cap { mem_set_u8(out_buf, p, ':'); p = p + 1; }
+  p = vfy_put_hex64(out_buf, p, cap, crc);
+  if p < cap { mem_set_u8(out_buf, p, 0); }
+  return p;
+}
+
+// `bt1:...` 디코딩 + CRC-16 무결성 검증 -> 성공 1(out_3=[seed, depth, state]), 실패 0
+pub fn bt1_decode(tok_buf: i64, out_3: i64) -> i64 effects { mem } {
+  if tok_buf == 0 || out_3 == 0 { return 0; }
+  if mem_get_u8(tok_buf, 0) != 'b' || mem_get_u8(tok_buf, 1) != 't'
+    || mem_get_u8(tok_buf, 2) != '1' || mem_get_u8(tok_buf, 3) != ':'
+  { return 0; }
+  let vals = mem_alloc(32);
+  let mut pos = 4;
+  let mut field = 0;
+  let mut crc_end = 0;
+  while field < 4 {
+    let mut acc = 0;
+    let mut digits = 0;
+    let mut ch = mem_get_u8(tok_buf, pos);
+    while ch != 0 && ch != ':' {
+      let d = vfy_hex_val(ch);
+      if d < 0 { mem_free(vals); return 0; }
+      acc = bit_or(shl(acc, 4), d);
+      digits = digits + 1;
+      pos = pos + 1;
+      ch = mem_get_u8(tok_buf, pos);
+    }
+    if digits <= 0 || digits > 16 { mem_free(vals); return 0; }
+    mem_set_i64(vals, field, acc);
+    if field == 2 { crc_end = pos; }
+    if field < 3 {
+      if ch != ':' { mem_free(vals); return 0; }
+      pos = pos + 1;
+    } else if ch != 0 {
+      mem_free(vals);
+      return 0;
+    }
+    field = field + 1;
+  }
+  let want_crc = vfy_crc16(tok_buf, crc_end);
+  if mem_get_i64(vals, 3) != want_crc {
+    mem_free(vals);
+    return 0;
+  }
+  mem_set_i64(out_3, 0, mem_get_i64(vals, 0));
+  mem_set_i64(out_3, 1, mem_get_i64(vals, 1));
+  mem_set_i64(out_3, 2, mem_get_i64(vals, 2));
+  mem_free(vals);
+  return 1;
+}

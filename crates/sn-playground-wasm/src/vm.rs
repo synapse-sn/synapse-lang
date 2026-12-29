@@ -1145,7 +1145,7 @@ impl<'a> SandboxVm<'a> {
                     self.exec_block(else_body, env, defers, owned_ptrs)
                 }
             }
-            Stmt::While { cond, invariant, body, span } => {
+            Stmt::While { cond, invariant, decreases: _, body, span } => {
                 loop {
                     self.tick(span.line)?;
                     if let Some(inv) = invariant {
@@ -1166,6 +1166,24 @@ impl<'a> SandboxVm<'a> {
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
                     }
+                }
+                Ok(Flow::None)
+            }
+            Stmt::Prove { expr, span } => {
+                self.tick(span.line)?;
+                if !self.eval_expr(expr, env)?.as_bool() {
+                    self.smt_witness = Some(SmtWitness {
+                        kind: "prove",
+                        line: span.line,
+                        counterexample: 0,
+                        bound: 1,
+                    });
+                    return Err(VmTrap {
+                        exit_code: TRAP_CONTRACT,
+                        code: "E_VM_PROVE",
+                        line: span.line,
+                        message: "`prove { ... }` 정적 보조정리가 런타임에서 거짓으로 평가되었습니다.".to_string(),
+                    });
                 }
                 Ok(Flow::None)
             }

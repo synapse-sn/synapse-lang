@@ -944,10 +944,142 @@ pub fn compile_queued_lambdas(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
+// Rattle passes/columns: 밀집 상수 정수 match (0..K-1, 4 <= K <= 64) -> O(1) RIP-상대 룩업 테이블 방출
+// 지원 형태: (1) 모든 암이 `{ return <imm>; }`  (2) 모든 암이 `{ <same_var> = <imm>; }` (와일드카드 `_` 필수)
+pub fn try_emit_match_columns_lut(c: i64) -> i64 effects { mem } {
+  let save_ti = cget(c, 7);
+  if !is_sym(c, '{') { return 0; }
+  let op_fat = '=' * 256 + '>';
+  let s = cget(c, 0);
+  let vals = mem_alloc(512); // 최대 64개 엔트리
+  let seen = mem_alloc(512);
+  let mut i = 0;
+  while i < 64 { mem_set_i64(vals, i, 0); mem_set_i64(seen, i, 0); i = i + 1; }
+  let mut mode = 0; // 1=return, 2=assign
+  let mut dst_lidx = -1;
+  let mut max_k = -1;
+  let mut has_def = 0;
+  let mut def_v = 0;
+  let mut ok = 1;
+  adv(c); // '{'
+  while !is_sym(c, '}') && cur_k(c) != 5 && ok != 0 {
+    let mut is_wc = 0;
+    let mut key = 0;
+    if cur_k(c) == 2 && cur_l(c) == 1 && ch_at(s, cur_p(c)) == '_' {
+      is_wc = 1;
+      adv(c);
+    } else if cur_k(c) == 1 {
+      key = cur_v(c);
+      if key < 0 || key >= 64 { ok = 0; break; }
+      adv(c);
+    } else {
+      ok = 0; break;
+    }
+    if !is_sym(c, op_fat) { ok = 0; break; }
+    adv(c);
+    if !is_sym(c, '{') { ok = 0; break; }
+    adv(c);
+    let mut arm_v = 0;
+    if is_kw6(c, 'r', 'e', 't', 'u', 'r', 'n') {
+      if mode == 2 { ok = 0; break; }
+      mode = 1;
+      adv(c);
+      let mut neg = 0;
+      if is_sym(c, '-') { neg = 1; adv(c); }
+      if cur_k(c) != 1 { ok = 0; break; }
+      arm_v = cur_v(c);
+      if neg != 0 { arm_v = 0 - arm_v; }
+      adv(c);
+      if !is_sym(c, ';') { ok = 0; break; }
+      adv(c);
+    } else if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '=' {
+      let li = find_loc_idx(c, cur_p(c), cur_l(c));
+      if li < 0 || mem_get_i64(cget(c, 90), li) != 0 { ok = 0; break; }
+      if mode == 1 { ok = 0; break; }
+      if mode == 2 && dst_lidx != li { ok = 0; break; }
+      mode = 2;
+      dst_lidx = li;
+      adv(c); adv(c);
+      let mut neg = 0;
+      if is_sym(c, '-') { neg = 1; adv(c); }
+      if cur_k(c) != 1 { ok = 0; break; }
+      arm_v = cur_v(c);
+      if neg != 0 { arm_v = 0 - arm_v; }
+      adv(c);
+      if !is_sym(c, ';') { ok = 0; break; }
+      adv(c);
+    } else {
+      ok = 0; break;
+    }
+    if !is_sym(c, '}') { ok = 0; break; }
+    adv(c);
+    if is_sym(c, ',') { adv(c); }
+    if is_wc != 0 {
+      has_def = 1;
+      def_v = arm_v;
+    } else {
+      if mem_get_i64(seen, key) != 0 { ok = 0; break; }
+      mem_set_i64(seen, key, 1);
+      mem_set_i64(vals, key, arm_v);
+      if key > max_k { max_k = key; }
+    }
+  }
+  if ok == 0 || !is_sym(c, '}') || has_def == 0 || max_k < 3 || mode == 0 {
+    mem_free(vals); mem_free(seen);
+    cset(c, 7, save_ti);
+    return 0;
+  }
+  let kcnt = max_k + 1;
+  i = 0;
+  while i < kcnt {
+    if mem_get_i64(seen, i) == 0 { ok = 0; break; }
+    i = i + 1;
+  }
+  if ok == 0 {
+    mem_free(vals); mem_free(seen);
+    cset(c, 7, save_ti);
+    return 0;
+  }
+  adv(c); // '}' 소비
+
+  // O(1) LUT 코드젠 방출 (rax = scrutinee):
+  // cmp rax, kcnt; jae l_def; mov rcx, rax; lea rax, [rip+l_tbl]; mov rax, [rax+rcx*8]; jmp l_done; l_tbl: dq ...; l_def: mov rax, def_v; l_done:
+  let l_tbl = new_lbl(c);
+  let l_def = new_lbl(c);
+  let l_done = new_lbl(c);
+  e_cmp_ri(c, 0, kcnt);
+  e_jcc(c, 0x3, l_def); // jae l_def (음수 및 >= kcnt 일괄 분기!)
+  e_mov_rr(c, 1, 0);
+  e_lea_rip(c, l_tbl);
+  e4(c, 0x48, 0x8B, 0x04, 0xC8); // mov rax, [rax + rcx*8]
+  e_jmp(c, l_done);
+  bind_lbl(c, l_tbl);
+  i = 0;
+  while i < kcnt {
+    let v = mem_get_i64(vals, i);
+    e_u32(c, bit_and(v, 4294967295));
+    e_u32(c, bit_and(shr(v, 32), 4294967295));
+    i = i + 1;
+  }
+  bind_lbl(c, l_def);
+  e_mov_imm(c, 0, def_v);
+  bind_lbl(c, l_done);
+  if mode == 1 {
+    emit_defers(c);
+    e_jmp(c, cget(c, 29));
+  } else {
+    store_loc(c, dst_lidx, 0);
+  }
+  mem_free(vals); mem_free(seen);
+  return 1;
+}
+
 // match expr { pat => body, ... } 문장 코드젠 (Enum 완전성 검사 포함 -> ERR 83)
 pub fn parse_match_stmt(c: i64) -> i64 effects { mem } {
   adv(c); // 'match'
   parse_expr(c);
+  if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 분기 차단
+  if cget(c, 92) == 0 && try_emit_match_columns_lut(c) != 0 { return 0; }
   let d_scr = push_tmp(c, 0);
   let op_fat = '=' * 256 + '>';
   let op_col2 = ':' * 256 + ':';
@@ -1098,14 +1230,17 @@ pub fn parse_postfix(c: i64) -> i64 effects { mem } {
   while is_sym(c, '[') || is_sym(c, '.') {
     if is_sym(c, '[') {
       adv(c);
+      let bsec = cget(c, 134);
       let d_base = push_tmp(c, 0);
       parse_expr(c);
+      if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 메모리 인덱싱 차단
       expect_sym(c, ']');
       e_mov_rr(c, 1, 0);
       e_mov_rm_rbp(c, 0, d_base);
       cset(c, 28, cget(c, 28) - 1);
       e4(c, 0x48, 0x8B, 0x04, 0xC8); // mov rax, [rax + rcx*8]
       cset(c, 92, 0);
+      cset(c, 134, bsec);
     } else {
       adv(c); // '.'
       let fp = cur_p(c);

@@ -150,10 +150,19 @@ pub fn tcb_hash_opaque_interface(src: i64, start_off: i64, end_off: i64, out_hex
   return rc;
 }
 
+pub fn tcb_suggested_contract(kind: i64) -> i64 effects { mem } {
+  if kind == 1 { return "requires { d != 0 } (or guard divisor with if d != 0 { ... })"; }
+  if kind == 2 { return "strengthen body or requires { ... } so return satisfies ensures { ... }"; }
+  if kind == 3 { return "guard call site with if/prove matching callee requires { ... }"; }
+  if kind == 4 { return "add requires { ... } or branch guard proving the prove { ... } lemma"; }
+  if kind == 5 { return "acquire locks in strictly decreasing level order (new_level < held_top_level)"; }
+  if kind == 6 { return "remove panic/assert, prove divisors non-zero, and call only #[never_panics] fns"; }
+  return "remove IO/FS/Shell/FFI effects, replace loop with bounded while + decreases { ... }";
+}
+
 // Micro-TCB 독립 가정(Assumptions) 수집 + verdict.assumptions.json (formatVersion 1) 생성
-// - 외부 FFI(`extern "C"`), 동적 DLL 로드(`dll_open`/`dll_sym`) 경계를 투명하게 감사 목록으로 기록
-// - 순수/완전 증명 모듈은 assumptionCount: 0, assumptions: [] 달성
-pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok: i64, proved_cnt: i64, err_code: i64) -> i64 effects { fs_write, mem } {
+// - out_path != 0 이면 파일에 기록, out_path == 0 이면 stdout에 JSON 직접 출력 (`snc verify --json`)
+pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok: i64, proved_cnt: i64, err_code: i64) -> i64 effects { io, fs_write, mem } {
   let src = cget(c, 0);
   let slen = cget(c, 1);
   let mod_sha = mem_alloc(128);
@@ -248,7 +257,11 @@ pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok:
     p = b_append_cstr(j, p, ",\n  \"smtWitness\": {\"kind\":\"");
     if swk == 1 { p = b_append_cstr(j, p, "div0"); }
     else if swk == 2 { p = b_append_cstr(j, p, "ensures"); }
-    else { p = b_append_cstr(j, p, "requires"); }
+    else if swk == 3 { p = b_append_cstr(j, p, "requires"); }
+    else if swk == 4 { p = b_append_cstr(j, p, "prove"); }
+    else if swk == 5 { p = b_append_cstr(j, p, "deadlock"); }
+    else if swk == 6 { p = b_append_cstr(j, p, "never_panics"); }
+    else { p = b_append_cstr(j, p, "total"); }
     p = b_append_cstr(j, p, "\",\"line\":");
     p = b_append_u64(j, p, cget(c, cslot_smt_wit_line()));
     p = b_append_cstr(j, p, ",\"counterexample\":");
@@ -261,7 +274,16 @@ pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok:
     if swr == -9223372036854775807 - 1 { p = b_append_cstr(j, p, "-9223372036854775808"); }
     else if swr < 0 { p = b_ch(j, p, '-'); p = b_append_u64(j, p, 0 - swr); }
     else { p = b_append_u64(j, p, swr); }
-    p = b_ch(j, p, '}');
+    p = b_append_cstr(j, p, ",\"knownFacts\":");
+    let fb = cget(c, cslot_smt_facts_buf());
+    if fb != 0 && mem_get_u8(fb, 0) == '[' {
+      p = b_append_cstr(j, p, fb);
+    } else {
+      p = b_append_cstr(j, p, "[]");
+    }
+    p = b_append_cstr(j, p, ",\"suggestedContract\":\"");
+    p = b_append_cstr(j, p, tcb_suggested_contract(swk));
+    p = b_append_cstr(j, p, "\"}");
   }
   p = b_append_cstr(j, p, ",\n  \"assumptions\": ");
   if acnt == 0 {
@@ -281,9 +303,14 @@ pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok:
     }
     p = b_append_cstr(j, p, "\n  ]\n}\n");
   }
-  let wr = fs_write_bytes(out_path, j, p);
+  let mut wr = p;
+  if out_path != 0 {
+    wr = fs_write_bytes(out_path, j, p);
+  } else {
+    say_buf(j, p);
+  }
   mem_free(j); mem_free(mod_sha); mem_free(iface_sha); mem_free(verdict_sha);
   mem_free(a_kind); mem_free(a_pos); mem_free(a_len);
-  if wr != p { return -1; }
+  if out_path != 0 && wr != p { return -1; }
   return 0;
 }

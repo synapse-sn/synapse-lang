@@ -1167,6 +1167,12 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     }
     return 0;
   }
+  if is_kw5(c, 'p', 'r', 'o', 'v', 'e') && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+    adv(c);
+    skip_braces(c);
+    if is_sym(c, ';') { adv(c); }
+    return 0;
+  }
   if is_kw5(c, 'd', 'e', 'f', 'e', 'r') {
     adv(c);
     let oc = mem_get_i64(vp, 25);
@@ -1242,8 +1248,8 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
   if is_kw2(c, 'i', 'f') {
     adv(c);
     vp_parse_expr(vp);
-    // 선택적 루프 불변식 `invariant { ... }` 스킵
-    if cur_k(c) == 2 && cur_l(c) == 9 && eq7(cget(c, 0), cur_p(c), 7, 'i', 'n', 'v', 'a', 'r', 'i', 'a') && ch_at(cget(c, 0), cur_p(c) + 7) == 'n' && ch_at(cget(c, 0), cur_p(c) + 8) == 't' {
+    // 선택적 루프 불변식 `invariant { ... }` / 종료 측도 `decreases { ... }` 스킵
+    while cur_k(c) == 2 && cur_l(c) == 9 && (eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), cur_p(c), 4, 'd', 'e', 'c', 'r')) {
       adv(c);
       if is_sym(c, '{') { skip_braces(c); }
     }
@@ -1295,8 +1301,8 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
     mem_set_i64(mem_get_i64(vp, 39), ld, l_oc);
     mem_set_i64(vp, 28, ld + 1);
     vp_parse_expr(vp);
-    // 선택적 루프 불변식 `invariant { ... }` 스킵
-    if cur_k(c) == 2 && cur_l(c) == 9 && eq7(cget(c, 0), cur_p(c), 7, 'i', 'n', 'v', 'a', 'r', 'i', 'a') && ch_at(cget(c, 0), cur_p(c) + 7) == 'n' && ch_at(cget(c, 0), cur_p(c) + 8) == 't' {
+    // 선택적 루프 불변식 `invariant { ... }` / 종료 측도 `decreases { ... }` 스킵
+    while cur_k(c) == 2 && cur_l(c) == 9 && (eq4(cget(c, 0), cur_p(c), 4, 'i', 'n', 'v', 'a') || eq4(cget(c, 0), cur_p(c), 4, 'd', 'e', 'c', 'r')) {
       adv(c);
       if is_sym(c, '{') { skip_braces(c); }
     }
@@ -2296,6 +2302,13 @@ pub fn vm_new(vp: i64) -> i64 effects { mem } {
   mem_set_i64(vm, 54, ep);
   mem_set_i64(vm, 55, 0);
   mem_set_i64(vm, 56, 131072); // h_htab_cap (항상 2의 거듭제곱 = h_cap * 2)
+  mem_set_i64(vm, 57, 0);      // trace_tail_on
+  mem_set_i64(vm, 58, 0);      // trace_ring_buf (256 * 4 * 8 = 8192B)
+  mem_set_i64(vm, 59, 0);      // trace_ring_cnt
+  mem_set_i64(vm, 60, 0);      // seed_on (Miri-style seeded sandbox)
+  mem_set_i64(vm, 61, 0);      // seed_val
+  mem_set_i64(vm, 62, 0);      // crash_bp
+  mem_set_i64(vm, 63, 0);      // crash_nloc
   return vm;
 }
 
@@ -2316,6 +2329,7 @@ pub fn vm_free(vm: i64) -> i64 effects { mem } {
   mem_free(mem_get_i64(vm, 48));
   mem_free(mem_get_i64(vm, 49));
   mem_free(mem_get_i64(vm, 54));
+  if mem_get_i64(vm, 58) != 0 { mem_free(mem_get_i64(vm, 58)); }
   mem_free(vm);
   return 0;
 }
@@ -2334,6 +2348,7 @@ pub fn vm_err_name(code: i64) -> i64 effects { mem } {
   if code == 111 { return "E_VM_LEAK"; }
   if code == 112 { return "E_VM_COMPILE"; }
   if code == 113 { return "E_VM_PANIC"; }
+  if code == 114 { return "E_VM_CT_VIOLATION"; }
   return "E_VM_UNKNOWN";
 }
 
@@ -2551,7 +2566,18 @@ pub fn vm_heap_alloc(vm: i64, sz: i64, line: i64, fid: i64) -> i64 effects { mem
     idx = hc;
     mem_set_i64(vm, 27, hc + 1);
   }
-  let ptr = mem_alloc(sz);
+  // Miri형 시드 샌드박스: 결정론적 가드 패딩으로 포인터 인접성/레이아웃 의존 버그 조기 노출
+  let mut alloc_sz = sz;
+  if sbox != 0 && mem_get_i64(vm, 60) != 0 {
+    let mut r = mem_get_i64(vm, 35);
+    r = bit_xor(r, shl(r, 13));
+    r = bit_xor(r, shr(r, 7));
+    r = bit_xor(r, shl(r, 17));
+    if r == 0 { r = 1442695040888963407; }
+    mem_set_i64(vm, 35, r);
+    alloc_sz = sz + (bit_and(r, 31) + 1) * 8;
+  }
+  let ptr = mem_alloc(alloc_sz);
   if ptr == 0 {
     if from_recycled != 0 {
       let ftop2 = mem_get_i64(vm, 50);
@@ -3445,7 +3471,7 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
   }
 
   let mut has_guard = 0;
-  if mem_get_i64(vm, 36) != 0 || mem_get_i64(vm, 9) > 0 { has_guard = 1; }
+  if mem_get_i64(vm, 36) != 0 || mem_get_i64(vm, 9) > 0 || mem_get_i64(vm, 57) != 0 { has_guard = 1; }
   let allow_mem = bit_and(mem_get_i64(vm, 10), 64);
   let mut mru_base = 0;
   let mut mru_end = 0;
@@ -3454,6 +3480,17 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
   if mem_get_i64(vm, 18) == 0 {
     while pc >= 0 && pc < bcnt {
       if has_guard != 0 {
+        if mem_get_i64(vm, 57) != 0 {
+          let trb = mem_get_i64(vm, 58);
+          let trc = mem_get_i64(vm, 59);
+          let trs = bit_and(trc, 255) * 4;
+          let trm = mem_get_i64(bc_meta, pc);
+          mem_set_i64(trb, trs, bit_and(trm, 255));
+          mem_set_i64(trb, trs + 1, cur_fn);
+          mem_set_i64(trb, trs + 2, shr(trm, 24));
+          mem_set_i64(trb, trs + 3, mem_get_i64(bc_imm, pc));
+          mem_set_i64(vm, 59, trc + 1);
+        }
         let dbg_m = mem_get_i64(vm, 36);
         if dbg_m != 0 {
           let cur_ln = shr(mem_get_i64(bc_meta, pc), 24);
@@ -3893,6 +3930,10 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
     if tpc >= 0 && tpc < bcnt { tln = shr(mem_get_i64(bc_meta, tpc), 24); }
     vm_trap(vm, trap_code, tln, 0, 0, cur_fn);
   }
+  if mem_get_i64(vm, 18) != 0 && cur_fn >= 0 && cur_fn < mem_get_i64(vp, 11) {
+    mem_set_i64(vm, 62, bp);
+    mem_set_i64(vm, 63, mem_get_i64(mem_get_i64(vp, 7), cur_fn));
+  }
   mem_set_i64(vm, 8, steps);
   mem_set_i64(vm, 6, fp);
   mem_set_i64(vm, 2, sp);
@@ -3959,6 +4000,7 @@ pub fn vm_build_or_load(entry: i64, use_cache: i64, strict: i64, json_out: i64) 
     b_append_cstr(d1, 0, ".synapse/cache"); fs_mkdir(d1);
     mem_free(d1);
     vp_save_snb(vp, cpath);
+    cli_cache_record(cpath);
   }
   mem_free(cpath);
   return vp;
@@ -3971,7 +4013,7 @@ pub fn vm_print_json(vm: i64, entry: i64, mode_str: i64, t_total: i64, t_pass: i
   let ec = mem_get_i64(vm, 18);
   let ok = ec == 0 && t_fail == 0;
   let olen_alloc = mem_get_i64(vm, 34);
-  let buf = mem_alloc(8192 + olen_alloc * 6 + 1024);
+  let buf = mem_alloc(24576 + olen_alloc * 6 + 1024);
   let mut p = 0;
   p = b_append_cstr(buf, p, "{\"ok\":");
   if ok != 0 { p = b_append_cstr(buf, p, "true"); } else { p = b_append_cstr(buf, p, "false"); }
@@ -3983,6 +4025,10 @@ pub fn vm_print_json(vm: i64, entry: i64, mode_str: i64, t_total: i64, t_pass: i
   p = b_append_u64(buf, p, mem_get_i64(vm, 8));
   p = b_append_cstr(buf, p, ",\"elapsed_ms\":");
   p = b_append_u64(buf, p, elapsed_ms);
+  if mem_get_i64(vm, 60) != 0 {
+    p = b_append_cstr(buf, p, ",\"seed\":");
+    p = b_append_u64(buf, p, mem_get_i64(vm, 61));
+  }
   p = b_append_cstr(buf, p, ",\"memory\":{\"peak_bytes\":");
   p = b_append_u64(buf, p, mem_get_i64(vm, 13));
   p = b_append_cstr(buf, p, ",\"leak_cnt\":");
@@ -4050,7 +4096,54 @@ pub fn vm_print_json(vm: i64, entry: i64, mode_str: i64, t_total: i64, t_pass: i
       p = b_append_json_esc(buf, p, mem_get_i64(vp, 13), mem_get_i64(mem_get_i64(vp, 3), efid), mem_get_i64(mem_get_i64(vp, 4), efid));
       p = b_ch(buf, p, '"');
     }
-    p = b_append_cstr(buf, p, "]}");
+    p = b_append_cstr(buf, p, "],\"locals\":[");
+    let cbp = mem_get_i64(vm, 62);
+    let mut cnloc = mem_get_i64(vm, 63);
+    if cnloc > 8 { cnloc = 8; }
+    let locs_p = mem_get_i64(vm, 7);
+    let mut li_j = 0;
+    while li_j < cnloc {
+      if li_j > 0 { p = b_ch(buf, p, ','); }
+      let lv_j = mem_get_i64(locs_p, cbp + li_j);
+      if lv_j == -9223372036854775807 - 1 { p = b_append_cstr(buf, p, "-9223372036854775808"); }
+      else if lv_j < 0 { p = b_ch(buf, p, '-'); p = b_append_u64(buf, p, 0 - lv_j); }
+      else { p = b_append_u64(buf, p, lv_j); }
+      li_j = li_j + 1;
+    }
+    p = b_ch(buf, p, ']');
+    if mem_get_i64(vm, 57) != 0 && mem_get_i64(vm, 59) > 0 {
+      p = b_append_cstr(buf, p, ",\"trace_tail\":[");
+      let trb = mem_get_i64(vm, 58);
+      let trc = mem_get_i64(vm, 59);
+      let mut show_n = trc;
+      if show_n > 16 { show_n = 16; }
+      let start_i = trc - show_n;
+      let mut ti_j = 0;
+      while ti_j < show_n {
+        if ti_j > 0 { p = b_ch(buf, p, ','); }
+        let slot = bit_and(start_i + ti_j, 255) * 4;
+        let top = mem_get_i64(trb, slot);
+        let tfid = mem_get_i64(trb, slot + 1);
+        let tln = mem_get_i64(trb, slot + 2);
+        let timm = mem_get_i64(trb, slot + 3);
+        p = b_append_cstr(buf, p, "{\"op\":");
+        p = b_append_u64(buf, p, top);
+        p = b_append_cstr(buf, p, ",\"fn\":\"");
+        if tfid >= 0 && tfid < mem_get_i64(vp, 11) {
+          p = b_append_json_esc(buf, p, mem_get_i64(vp, 13), mem_get_i64(mem_get_i64(vp, 3), tfid), mem_get_i64(mem_get_i64(vp, 4), tfid));
+        }
+        p = b_append_cstr(buf, p, "\",\"line\":");
+        p = b_append_u64(buf, p, tln);
+        p = b_append_cstr(buf, p, ",\"imm\":");
+        if timm == -9223372036854775807 - 1 { p = b_append_cstr(buf, p, "-9223372036854775808"); }
+        else if timm < 0 { p = b_ch(buf, p, '-'); p = b_append_u64(buf, p, 0 - timm); }
+        else { p = b_append_u64(buf, p, timm); }
+        p = b_ch(buf, p, '}');
+        ti_j = ti_j + 1;
+      }
+      p = b_ch(buf, p, ']');
+    }
+    p = b_ch(buf, p, '}');
   }
   p = b_append_cstr(buf, p, "}\n");
   say_buf(buf, p);
@@ -4091,12 +4184,13 @@ pub fn vm_parse_i64_str(s: i64, start: i64, len: i64) -> i64 effects { mem } {
   return v;
 }
 
-// run --vm / test --vm 공용 옵션 구조체 opt (16 * 8 = 128B):
+// run --vm / test --vm 공용 옵션 구조체 opt (24 * 8 = 192B -> 256B):
 // 0: is_vm, 1: sandbox, 2: allow_eff, 3: max_steps, 4: max_mem,
 // 5: deterministic, 6: leak_fail, 7: json_out, 8: no_cache, 9: strict, 10: entry_buf,
-// 11: prop_seed, 12: prop_cases, 13: incremental, 14: has_mock_time, 15: mock_time_ms
+// 11: prop_seed, 12: prop_cases, 13: incremental, 14: has_mock_time, 15: mock_time_ms,
+// 16: check_ct, 17: trace_tail, 18: has_seed
 pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
-  let opt = mem_alloc(128);
+  let opt = mem_alloc(256);
   let entry = mem_alloc(1024);
   mem_set_u8(entry, 0, 0);
   mem_set_i64(opt, 0, 0);
@@ -4115,6 +4209,9 @@ pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
   mem_set_i64(opt, 13, 0);
   mem_set_i64(opt, 14, 0);
   mem_set_i64(opt, 15, 0);
+  mem_set_i64(opt, 16, 0);
+  mem_set_i64(opt, 17, 0);
+  mem_set_i64(opt, 18, 0);
 
   let mut has_eff = 0;
   let mut has_steps = 0;
@@ -4141,10 +4238,14 @@ pub fn vm_parse_cli_opts() -> i64 effects { io, mem } {
       mem_set_i64(opt, 9, 1);
     } else if al == 13 && ch_at(arg, 0) == '-' && eq4(arg, 2, 4, 'i', 'n', 'c', 'r') && eq7(arg, 6, 7, 'e', 'm', 'e', 'n', 't', 'a', 'l') {
       mem_set_i64(opt, 13, 1);
+    } else if al == 10 && ch_at(arg, 0) == '-' && eq5(arg, 2, 5, 'c', 'h', 'e', 'c', 'k') && ch_at(arg, 7) == '-' && eq2(arg, 8, 2, 'c', 't') {
+      mem_set_i64(opt, 16, 1);
+    } else if al == 12 && ch_at(arg, 0) == '-' && eq5(arg, 2, 5, 't', 'r', 'a', 'c', 'e') && ch_at(arg, 7) == '-' && eq4(arg, 8, 4, 't', 'a', 'i', 'l') {
+      mem_set_i64(opt, 17, 1);
     } else if al == 6 && ch_at(arg, 0) == '-' && eq4(arg, 2, 4, 's', 'e', 'e', 'd') {
       idx = idx + 1;
       let vl = cli_arg_copy(idx, arg, 1020);
-      if vl > 0 { mem_set_i64(opt, 11, vm_parse_i64_str(arg, 0, vl)); }
+      if vl > 0 { mem_set_i64(opt, 11, vm_parse_i64_str(arg, 0, vl)); mem_set_i64(opt, 18, 1); }
     } else if al == 7 && ch_at(arg, 0) == '-' && eq5(arg, 2, 5, 'c', 'a', 's', 'e', 's') {
       idx = idx + 1;
       let vl = cli_arg_copy(idx, arg, 1020);
@@ -4211,7 +4312,149 @@ pub fn vm_apply_opts(vm: i64, opt: i64) -> i64 effects { mem } {
   } else {
     mem_set_i64(vm, 52, 0);
   }
+  if mem_get_i64(opt, 18) != 0 {
+    let sv = mem_get_i64(opt, 11);
+    mem_set_i64(vm, 60, 1);
+    mem_set_i64(vm, 61, sv);
+    mem_set_i64(vm, 35, bit_xor(sv + 1, 1442695040888963407));
+  }
+  if mem_get_i64(opt, 17) != 0 {
+    mem_set_i64(vm, 57, 1);
+    if mem_get_i64(vm, 58) == 0 { mem_set_i64(vm, 58, mem_alloc(8192)); }
+    mem_set_i64(vm, 59, 0);
+  }
   return 0;
+}
+
+// Blood ctgrind형 상수-시간(Constant-Time) Secret 감사기 (--check-ct, 위반 시 exit=114)
+pub fn vm_ct_is_sec_name(s: i64, sp: i64, sl: i64, scnt: i64, tp: i64, tl: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < scnt {
+    if eq_slice(s, mem_get_i64(sp, i), mem_get_i64(sl, i), tp, tl) { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn vm_ct_audit_file(entry: i64, out_line: i64) -> i64 effects { io, fs_read, mem } {
+  let c = ctx_new();
+  let n = fs_read_bytes(entry, cget(c, 0), 8380000);
+  if n <= 0 { ctx_free(c); return 0; }
+  cset(c, 1, n);
+  load_uses(c, entry);
+  if tokenize(c) != 0 { ctx_free(c); return 0; }
+  let s = cget(c, 0);
+  let tcnt = cget(c, 6);
+  let sp = mem_alloc(512);
+  let sl = mem_alloc(512);
+  let mut viol = 0;
+  let mut ti = 0;
+  while ti < tcnt && viol == 0 {
+    if tk_kind(c, ti) == 2 && eq2(s, tk_pos(c, ti), tk_len(c, ti), 'f', 'n') {
+      let mut scnt = 0;
+      let mut j = ti + 2;
+      while j < tcnt && !(tk_kind(c, j) == 4 && tk_val(c, j) == '{') {
+        if tk_kind(c, j) == 2 && (eq7(s, tk_pos(c, j), tk_len(c, j), 'e', 'f', 'f', 'e', 'c', 't', 's') || eq7(s, tk_pos(c, j), tk_len(c, j), 'e', 'n', 's', 'u', 'r', 'e', 's') || (tk_len(c, j) == 8 && eq4(s, tk_pos(c, j), 4, 'r', 'e', 'q', 'u'))) {
+          j = j + 1;
+          if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+            let mut cd = 1; j = j + 1;
+            while j < tcnt && cd > 0 {
+              if tk_kind(c, j) == 4 && tk_val(c, j) == '{' { cd = cd + 1; }
+              else if tk_kind(c, j) == 4 && tk_val(c, j) == '}' { cd = cd - 1; }
+              j = j + 1;
+            }
+            continue;
+          }
+        }
+        if tk_kind(c, j) == 2 && eq6(s, tk_pos(c, j), tk_len(c, j), 'S', 'e', 'c', 'r', 'e', 't') && j >= 2 && tk_kind(c, j - 1) == 4 && tk_val(c, j - 1) == ':' && tk_kind(c, j - 2) == 2 && scnt < 64 {
+          mem_set_i64(sp, scnt, tk_pos(c, j - 2));
+          mem_set_i64(sl, scnt, tk_len(c, j - 2));
+          scnt = scnt + 1;
+        }
+        j = j + 1;
+      }
+      if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+        let mut bd = 1;
+        let mut k = j + 1;
+        while k < tcnt && bd > 0 && viol == 0 {
+          let kk = tk_kind(c, k);
+          let kv = tk_val(c, k);
+          if kk == 4 && kv == '{' { bd = bd + 1; k = k + 1; continue; }
+          if kk == 4 && kv == '}' { bd = bd - 1; k = k + 1; continue; }
+          // let [mut] x [: Secret<...>] = expr; 비밀 전파
+          if kk == 2 && eq3(s, tk_pos(c, k), tk_len(c, k), 'l', 'e', 't') {
+            let mut lx = k + 1;
+            if lx < tcnt && tk_kind(c, lx) == 2 && eq3(s, tk_pos(c, lx), tk_len(c, lx), 'm', 'u', 't') { lx = lx + 1; }
+            if lx < tcnt && tk_kind(c, lx) == 2 {
+              let vnp = tk_pos(c, lx); let vnl = tk_len(c, lx);
+              let mut is_sec_rhs = 0;
+              let mut q = lx + 1;
+              while q < tcnt && !(tk_kind(c, q) == 4 && tk_val(c, q) == ';') {
+                if tk_kind(c, q) == 2 {
+                  if eq6(s, tk_pos(c, q), tk_len(c, q), 'S', 'e', 'c', 'r', 'e', 't') || vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
+                    is_sec_rhs = 1;
+                  }
+                }
+                q = q + 1;
+              }
+              if is_sec_rhs != 0 && scnt < 64 && vm_ct_is_sec_name(s, sp, sl, scnt, vnp, vnl) == 0 {
+                mem_set_i64(sp, scnt, vnp); mem_set_i64(sl, scnt, vnl); scnt = scnt + 1;
+              }
+            }
+          }
+          // if / while / match 조건에 Secret 유입 -> E_VM_CT_VIOLATION (114)
+          if scnt > 0 && kk == 2 && (eq2(s, tk_pos(c, k), tk_len(c, k), 'i', 'f') || eq5(s, tk_pos(c, k), tk_len(c, k), 'w', 'h', 'i', 'l', 'e') || eq5(s, tk_pos(c, k), tk_len(c, k), 'm', 'a', 't', 'c', 'h')) {
+            let mut q = k + 1;
+            while q < tcnt && !(tk_kind(c, q) == 4 && tk_val(c, q) == '{') {
+              if tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
+                viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
+              }
+              q = q + 1;
+            }
+          }
+          // [idx] 배열 인덱스에 Secret 유입 -> 114
+          if scnt > 0 && kk == 4 && kv == '[' {
+            let mut q = k + 1;
+            while q < tcnt && !(tk_kind(c, q) == 4 && tk_val(c, q) == ']') {
+              if tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
+                viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
+              }
+              q = q + 1;
+            }
+          }
+          // mem_get_u8/i64, mem_set_u8/i64 2번째 인자(idx)에 Secret 유입 -> 114
+          if scnt > 0 && kk == 2 && tk_len(c, k) >= 10 && eq4(s, tk_pos(c, k), 4, 'm', 'e', 'm', '_') && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '(' {
+            let mut q = k + 2;
+            let mut pd = 0; let mut argi = 0;
+            while q < tcnt && !(pd == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ')') {
+              if tk_kind(c, q) == 4 && tk_val(c, q) == '(' { pd = pd + 1; }
+              else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' { pd = pd - 1; }
+              else if pd == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ',' { argi = argi + 1; }
+              else if argi == 1 && tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
+                viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
+              }
+              q = q + 1;
+            }
+          }
+          // 가변-시간 나눗셈/나머지('/', '%') 피연산자에 Secret 유입 -> 114
+          if scnt > 0 && kk == 4 && (kv == '/' || kv == '%') {
+            if k > 0 && tk_kind(c, k - 1) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, k - 1), tk_len(c, k - 1)) != 0 {
+              viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, k)));
+            } else if k + 1 < tcnt && tk_kind(c, k + 1) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, k + 1), tk_len(c, k + 1)) != 0 {
+              viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, k)));
+            }
+          }
+          k = k + 1;
+        }
+        ti = k;
+        continue;
+      }
+    }
+    ti = ti + 1;
+  }
+  mem_free(sp); mem_free(sl);
+  ctx_free(c);
+  return viol;
 }
 
 pub fn cmd_run_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
@@ -4219,6 +4462,31 @@ pub fn cmd_run_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, 
   let entry = mem_get_i64(opt, 10);
   if mem_get_u8(entry, 0) == 0 { say_err_code('V', 1); return 1; }
   let json_out = mem_get_i64(opt, 7);
+  if mem_get_i64(opt, 16) != 0 {
+    let ct_ln = mem_alloc(16);
+    mem_set_i64(ct_ln, 0, 0);
+    let ct_rc = vm_ct_audit_file(entry, ct_ln);
+    let cln = mem_get_i64(ct_ln, 0);
+    mem_free(ct_ln);
+    if ct_rc != 0 {
+      if json_out != 0 {
+        let jb = mem_alloc(512);
+        let mut jp = b_append_cstr(jb, 0, "{\"ok\":false,\"mode\":\"vm-ct\",\"exit_code\":114,\"error\":{\"code\":\"E_VM_CT_VIOLATION\",\"code_num\":114,\"line\":");
+        jp = b_append_u64(jb, jp, cln);
+        jp = b_append_cstr(jb, jp, "}}\n");
+        say_buf(jb, jp);
+        mem_free(jb);
+      } else {
+        let mb = mem_alloc(256);
+        let mut mp = b_append_cstr(mb, 0, "[snc vm] E_VM_CT_VIOLATION line=");
+        mp = b_append_u64(mb, mp, cln);
+        mp = b_ch(mb, mp, '\n');
+        say_buf(mb, mp);
+        mem_free(mb);
+      }
+      return 114;
+    }
+  }
   let vp = vm_build_or_load(entry, 1 - mem_get_i64(opt, 8), mem_get_i64(opt, 9), json_out);
   if vp == 0 { return 7; }
   let main_id = mem_get_i64(vp, 12);
@@ -4260,6 +4528,35 @@ pub fn cmd_run_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, 
     mp = b_ch(msg, mp, '\n');
     say_buf(msg, mp);
     mem_free(msg);
+    if mem_get_i64(vm, 57) != 0 && mem_get_i64(vm, 59) > 0 {
+      let tb = mem_alloc(4096);
+      let trb = mem_get_i64(vm, 58);
+      let trc = mem_get_i64(vm, 59);
+      let mut sn = trc;
+      if sn > 16 { sn = 16; }
+      let st_i = trc - sn;
+      let mut tp = b_append_cstr(tb, 0, "[snc vm] trace_tail (last ");
+      tp = b_append_u64(tb, tp, sn);
+      tp = b_append_cstr(tb, tp, " events):\n");
+      let mut ti_t = 0;
+      while ti_t < sn && tp < 3800 {
+        let slt = bit_and(st_i + ti_t, 255) * 4;
+        tp = b_append_cstr(tb, tp, "  #");
+        tp = b_append_u64(tb, tp, st_i + ti_t);
+        tp = b_append_cstr(tb, tp, " line=");
+        tp = b_append_u64(tb, tp, mem_get_i64(trb, slt + 2));
+        tp = b_append_cstr(tb, tp, " op=");
+        tp = b_append_u64(tb, tp, mem_get_i64(trb, slt));
+        tp = b_append_cstr(tb, tp, " imm=");
+        let imv = mem_get_i64(trb, slt + 3);
+        if imv < 0 && imv != -9223372036854775807 - 1 { tp = b_ch(tb, tp, '-'); tp = b_append_u64(tb, tp, 0 - imv); }
+        else { tp = b_append_u64(tb, tp, imv); }
+        tp = b_ch(tb, tp, '\n');
+        ti_t = ti_t + 1;
+      }
+      say_buf(tb, tp);
+      mem_free(tb);
+    }
   }
   let ret_v = mem_get_i64(vm, 23);
   vm_free(vm);
@@ -4278,24 +4575,12 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
   let prop_seed = mem_get_i64(opt, 11);
   let prop_cases = mem_get_i64(opt, 12);
 
-  // b5: VM 증분 테스트 캐시 (.snc_cache/test_b5_vm_<path_hash>.cache)
+  // b6: 길이-프레이밍 VM 증분 테스트 캐시 (.snc_cache/test_b6_vm_<path_hash>.cache)
   let vcache_key = mem_alloc(2048);
   let vcache_path = mem_alloc(256);
   let mut vcache_len = 0;
   if use_inc != 0 && mem_get_i64(opt, 8) == 0 && json_out == 0 {
-    fs_mkdir(".snc_cache");
-    let mut vh = 2166136261;
-    let mut vi = 0;
-    while mem_get_u8(entry, vi) != 0 && vi < 1024 {
-      let mut vc = mem_get_u8(entry, vi);
-      if vc == '\\' { vc = '/'; }
-      vh = bit_and(bit_xor(vh, vc) * 16777619, 4294967295);
-      vi = vi + 1;
-    }
-    let mut vp_p = b_append_cstr(vcache_path, 0, ".snc_cache/test_b5_vm_");
-    vp_p = b_append_u64(vcache_path, vp_p, vh);
-    vp_p = b_append_cstr(vcache_path, vp_p, ".cache");
-    mem_set_u8(vcache_path, vp_p, 0);
+    cli_b6_cache_path("test_b6_vm_", entry, vcache_path);
 
     let hc = ctx_new();
     cset(hc, 56, host_default_target());
@@ -4305,13 +4590,13 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
       load_uses(hc, entry);
       let fh = mem_alloc(128);
       sha256_hex_buf(cget(hc, 0), cget(hc, 1), fh);
-      let mut kp = b_append_cstr(vcache_key, 0, "b5vm:");
-      kp = b_append_slice(vcache_key, kp, fh, 0, 64);
-      kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, mem_get_i64(opt, 1));
+      let mut kp = b_append_cstr(vcache_key, 0, "b6:vm:");
+      kp = cli_b6_append_field(vcache_key, kp, fh, 64);
+      kp = b_append_u64(vcache_key, kp, mem_get_i64(opt, 1));
       kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, mem_get_i64(opt, 6));
       kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, prop_seed);
       kp = b_ch(vcache_key, kp, ':'); kp = b_append_u64(vcache_key, kp, prop_cases);
-      kp = b_ch(vcache_key, kp, ':'); kp = b_append_cstr(vcache_key, kp, entry);
+      kp = b_ch(vcache_key, kp, ':'); kp = cli_b6_append_field(vcache_key, kp, entry, cstr_len(entry));
       mem_set_u8(vcache_key, kp, 0);
       vcache_len = kp;
       mem_free(fh);
@@ -4334,7 +4619,7 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
       if chit != 0 {
         mem_free(vcache_key); mem_free(vcache_path);
         let cmsg = mem_alloc(128);
-        let mut cp2 = b_append_cstr(cmsg, 0, "[snc test --vm] CACHED PASS (b5) | ");
+        let mut cp2 = b_append_cstr(cmsg, 0, "[snc test --vm] CACHED PASS (b6) | ");
         cp2 = b_append_u64(cmsg, cp2, sys_time_ms() - t0);
         cp2 = b_append_cstr(cmsg, cp2, "ms\n");
         say_buf(cmsg, cp2);
@@ -4461,6 +4746,7 @@ pub fn cmd_test_vm(opt: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi,
   if first_err != 0 { mem_set_i64(vm, 18, first_err); }
   if failed == 0 && first_err == 0 && vcache_len > 0 {
     fs_write_bytes(vcache_path, vcache_key, vcache_len);
+    cli_cache_record(vcache_path);
   }
   mem_free(vcache_key);
   mem_free(vcache_path);

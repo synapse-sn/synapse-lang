@@ -74,14 +74,21 @@ pub fn serialize_response(
         out.push_str("\"trap\":null,");
     }
 
-    // Concrete SMT counterexample witness (v5.5.0)
+    // Concrete SMT counterexample witness + AI suggestion
     if let Some(w) = smt_witness {
+        let suggestion = match w.kind {
+            "requires" => "guard call site with if/prove matching callee requires { ... }",
+            "ensures" => "strengthen body or requires { ... } so return satisfies ensures { ... }",
+            "prove" => "add requires { ... } or branch guard proving the prove { ... } lemma",
+            _ => "add requires { ... } or branch guard",
+        };
         out.push_str(&format!(
-            "\"smtWitness\":{{\"kind\":\"{}\",\"line\":{},\"counterexample\":{},\"bound\":{}}},",
+            "\"smtWitness\":{{\"kind\":\"{}\",\"line\":{},\"counterexample\":{},\"bound\":{},\"knownFacts\":[],\"suggestedContract\":\"{}\"}},",
             escape_json(w.kind),
             w.line,
             w.counterexample,
-            w.bound
+            w.bound,
+            escape_json(suggestion)
         ));
     } else {
         out.push_str("\"smtWitness\":null,");

@@ -10,6 +10,363 @@
 // [0]=has_lo, [1]=lo, [2]=has_hi, [3]=hi, [4]=non_zero,
 // [5]=sym_lo_p, [6]=sym_lo_l, [7]=sym_hi_p, [8]=sym_hi_l
 
+// Proof->Optimization 비트셋 (c[cslot_smt_proved_map()], 64KB = 524,288 토큰 커버)
+pub fn smt_proved_init(c: i64) -> i64 effects { mem } {
+  let mut mp = cget(c, cslot_smt_proved_map());
+  if mp == 0 {
+    mp = mem_alloc(65536);
+    cset(c, cslot_smt_proved_map(), mp);
+  }
+  let nb = shr(cget(c, 6) + 7, 3) + 1;
+  let mut i = 0;
+  while i < nb && i < 65536 { mem_set_u8(mp, i, 0); i = i + 1; }
+  return mp;
+}
+
+pub fn smt_proved_mark(c: i64, ti: i64) -> i64 effects { mem } {
+  let mp = cget(c, cslot_smt_proved_map());
+  if mp == 0 || ti < 0 || ti >= 524288 { return 0; }
+  let bi = shr(ti, 3);
+  let bit = shl(1, bit_and(ti, 7));
+  mem_set_u8(mp, bi, bit_or(mem_get_u8(mp, bi), bit));
+  return 1;
+}
+
+pub fn smt_proved_is_set(c: i64, ti: i64) -> i64 effects { mem } {
+  let mp = cget(c, cslot_smt_proved_map());
+  if mp == 0 || ti < 0 || ti >= 524288 { return 0; }
+  let bi = shr(ti, 3);
+  let bit = shl(1, bit_and(ti, 7));
+  return bit_and(mem_get_u8(mp, bi), bit) != 0;
+}
+
+// 함수 검증 속성 테이블 fn_attr_tbl (최대 1024함수, 엔트리당 3 * 8 = 24B):
+// [0]=cnt, 엔트리 k = 1 + k*3: +0=fp, +1=fl, +2=attr_mask (bit0=never_panics, bit1=total)
+pub fn smt_fn_attr_add(tbl: i64, fp: i64, fl: i64, mask: i64) -> i64 effects { mem } {
+  let n = mem_get_i64(tbl, 0);
+  if n >= 1023 { return 0; }
+  let b = 1 + n * 3;
+  mem_set_i64(tbl, b + 0, fp);
+  mem_set_i64(tbl, b + 1, fl);
+  mem_set_i64(tbl, b + 2, mask);
+  mem_set_i64(tbl, 0, n + 1);
+  return 1;
+}
+
+pub fn smt_fn_attr_find(c: i64, tbl: i64, fp: i64, fl: i64) -> i64 effects { mem } {
+  if tbl == 0 { return -1; }
+  let s = cget(c, 0);
+  let n = mem_get_i64(tbl, 0);
+  let mut i = 0;
+  while i < n {
+    let b = 1 + i * 3;
+    if eq_slice(s, mem_get_i64(tbl, b), mem_get_i64(tbl, b + 1), fp, fl) {
+      return mem_get_i64(tbl, b + 2);
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+// `#[never_panics]` / `#[total]` 토큰 시퀀스 파싱 -> 성공 시 `]` 다음 인덱스 반환, 실패 시 -1
+pub fn smt_parse_attr_tok(c: i64, i: i64, end_ti: i64, out_mask: i64) -> i64 effects { mem } {
+  if i + 3 >= end_ti { return -1; }
+  if !(tk_kind(c, i) == 4 && tk_val(c, i) == '#' && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '[') { return -1; }
+  let s = cget(c, 0);
+  let mut m = 0;
+  let mut j = i + 2;
+  let mut bd = 1;
+  while j < end_ti && bd > 0 {
+    if tk_kind(c, j) == 4 && tk_val(c, j) == '[' { bd = bd + 1; }
+    else if tk_kind(c, j) == 4 && tk_val(c, j) == ']' { bd = bd - 1; }
+    else if bd == 1 && tk_kind(c, j) == 2 {
+      let ap = tk_pos(c, j); let al = tk_len(c, j);
+      if eq5(s, ap, al, 't', 'o', 't', 'a', 'l') { m = bit_or(m, 3); }
+      else if al == 12 && eq5(s, ap, 5, 'n', 'e', 'v', 'e', 'r') && ch_at(s, ap + 5) == '_' && eq6(s, ap + 6, 6, 'p', 'a', 'n', 'i', 'c', 's') {
+        m = bit_or(m, 1);
+      }
+    }
+    j = j + 1;
+  }
+  mem_set_i64(out_mask, 0, m);
+  return j;
+}
+
+pub fn smt_set_wit(c: i64, kind: i64, val: i64, req: i64, tok_i: i64) -> i64 effects { mem } {
+  let pos = tk_pos(c, tok_i);
+  cset(c, cslot_smt_wit_kind(), kind);
+  cset(c, cslot_smt_wit_val(), val);
+  cset(c, cslot_smt_wit_req(), req);
+  cset(c, cslot_smt_wit_line(), own_line_of(cget(c, 0), pos));
+  cset(c, 129, pos);
+  return 0;
+}
+
+pub fn smt_append_i64(b: i64, p0: i64, v: i64) -> i64 effects { mem } {
+  if v == -9223372036854775807 - 1 { return b_append_cstr(b, p0, "-9223372036854775808"); }
+  if v < 0 {
+    let p1 = b_ch(b, p0, '-');
+    return b_append_u64(b, p1, 0 - v);
+  }
+  return b_append_u64(b, p0, v);
+}
+
+// AI 진단용 컨텍스트 스냅샷: 실패 지점의 알려진 구간·락 사실을 JSON 배열 문자열로 기록
+pub fn smt_snapshot_facts(c: i64, env: i64) -> i64 effects { mem } {
+  if env == 0 { return 0; }
+  let mut fb = cget(c, cslot_smt_facts_buf());
+  if fb == 0 {
+    fb = mem_alloc(4096);
+    cset(c, cslot_smt_facts_buf(), fb);
+  }
+  let s = cget(c, 0);
+  let cnt = mem_get_i64(env, 0);
+  let mut p = b_ch(fb, 0, '[');
+  let mut emitted = 0;
+  let mut k = 0;
+  while k < cnt && k < 64 && emitted < 16 && p < 3700 {
+    let base = 1 + k * 11;
+    let np = mem_get_i64(env, base);
+    let nl = mem_get_i64(env, base + 1);
+    let hlo = mem_get_i64(env, base + 2);
+    let lo = mem_get_i64(env, base + 3);
+    let hhi = mem_get_i64(env, base + 4);
+    let hi = mem_get_i64(env, base + 5);
+    let nz = mem_get_i64(env, base + 6);
+    if nl > 0 && (hlo != 0 || hhi != 0 || nz != 0) {
+      if emitted > 0 { p = b_ch(fb, p, ','); }
+      p = b_ch(fb, p, '"');
+      p = b_append_json_esc(fb, p, s, np, nl);
+      if hlo != 0 && hhi != 0 {
+        p = b_append_cstr(fb, p, " in [");
+        p = smt_append_i64(fb, p, lo);
+        p = b_append_cstr(fb, p, ", ");
+        p = smt_append_i64(fb, p, hi);
+        p = b_ch(fb, p, ']');
+      } else if hlo != 0 {
+        p = b_append_cstr(fb, p, " >= ");
+        p = smt_append_i64(fb, p, lo);
+      } else if hhi != 0 {
+        p = b_append_cstr(fb, p, " <= ");
+        p = smt_append_i64(fb, p, hi);
+      } else {
+        p = b_append_cstr(fb, p, " != 0");
+      }
+      p = b_ch(fb, p, '"');
+      emitted = emitted + 1;
+    }
+    k = k + 1;
+  }
+  let ld = mem_get_i64(env, 900);
+  if ld > 0 && p < 3900 {
+    if emitted > 0 { p = b_ch(fb, p, ','); }
+    p = b_append_cstr(fb, p, "\"locks_held_top=");
+    p = smt_append_i64(fb, p, mem_get_i64(env, 900 + ld));
+    p = b_ch(fb, p, '"');
+  }
+  p = b_ch(fb, p, ']');
+  mem_set_u8(fb, p, 0);
+  return p;
+}
+
+// 계층 락(Leveled Lock) 정적 데드락 자유 검증기 (env[900]=depth, env[901..916]=보유 레벨 스택)
+pub fn smt_lock_acquire(c: i64, env: i64, lvl: i64, tok_i: i64) -> i64 effects { mem } {
+  let d = mem_get_i64(env, 900);
+  if d > 0 {
+    let top = mem_get_i64(env, 900 + d);
+    if lvl >= top { smt_set_wit(c, 5, lvl, top, tok_i); smt_snapshot_facts(c, env); return 89; }
+  }
+  if d >= 15 { smt_set_wit(c, 5, lvl, 15, tok_i); smt_snapshot_facts(c, env); return 89; }
+  mem_set_i64(env, 901 + d, lvl);
+  mem_set_i64(env, 900, d + 1);
+  return 0;
+}
+
+pub fn smt_lock_release(c: i64, env: i64, lvl: i64, tok_i: i64) -> i64 effects { mem } {
+  let d = mem_get_i64(env, 900);
+  let mut k = d - 1;
+  let mut hit = -1;
+  while k >= 0 && hit < 0 {
+    if mem_get_i64(env, 901 + k) == lvl { hit = k; }
+    k = k - 1;
+  }
+  if hit < 0 { smt_set_wit(c, 5, lvl, 0, tok_i); smt_snapshot_facts(c, env); return 89; }
+  let mut sh = hit;
+  while sh + 1 < d {
+    mem_set_i64(env, 901 + sh, mem_get_i64(env, 901 + sh + 1));
+    sh = sh + 1;
+  }
+  mem_set_i64(env, 900, d - 1);
+  return 0;
+}
+
+// `prove { clause1 && clause2 ... }` 정적 보조정리(Lemma) 엄격 증명기 (실패 시 ERR=77)
+pub fn smt_check_prove_block(c: i64, env: i64, ps: i64, pe: i64) -> i64 effects { mem } {
+  if ps >= pe { smt_set_wit(c, 4, 0, 0, ps); return 77; }
+  let op_and = '&' * 256 + '&';
+  let iv1 = mem_alloc(80);
+  let iv2 = mem_alloc(80);
+  let cbox = mem_alloc(8);
+  let dbox = mem_alloc(8);
+  let mut cur = ps;
+  while cur < pe {
+    // 최상위 `&&` 단위로 절 분할
+    let mut ce = cur;
+    let mut pd = 0;
+    while ce < pe {
+      if tk_kind(c, ce) == 4 {
+        let v = tk_val(c, ce);
+        if v == '(' || v == '[' { pd = pd + 1; }
+        else if v == ')' || v == ']' { if pd > 0 { pd = pd - 1; } }
+        else if pd == 0 && v == op_and { break; }
+      }
+      ce = ce + 1;
+    }
+    // 절 [cur, ce) 내부의 최상위 비교 연산자 탐색
+    let mut ci = -1;
+    let mut cop = 0;
+    pd = 0;
+    let mut t = cur;
+    while t < ce && ci < 0 {
+      if tk_kind(c, t) == 4 {
+        let v = tk_val(c, t);
+        if v == '(' || v == '[' { pd = pd + 1; }
+        else if v == ')' || v == ']' { if pd > 0 { pd = pd - 1; } }
+        else if pd == 0 {
+          let dc = smt_decode_cmp(v);
+          if dc != 0 { ci = t; cop = dc; }
+        }
+      }
+      t = t + 1;
+    }
+    let mut ok_c = 0;
+    let mut wit_v = 0;
+    let mut wit_r = 0;
+    if ci > cur && ci + 1 < ce {
+      let cnxt = smt_parse_const_tok(c, ci + 1, ce, cbox);
+      if cnxt == ce {
+        let rv = mem_get_i64(cbox, 0);
+        wit_r = rv;
+        smt_eval_expr(c, env, cur, ci, iv1);
+        ok_c = smt_req_proved(iv1, cop, rv);
+        if ok_c == 0 {
+          if mem_get_i64(iv1, 0) != 0 { wit_v = mem_get_i64(iv1, 1); }
+          else if mem_get_i64(iv1, 2) != 0 { wit_v = mem_get_i64(iv1, 3); }
+        }
+      } else {
+        smt_eval_expr(c, env, cur, ci, iv1);
+        smt_eval_expr(c, env, ci + 1, ce, iv2);
+        let l_hlo = mem_get_i64(iv1, 0); let l_lo = mem_get_i64(iv1, 1);
+        let l_hhi = mem_get_i64(iv1, 2); let l_hi = mem_get_i64(iv1, 3);
+        let r_hlo = mem_get_i64(iv2, 0); let r_lo = mem_get_i64(iv2, 1);
+        let r_hhi = mem_get_i64(iv2, 2); let r_hi = mem_get_i64(iv2, 3);
+        if cop == 1 && l_hhi != 0 && r_hlo != 0 && l_hi <= r_lo { ok_c = 1; }
+        else if cop == 2 && l_hhi != 0 && r_hlo != 0 && l_hi < r_lo { ok_c = 1; }
+        else if cop == 3 && l_hlo != 0 && r_hhi != 0 && l_lo >= r_hi { ok_c = 1; }
+        else if cop == 4 && l_hlo != 0 && r_hhi != 0 && l_lo > r_hi { ok_c = 1; }
+        else if cop == 5 && ((l_hhi != 0 && r_hlo != 0 && l_hi < r_lo) || (l_hlo != 0 && r_hhi != 0 && l_lo > r_hi)) { ok_c = 1; }
+        else if cop == 6 && l_hlo != 0 && l_hhi != 0 && r_hlo != 0 && r_hhi != 0 && l_lo == l_hi && r_lo == r_hi && l_lo == r_lo { ok_c = 1; }
+        // 차이 그래프(Difference-Graph) 기반 관계 증명 폴백
+        if ok_c == 0 && ci + 2 == ce && tk_kind(c, ci + 1) == 2 {
+          let e2 = smt_env_find(c, env, tk_pos(c, ci + 1), tk_len(c, ci + 1));
+          if e2 >= 0 {
+            if (cop == 1 || cop == 2) && smt_expr_diff_to_var(c, env, cur, ci, e2, 1, dbox) != 0 {
+              if (cop == 1 && mem_get_i64(dbox, 0) <= 0) || (cop == 2 && mem_get_i64(dbox, 0) <= -1) { ok_c = 1; }
+            } else if (cop == 3 || cop == 4) && smt_expr_diff_to_var(c, env, cur, ci, e2, 0, dbox) != 0 {
+              if (cop == 3 && mem_get_i64(dbox, 0) <= 0) || (cop == 4 && mem_get_i64(dbox, 0) <= -1) { ok_c = 1; }
+            } else if cop == 5 {
+              if (smt_expr_diff_to_var(c, env, cur, ci, e2, 1, dbox) != 0 && mem_get_i64(dbox, 0) <= -1)
+                || (smt_expr_diff_to_var(c, env, cur, ci, e2, 0, dbox) != 0 && mem_get_i64(dbox, 0) <= -1)
+              { ok_c = 1; }
+            } else if cop == 6 {
+              if smt_expr_diff_to_var(c, env, cur, ci, e2, 1, dbox) != 0 && mem_get_i64(dbox, 0) <= 0 {
+                if smt_expr_diff_to_var(c, env, cur, ci, e2, 0, dbox) != 0 && mem_get_i64(dbox, 0) <= 0 { ok_c = 1; }
+              }
+            }
+          }
+        }
+        wit_r = cop;
+      }
+    }
+    if ok_c == 0 {
+      smt_set_wit(c, 4, wit_v, wit_r, cur);
+      smt_snapshot_facts(c, env);
+      mem_free(iv1); mem_free(iv2); mem_free(cbox); mem_free(dbox);
+      return 77;
+    }
+    cur = ce + 1;
+  }
+  mem_free(iv1); mem_free(iv2); mem_free(cbox); mem_free(dbox);
+  smt_refine_cond(c, env, ps, pe, 0);
+  return 0;
+}
+
+// #[total] 루프 본문 내 변수 단조 변이 방향 판별: 0=불변, 1=엄격증가, -1=엄격감소, -2=비단조
+pub fn smt_body_mut_dir(c: i64, body_s: i64, body_e: i64, vp: i64, vl: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let mut dir = 0;
+  let mut t = body_s;
+  while t + 1 < body_e {
+    if tk_kind(c, t) == 2 && tk_kind(c, t + 1) == 4 && tk_val(c, t + 1) == '='
+      && eq_slice(s, tk_pos(c, t), tk_len(c, t), vp, vl)
+    {
+      let mut d1 = -2;
+      if t + 5 < body_e && tk_kind(c, t + 2) == 2 && eq_slice(s, tk_pos(c, t + 2), tk_len(c, t + 2), vp, vl)
+        && tk_kind(c, t + 3) == 4 && tk_kind(c, t + 4) == 1
+        && tk_kind(c, t + 5) == 4 && tk_val(c, t + 5) == ';'
+      {
+        let op = tk_val(c, t + 3);
+        let kv = tk_val(c, t + 4);
+        if op == '+' && kv > 0 { d1 = 1; }
+        else if op == '-' && kv > 0 { d1 = -1; }
+        else if op == '/' && kv >= 2 { d1 = -1; }
+      }
+      if d1 == -2 { return -2; }
+      if dir == 0 { dir = d1; }
+      else if dir != d1 { return -2; }
+    }
+    t = t + 1;
+  }
+  return dir;
+}
+
+// #[total] while 루프 종료성 증명 (decreases { ... } 또는 단조 유계 귀납)
+pub fn smt_check_while_total(c: i64, cond_s: i64, cond_e: i64, dec_s: i64, dec_e: i64, body_s: i64, body_e: i64) -> i64 effects { mem } {
+  // 1) 명시적 decreases { v } 또는 decreases { a - b }
+  if dec_s >= 0 && dec_e > dec_s {
+    if dec_s + 1 == dec_e && tk_kind(c, dec_s) == 2 {
+      if smt_body_mut_dir(c, body_s, body_e, tk_pos(c, dec_s), tk_len(c, dec_s)) == -1 { return 1; }
+      return 0;
+    }
+    if dec_s + 3 == dec_e && tk_kind(c, dec_s) == 2 && tk_kind(c, dec_s + 1) == 4 && tk_val(c, dec_s + 1) == '-' && tk_kind(c, dec_s + 2) == 2 {
+      let da = smt_body_mut_dir(c, body_s, body_e, tk_pos(c, dec_s), tk_len(c, dec_s));
+      let db = smt_body_mut_dir(c, body_s, body_e, tk_pos(c, dec_s + 2), tk_len(c, dec_s + 2));
+      if (da == -1 && (db == 0 || db == 1)) || (db == 1 && (da == 0 || da == -1)) { return 1; }
+      return 0;
+    }
+    return 0;
+  }
+  // 2) 암묵적 단조 유계 패턴: `v < b` / `v <= b` (v 엄격증가, b 불변) 또는 `v > b` / `v >= b` (v 엄격감소, b 불변)
+  let mut k = cond_s;
+  while k + 2 < cond_e {
+    if tk_kind(c, k) == 2 && tk_kind(c, k + 1) == 4 {
+      let cop = smt_decode_cmp(tk_val(c, k + 1));
+      if cop == 1 || cop == 2 || cop == 3 || cop == 4 {
+        let dv = smt_body_mut_dir(c, body_s, body_e, tk_pos(c, k), tk_len(c, k));
+        let mut b_ok = 0;
+        if tk_kind(c, k + 2) == 1 { b_ok = 1; }
+        else if tk_kind(c, k + 2) == 2 && smt_body_mut_dir(c, body_s, body_e, tk_pos(c, k + 2), tk_len(c, k + 2)) == 0 { b_ok = 1; }
+        if b_ok != 0 {
+          if (cop == 1 || cop == 2) && dv == 1 { return 1; }
+          if (cop == 3 || cop == 4) && dv == -1 { return 1; }
+        }
+      }
+    }
+    k = k + 1;
+  }
+  return 0;
+}
+
 pub fn smt_iv_top(iv: i64) -> i64 effects { mem } {
   mem_set_i64(iv, 0, 0); mem_set_i64(iv, 1, 0);
   mem_set_i64(iv, 2, 0); mem_set_i64(iv, 3, 0);
@@ -623,16 +980,27 @@ pub fn smt_req_proved(iv: i64, cop: i64, rv: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// 범위 [s_ti, e_ti) 내 모든 호출의 requires 사전조건 및 변수/식 0 나눗셈 검사
-pub fn smt_check_calls_and_divs_s(c: i64, env: i64, req_tbl: i64, s_ti: i64, e_ti: i64, strict: i64) -> i64 effects { mem } {
+// 범위 [s_ti, e_ti) 내 모든 호출의 requires 사전조건, 0 나눗셈(Proof->Opt 마킹), #[never_panics]/#[total], 계층 락(E89) 검사
+// vctx: [0]=req_tbl, [1]=fn_attr_tbl, [2]=cur_fn_attr, [3]=cur_fn_p, [4]=cur_fn_l, [5]=p_pos, [6]=p_len, [7]=pcnt, [8]=build_only, [9]=proved_extra
+pub fn smt_check_calls_and_divs_v(c: i64, env: i64, vctx: i64, s_ti: i64, e_ti: i64, strict: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
+  let req_tbl = mem_get_i64(vctx, 0);
+  let fn_attr_tbl = mem_get_i64(vctx, 1);
+  let cur_attr = mem_get_i64(vctx, 2);
+  let cur_fp = mem_get_i64(vctx, 3);
+  let cur_fl = mem_get_i64(vctx, 4);
+  let p_pos = mem_get_i64(vctx, 5);
+  let p_len = mem_get_i64(vctx, 6);
+  let pcnt = mem_get_i64(vctx, 7);
+  let build_only = mem_get_i64(vctx, 8);
   let rcnt = mem_get_i64(req_tbl, 0);
   let iv = mem_alloc(80);
   let ast = mem_alloc(64);
   let aen = mem_alloc(64);
+  let cbox_l = mem_alloc(8);
   let mut i = s_ti;
   while i < e_ti {
-    // 1) 변수/괄호식 0 나눗셈/나머지 탐지 (`/` 또는 `%` 우측 피연산자 구간 == [0, 0])
+    // 1) 변수/괄호식 0 나눗셈/나머지 탐지 + Proof->Optimization(d > 0 || d < -1) 비트 마킹
     if tk_kind(c, i) == 4 && (tk_val(c, i) == '/' || tk_val(c, i) == '%') && i + 1 < e_ti {
       let mut de = i + 2;
       if tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
@@ -652,61 +1020,151 @@ pub fn smt_check_calls_and_divs_s(c: i64, env: i64, req_tbl: i64, s_ti: i64, e_t
       let nz_d = mem_get_i64(iv, 4);
       let is_exact_zero = hlo_d != 0 && hhi_d != 0 && lo_d == 0 && hi_d == 0;
       let is_proved_nz = nz_d != 0 || (hlo_d != 0 && lo_d > 0) || (hhi_d != 0 && hi_d < 0);
-      if is_exact_zero || (strict != 0 && !is_proved_nz) {
-        cset(c, cslot_smt_wit_kind(), 1);
-        cset(c, cslot_smt_wit_val(), 0);
-        cset(c, cslot_smt_wit_req(), 1);
-        cset(c, cslot_smt_wit_line(), own_line_of(s, tk_pos(c, i)));
-        mem_free(iv); mem_free(ast); mem_free(aen);
+      let is_guard_free = (hlo_d != 0 && lo_d > 0) || (hhi_d != 0 && hi_d < -1);
+      if is_guard_free != 0 {
+        smt_proved_mark(c, i);
+      }
+      // #[never_panics]: 0 나눗셈 가능성 미증명 시 즉시 E75 차단
+      if bit_and(cur_attr, 1) != 0 && !is_proved_nz {
+        smt_set_wit(c, 6, 0, 1, i);
+        smt_snapshot_facts(c, env);
+        mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+        return 75;
+      }
+      if build_only == 0 && (is_exact_zero || (strict != 0 && !is_proved_nz)) {
+        smt_set_wit(c, 1, 0, 1, i);
+        smt_snapshot_facts(c, env);
+        mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
         return 71;
       }
     }
-    // 2) 호출 지점 requires 사전조건 검증 (ERR V=73)
-    if rcnt > 0 && tk_kind(c, i) == 2 && i + 1 < e_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
+    // 2) 함수 호출 지점 검증 (Leveled Lock E89, #[never_panics] E75, #[total] E76, requires E73)
+    if tk_kind(c, i) == 2 && i + 1 < e_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
       let cfp = tk_pos(c, i);
       let cfl = tk_len(c, i);
-      let mut has_req = 0;
-      let mut ri = 0;
-      while ri < rcnt {
-        let rb = 1 + ri * 5;
-        if eq_slice(s, mem_get_i64(req_tbl, rb), mem_get_i64(req_tbl, rb + 1), cfp, cfl) { has_req = 1; break; }
-        ri = ri + 1;
+      // 2a) Leveled Lock 정적 데드락 자유 검증: lock_acquire_level / lock_release_level
+      if cfl == 18 && eq4(s, cfp, 4, 'l', 'o', 'c', 'k') && ch_at(s, cfp + 4) == '_' {
+        let is_acq = eq7(s, cfp + 5, 7, 'a', 'c', 'q', 'u', 'i', 'r', 'e') && ch_at(s, cfp + 12) == '_' && eq5(s, cfp + 13, 5, 'l', 'e', 'v', 'e', 'l');
+        let is_rel = eq7(s, cfp + 5, 7, 'r', 'e', 'l', 'e', 'a', 's', 'e') && ch_at(s, cfp + 12) == '_' && eq5(s, cfp + 13, 5, 'l', 'e', 'v', 'e', 'l');
+        if is_acq != 0 || is_rel != 0 {
+          let ac_l = smt_split_args(c, i + 1, e_ti, ast, aen);
+          if ac_l < 2 || smt_parse_const_tok(c, mem_get_i64(ast, 1), mem_get_i64(aen, 1), cbox_l) != mem_get_i64(aen, 1) {
+            smt_set_wit(c, 5, -1, 0, i);
+            mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+            return 89;
+          }
+          let lvl_v = mem_get_i64(cbox_l, 0);
+          let mut lrc = 0;
+          if is_acq != 0 { lrc = smt_lock_acquire(c, env, lvl_v, i); }
+          else { lrc = smt_lock_release(c, env, lvl_v, i); }
+          if lrc != 0 {
+            mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+            return lrc;
+          }
+        }
       }
-      if has_req != 0 {
-        let ac = smt_split_args(c, i + 1, e_ti, ast, aen);
-        ri = 0;
-        while ri < rcnt {
-          let rb = 1 + ri * 5;
-          if eq_slice(s, mem_get_i64(req_tbl, rb), mem_get_i64(req_tbl, rb + 1), cfp, cfl) {
-            let pidx = mem_get_i64(req_tbl, rb + 2);
-            if pidx >= 0 && pidx < ac {
-              smt_eval_expr(c, env, mem_get_i64(ast, pidx), mem_get_i64(aen, pidx), iv);
-              let cop_r = mem_get_i64(req_tbl, rb + 3);
-              let rv_r = mem_get_i64(req_tbl, rb + 4);
-              if smt_req_violated(iv, cop_r, rv_r) != 0 || (strict != 0 && smt_req_proved(iv, cop_r, rv_r) == 0) {
-                // CEGAR 구체적 반례(Concrete Witness) 산출: 위반 경계값 추출
-                let mut wit_v = rv_r;
-                if cop_r == 1 && (mem_get_i64(iv, 2) == 0 || mem_get_i64(iv, 3) > rv_r) { wit_v = rv_r + 1; }
-                else if cop_r == 3 && (mem_get_i64(iv, 0) == 0 || mem_get_i64(iv, 1) < rv_r) { wit_v = rv_r - 1; }
-                else if cop_r == 4 && mem_get_i64(iv, 0) != 0 && mem_get_i64(iv, 1) <= rv_r { wit_v = mem_get_i64(iv, 1); }
-                else if cop_r == 2 && mem_get_i64(iv, 2) != 0 && mem_get_i64(iv, 3) >= rv_r { wit_v = mem_get_i64(iv, 3); }
-                cset(c, cslot_smt_wit_kind(), 3);
-                cset(c, cslot_smt_wit_val(), wit_v);
-                cset(c, cslot_smt_wit_req(), rv_r);
-                cset(c, cslot_smt_wit_line(), own_line_of(s, tk_pos(c, i)));
-                mem_free(iv); mem_free(ast); mem_free(aen);
-                return 73;
+      // 2b) #[never_panics] / #[total] 호출 규약 검사
+      if bit_and(cur_attr, 1) != 0 {
+        if eq5(s, cfp, cfl, 'p', 'a', 'n', 'i', 'c') || eq6(s, cfp, cfl, 'a', 's', 's', 'e', 'r', 't') {
+          smt_set_wit(c, 6, 0, 0, i);
+          mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+          return 75;
+        }
+        let is_self_c = cur_fl > 0 && eq_slice(s, cfp, cfl, cur_fp, cur_fl);
+        if is_self_c != 0 {
+          if bit_and(cur_attr, 2) != 0 {
+            let ac_r = smt_split_args(c, i + 1, e_ti, ast, aen);
+            let mut dec_ok = 0;
+            let mut ai_r = 0;
+            while ai_r < ac_r && ai_r < pcnt && dec_ok == 0 {
+              let a_s = mem_get_i64(ast, ai_r);
+              let a_e = mem_get_i64(aen, ai_r);
+              if a_s + 3 == a_e && tk_kind(c, a_s) == 2 && tk_kind(c, a_s + 1) == 4 && tk_kind(c, a_s + 2) == 1
+                && eq_slice(s, tk_pos(c, a_s), tk_len(c, a_s), mem_get_i64(p_pos, ai_r), mem_get_i64(p_len, ai_r))
+              {
+                let rop = tk_val(c, a_s + 1); let rkv = tk_val(c, a_s + 2);
+                if (rop == '-' && rkv > 0) || (rop == '/' && rkv >= 2) { dec_ok = 1; }
               }
+              ai_r = ai_r + 1;
+            }
+            if dec_ok == 0 {
+              smt_set_wit(c, 7, 0, 1, i);
+              mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+              return 76;
             }
           }
+        } else {
+          let cal_attr = smt_fn_attr_find(c, fn_attr_tbl, cfp, cfl);
+          if cal_attr >= 0 {
+            if bit_and(cal_attr, 1) == 0 {
+              smt_set_wit(c, 6, 0, 1, i);
+              mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+              return 75;
+            }
+            if bit_and(cur_attr, 2) != 0 && bit_and(cal_attr, 2) == 0 {
+              smt_set_wit(c, 7, 0, 2, i);
+              mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+              return 76;
+            }
+          }
+        }
+      }
+      // 2c) 호출 지점 requires 사전조건 검증 (ERR V=73)
+      if build_only == 0 && rcnt > 0 {
+        let mut has_req = 0;
+        let mut ri = 0;
+        while ri < rcnt {
+          let rb = 1 + ri * 5;
+          if eq_slice(s, mem_get_i64(req_tbl, rb), mem_get_i64(req_tbl, rb + 1), cfp, cfl) { has_req = 1; break; }
           ri = ri + 1;
+        }
+        if has_req != 0 {
+          let ac = smt_split_args(c, i + 1, e_ti, ast, aen);
+          ri = 0;
+          while ri < rcnt {
+            let rb = 1 + ri * 5;
+            if eq_slice(s, mem_get_i64(req_tbl, rb), mem_get_i64(req_tbl, rb + 1), cfp, cfl) {
+              let pidx = mem_get_i64(req_tbl, rb + 2);
+              if pidx >= 0 && pidx < ac {
+                smt_eval_expr(c, env, mem_get_i64(ast, pidx), mem_get_i64(aen, pidx), iv);
+                let cop_r = mem_get_i64(req_tbl, rb + 3);
+                let rv_r = mem_get_i64(req_tbl, rb + 4);
+                if smt_req_violated(iv, cop_r, rv_r) != 0 || (strict != 0 && smt_req_proved(iv, cop_r, rv_r) == 0) {
+                  let mut wit_v = rv_r;
+                  if cop_r == 1 && (mem_get_i64(iv, 2) == 0 || mem_get_i64(iv, 3) > rv_r) { wit_v = rv_r + 1; }
+                  else if cop_r == 3 && (mem_get_i64(iv, 0) == 0 || mem_get_i64(iv, 1) < rv_r) { wit_v = rv_r - 1; }
+                  else if cop_r == 4 && mem_get_i64(iv, 0) != 0 && mem_get_i64(iv, 1) <= rv_r { wit_v = mem_get_i64(iv, 1); }
+                  else if cop_r == 2 && mem_get_i64(iv, 2) != 0 && mem_get_i64(iv, 3) >= rv_r { wit_v = mem_get_i64(iv, 3); }
+                  cset(c, cslot_smt_wit_kind(), 3);
+                  cset(c, cslot_smt_wit_val(), wit_v);
+                  cset(c, cslot_smt_wit_req(), rv_r);
+                  cset(c, cslot_smt_wit_line(), own_line_of(s, tk_pos(c, i)));
+                  cset(c, 129, tk_pos(c, i));
+                  smt_snapshot_facts(c, env);
+                  mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
+                  return 73;
+                }
+              }
+            }
+            ri = ri + 1;
+          }
         }
       }
     }
     i = i + 1;
   }
-  mem_free(iv); mem_free(ast); mem_free(aen);
+  mem_free(iv); mem_free(ast); mem_free(aen); mem_free(cbox_l);
   return 0;
+}
+
+pub fn smt_check_calls_and_divs_s(c: i64, env: i64, req_tbl: i64, s_ti: i64, e_ti: i64, strict: i64) -> i64 effects { mem } {
+  let vctx = mem_alloc(80);
+  mem_set_i64(vctx, 0, req_tbl);
+  let mut k = 1;
+  while k < 10 { mem_set_i64(vctx, k, 0); k = k + 1; }
+  let rc = smt_check_calls_and_divs_v(c, env, vctx, s_ti, e_ti, strict);
+  mem_free(vctx);
+  return rc;
 }
 
 pub fn smt_check_calls_and_divs(c: i64, env: i64, req_tbl: i64, s_ti: i64, e_ti: i64) -> i64 effects { mem } {
@@ -740,6 +1198,14 @@ pub fn smt_env_copy(dst: i64, src: i64) -> i64 effects { mem } {
   while e < etot {
     mem_set_i64(dst, 706 + e, mem_get_i64(src, 706 + e));
     e = e + 1;
+  }
+  // 계층 락 스택 복사 (env[900..916])
+  let ld = mem_get_i64(src, 900);
+  mem_set_i64(dst, 900, ld);
+  let mut li = 0;
+  while li < ld && li < 16 {
+    mem_set_i64(dst, 901 + li, mem_get_i64(src, 901 + li));
+    li = li + 1;
   }
   return 0;
 }
@@ -795,6 +1261,21 @@ pub fn smt_env_join(dst: i64, a: i64, b: i64, base_cnt: i64) -> i64 effects { me
     ea = ea + 1;
   }
   mem_free(qbox);
+  // 계층 락 스택 보수적 합류: 더 낮은(엄격한) 상단 레벨을 가진 쪽 선택
+  let da = mem_get_i64(a, 900);
+  let db = mem_get_i64(b, 900);
+  let mut pick = a;
+  let mut dp = da;
+  if db > 0 && (da == 0 || mem_get_i64(b, 900 + db) < mem_get_i64(a, 900 + da)) {
+    pick = b;
+    dp = db;
+  }
+  mem_set_i64(dst, 900, dp);
+  let mut lj = 0;
+  while lj < dp && lj < 16 {
+    mem_set_i64(dst, 901 + lj, mem_get_i64(pick, 901 + lj));
+    lj = lj + 1;
+  }
   return 0;
 }
 
@@ -1040,11 +1521,11 @@ pub fn smt_widen_loop_muts(c: i64, env: i64, start_ti: i64, end_ti: i64) -> i64 
 }
 
 // if ... { ... } [else if ... | else { ... }] 재귀 합류 검증 (else if 체인 then_env 유실 방지)
-pub fn smt_verify_if_chain(c: i64, env: i64, req_tbl: i64, if_ti: i64, bend: i64, ens_box: i64, strict: i64, ok_box: i64, out_after: i64) -> i64 effects { mem } {
+pub fn smt_verify_if_chain(c: i64, env: i64, vctx: i64, if_ti: i64, bend: i64, ens_box: i64, strict: i64, ok_box: i64, out_after: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
   let mut lb = if_ti + 1;
   while lb < bend && !(tk_kind(c, lb) == 4 && tk_val(c, lb) == '{') { lb = lb + 1; }
-  let crc = smt_check_calls_and_divs_s(c, env, req_tbl, if_ti + 1, lb, strict);
+  let crc = smt_check_calls_and_divs_v(c, env, vctx, if_ti + 1, lb, strict);
   if crc != 0 { return crc; }
   if lb >= bend || !(tk_kind(c, lb) == 4 && tk_val(c, lb) == '{') {
     mem_set_i64(out_after, 0, lb);
@@ -1056,7 +1537,7 @@ pub fn smt_verify_if_chain(c: i64, env: i64, req_tbl: i64, if_ti: i64, bend: i64
   let then_env = mem_alloc(8192);
   smt_env_copy(pre_env, env);
   smt_refine_cond(c, env, if_ti + 1, lb, 0);
-  let trc = smt_verify_block(c, env, req_tbl, lb + 1, tb_end, ens_box, strict, ok_box);
+  let trc = smt_verify_block(c, env, vctx, lb + 1, tb_end, ens_box, strict, ok_box);
   if trc != 0 { mem_free(pre_env); mem_free(then_env); return trc; }
   smt_env_copy(then_env, env);
   let then_ret = smt_block_ends_return(c, lb, tb_end);
@@ -1067,7 +1548,7 @@ pub fn smt_verify_if_chain(c: i64, env: i64, req_tbl: i64, if_ti: i64, bend: i64
     smt_refine_cond(c, env, if_ti + 1, lb, 1);
     if ej < bend && tk_kind(c, ej) == 4 && tk_val(c, ej) == '{' {
       let eb_end = oc_find_rbrace(c, ej, bend);
-      let erc = smt_verify_block(c, env, req_tbl, ej + 1, eb_end, ens_box, strict, ok_box);
+      let erc = smt_verify_block(c, env, vctx, ej + 1, eb_end, ens_box, strict, ok_box);
       if erc != 0 { mem_free(pre_env); mem_free(then_env); return erc; }
       let else_ret = smt_block_ends_return(c, ej, eb_end);
       if then_ret == 0 && else_ret == 0 {
@@ -1081,7 +1562,7 @@ pub fn smt_verify_if_chain(c: i64, env: i64, req_tbl: i64, if_ti: i64, bend: i64
       after_if = eb_end + 1;
     } else if ej < bend && tk_kind(c, ej) == 2 && eq2(s, tk_pos(c, ej), tk_len(c, ej), 'i', 'f') {
       let sub_after = mem_alloc(8);
-      let src_rc = smt_verify_if_chain(c, env, req_tbl, ej, bend, ens_box, strict, ok_box, sub_after);
+      let src_rc = smt_verify_if_chain(c, env, vctx, ej, bend, ens_box, strict, ok_box, sub_after);
       after_if = mem_get_i64(sub_after, 0);
       mem_free(sub_after);
       if src_rc != 0 { mem_free(pre_env); mem_free(then_env); return src_rc; }
@@ -1097,7 +1578,8 @@ pub fn smt_verify_if_chain(c: i64, env: i64, req_tbl: i64, if_ti: i64, bend: i64
     if then_ret != 0 {
       smt_refine_cond(c, env, if_ti + 1, lb, 1);
     } else {
-      let joined = mem_alloc(6400);
+      smt_refine_cond(c, pre_env, if_ti + 1, lb, 1);
+      let joined = mem_alloc(8192);
       smt_env_join(joined, pre_env, then_env, base_cnt);
       smt_env_copy(env, joined);
       mem_free(joined);
@@ -1108,11 +1590,41 @@ pub fn smt_verify_if_chain(c: i64, env: i64, req_tbl: i64, if_ti: i64, bend: i64
   return 0;
 }
 
-pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64, ens_box: i64, strict: i64, ok_box: i64) -> i64 effects { mem } {
+pub fn smt_verify_block(c: i64, env: i64, vctx: i64, start_ti: i64, bend: i64, ens_box: i64, strict: i64, ok_box: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
+  let cur_attr = mem_get_i64(vctx, 2);
+  let build_only = mem_get_i64(vctx, 8);
   let iv = mem_alloc(80);
   let mut k = start_ti;
   while k < bend {
+    // 0) prove { ... }[;] 정적 보조정리 검증 및 env 강화 (E77)
+    if tk_kind(c, k) == 2 && eq5(s, tk_pos(c, k), tk_len(c, k), 'p', 'r', 'o', 'v', 'e')
+      && k + 1 < bend && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '{'
+    {
+      let pb_end = oc_find_rbrace(c, k + 1, bend);
+      let prc = smt_check_prove_block(c, env, k + 2, pb_end);
+      if prc != 0 { mem_free(iv); return prc; }
+      let pex = mem_get_i64(vctx, 9);
+      if pex != 0 { mem_set_i64(pex, 0, mem_get_i64(pex, 0) + 1); }
+      k = pb_end + 1;
+      if k < bend && tk_kind(c, k) == 4 && tk_val(c, k) == ';' { k = k + 1; }
+      continue;
+    }
+    // 0b) loop { ... }: #[total] 함수 내 무한 루프 원천 차단 (E76)
+    if tk_kind(c, k) == 2 && eq4(s, tk_pos(c, k), tk_len(c, k), 'l', 'o', 'o', 'p')
+      && k + 1 < bend && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '{'
+    {
+      if bit_and(cur_attr, 2) != 0 {
+        smt_set_wit(c, 7, 0, 1, k);
+        mem_free(iv);
+        return 76;
+      }
+      let lb_end = oc_find_rbrace(c, k + 1, bend);
+      let lrc = smt_verify_block(c, env, vctx, k + 2, lb_end, ens_box, strict, ok_box);
+      if lrc != 0 { mem_free(iv); return lrc; }
+      k = lb_end + 1;
+      continue;
+    }
     // 1) let [own] [mut] v [: T] = expr;
     if tk_kind(c, k) == 2 && eq3(s, tk_pos(c, k), tk_len(c, k), 'l', 'e', 't') {
       let mut p = k + 1;
@@ -1123,7 +1635,7 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
         while p < bend && !(tk_kind(c, p) == 4 && (tk_val(c, p) == '=' || tk_val(c, p) == ';')) { p = p + 1; }
         let semi = oc_find_semi(c, p, bend);
         if p < semi && tk_val(c, p) == '=' {
-          let crc = smt_check_calls_and_divs_s(c, env, req_tbl, p + 1, semi, strict);
+          let crc = smt_check_calls_and_divs_v(c, env, vctx, p + 1, semi, strict);
           if crc != 0 { mem_free(iv); return crc; }
           smt_eval_expr(c, env, p + 1, semi, iv);
           smt_env_set(c, env, vp, vl, iv);
@@ -1136,20 +1648,22 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
     // 2) if cond { then } [else if ... | else { ... }] 경로 민감 구간 정밀화
     if tk_kind(c, k) == 2 && eq2(s, tk_pos(c, k), tk_len(c, k), 'i', 'f') {
       let after_box = mem_alloc(8);
-      let irc = smt_verify_if_chain(c, env, req_tbl, k, bend, ens_box, strict, ok_box, after_box);
+      let irc = smt_verify_if_chain(c, env, vctx, k, bend, ens_box, strict, ok_box, after_box);
       let nxt_if = mem_get_i64(after_box, 0);
       mem_free(after_box);
       if irc != 0 { mem_free(iv); return irc; }
       k = nxt_if;
       continue;
     }
-    // 2b) while / for 루프: 조건 검사 + invariant { ... } 기저/귀납 검증 + 본문 변이 와이드닝
+    // 2b) while / for 루프: 조건 검사 + invariant/decreases 검증 + 본문 변이 와이드닝
     if tk_kind(c, k) == 2 && (eq5(s, tk_pos(c, k), tk_len(c, k), 'w', 'h', 'i', 'l', 'e') || eq3(s, tk_pos(c, k), tk_len(c, k), 'f', 'o', 'r')) {
       let is_for_lp = eq3(s, tk_pos(c, k), tk_len(c, k), 'f', 'o', 'r');
       let mut jw = k + 1;
       let mut cond_end = -1;
       let mut inv_s = -1;
       let mut inv_e = -1;
+      let mut dec_s = -1;
+      let mut dec_e = -1;
       while jw < bend && !(tk_kind(c, jw) == 4 && tk_val(c, jw) == '{') {
         if tk_kind(c, jw) == 2 && tk_len(c, jw) == 9 && eq4(s, tk_pos(c, jw), 4, 'i', 'n', 'v', 'a') {
           if cond_end < 0 { cond_end = jw; }
@@ -1161,14 +1675,32 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
             jw = ib_end + 1;
             continue;
           }
+        } else if tk_kind(c, jw) == 2 && tk_len(c, jw) == 9 && eq4(s, tk_pos(c, jw), 4, 'd', 'e', 'c', 'r') {
+          if cond_end < 0 { cond_end = jw; }
+          jw = jw + 1;
+          if jw < bend && tk_kind(c, jw) == 4 && tk_val(c, jw) == '{' {
+            let db_end = oc_find_rbrace(c, jw, bend);
+            dec_s = jw + 1;
+            dec_e = db_end;
+            jw = db_end + 1;
+            continue;
+          }
         }
         jw = jw + 1;
       }
       if cond_end < 0 { cond_end = jw; }
       if jw < bend && tk_kind(c, jw) == 4 && tk_val(c, jw) == '{' {
         let wb_end = oc_find_rbrace(c, jw, bend);
+        // #[total] while 루프 종료성 증명 (E76)
+        if is_for_lp == 0 && bit_and(cur_attr, 2) != 0 {
+          if smt_check_while_total(c, k + 1, cond_end, dec_s, dec_e, jw + 1, wb_end) == 0 {
+            smt_set_wit(c, 7, 0, 1, k);
+            mem_free(iv);
+            return 76;
+          }
+        }
         // 기저(Base Case): 루프 진입 전 불변식 검증
-        if inv_s >= 0 && inv_e > inv_s {
+        if build_only == 0 && inv_s >= 0 && inv_e > inv_s {
           let irc0 = smt_check_invariant(c, env, inv_s, inv_e, strict);
           if irc0 != 0 { mem_free(iv); return irc0; }
         }
@@ -1184,11 +1716,11 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
           smt_iv_top(iv);
           smt_env_set(c, env, tk_pos(c, k + 1), tk_len(c, k + 1), iv);
         }
-        let crc_w = smt_check_calls_and_divs_s(c, env, req_tbl, k + 1, cond_end, strict);
+        let crc_w = smt_check_calls_and_divs_v(c, env, vctx, k + 1, cond_end, strict);
         if crc_w != 0 { mem_free(iv); return crc_w; }
         let post_env = mem_alloc(8192);
         smt_env_copy(post_env, env);
-        let wrc = smt_verify_block(c, env, req_tbl, jw + 1, wb_end, ens_box, strict, ok_box);
+        let wrc = smt_verify_block(c, env, vctx, jw + 1, wb_end, ens_box, strict, ok_box);
         if wrc != 0 { mem_free(post_env); mem_free(iv); return wrc; }
         let joined_w = mem_alloc(8192);
         smt_env_join(joined_w, post_env, env, base_cnt_w);
@@ -1206,7 +1738,7 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
     if tk_kind(c, k) == 2 && k + 1 < bend && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '=' {
       let vp = tk_pos(c, k); let vl = tk_len(c, k);
       let semi = oc_find_semi(c, k + 2, bend);
-      let crc = smt_check_calls_and_divs_s(c, env, req_tbl, k + 2, semi, strict);
+      let crc = smt_check_calls_and_divs_v(c, env, vctx, k + 2, semi, strict);
       if crc != 0 { mem_free(iv); return crc; }
       smt_eval_expr(c, env, k + 2, semi, iv);
       smt_env_set(c, env, vp, vl, iv);
@@ -1217,11 +1749,11 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
     // 4) return expr;
     if tk_kind(c, k) == 2 && eq6(s, tk_pos(c, k), tk_len(c, k), 'r', 'e', 't', 'u', 'r', 'n') {
       let semi = oc_find_semi(c, k + 1, bend);
-      let crc = smt_check_calls_and_divs_s(c, env, req_tbl, k + 1, semi, strict);
+      let crc = smt_check_calls_and_divs_v(c, env, vctx, k + 1, semi, strict);
       if crc != 0 { mem_free(iv); return crc; }
       let ens_has_upper = mem_get_i64(ens_box, 0);
       let ens_has_lower = mem_get_i64(ens_box, 5);
-      if ens_has_upper != 0 || ens_has_lower != 0 {
+      if build_only == 0 && (ens_has_upper != 0 || ens_has_lower != 0) {
         smt_eval_expr(c, env, k + 1, semi, iv);
         let hlo = mem_get_i64(iv, 0); let lo = mem_get_i64(iv, 1);
         let hhi = mem_get_i64(iv, 2); let hi = mem_get_i64(iv, 3);
@@ -1295,7 +1827,7 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
     while nxt_k < bend && !(tk_kind(c, nxt_k) == 4 && (tk_val(c, nxt_k) == ';' || tk_val(c, nxt_k) == '{' || tk_val(c, nxt_k) == '}')) {
       nxt_k = nxt_k + 1;
     }
-    let crc = smt_check_calls_and_divs_s(c, env, req_tbl, k, nxt_k, strict);
+    let crc = smt_check_calls_and_divs_v(c, env, vctx, k, nxt_k, strict);
     if crc != 0 { mem_free(iv); return crc; }
     if nxt_k > k { k = nxt_k; } else { k = k + 1; }
   }
@@ -1303,21 +1835,45 @@ pub fn smt_verify_block(c: i64, env: i64, req_tbl: i64, start_ti: i64, bend: i64
   return 0;
 }
 
-pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 effects { mem } {
+pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict_in: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
   let tcnt = cget(c, 6);
+  let mut strict = strict_in;
+  let mut build_only = 0;
+  if strict_in < 0 { strict = 0; build_only = 1; }
+  smt_proved_init(c);
+  if cget(c, cslot_smt_facts_buf()) != 0 { mem_set_u8(cget(c, cslot_smt_facts_buf()), 0, 0); }
+
   let req_tbl = mem_alloc(12800);
   mem_set_i64(req_tbl, 0, 0);
+  let fn_attr_tbl = mem_alloc(24600);
+  mem_set_i64(fn_attr_tbl, 0, 0);
   let cbox = mem_alloc(8);
+  let abox = mem_alloc(8);
 
-  // Pass 1: 모든 함수의 파라미터 목록 및 requires { ... } 사전조건 수집
+  // Pass 1: 모든 함수의 속성(#[never_panics]/#[total]), 파라미터 목록 및 requires { ... } 사전조건 수집
   let p_pos = mem_alloc(128);
   let p_len = mem_alloc(128);
+  let mut pending_attr = 0;
   let mut i = 0;
   while i < tcnt {
+    if tk_kind(c, i) == 4 && tk_val(c, i) == '#' && i + 1 < tcnt && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '[' {
+      let anxt = smt_parse_attr_tok(c, i, tcnt, abox);
+      if anxt > i {
+        pending_attr = bit_or(pending_attr, mem_get_i64(abox, 0));
+        i = anxt;
+        continue;
+      }
+    }
+    if tk_kind(c, i) == 2 && eq3(s, tk_pos(c, i), tk_len(c, i), 'p', 'u', 'b') {
+      i = i + 1;
+      continue;
+    }
     if tk_kind(c, i) == 2 && eq2(s, tk_pos(c, i), tk_len(c, i), 'f', 'n') && i + 1 < tcnt && tk_kind(c, i + 1) == 2 {
       let fn_p = tk_pos(c, i + 1);
       let fn_l = tk_len(c, i + 1);
+      smt_fn_attr_add(fn_attr_tbl, fn_p, fn_l, pending_attr);
+      pending_attr = 0;
       let mut j = i + 2;
       while j < tcnt && !(tk_kind(c, j) == 4 && tk_val(c, j) == '(') && !(tk_kind(c, j) == 4 && tk_val(c, j) == ';') { j = j + 1; }
       let mut pcnt = 0;
@@ -1374,21 +1930,48 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
           j = j + 1;
         }
       }
-      i = j + 1;
+      if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+        i = oc_find_rbrace(c, j, tcnt) + 1;
+      } else {
+        i = j + 1;
+      }
     } else {
+      pending_attr = 0;
       i = i + 1;
     }
   }
 
-  // Pass 2: 각 함수 본문 검증 (파라미터 requires 주입 -> 지역변수 구간 전파 -> 호출/나눗셈 검사 -> ensures 검증)
+  // Pass 2: 각 함수 본문 검증 (파라미터 requires 주입 -> 지역변수 구간 전파 -> prove/호출/나눗셈/락/총체성 검사 -> ensures 검증)
   let env = mem_alloc(8192);
   let iv = mem_alloc(80);
+  let vctx = mem_alloc(80);
+  let proved_extra = mem_alloc(8);
+  mem_set_i64(proved_extra, 0, 0);
   let mut proved = 0;
+  pending_attr = 0;
   i = 0;
   while i < tcnt {
+    if tk_kind(c, i) == 4 && tk_val(c, i) == '#' && i + 1 < tcnt && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '[' {
+      let anxt = smt_parse_attr_tok(c, i, tcnt, abox);
+      if anxt > i {
+        pending_attr = bit_or(pending_attr, mem_get_i64(abox, 0));
+        i = anxt;
+        continue;
+      }
+    }
+    if tk_kind(c, i) == 2 && eq3(s, tk_pos(c, i), tk_len(c, i), 'p', 'u', 'b') {
+      i = i + 1;
+      continue;
+    }
     if tk_kind(c, i) == 2 && eq2(s, tk_pos(c, i), tk_len(c, i), 'f', 'n') && i + 1 < tcnt && tk_kind(c, i + 1) == 2 {
+      let cur_fn_p = tk_pos(c, i + 1);
+      let cur_fn_l = tk_len(c, i + 1);
+      let cur_fn_attr = pending_attr;
+      pending_attr = 0;
       mem_set_i64(env, 0, 0);
       mem_set_i64(env, 705, 0);
+      mem_set_i64(env, 900, 0);
+      let mut pcnt2 = 0;
       let mut j = i + 2;
       while j < tcnt && !(tk_kind(c, j) == 4 && tk_val(c, j) == '(') && !(tk_kind(c, j) == 4 && tk_val(c, j) == ';') { j = j + 1; }
       if j < tcnt && tk_val(c, j) == '(' {
@@ -1397,6 +1980,11 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
           if tk_kind(c, j) == 2 && j + 1 < tcnt && tk_kind(c, j + 1) == 4 && tk_val(c, j + 1) == ':' {
             smt_iv_top(iv);
             smt_env_set(c, env, tk_pos(c, j), tk_len(c, j), iv);
+            if pcnt2 < 16 {
+              mem_set_i64(p_pos, pcnt2, tk_pos(c, j));
+              mem_set_i64(p_len, pcnt2, tk_len(c, j));
+              pcnt2 = pcnt2 + 1;
+            }
             j = j + 2;
             while j < tcnt && !(tk_kind(c, j) == 4 && (tk_val(c, j) == ',' || tk_val(c, j) == ')')) { j = j + 1; }
           } else {
@@ -1410,6 +1998,8 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
       let mut ens_has_lower = 0; let mut ens_lower_is_const = 0; let mut ens_lower_val = 0;
       let mut ens_lower_p = 0; let mut ens_lower_l = 0; let mut ens_lower_strict = 0;
       let mut ens_unparsed = 0;
+      let mut total_bad_eff = 0;
+      let mut total_bad_ti = i;
 
       while j < tcnt && !(tk_kind(c, j) == 4 && tk_val(c, j) == '{') && !(tk_kind(c, j) == 4 && tk_val(c, j) == ';') {
         if tk_kind(c, j) == 2 && tk_len(c, j) == 8 && eq4(s, tk_pos(c, j), 4, 'r', 'e', 'q', 'u') {
@@ -1520,10 +2110,36 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
           }
         } else if tk_kind(c, j) == 2 && eq7(s, tk_pos(c, j), tk_len(c, j), 'e', 'f', 'f', 'e', 'c', 't', 's') {
           j = j + 1;
-          if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' { j = oc_find_rbrace(c, j, tcnt) + 1; }
+          if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+            let rb = oc_find_rbrace(c, j, tcnt);
+            if bit_and(cur_fn_attr, 2) != 0 {
+              let mut ek = j + 1;
+              while ek < rb {
+                if tk_kind(c, ek) == 2 {
+                  let ep = tk_pos(c, ek); let el = tk_len(c, ek);
+                  if eq2(s, ep, el, 'i', 'o') || eq5(s, ep, el, 's', 'h', 'e', 'l', 'l') || eq3(s, ep, el, 'f', 'f', 'i')
+                    || eq7(s, ep, el, 'f', 's', '_', 'r', 'e', 'a', 'd')
+                    || (el == 8 && eq3(s, ep, 3, 'f', 's', '_') && eq5(s, ep + 3, 5, 'w', 'r', 'i', 't', 'e'))
+                  {
+                    total_bad_eff = 1;
+                    total_bad_ti = ek;
+                  }
+                }
+                ek = ek + 1;
+              }
+            }
+            j = rb + 1;
+          }
         } else {
           j = j + 1;
         }
+      }
+
+      if total_bad_eff != 0 {
+        smt_set_wit(c, 7, 0, 0, total_bad_ti);
+        mem_free(req_tbl); mem_free(fn_attr_tbl); mem_free(cbox); mem_free(abox);
+        mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv); mem_free(vctx); mem_free(proved_extra);
+        return 76;
       }
 
       if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
@@ -1540,14 +2156,25 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
         if (ens_has_upper != 0 || ens_has_lower != 0) && smt_block_ends_return(c, j, bend) == 0 {
           if strict != 0 { mem_set_i64(ok_box, 0, 0); }
         }
-        let brc = smt_verify_block(c, env, req_tbl, j + 1, bend, ens_box, strict, ok_box);
+        mem_set_i64(vctx, 0, req_tbl);
+        mem_set_i64(vctx, 1, fn_attr_tbl);
+        mem_set_i64(vctx, 2, cur_fn_attr);
+        mem_set_i64(vctx, 3, cur_fn_p);
+        mem_set_i64(vctx, 4, cur_fn_l);
+        mem_set_i64(vctx, 5, p_pos);
+        mem_set_i64(vctx, 6, p_len);
+        mem_set_i64(vctx, 7, pcnt2);
+        mem_set_i64(vctx, 8, build_only);
+        mem_set_i64(vctx, 9, proved_extra);
+        let brc = smt_verify_block(c, env, vctx, j + 1, bend, ens_box, strict, ok_box);
         let ok_fn = mem_get_i64(ok_box, 0);
         mem_free(ens_box); mem_free(ok_box);
         if brc != 0 {
-          mem_free(req_tbl); mem_free(cbox); mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv);
+          mem_free(req_tbl); mem_free(fn_attr_tbl); mem_free(cbox); mem_free(abox);
+          mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv); mem_free(vctx); mem_free(proved_extra);
           return brc;
         }
-        if ok_fn == 0 {
+        if build_only == 0 && ok_fn == 0 {
           let mut ew = 0;
           let mut er = 0;
           if ens_has_lower != 0 && ens_lower_is_const != 0 { ew = ens_lower_val - 1; er = ens_lower_val; }
@@ -1556,7 +2183,10 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
           cset(c, cslot_smt_wit_val(), ew);
           cset(c, cslot_smt_wit_req(), er);
           cset(c, cslot_smt_wit_line(), own_line_of(s, tk_pos(c, i)));
-          mem_free(req_tbl); mem_free(cbox); mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv);
+          cset(c, 129, tk_pos(c, i));
+          smt_snapshot_facts(c, env);
+          mem_free(req_tbl); mem_free(fn_attr_tbl); mem_free(cbox); mem_free(abox);
+          mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv); mem_free(vctx); mem_free(proved_extra);
           return 72;
         }
         if ens_has_upper != 0 || ens_has_lower != 0 { proved = proved + 1; }
@@ -1565,10 +2195,13 @@ pub fn smt_verify_contracts_strict(c: i64, proved_out: i64, strict: i64) -> i64 
         i = j + 1;
       }
     } else {
+      pending_attr = 0;
       i = i + 1;
     }
   }
-  mem_free(req_tbl); mem_free(cbox); mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv);
+  proved = proved + mem_get_i64(proved_extra, 0);
+  mem_free(req_tbl); mem_free(fn_attr_tbl); mem_free(cbox); mem_free(abox);
+  mem_free(p_pos); mem_free(p_len); mem_free(env); mem_free(iv); mem_free(vctx); mem_free(proved_extra);
   if proved_out != 0 { mem_set_i64(proved_out, 0, proved); }
   return 0;
 }

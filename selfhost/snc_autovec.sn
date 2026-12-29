@@ -882,5 +882,59 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
     }
   }
 
+  // ===== 패턴 9: f64 스칼라 스케일/오프셋 맵 (`dst[i] = a[i] (*|+|-) scalar`) — AVX2 4-lane + wide/apart Alias Guard =====
+  if phi_cnt == 1 && store0 >= 0 && load0 >= 0 && load1 < 0 && alu0 >= 0 && alu1 < 0 {
+    let aop9 = mem_get_i64(ops, alu0);
+    if mem_get_i64(ops, store0) == 49 && mem_get_i64(ops, load0) == 48
+      && (aop9 == 21 || aop9 == 22 || aop9 == 23)
+      && mem_get_i64(b_arr, store0) == iv_phi && mem_get_i64(cop_arr, store0) == alu0
+      && mem_get_i64(b_arr, load0) == iv_phi
+    {
+      let oa9 = mem_get_i64(a_arr, alu0);
+      let ob9 = mem_get_i64(b_arr, alu0);
+      let mut sc_v9 = -1;
+      if oa9 == load0 { sc_v9 = ob9; }
+      else if ob9 == load0 && aop9 != 22 { sc_v9 = oa9; }
+      if sc_v9 >= 0 && mem_get_i64(mem_get_i64(sc, 8), sc_v9) != back_bb && mem_get_i64(mem_get_i64(sc, 8), sc_v9) != hdr_bb {
+        let r_dst9 = mem_get_i64(reg_of, mem_get_i64(a_arr, store0));
+        let r_a9 = mem_get_i64(reg_of, mem_get_i64(a_arr, load0));
+        let r_sc9_raw = mem_get_i64(reg_of, sc_v9);
+        if r_dst9 >= 0 && r_dst9 < 16 && r_a9 >= 0 && r_a9 < 16 && r_sc9_raw >= 102 && r_sc9_raw < 116 {
+          let r_sc9_x = r_sc9_raw - 100;
+          let mut vop9 = 0x58; // vaddpd
+          if aop9 == 22 { vop9 = 0x5C; }
+          else if aop9 == 23 { vop9 = 0x59; }
+          let l_skip = new_lbl(c);
+          let l_vloop = new_lbl(c);
+          emit_check_feat_keep_rax(c, 8, l_skip);
+          // Rattle wide/apart Alias Guard: dst == a (in-place) || |dst - a| >= 32
+          e_mov_rr(c, 10, r_dst9); e_sub_rr(c, 10, r_a9);
+          e_cmp_ri(c, 10, 0); let l_ok9 = new_lbl(c);
+          e_jcc(c, 0x4, l_ok9); e_cmp_ri(c, 10, 32); e_jcc(c, 0xD, l_ok9); e_cmp_ri(c, 10, -32); e_jcc(c, 0xE, l_ok9);
+          e_jmp(c, l_skip); bind_lbl(c, l_ok9);
+          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v); } else { e_mov_rr(c, 11, r_n); }
+          e_sub_rr(c, 11, r_iv);
+          e_cmp_ri(c, 11, 4);
+          e_jcc(c, 0xC, l_skip);
+          if n_is_const != 0 { e_mov_imm(c, 11, n_const_v - 4); } else { e_mov_rr(c, 11, r_n); e_sub_ri32(c, 11, 4); }
+          let b_inv9 = 1 - shr(r_sc9_x, 3);
+          e4(c, 0xC4, 192 + shl(b_inv9, 5) + 2, 0x7D, 0x19);
+          e1(c, modrm(3, 1, bit_and(r_sc9_x, 7)));
+          ra_e_align16(c);
+          bind_lbl(c, l_vloop);
+          av_vmovupd_load_sib(c, 0, r_a9, r_iv, 0);
+          av_vpd_rr(c, vop9, 0, 0, 1);
+          av_vmovupd_store_sib(c, r_dst9, r_iv, 0, 0);
+          e_add_ri32(c, r_iv, 4);
+          e_cmp_rr(c, r_iv, 11);
+          e_jcc(c, 0xE, l_vloop);
+          av_vzeroupper(c);
+          bind_lbl(c, l_skip);
+          return 1;
+        }
+      }
+    }
+  }
+
   return 0;
 }

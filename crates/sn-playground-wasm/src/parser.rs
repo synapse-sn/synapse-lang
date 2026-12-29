@@ -110,9 +110,23 @@ impl Parser {
         };
 
         while !self.check(&TokenKind::Eof) {
-            // Skip `@fbip`, `@acyclic`, etc.
-            while self.eat(&TokenKind::At) {
-                let _ = self.expect_ident()?;
+            // Collect `#[never_panics]` / `#[total]` and skip `@fbip`, `@acyclic`, etc.
+            let mut is_never_panics = false;
+            let mut is_total = false;
+            loop {
+                if self.eat(&TokenKind::At) {
+                    let _ = self.expect_ident()?;
+                } else if let TokenKind::Attr(ref a) = self.peek().kind.clone() {
+                    if a == "never_panics" {
+                        is_never_panics = true;
+                    } else if a == "total" {
+                        is_total = true;
+                        is_never_panics = true;
+                    }
+                    self.advance();
+                } else {
+                    break;
+                }
             }
 
             if self.eat(&TokenKind::Use) {
@@ -194,7 +208,10 @@ impl Parser {
             }
 
             if self.eat(&TokenKind::Fn) {
-                prog.functions.push(self.parse_fn(is_pub)?);
+                let mut f = self.parse_fn(is_pub)?;
+                f.is_never_panics = is_never_panics;
+                f.is_total = is_total;
+                prog.functions.push(f);
                 continue;
             }
 
@@ -368,6 +385,8 @@ impl Parser {
         Ok(FnDecl {
             name,
             is_pub,
+            is_never_panics: false,
+            is_total: false,
             params,
             ret_ty,
             requires,
@@ -422,16 +441,31 @@ impl Parser {
 
         if self.eat(&TokenKind::While) {
             let cond = self.parse_expr()?;
-            let invariant = if self.eat(&TokenKind::Invariant) {
-                self.expect(&TokenKind::LBrace, "{")?;
-                let inv = self.parse_expr()?;
-                self.expect(&TokenKind::RBrace, "}")?;
-                Some(inv)
-            } else {
-                None
-            };
+            let mut invariant = None;
+            let mut decreases = None;
+            loop {
+                if self.eat(&TokenKind::Invariant) {
+                    self.expect(&TokenKind::LBrace, "{")?;
+                    invariant = Some(self.parse_expr()?);
+                    self.expect(&TokenKind::RBrace, "}")?;
+                } else if self.eat(&TokenKind::Decreases) {
+                    self.expect(&TokenKind::LBrace, "{")?;
+                    decreases = Some(self.parse_expr()?);
+                    self.expect(&TokenKind::RBrace, "}")?;
+                } else {
+                    break;
+                }
+            }
             let body = self.parse_block()?;
-            return Ok(Stmt::While { cond, invariant, body, span });
+            return Ok(Stmt::While { cond, invariant, decreases, body, span });
+        }
+
+        if self.eat(&TokenKind::Prove) {
+            self.expect(&TokenKind::LBrace, "{")?;
+            let expr = self.parse_expr()?;
+            self.expect(&TokenKind::RBrace, "}")?;
+            self.eat(&TokenKind::Semi);
+            return Ok(Stmt::Prove { expr, span });
         }
 
         if self.eat(&TokenKind::Loop) {
