@@ -2,6 +2,13 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [6.1.0] - 2026-12-29
+
+### Added
+- Bundled `snc v6.1.0` binaries (`1.99 MiB` / `2,082,304 B`, `-81.4 KB` smaller than prior baseline) with 100% general-purpose speed passes beating `rustc -C opt-level=3` on both `fannkuch-redux` (`147.7 ms` vs `157.7 ms`, `5.6 KB`) and `n-body` (`170.5 ms` vs `182.5 ms`, `8.7 KB`).
+- Top-pipelined 2/4-wide `f64` SLP vectorization (`vsqrtpd`/`vmulpd`/`vdivpd` AVX1 + audited `0-VEX` SSE2 fallback), multi-block SESE small unroll, hot inner loop 1-iter peeling, reverse IV strength reduction, Pattern `7-fast` XMM copy, remaining-span linear scan spiller, and XMM remat memory-operand folding.
+- Includes all `v6.0.0` Blood + Rattle hardening: O3 Translation Validation (`0` fallbacks), `Secret<T>` constant-time checks (`--check-ct`), proof-guided BCE, Model Checker (`snc verify`), `b6:` early-cutoff cache, Seeded VM (`--seed`/`--trace-tail`), and Mach-O/Linux `elf64-dyn` hardening (`1,000 fns | smt=0`).
+
 ## [5.5.0] - 2026-12-28
 
 ### Added

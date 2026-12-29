@@ -39,8 +39,8 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.5.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.5.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/6.1.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.1.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**

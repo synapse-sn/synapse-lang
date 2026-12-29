@@ -39,8 +39,8 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.5.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.5.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/6.1.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.1.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
