@@ -249,6 +249,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 214, 0);                 // 214: cpu_mode (0=avx2/native, 1=sse2/baseline)
   mem_set_i64(c, 215, 0);                 // 215: rt_panic (런타임 백트레이스 패닉 헬퍼)
   mem_set_i64(c, 216, 0);                 // 216: vm_mode (0=AOT, 1=Bytecode VM)
+  mem_set_i64(c, cslot_deps_iface_sha(), 0);
   return c;
 }
 
@@ -289,6 +290,7 @@ pub fn ctx_free(c: i64) -> i64 effects { mem } {
   if mem_get_i64(c, 189) != 0 { mem_free(mem_get_i64(c, 189)); }
   if mem_get_i64(c, cslot_smt_proved_map()) != 0 { mem_free(mem_get_i64(c, cslot_smt_proved_map())); }
   if mem_get_i64(c, cslot_smt_facts_buf()) != 0 { mem_free(mem_get_i64(c, cslot_smt_facts_buf())); }
+  if mem_get_i64(c, cslot_deps_iface_sha()) != 0 { mem_free(mem_get_i64(c, cslot_deps_iface_sha())); }
   mem_free(c);
   return 0;
 }
@@ -1858,8 +1860,9 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         return e4(c, 0x48, 0x0F, 0x48, 0xC1);
       }
       if bid == 2 || bid == 3 { // min / max (branchless cmovg / cmovl)
-        parse_expr(c); push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); expect_sym(c, ')');
+        parse_expr(c); let a0_sec_mm = cget(c, 134); push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let a1_sec_mm = cget(c, 134); expect_sym(c, ')');
+        cset(c, 134, merge_sec(a0_sec_mm, a1_sec_mm));
         e_mov_rr(c, 1, 0); pop_tmp(c, 0);
         e_cmp_rr(c, 0, 1);
         if bid == 2 { return e4(c, 0x48, 0x0F, 0x4F, 0xC1); } // cmovg rax, rcx
@@ -1867,15 +1870,19 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
       }
       if bid == 4 || bid == 5 || bid == 98 || bid == 7 || bid == 8 || bid == 9 || bid == 13 || bid == 15 {
         if bid == 13 || bid == 15 { require_eff(c, 64); }
-        // 교환 가능 비트 연산(bit_and/bit_or/bit_xor)의 좌측 레지스터 무스필 패스트패스
+        // 교환 가능 비트 연산(bit_and/bit_or/bit_xor)의 좌측 레지스터 무스필 패스트패스 (CaMeL/Secret 태그 병합 보존!)
         if bid == 7 || bid == 8 || bid == 9 {
           let bti = cget(c, 7);
           if tk_kind(c, bti) == 2 && tk_kind(c, bti + 1) == 4 && tk_val(c, bti + 1) == ',' {
             let lr = loc_reg_at(c, tk_pos(c, bti), tk_len(c, bti));
             if lr >= 0 {
+              let llidx_b = find_loc_idx(c, tk_pos(c, bti), tk_len(c, bti));
+              let mut lsec_b = 0;
+              if llidx_b >= 0 { lsec_b = mem_get_i64(cget(c, 133), llidx_b); }
               adv(c); adv(c);
               parse_expr(c);
               expect_sym(c, ')');
+              cset(c, 134, merge_sec(lsec_b, cget(c, 134)));
               if bid == 7 { return e_and_rr(c, 0, lr); }
               if bid == 8 { return e_xor_rr(c, 0, lr); }
               return e_or_rr(c, 0, lr);
@@ -1923,7 +1930,7 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c);
         let a1_sec = cget(c, 134);
-        if (bid == 13 || bid == 15) && a1_sec == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 메모리 인덱스 차단
+        if (bid == 13 || bid == 15) && (a0_sec == 2 || a1_sec == 2) { fail_err(c, 88); return 0; } // SN-CT-001: Secret 기본 포인터 및 메모리 인덱스 차단
         expect_sym(c, ')');
         e_mov_rr(c, 1, 0); pop_tmp(c, 0);
         if bid == 13 || bid == 15 { cset(c, 134, a0_sec); }
@@ -1950,14 +1957,18 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
             let lr = loc_reg_at(c, tk_pos(c, cti), tk_len(c, cti));
             let br = loc_reg_at(c, tk_pos(c, cti + 4), tk_len(c, cti + 4));
             if lr == cget(c, 62) && br == cget(c, 67) {
+              let clidx = find_loc_idx(c, tk_pos(c, cti), tk_len(c, cti));
+              let mut clsec = 0;
+              if clidx >= 0 { clsec = mem_get_i64(cget(c, 133), clidx); }
+              cset(c, 134, clsec);
               cset(c, 7, cti + 6);
               return e_mov_rr(c, 0, lr);
             }
           }
         }
-        parse_expr(c); let dv = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let dlo = push_tmp(c, 0); expect_sym(c, ',');
-        parse_expr(c); let dhi = push_tmp(c, 0); expect_sym(c, ')');
+        parse_expr(c); let a0_sec_cl = cget(c, 134); let dv = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let a1_sec_cl = cget(c, 134); let dlo = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let a2_sec_cl = cget(c, 134); let dhi = push_tmp(c, 0); expect_sym(c, ')');
         // 분기 없는 branchless clamp: cmovl(lo) + cmovg(hi)
         e_mov_rm_rbp(c, 0, dv);
         e_mov_rm_rbp(c, 1, dlo);
@@ -1968,13 +1979,14 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         e4(c, 0x48, 0x0F, 0x4F, 0xC1); // cmovg rax, rcx
         cset(c, 28, cget(c, 28) - 3);
         if bid == 17 { cset(c, 134, 3); } // sanitize_i32 -> Trusted
+        else { cset(c, 134, merge_sec(a0_sec_cl, merge_sec(a1_sec_cl, a2_sec_cl))); }
         return 0;
       }
       if bid == 14 || bid == 16 { // mem_set_u8 / mem_set_i64
         require_eff(c, 64);
-        parse_expr(c); let dp = push_tmp(c, 0); expect_sym(c, ',');
+        parse_expr(c); let a0_sec_ms = cget(c, 134); let dp = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c);
-        if cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 메모리 쓰기 인덱스 차단
+        if a0_sec_ms == 2 || cget(c, 134) == 2 { fail_err(c, 88); return 0; } // SN-CT-001: Secret 기본 포인터 및 메모리 쓰기 인덱스 차단
         let di = push_tmp(c, 0); expect_sym(c, ',');
         parse_expr(c); expect_sym(c, ')');
         e_mov_rr(c, 2, 0); // rdx = val
@@ -2520,12 +2532,22 @@ fn parse_mul(c: i64) -> i64 effects { mem } {
     if (op == '/' || op == '%') && lsec == 2 {
       return fail_err(c, 88);
     }
-    if lty == 1 { // f64 SSE2 곱셈/나눗셈 (v1.5.0 로컬 직결 무스필)
+    if lty == 1 { // f64 SSE2 곱셈/나눗셈 (v1.5.0 로컬 직결 무스필 + Secret 우변 E88 차단)
       let mut fop_m = 0x59;
-      if op != '*' { fop_m = 0x5E; }
+      if op != '*' {
+        fop_m = 0x5E;
+        if cur_k(c) == 2 {
+          let rli_f = find_loc_idx(c, cur_p(c), cur_l(c));
+          if rli_f >= 0 && mem_get_i64(cget(c, 133), rli_f) == 2 { return fail_err(c, 88); }
+        }
+      }
       if opt_try_f64_bin_local(c, fop_m, 0) == 0 {
         push_tmp(c, 0);
         parse_unary(c);
+        if op != '*' && cget(c, 134) == 2 {
+          cset(c, 28, cget(c, 28) - 1);
+          return fail_err(c, 88);
+        }
         e_mov_rr(c, 1, 0);
         pop_tmp(c, 0);
         e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); // movq xmm0, rax
@@ -4820,6 +4842,7 @@ fn is_mod_loaded(seen: i64, seen_cnt: i64, rel: i64, rlen: i64) -> i64 effects {
 
 fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
   let s = cget(c, 0);
+  let orig_entry_len = cget(c, 1);
   if in_p != 0 && cget(c, 38) != 0 { cstr_copy(cget(c, 38), in_p); }
   let seen = mem_alloc(16384);
   let mut seen_cnt = 0;
@@ -4967,6 +4990,14 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
     while i < cget(c, 1) && ch_at(s, i) != '\n' { i = i + 1; }
     i = i + 1;
   }
+  // b6 Early Cutoff 건전성 보장: 매크로/derive 제거 전 의존 구간 [orig_entry_len..raw_len]의 불투명 인터페이스 SHA-256을 고정 기록
+  let raw_full_len = cget(c, 1);
+  let mut dsha = cget(c, cslot_deps_iface_sha());
+  if dsha == 0 {
+    dsha = mem_alloc(128);
+    cset(c, cslot_deps_iface_sha(), dsha);
+  }
+  tcb_hash_opaque_interface(s, orig_entry_len, raw_full_len, dsha);
   cfg_expand_source(c);
   mac_expand_source(c);
   if island_expand_source(c) != 0 { return 1; }

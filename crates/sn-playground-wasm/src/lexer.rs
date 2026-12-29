@@ -233,7 +233,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                     col += 1;
                 }
                 let cleaned = src[start + 2..i].replace('_', "");
-                let val = i64::from_str_radix(&cleaned, 16).unwrap_or(0);
+                let val = u64::from_str_radix(&cleaned, 16)
+                    .map(|u| u as i64)
+                    .unwrap_or(0);
                 tokens.push(Token { kind: TokenKind::Int(val), span });
             } else {
                 while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {

@@ -8,11 +8,32 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    pending_gt: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, depth: 0 }
+        Self { tokens, pos: 0, depth: 0, pending_gt: false }
+    }
+
+    fn expect_gt(&mut self) -> Result<(), Diagnostic> {
+        if self.pending_gt {
+            self.pending_gt = false;
+            return Ok(());
+        }
+        if self.eat(&TokenKind::Gt) {
+            return Ok(());
+        }
+        if self.eat(&TokenKind::Shr) {
+            self.pending_gt = true;
+            return Ok(());
+        }
+        let t = self.peek().clone();
+        Err(self.err(
+            t.span,
+            format!("제네릭 타입 닫는 '>'가 필요하지만 '{:?}'가 왔습니다.", t.kind),
+            "제네릭 타입 인자 목록을 '>'로 닫으세요.",
+        ))
     }
 
     fn enter_depth(&mut self, span: Span) -> Result<(), Diagnostic> {
@@ -288,7 +309,7 @@ impl Parser {
             while self.eat(&TokenKind::Comma) {
                 let _ = self.parse_type()?;
             }
-            self.expect(&TokenKind::Gt, ">")?;
+            self.expect_gt()?;
             match base.as_str() {
                 "Tainted" => {
                     security = SecurityTag::Tainted;
@@ -737,56 +758,92 @@ impl Parser {
 
     fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_and()?;
+        let mut chain = 0usize;
         while self.eat(&TokenKind::PipePipe) {
             let span = left.span();
-            let right = self.parse_and()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_and() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op: BinOp::Or, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_bitor()?;
+        let mut chain = 0usize;
         while self.eat(&TokenKind::AmpAmp) {
             let span = left.span();
-            let right = self.parse_bitor()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_bitor() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op: BinOp::And, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_bitor(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_bitxor()?;
+        let mut chain = 0usize;
         while self.eat(&TokenKind::Pipe) {
             let span = left.span();
-            let right = self.parse_bitxor()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_bitxor() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op: BinOp::BitOr, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_bitxor(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_bitand()?;
+        let mut chain = 0usize;
         while self.eat(&TokenKind::Caret) {
             let span = left.span();
-            let right = self.parse_bitand()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_bitand() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op: BinOp::BitXor, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_bitand(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_eq()?;
+        let mut chain = 0usize;
         while self.eat(&TokenKind::Amp) {
             let span = left.span();
-            let right = self.parse_eq()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_eq() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op: BinOp::BitAnd, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_eq(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_cmp()?;
+        let mut chain = 0usize;
         loop {
             let op = if self.eat(&TokenKind::EqEq) {
                 BinOp::Eq
@@ -796,14 +853,21 @@ impl Parser {
                 break;
             };
             let span = left.span();
-            let right = self.parse_cmp()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_cmp() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_shift()?;
+        let mut chain = 0usize;
         loop {
             let op = if self.eat(&TokenKind::Lt) {
                 BinOp::Lt
@@ -817,14 +881,21 @@ impl Parser {
                 break;
             };
             let span = left.span();
-            let right = self.parse_shift()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_shift() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_shift(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_add()?;
+        let mut chain = 0usize;
         loop {
             let op = if self.eat(&TokenKind::Shl) {
                 BinOp::Shl
@@ -834,14 +905,21 @@ impl Parser {
                 break;
             };
             let span = left.span();
-            let right = self.parse_add()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_add() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_add(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_mul()?;
+        let mut chain = 0usize;
         loop {
             let op = if self.eat(&TokenKind::Plus) {
                 BinOp::Add
@@ -851,14 +929,21 @@ impl Parser {
                 break;
             };
             let span = left.span();
-            let right = self.parse_mul()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_mul() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
     fn parse_mul(&mut self) -> Result<Expr, Diagnostic> {
         let mut left = self.parse_unary()?;
+        let mut chain = 0usize;
         loop {
             let op = if self.eat(&TokenKind::Star) {
                 BinOp::Mul
@@ -870,9 +955,15 @@ impl Parser {
                 break;
             };
             let span = left.span();
-            let right = self.parse_unary()?;
+            self.enter_depth(span)?;
+            chain += 1;
+            let right = match self.parse_unary() {
+                Ok(r) => r,
+                Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+            };
             left = Expr::Binary { op, left: Box::new(left), right: Box::new(right), span };
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(left)
     }
 
@@ -897,17 +988,36 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut expr = self.parse_primary()?;
+        let mut chain = 0usize;
         loop {
             let span = expr.span();
             if self.eat(&TokenKind::Dot) {
-                let (field, _) = self.expect_ident()?;
+                self.enter_depth(span)?;
+                chain += 1;
+                let (field, _) = match self.expect_ident() {
+                    Ok(v) => v,
+                    Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+                };
                 expr = Expr::Field { obj: Box::new(expr), field, span };
             } else if self.eat(&TokenKind::LBracket) {
-                let index = self.parse_expr()?;
-                self.expect(&TokenKind::RBracket, "]")?;
+                self.enter_depth(span)?;
+                chain += 1;
+                let index = match self.parse_expr() {
+                    Ok(v) => v,
+                    Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+                };
+                if let Err(e) = self.expect(&TokenKind::RBracket, "]") {
+                    for _ in 0..chain { self.leave_depth(); }
+                    return Err(e);
+                }
                 expr = Expr::Index { obj: Box::new(expr), index: Box::new(index), span };
             } else if self.eat(&TokenKind::LParen) {
-                let args = self.parse_arg_list()?;
+                self.enter_depth(span)?;
+                chain += 1;
+                let args = match self.parse_arg_list() {
+                    Ok(v) => v,
+                    Err(e) => { for _ in 0..chain { self.leave_depth(); } return Err(e); }
+                };
                 expr = match expr {
                     Expr::Ident { name, .. } => Expr::Call { callee: name, args, span },
                     other => Expr::CallExpr { callee: Box::new(other), args, span },
@@ -916,6 +1026,7 @@ impl Parser {
                 break;
             }
         }
+        for _ in 0..chain { self.leave_depth(); }
         Ok(expr)
     }
 

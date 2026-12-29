@@ -111,8 +111,8 @@ pub fn cli_cache_record(path: i64) -> i64 effects { fs_read, fs_write, mem } {
   if path == 0 || mem_get_u8(path, 0) == 0 { return 0; }
   fs_mkdir(".snc_cache");
   let pl = cstr_len(path);
-  let buf = mem_alloc(65536);
-  let mut n = fs_read_bytes(".snc_cache/manifest.txt", buf, 64000);
+  let buf = mem_alloc(262144);
+  let mut n = fs_read_bytes(".snc_cache/manifest.txt", buf, 260000);
   if n < 0 { n = 0; }
   // 중복 등록 방지
   let mut i = 0;
@@ -131,7 +131,7 @@ pub fn cli_cache_record(path: i64) -> i64 effects { fs_read, fs_write, mem } {
     }
     i = i + 1;
   }
-  if n + pl + 2 < 65000 {
+  if n + pl + 2 < 261000 {
     let mut wp = b_append_slice(buf, n, path, 0, pl);
     wp = b_ch(buf, wp, '\n');
     fs_write_bytes(".snc_cache/manifest.txt", buf, wp);
@@ -234,15 +234,20 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   cset(c, 1, n);
   // b6: 길이-프레이밍 256-bit Opaque 인터페이스 Early Cutoff 캐시:
-  // - 엔트리 원문 SHA-256 + 의존 모듈([deps_off..full_len]) 불투명 공개 인터페이스 SHA-256
-  // - 의존 모듈의 함수 본문만 변경되면 인터페이스 해시 불변 -> 0ms HIT!
+  // - 엔트리 원문 SHA-256 + load_uses 매크로 전개 직전에 계산된 의존 모듈 불투명 인터페이스 SHA-256
+  // - 의존 모듈의 일반 함수 본문만 변경되면 0ms HIT, macro_rules!/시그니처 변경 시 즉시 무효화!
   let entry_sha = mem_alloc(128);
   sha256_hex_buf(cget(c, 0), n, entry_sha);
   load_uses(c, entry);
-  let full_len = cget(c, 1);
-  let deps_off = cli_find_deps_offset(cget(c, 0), full_len, n);
   let deps_iface_sha = mem_alloc(128);
-  tcb_hash_opaque_interface(cget(c, 0), deps_off, full_len, deps_iface_sha);
+  let pre_dsha = cget(c, cslot_deps_iface_sha());
+  if pre_dsha != 0 && mem_get_u8(pre_dsha, 0) != 0 {
+    cstr_copy(deps_iface_sha, pre_dsha);
+  } else {
+    let full_len = cget(c, 1);
+    let deps_off = cli_find_deps_offset(cget(c, 0), full_len, n);
+    tcb_hash_opaque_interface(cget(c, 0), deps_off, full_len, deps_iface_sha);
+  }
 
   let key_buf = mem_alloc(2048);
   let mut kp = b_append_cstr(key_buf, 0, "b6:chk:");
@@ -563,11 +568,13 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       cset(c, 191, ilen);
     }
   }
-  // --incremental v5.2 전량 콘텐츠 해시 빌드 캐시 (b4: 전체 병합·#[cfg] 전개 소스 SHA-256 + 모든 빌드 플래그 + 아이콘 내용 SHA-256)
-  // 주의: 의존 모듈 함수 본문 수정 시에도 반드시 재빌드해야 하므로 Opaque 해시가 아닌 전체 바이트 SHA-256을 사용!
+  // --incremental b6 멀티타깃 전량 콘텐츠 해시 빌드 캐시 (.snc_cache/bld_<hash>.cache + 매니페스트 등록)
+  // 주의: 의존 모듈 함수 본문 수정 시에도 반드시 재빌드해야 하므로 전체 병합 바이트 SHA-256을 사용!
   let inc_key = mem_alloc(2048);
+  let inc_cpath = mem_alloc(512);
   let mut has_inc_key = 0;
   if use_inc != 0 {
+    cli_b6_cache_path("bld_", out_p, inc_cpath);
     cset(c, 56, is_dll);
     let en = fs_read_bytes(entry, cget(c, 0), 8380000);
     if en > 0 {
@@ -577,27 +584,26 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       let full_h = mem_alloc(128);
       sha256_hex_buf(cget(c, 0), full_len, full_h);
       cset(c, 1, 0);
-      let mut kp = b_append_cstr(inc_key, 0, "b4:");
-      kp = b_append_slice(inc_key, kp, full_h, 0, 64);
-      kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, opt_lvl);
+      let mut kp = b_append_cstr(inc_key, 0, "b6:bld:");
+      kp = cli_b6_append_field(inc_key, kp, full_h, 64);
+      kp = b_append_u64(inc_key, kp, opt_lvl);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, is_dll);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, use_lto);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, use_pgo_gen);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, hard_fuel);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, subsys_gui);
       kp = b_ch(inc_key, kp, ':'); kp = b_append_u64(inc_key, kp, cpu_mode);
-      kp = b_ch(inc_key, kp, ':'); kp = b_append_cstr(inc_key, kp, out_p);
+      kp = b_ch(inc_key, kp, ':'); kp = cli_b6_append_field(inc_key, kp, out_p, cstr_len(out_p));
       if cget(c, 190) != 0 && cget(c, 191) > 0 {
         let ih = mem_alloc(128);
         sha256_hex_buf(cget(c, 190), cget(c, 191), ih);
-        kp = b_ch(inc_key, kp, ':');
-        kp = b_append_slice(inc_key, kp, ih, 0, 64);
+        kp = cli_b6_append_field(inc_key, kp, ih, 64);
         mem_free(ih);
       }
       mem_set_u8(inc_key, kp, 0);
       has_inc_key = kp;
       let cb = mem_alloc(4096);
-      let cn = fs_read_bytes(".sn_build.cache", cb, 4000);
+      let cn = fs_read_bytes(inc_cpath, cb, 4000);
       let ob = mem_alloc(64);
       let on = fs_read_bytes(out_p, ob, 16);
       if cn == kp && on > 0 {
@@ -608,7 +614,7 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
           ci = ci + 1;
         }
         if eq != 0 {
-          mem_free(full_h); mem_free(cb); mem_free(ob); mem_free(inc_key); mem_free(sz_box);
+          mem_free(full_h); mem_free(cb); mem_free(ob); mem_free(inc_key); mem_free(inc_cpath); mem_free(sz_box);
           ctx_free(c);
           let dt_h = sys_time_ms() - t0;
           say_ok_file(1, out_p, 0, dt_h);
@@ -620,12 +626,15 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   let rc = compile_file_ctx(c, entry, out_p, sz_box, is_dll);
   if rc != 0 {
+    mem_free(inc_cpath);
     say_err_ctx(c, 'B', rc);
     return rc;
   }
   if has_inc_key > 0 {
-    fs_write_bytes(".sn_build.cache", inc_key, has_inc_key);
+    fs_write_bytes(inc_cpath, inc_key, has_inc_key);
+    cli_cache_record(inc_cpath);
   }
+  mem_free(inc_cpath);
   if use_pgo_gen != 0 {
     pgo_emit_profile(c, "snc.prof");
   }
@@ -1245,13 +1254,13 @@ pub fn cmd_cache() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   mem_free(sub);
 
-  let mbuf = mem_alloc(65536);
+  let mbuf = mem_alloc(262144);
   let pbuf = mem_alloc(256);
-  let probe = mem_alloc(65536);
+  let probe = mem_alloc(4194304);
   let mut removed = 0;
   let mut total_b = 0;
 
-  let mn = fs_read_bytes(".snc_cache/manifest.txt", mbuf, 65000);
+  let mn = fs_read_bytes(".snc_cache/manifest.txt", mbuf, 260000);
   if mn > 0 {
     let mut i = 0;
     while i < mn {
@@ -1263,7 +1272,7 @@ pub fn cmd_cache() -> i64 effects { io, fs_read, fs_write, mem } {
         b_append_slice(pbuf, 0, mbuf, ls, ll);
         mem_set_u8(pbuf, ll, 0);
         if cli_is_safe_cache_path(pbuf, ll) != 0 {
-          let sz = fs_read_bytes(pbuf, probe, 65000);
+          let sz = fs_read_bytes(pbuf, probe, 4190000);
           if sz >= 0 {
             total_b = total_b + sz;
             removed = removed + 1;

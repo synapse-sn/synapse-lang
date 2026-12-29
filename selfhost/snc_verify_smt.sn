@@ -124,10 +124,11 @@ pub fn smt_snapshot_facts(c: i64, env: i64) -> i64 effects { mem } {
   let mut p = b_ch(fb, 0, '[');
   let mut emitted = 0;
   let mut k = 0;
-  while k < cnt && k < 64 && emitted < 16 && p < 3700 {
+  while k < cnt && k < 64 && emitted < 16 && p + 256 < 4000 {
     let base = 1 + k * 11;
     let np = mem_get_i64(env, base);
-    let nl = mem_get_i64(env, base + 1);
+    let mut nl = mem_get_i64(env, base + 1);
+    if nl > 64 { nl = 64; }
     let hlo = mem_get_i64(env, base + 2);
     let lo = mem_get_i64(env, base + 3);
     let hhi = mem_get_i64(env, base + 4);
@@ -330,18 +331,54 @@ pub fn smt_body_mut_dir(c: i64, body_s: i64, body_e: i64, vp: i64, vl: i64) -> i
   return dir;
 }
 
-// #[total] while 루프 종료성 증명 (decreases { ... } 또는 단조 유계 귀납)
+// #[total] while 루프 종료성 증명 (decreases { ... } + 하한 유계 검증 또는 단조 유계 귀납)
 pub fn smt_check_while_total(c: i64, cond_s: i64, cond_e: i64, dec_s: i64, dec_e: i64, body_s: i64, body_e: i64) -> i64 effects { mem } {
-  // 1) 명시적 decreases { v } 또는 decreases { a - b }
+  let s = cget(c, 0);
+  // 1) 명시적 decreases { v } 또는 decreases { a - b } (반드시 루프 조건으로 하한이 유계되어야 함!)
   if dec_s >= 0 && dec_e > dec_s {
     if dec_s + 1 == dec_e && tk_kind(c, dec_s) == 2 {
-      if smt_body_mut_dir(c, body_s, body_e, tk_pos(c, dec_s), tk_len(c, dec_s)) == -1 { return 1; }
+      let vp = tk_pos(c, dec_s); let vl = tk_len(c, dec_s);
+      if smt_body_mut_dir(c, body_s, body_e, vp, vl) != -1 { return 0; }
+      // 하한 유계 확인: cond 내 `v > b` / `v >= b` 또는 `b < v` / `b <= v` (b는 상수 또는 루프 불변)
+      let mut k = cond_s;
+      while k + 2 < cond_e {
+        if tk_kind(c, k + 1) == 4 {
+          let cop = smt_decode_cmp(tk_val(c, k + 1));
+          if (cop == 3 || cop == 4) && tk_kind(c, k) == 2 && eq_slice(s, tk_pos(c, k), tk_len(c, k), vp, vl) {
+            if tk_kind(c, k + 2) == 1 || (tk_kind(c, k + 2) == 2 && smt_body_mut_dir(c, body_s, body_e, tk_pos(c, k + 2), tk_len(c, k + 2)) == 0) {
+              return 1;
+            }
+          }
+          if (cop == 1 || cop == 2) && tk_kind(c, k + 2) == 2 && eq_slice(s, tk_pos(c, k + 2), tk_len(c, k + 2), vp, vl) {
+            if tk_kind(c, k) == 1 || (tk_kind(c, k) == 2 && smt_body_mut_dir(c, body_s, body_e, tk_pos(c, k), tk_len(c, k)) == 0) {
+              return 1;
+            }
+          }
+        }
+        k = k + 1;
+      }
       return 0;
     }
     if dec_s + 3 == dec_e && tk_kind(c, dec_s) == 2 && tk_kind(c, dec_s + 1) == 4 && tk_val(c, dec_s + 1) == '-' && tk_kind(c, dec_s + 2) == 2 {
-      let da = smt_body_mut_dir(c, body_s, body_e, tk_pos(c, dec_s), tk_len(c, dec_s));
-      let db = smt_body_mut_dir(c, body_s, body_e, tk_pos(c, dec_s + 2), tk_len(c, dec_s + 2));
-      if (da == -1 && (db == 0 || db == 1)) || (db == 1 && (da == 0 || da == -1)) { return 1; }
+      let ap = tk_pos(c, dec_s); let al = tk_len(c, dec_s);
+      let bp = tk_pos(c, dec_s + 2); let bl = tk_len(c, dec_s + 2);
+      let da = smt_body_mut_dir(c, body_s, body_e, ap, al);
+      let db = smt_body_mut_dir(c, body_s, body_e, bp, bl);
+      if !((da == -1 && (db == 0 || db == 1)) || (db == 1 && (da == 0 || da == -1))) { return 0; }
+      // 하한 유계 확인: cond 내 `a > b` / `a >= b` 또는 `b < a` / `b <= a`
+      let mut k = cond_s;
+      while k + 2 < cond_e {
+        if tk_kind(c, k) == 2 && tk_kind(c, k + 1) == 4 && tk_kind(c, k + 2) == 2 {
+          let cop = smt_decode_cmp(tk_val(c, k + 1));
+          if (cop == 3 || cop == 4) && eq_slice(s, tk_pos(c, k), tk_len(c, k), ap, al) && eq_slice(s, tk_pos(c, k + 2), tk_len(c, k + 2), bp, bl) {
+            return 1;
+          }
+          if (cop == 1 || cop == 2) && eq_slice(s, tk_pos(c, k), tk_len(c, k), bp, bl) && eq_slice(s, tk_pos(c, k + 2), tk_len(c, k + 2), ap, al) {
+            return 1;
+          }
+        }
+        k = k + 1;
+      }
       return 0;
     }
     return 0;

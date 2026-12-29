@@ -18,13 +18,17 @@ class OkHandler(BaseHTTPRequestHandler):
         return
 
 
+class ReusableHTTPServer(HTTPServer):
+    allow_reuse_address = True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local HTTP fixture server for runtime_ext_test.sn")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18923)
     args = parser.parse_args()
 
-    server = HTTPServer((args.host, args.port), OkHandler)
+    server = ReusableHTTPServer((args.host, args.port), OkHandler)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

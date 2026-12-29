@@ -296,10 +296,27 @@ fn skip_item(source: &str, bytes: &[u8], start: usize) -> usize {
     bytes.len()
 }
 
-/// v5.5.0 RAII `provide` / `scope` / `timeout` 설탕 문법을 코어 문법으로 전개한다 (줄 번호 보존).
-pub fn expand_v55_sugar(source: &str) -> String {
+/// v5.5.0 RAII `provide` / `scope` / `timeout` 설탕 문법을 코어 문법으로 전개한다 (줄 번호 보존 + 중첩 깊이 제한).
+pub fn expand_v55_sugar(source: &str) -> Result<String, Diagnostic> {
+    expand_v55_sugar_inner(source, 0)
+}
+
+fn expand_v55_sugar_inner(source: &str, depth: usize) -> Result<String, Diagnostic> {
+    if depth > MAX_PARSE_DEPTH {
+        return Err(Diagnostic {
+            code: ERR_PARSE.to_string(),
+            id: "E_PARSE_DEPTH".to_string(),
+            line: 1,
+            col: 1,
+            message: format!(
+                "`provide`/`scope` 전처리 중첩 깊이 한도({})를 초과했습니다.",
+                MAX_PARSE_DEPTH
+            ),
+            fix: "과도하게 중첩된 `provide`/`scope` 블록을 분리하세요.".to_string(),
+        });
+    }
     if !source.contains("provide ") && !source.contains("scope ") && !source.contains("timeout(") {
-        return source.to_string();
+        return Ok(source.to_string());
     }
     let bytes = source.as_bytes();
     let n = bytes.len();
@@ -347,14 +364,14 @@ pub fn expand_v55_sugar(source: &str) -> String {
 
         let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
         if !prev_is_ident && source[i..].starts_with("provide") && i + 7 < n && bytes[i + 7].is_ascii_whitespace() {
-            if let Some((expanded, next_i)) = try_expand_provide(source, bytes, i) {
+            if let Some((expanded, next_i)) = try_expand_provide(source, bytes, i, depth)? {
                 out.push_str(&expanded);
                 i = next_i;
                 continue;
             }
         }
         if !prev_is_ident && source[i..].starts_with("scope") && i + 5 < n && bytes[i + 5].is_ascii_whitespace() {
-            if let Some((expanded, next_i)) = try_expand_scope(source, bytes, i) {
+            if let Some((expanded, next_i)) = try_expand_scope(source, bytes, i, depth)? {
                 out.push_str(&expanded);
                 i = next_i;
                 continue;
@@ -396,7 +413,7 @@ pub fn expand_v55_sugar(source: &str) -> String {
             break;
         }
     }
-    out
+    Ok(out)
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -418,16 +435,25 @@ fn read_ident<'a>(source: &'a str, bytes: &[u8], mut i: usize) -> Option<(&'a st
     }
 }
 
-fn try_expand_scope(source: &str, bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let (name, mut p) = read_ident(source, bytes, start + 5)?;
+fn try_expand_scope(
+    source: &str,
+    bytes: &[u8],
+    start: usize,
+    depth: usize,
+) -> Result<Option<(String, usize)>, Diagnostic> {
+    let Some((name, mut p)) = read_ident(source, bytes, start + 5) else {
+        return Ok(None);
+    };
     while p < bytes.len() && bytes[p].is_ascii_whitespace() {
         p += 1;
     }
     if p >= bytes.len() || bytes[p] != b'{' {
-        return None;
+        return Ok(None);
     }
-    let body_end = skip_balanced(bytes, p, b'{', b'}')?;
-    let body = expand_v55_sugar(&source[p + 1..body_end - 1]);
+    let Some(body_end) = skip_balanced(bytes, p, b'{', b'}') else {
+        return Ok(None);
+    };
+    let body = expand_v55_sugar_inner(&source[p + 1..body_end - 1], depth + 1)?;
     let nl_hdr = source[start..p + 1].bytes().filter(|&b| b == b'\n').count();
     let mut res = String::new();
     res.push_str("if true { let ");
@@ -440,16 +466,25 @@ fn try_expand_scope(source: &str, bytes: &[u8], start: usize) -> Option<(String,
     }
     res.push_str(&body);
     res.push('}');
-    Some((res, body_end))
+    Ok(Some((res, body_end)))
 }
 
-fn try_expand_provide(source: &str, bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let (name, mut p) = read_ident(source, bytes, start + 7)?;
+fn try_expand_provide(
+    source: &str,
+    bytes: &[u8],
+    start: usize,
+    depth: usize,
+) -> Result<Option<(String, usize)>, Diagnostic> {
+    let Some((name, mut p)) = read_ident(source, bytes, start + 7) else {
+        return Ok(None);
+    };
     let mut parent: Option<&str> = None;
     let save = p;
     if let Some((kw, after_kw)) = read_ident(source, bytes, p) {
         if kw == "from" {
-            let (par, after_par) = read_ident(source, bytes, after_kw)?;
+            let Some((par, after_par)) = read_ident(source, bytes, after_kw) else {
+                return Ok(None);
+            };
             parent = Some(par);
             p = after_par;
         } else {
@@ -460,19 +495,23 @@ fn try_expand_provide(source: &str, bytes: &[u8], start: usize) -> Option<(Strin
         p += 1;
     }
     if p >= bytes.len() || bytes[p] != b'{' {
-        return None;
+        return Ok(None);
     }
-    let spec_end = skip_balanced(bytes, p, b'{', b'}')?;
+    let Some(spec_end) = skip_balanced(bytes, p, b'{', b'}') else {
+        return Ok(None);
+    };
     let spec_str = &source[p + 1..spec_end - 1];
     let mut bstart = spec_end;
     while bstart < bytes.len() && bytes[bstart].is_ascii_whitespace() {
         bstart += 1;
     }
     if bstart >= bytes.len() || bytes[bstart] != b'{' {
-        return None;
+        return Ok(None);
     }
-    let body_end = skip_balanced(bytes, bstart, b'{', b'}')?;
-    let body = expand_v55_sugar(&source[bstart + 1..body_end - 1]);
+    let Some(body_end) = skip_balanced(bytes, bstart, b'{', b'}') else {
+        return Ok(None);
+    };
+    let body = expand_v55_sugar_inner(&source[bstart + 1..body_end - 1], depth + 1)?;
     let nl_hdr = source[start..bstart + 1].bytes().filter(|&b| b == b'\n').count();
 
     let mut res = String::new();
@@ -509,5 +548,5 @@ fn try_expand_provide(source: &str, bytes: &[u8], start: usize) -> Option<(Strin
     }
     res.push_str(&body);
     res.push('}');
-    Some((res, body_end))
+    Ok(Some((res, body_end)))
 }

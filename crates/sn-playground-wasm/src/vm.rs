@@ -122,7 +122,7 @@ impl Value {
             Value::Closure { params, body, captures } => {
                 let mut total = VALUE_SLOT_BYTES
                     .saturating_add(params.len().saturating_mul(MAP_ENTRY_BYTES))
-                    .saturating_add(body.len().saturating_mul(VALUE_SLOT_BYTES))
+                    .saturating_add(stmt_tree_bytes(body, cap, 0))
                     .saturating_add(captures.len().saturating_mul(MAP_ENTRY_BYTES));
                 if total >= cap {
                     return cap;
@@ -145,6 +145,138 @@ impl Value {
             }
         }
     }
+}
+
+fn stmt_tree_bytes(stmts: &[Stmt], cap: usize, depth: usize) -> usize {
+    if depth > MAX_VALUE_DEPTH {
+        return cap;
+    }
+    let mut total = stmts.len().saturating_mul(VALUE_SLOT_BYTES);
+    if total >= cap {
+        return cap;
+    }
+    for s in stmts {
+        let add = match s {
+            Stmt::Let { name, value, .. } => name.len().saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::Assign { name, value, .. } => name.len().saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::FieldAssign { obj, field, value, .. } => obj
+                .len()
+                .saturating_add(field.len())
+                .saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::IndexAssign { obj, index, value, .. } => obj
+                .len()
+                .saturating_add(expr_tree_bytes(index, cap - total, depth + 1))
+                .saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::If { cond, then_body, else_body, .. } => expr_tree_bytes(cond, cap - total, depth + 1)
+                .saturating_add(stmt_tree_bytes(then_body, cap - total, depth + 1))
+                .saturating_add(stmt_tree_bytes(else_body, cap - total, depth + 1)),
+            Stmt::While { cond, invariant, decreases, body, .. } => {
+                let mut w = expr_tree_bytes(cond, cap - total, depth + 1)
+                    .saturating_add(stmt_tree_bytes(body, cap - total, depth + 1));
+                if let Some(e) = invariant {
+                    w = w.saturating_add(expr_tree_bytes(e, cap - total, depth + 1));
+                }
+                if let Some(e) = decreases {
+                    w = w.saturating_add(expr_tree_bytes(e, cap - total, depth + 1));
+                }
+                w
+            }
+            Stmt::Prove { expr, .. } | Stmt::ExprStmt { expr, .. } => expr_tree_bytes(expr, cap - total, depth + 1),
+            Stmt::Loop { body, .. }
+            | Stmt::Region { body, .. }
+            | Stmt::Defer { body, .. }
+            | Stmt::Unsafe { body, .. } => stmt_tree_bytes(body, cap - total, depth + 1),
+            Stmt::Match { subject, arms, .. } => {
+                let mut m = expr_tree_bytes(subject, cap - total, depth + 1);
+                for arm in arms {
+                    m = m.saturating_add(stmt_tree_bytes(&arm.body, cap - total, depth + 1));
+                    if m >= cap - total {
+                        break;
+                    }
+                }
+                m
+            }
+            Stmt::Return { value: Some(v), .. } => expr_tree_bytes(v, cap - total, depth + 1),
+            Stmt::Return { value: None, .. } | Stmt::Break { .. } | Stmt::Continue { .. } => 0,
+        };
+        total = total.saturating_add(add);
+        if total >= cap {
+            return cap;
+        }
+    }
+    total
+}
+
+fn expr_tree_bytes(expr: &Expr, cap: usize, depth: usize) -> usize {
+    if depth > MAX_VALUE_DEPTH {
+        return cap;
+    }
+    let base = VALUE_SLOT_BYTES;
+    if base >= cap {
+        return cap;
+    }
+    let rem = cap - base;
+    let extra = match expr {
+        Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } => 0,
+        Expr::Str { value, .. } => value.len(),
+        Expr::Ident { name, .. } => name.len(),
+        Expr::Unary { operand, .. } => expr_tree_bytes(operand, rem, depth + 1),
+        Expr::Binary { left, right, .. } => expr_tree_bytes(left, rem, depth + 1)
+            .saturating_add(expr_tree_bytes(right, rem, depth + 1)),
+        Expr::Call { callee, args, .. } => {
+            let mut c = callee.len();
+            for a in args {
+                c = c.saturating_add(expr_tree_bytes(a, rem.saturating_sub(c), depth + 1));
+                if c >= rem {
+                    break;
+                }
+            }
+            c
+        }
+        Expr::CallExpr { callee, args, .. } => {
+            let mut c = expr_tree_bytes(callee, rem, depth + 1);
+            for a in args {
+                c = c.saturating_add(expr_tree_bytes(a, rem.saturating_sub(c), depth + 1));
+                if c >= rem {
+                    break;
+                }
+            }
+            c
+        }
+        Expr::Field { obj, field, .. } => field.len().saturating_add(expr_tree_bytes(obj, rem, depth + 1)),
+        Expr::Index { obj, index, .. } => expr_tree_bytes(obj, rem, depth + 1)
+            .saturating_add(expr_tree_bytes(index, rem, depth + 1)),
+        Expr::ArrayLit { items, .. } | Expr::EnumLit { args: items, .. } => {
+            let mut c = 0usize;
+            for it in items {
+                c = c.saturating_add(expr_tree_bytes(it, rem.saturating_sub(c), depth + 1));
+                if c >= rem {
+                    break;
+                }
+            }
+            c
+        }
+        Expr::StructLit { name, fields, .. } => {
+            let mut c = name.len();
+            for (k, v) in fields {
+                c = c
+                    .saturating_add(k.len())
+                    .saturating_add(expr_tree_bytes(v, rem.saturating_sub(c), depth + 1));
+                if c >= rem {
+                    break;
+                }
+            }
+            c
+        }
+        Expr::IfExpr { cond, then_branch, else_branch, .. } => expr_tree_bytes(cond, rem, depth + 1)
+            .saturating_add(stmt_tree_bytes(then_branch, rem, depth + 1))
+            .saturating_add(stmt_tree_bytes(else_branch, rem, depth + 1)),
+        Expr::Closure { params, body, .. } => params
+            .len()
+            .saturating_mul(MAP_ENTRY_BYTES)
+            .saturating_add(stmt_tree_bytes(body, rem, depth + 1)),
+    };
+    base.saturating_add(extra).min(cap)
 }
 
 struct EnvFrame {
@@ -229,6 +361,7 @@ pub struct SmtWitness {
     pub line: usize,
     pub counterexample: i64,
     pub bound: i64,
+    pub known_facts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1172,12 +1305,7 @@ impl<'a> SandboxVm<'a> {
             Stmt::Prove { expr, span } => {
                 self.tick(span.line)?;
                 if !self.eval_expr(expr, env)?.as_bool() {
-                    self.smt_witness = Some(SmtWitness {
-                        kind: "prove",
-                        line: span.line,
-                        counterexample: 0,
-                        bound: 1,
-                    });
+                    self.record_witness("prove", expr, env);
                     return Err(VmTrap {
                         exit_code: TRAP_CONTRACT,
                         code: "E_VM_PROVE",
@@ -1234,7 +1362,11 @@ impl<'a> SandboxVm<'a> {
                 Ok(Flow::None)
             }
             Stmt::Defer { body, span } => {
-                let db = DEFER_ENTRY_BYTES.saturating_add(body.len().saturating_mul(VALUE_SLOT_BYTES));
+                let db = DEFER_ENTRY_BYTES.saturating_add(stmt_tree_bytes(
+                    body,
+                    HEAP_BUDGET.saturating_add(1),
+                    0,
+                ));
                 self.reserve_mem(db, span.line)?;
                 defers.push((body.clone(), db));
                 Ok(Flow::None)
@@ -1432,6 +1564,79 @@ impl<'a> SandboxVm<'a> {
                 res
             }
             Expr::CallExpr { callee, args, span } => {
+                // `obj.method(args)` impl 메서드 디스패치 지원
+                if let Expr::Field { obj, field, .. } = callee.as_ref() {
+                    let recv = self.eval_expr(obj, env)?;
+                    if let Value::Struct { ref name, .. } = recv {
+                        let mname = format!("{}::{}", name, field);
+                        if self.functions.contains_key(&mname) {
+                            let rb = recv.heap_bytes();
+                            self.reserve_mem(rb, span.line)?;
+                            let (mut evaluated, mut per_arg_bytes, mut total_arg_bytes) =
+                                match self.eval_args(args, env, span.line) {
+                                    Ok(v) => v,
+                                    Err(t) => {
+                                        self.release_mem(rb);
+                                        return Err(t);
+                                    }
+                                };
+                            evaluated.insert(0, recv);
+                            per_arg_bytes.insert(0, rb);
+                            total_arg_bytes = total_arg_bytes.saturating_add(rb);
+                            return self.call_function(
+                                &mname,
+                                evaluated,
+                                per_arg_bytes,
+                                total_arg_bytes,
+                                span.line,
+                            );
+                        }
+                    }
+                    // 구조체 필드에 저장된 클로저/FnRef 호출
+                    let cv = match recv {
+                        Value::Struct { mut fields, .. } => fields.remove(field).unwrap_or(Value::Int(0)),
+                        _ => Value::Int(0),
+                    };
+                    let cv_bytes = cv.heap_bytes();
+                    self.reserve_mem(cv_bytes, span.line)?;
+                    let (evaluated, per_arg_bytes, total_arg_bytes) =
+                        match self.eval_args(args, env, span.line) {
+                            Ok(v) => v,
+                            Err(t) => {
+                                self.release_mem(cv_bytes);
+                                return Err(t);
+                            }
+                        };
+                    let res = match cv {
+                        Value::Closure { params, body, captures } => self.call_closure(
+                            &params,
+                            &body,
+                            &captures,
+                            evaluated,
+                            per_arg_bytes,
+                            total_arg_bytes,
+                            span.line,
+                        ),
+                        Value::FnRef(fname) => self.call_function(
+                            &fname,
+                            evaluated,
+                            per_arg_bytes,
+                            total_arg_bytes,
+                            span.line,
+                        ),
+                        _ => {
+                            self.release_mem(total_arg_bytes);
+                            Err(VmTrap {
+                                exit_code: 1,
+                                code: "E_VM_NOT_CALLABLE",
+                                line: span.line,
+                                message: format!("호출 가능한 메서드 또는 클로저 `{}`가 아닙니다.", field),
+                            })
+                        }
+                    };
+                    self.release_mem(cv_bytes);
+                    return res;
+                }
                 let cv = self.eval_expr(callee, env)?;
                 let cv_bytes = cv.heap_bytes();
                 self.reserve_mem(cv_bytes, span.line)?;
@@ -1592,13 +1797,13 @@ impl<'a> SandboxVm<'a> {
                 self.eval_block_as_expr(branch, env, span.line)
             }
             Expr::Closure { params, body, span, .. } => {
-                // 캡처 환경 복제 전 메모리 예산 및 중첩 깊이 상한을 사전 검증해 OOM을 차단한다.
+                // 캡처 환경 복제 전 실제 AST 본문 크기 + 메모리 예산 및 중첩 깊이 상한을 사전 검증해 OOM을 차단한다.
                 let params_b = params
                     .iter()
                     .fold(params.len().saturating_mul(MAP_ENTRY_BYTES), |acc, p| {
                         acc.saturating_add(p.len())
                     });
-                let body_b = body.len().saturating_mul(VALUE_SLOT_BYTES);
+                let body_b = stmt_tree_bytes(body, HEAP_BUDGET.saturating_add(1), 0);
                 let capture_b = map_env_bytes(&env.vars);
                 let total_b = VALUE_SLOT_BYTES
                     .saturating_add(params_b)
@@ -1950,6 +2155,7 @@ impl<'a> SandboxVm<'a> {
                 let mut to_free = Vec::new();
                 let mut meta_to_release = 0usize;
                 let mut remaining_rc = 0i64;
+                let mut remove_island = false;
                 if let Some(isl) = self.islands.get_mut(&a0) {
                     if !isl.dropped {
                         if name == "island_drop" {
@@ -1960,11 +2166,15 @@ impl<'a> SandboxVm<'a> {
                         remaining_rc = isl.refcount.max(0);
                         if isl.refcount <= 0 {
                             isl.dropped = true;
+                            remove_island = true;
                             meta_to_release = isl.meta_bytes;
                             isl.meta_bytes = 0;
                             to_free = std::mem::take(&mut isl.blocks);
                         }
                     }
+                }
+                if remove_island {
+                    self.islands.remove(&a0);
                 }
                 self.release_mem(meta_to_release);
                 for slot in to_free {
@@ -2104,7 +2314,7 @@ impl<'a> SandboxVm<'a> {
             "cslab_free" => {
                 let mut to_free = Vec::new();
                 let mut meta_to_release = 0usize;
-                if let Some(sl) = self.cslabs.get_mut(&a0) {
+                if let Some(mut sl) = self.cslabs.remove(&a0) {
                     if !sl.freed {
                         sl.freed = true;
                         meta_to_release = sl.meta_bytes;
@@ -2114,10 +2324,6 @@ impl<'a> SandboxVm<'a> {
                                 to_free.push(hs);
                             }
                         }
-                        sl.slots.clear();
-                        sl.slots.shrink_to_fit();
-                        sl.pins.clear();
-                        sl.pins.shrink_to_fit();
                     }
                 }
                 self.release_mem(meta_to_release);
@@ -2174,7 +2380,7 @@ impl<'a> SandboxVm<'a> {
                 message: format!("브라우저 WASM 샌드박스에서는 OS FFI/셸 호출 `{}`가 차단됩니다.", name),
             }),
             _ => {
-                if let Some(res) = self.v55.try_call(name, &args, line) {
+                if let Some(res) = self.v55.try_call(name, &args, line, &mut self.live_bytes) {
                     return res;
                 }
                 Err(VmTrap {
@@ -2196,11 +2402,22 @@ impl<'a> SandboxVm<'a> {
             }
             _ => (0, 0),
         };
+        let mut names: Vec<&String> = env.vars.keys().collect();
+        names.sort();
+        let mut known_facts = Vec::new();
+        for k in names.into_iter().take(16) {
+            match env.vars.get(k) {
+                Some(Value::Int(v)) => known_facts.push(format!("{} == {}", k, v)),
+                Some(Value::Bool(b)) => known_facts.push(format!("{} == {}", k, b)),
+                _ => {}
+            }
+        }
         self.smt_witness = Some(SmtWitness {
             kind,
             line: expr.span().line,
             counterexample,
             bound,
+            known_facts,
         });
     }
 }

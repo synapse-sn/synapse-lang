@@ -22,7 +22,7 @@ Synapse Lang is a self-hosted, zero-dependency, native-compiling systems languag
 ## Safety, Contracts, and Verification
 
 ### 1. Effects & OWN-ISLAND
-Every function declares its effects: `pure`, `io`, `mem`, `fs_read`, `fs_write`, `shell`, `ffi`, `gc`.
+Every function declares its effects: `pure`, `io`, `mem`, `fs_read`, `fs_write`, `net`, `shell`, `ffi`, `gc`.
 - Use `mem_alloc` / `mem_free` symmetrically, or `defer { mem_free(p); }`, or `island` arenas (`use std.island;`).
 - Verify zero leaks with `snc run <file.sn> --vm --sandbox --leak-fail`.
 
@@ -71,13 +71,23 @@ pub fn countdown(n: i64) -> i64
 
 | Code | Meaning | Standard Fix |
 | :--- | :--- | :--- |
-| `E45`/`E46` | Use-after-move / Double-free | Pass by borrow or move once; pair every `mem_alloc` with one `mem_free` |
-| `E47` | Undeclared capability effect | Add missing effect (`mem`, `io`, `fs_read`, `ffi`, etc.) to `effects { ... }` |
-| `E71` | Potential division by zero | Add `requires { d != 0 }` or guard `if d != 0 { ... }` |
+| `E45` | Immutable variable reassignment (`SN-MUT-001`) | Declare binding as `let mut x = ...;` before reassigning |
+| `E46` | Compile-time division/modulo by constant zero (`SN-DIV0-001`) | Guard or remove constant `0` divisor |
+| `E47` | Undeclared capability effect (`SN-EFF-001`) | Add missing effect (`mem`, `io`, `fs_read`, `net`, `ffi`, etc.) to `effects { ... }` |
+| `E48` | Use-after-move (`SN-OWN-001`) | Avoid reading an `owned` binding after `move` or pass by borrow |
+| `E71` | Potential division by zero (SMT) | Add `requires { d != 0 }` or guard `if d != 0 { ... }` |
 | `E72`/`E73` | `ensures` / `requires` contract violation | Strengthen preconditions or branch guards; inspect `snc verify --json` `knownFacts` & `suggestedContract` |
 | `E75` | `#[never_panics]` violation | Remove `panic`/`assert`, prove divisors non-zero, call only `#[never_panics]` callees |
 | `E76` | `#[total]` violation | Remove IO/FS/Shell/FFI effects, replace `loop` with bounded `while ... decreases { ... }`, decrease self-recursion argument |
 | `E77` | `prove { ... }` lemma unproved | Check `snc verify --json` `knownFacts` and add missing branch guard or `requires` |
-| `E88` / `114` | Constant-time `Secret<T>` timing leak | Replace secret-dependent branch/index/division with bitwise mask operations |
+| `E81` | Unsanitized `Tainted<T>` sink flow (`SN-TAINT-001`) | Sanitize with `sanitize_i32(val, min, max)` into `Trusted<T>` before passing to sink |
+| `E82` | `Secret<T>` output/log leak (`SN-SECRET-001`) | Never pass `Secret<T>` to `print_*` / `sys_write_buf` |
+| `E83` | Non-exhaustive `enum match` (`SN-MATCH-001`) | Handle all enum variants or add a `_ => { ... }` wildcard arm |
+| `E86` | `unsafe` block forbidden (`--forbid-unsafe`) | Remove `unsafe { ... }` or use safe OWN-ISLAND / stdlib APIs |
+| `E88` / `114` | Constant-time `Secret<T>` timing leak (`SN-CT-001`) | Replace secret-dependent branch, array/pointer index, or `/` `%` with bitwise mask operations |
 | `E89` | Leveled lock order inversion (deadlock risk) | Acquire locks in strictly decreasing constant level order (`lvl_next < lvl_held`) |
-| `107`/`108`/`109`/`111` | VM UAF / Double-Free / OOB / Leak | Re-run with `--vm --sandbox --seed 42 --trace-tail --json` to inspect `locals` and `trace_tail` |
+| `E90`/`E91` | OWN-ISLAND escape / mutation after `freeze()` | Keep arena allocations inside island lifetime; finish writes before `freeze(isl)` |
+| `E92` | Missing `gc` effect for Tier 3 `cslab_*` API | Add `gc` to `effects { ..., gc }` |
+| `E96` | Parameter arity limit exceeded (`> 16`) | Group parameters into a `struct` |
+| `102`/`103`/`104`/`106` | VM Div0 / Contract / Max-Steps / Effect-Denied | Check divisor/contract/loop bound or sandbox `--allow=...` flags |
+| `107`/`108`/`109`/`110`/`111`/`112` | VM UAF / Double-Free / OOB / OOM / Leak / Frozen-Write | Re-run with `--vm --sandbox --seed 42 --trace-tail --json` to inspect `locals` and `trace_tail` |

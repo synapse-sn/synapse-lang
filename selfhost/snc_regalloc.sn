@@ -1770,27 +1770,33 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
 
   // SDIV(13) / SREM(14) (rax, rdx 사용 + INT64_MIN / -1 안전 가드 + Granlund-Montgomery 범용 상수 매직 곱셈 + 루프 매직 곱셈)
   if op == 13 || op == 14 {
-    // 1) 범용 상수 제수(d >= 2, d <= i32::MAX) 무분기 매직 곱셈 / 부호 시프트 강등 (20~40사이클 idiv -> 4~6사이클!)
+    // 1) 범용 상수 제수(2 <= |d| <= i32::MAX, 양수·음수 모두) 무분기 매직 곱셈 / 부호 시프트 강등 (20~40사이클 idiv -> 4~6사이클!)
     if ssa_is_const_i(sc, ob) != 0 {
       let kd = ssa_const_i_val(sc, ob);
-      if kd >= 2 && kd <= 2147483647 {
-        let p2k = pow2_shift_sn(kd);
+      let mut akd = kd;
+      let mut neg_d = 0;
+      if kd < 0 && kd >= -2147483647 { akd = 0 - kd; neg_d = 1; }
+      if akd >= 2 && akd <= 2147483647 {
+        let p2k = pow2_shift_sn(akd);
         if p2k > 0 {
-          // 부호 있는 2^k 나눗셈/나머지: (x + ((x >>s 63) >>> (64 - k))) >>s k (4~6사이클, 분기 0!)
+          // 부호 있는 ±2^k 나눗셈/나머지: (x + ((x >>s 63) >>> (64 - k))) >>s k (분기 0!)
           ra_mov_i_into(c, sc, oa, 0, ngpr);
           e_mov_rr(c, 2, 0);
           e_sar_ri8(c, 2, 63);
           e_shr_ri8(c, 2, 64 - p2k);
           e_add_rr(c, 2, 0);
           e_sar_ri8(c, 2, p2k);
-          if op == 13 { return ra_store_i_from(c, sc, id, 2, ngpr); }
+          if op == 13 {
+            if neg_d != 0 { e_neg(c, 2); }
+            return ra_store_i_from(c, sc, id, 2, ngpr);
+          }
           e_shl_ri8(c, 2, p2k);
           e_sub_rr(c, 0, 2);
           return ra_store_i_from(c, sc, id, 0, ngpr);
         }
-        // 일반 상수 제수 d >= 3: Granlund-Montgomery 64비트 매직 곱셈 (imul r11 -> rdx, 원본 x는 r10 보존!)
+        // 일반 상수 제수 |d| >= 3: Granlund-Montgomery 64비트 매직 곱셈 (imul r11 -> rdx, 원본 x는 r10 보존!)
         let sh_box = mem_alloc(16);
-        let mag = ra_compute_sdiv64_magic(kd, sh_box);
+        let mag = ra_compute_sdiv64_magic(akd, sh_box);
         let sh = mem_get_i64(sh_box, 0);
         mem_free(sh_box);
         ra_mov_i_into(c, sc, oa, 0, ngpr);
@@ -1802,9 +1808,12 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
         e_mov_rr(c, 0, 10);
         e_shr_ri8(c, 0, 63);
         e_add_rr(c, 2, 0);
-        if op == 13 { return ra_store_i_from(c, sc, id, 2, ngpr); }
-        // 나머지: r10(원본 x) - q(rdx) * d
-        e_imul_rri32(c, 11, 2, kd);
+        if op == 13 {
+          if neg_d != 0 { e_neg(c, 2); }
+          return ra_store_i_from(c, sc, id, 2, ngpr);
+        }
+        // 나머지: x % (-d) == x % d == r10(원본 x) - q(rdx) * |d|
+        e_imul_rri32(c, 11, 2, akd);
         e_sub_rr(c, 10, 11);
         return ra_store_i_from(c, sc, id, 10, ngpr);
       }

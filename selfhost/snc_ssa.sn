@@ -131,6 +131,7 @@ pub fn ssa_get_ctx(c: i64) -> i64 effects { mem } {
   mem_set_i64(sc, 70, 0);                 // n_rpo
   mem_set_i64(sc, 78, mem_alloc(256));    // own_vars[32] (v5.1 함수 스코프 let own RAII; 71..76은 regalloc 전용!)
   mem_set_i64(sc, 79, 0);                 // own_cnt
+  mem_set_i64(sc, 90, mem_alloc(8192));   // var_mut[1024] (E45 불변 재대입 검사; 81은 regalloc acc_op 전용)
   cset(c, 177, sc);
   return sc;
 }
@@ -487,6 +488,7 @@ pub fn ssa_add_var(sc: i64, p: i64, l: i64, ty: i64) -> i64 effects { mem } {
   mem_set_i64(mem_get_i64(sc, 23), id, -1);
   mem_set_i64(mem_get_i64(sc, 24), id, 0);
   mem_set_i64(mem_get_i64(sc, 67), id, -1);
+  mem_set_i64(mem_get_i64(sc, 90), id, 0);
   return id;
 }
 
@@ -1484,6 +1486,10 @@ pub fn ssa_lower_mul(sc: i64) -> i64 effects { mem } {
   while is_sym(c, '*') || is_sym(c, '/') || is_sym(c, '%') {
     let op_ti = cget(c, 7);
     let op = cur_v(c); adv(c);
+    // SN-DIV0-001: 상수 0 나눗셈/나머지 -> 레거시 경로 폴백으로 E46 정확 방출
+    if (op == '/' || op == '%') && cur_k(c) == 1 && cur_v(c) == 0 {
+      return ssa_fail(sc, 131);
+    }
     let rhs = ssa_lower_unary(sc);
     if ssa_val_ty(sc, lhs) == 1 || ssa_val_ty(sc, rhs) == 1 {
       if op == '*' { lhs = ssa_emit(sc, 23, 1, lhs, rhs, 0, 0); }
@@ -1669,7 +1675,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     if is_kw5(c, 'o', 'w', 'n', 'e', 'd') { is_own = 1; adv(c); }
     if is_kw3(c, 'l', 'e', 't') { adv(c); }
     if is_kw3(c, 'o', 'w', 'n') || is_kw5(c, 'o', 'w', 'n', 'e', 'd') { is_own = 1; adv(c); }
-    if is_kw3(c, 'm', 'u', 't') { adv(c); }
+    let mut is_mut = 0;
+    if is_kw3(c, 'm', 'u', 't') { is_mut = 1; adv(c); }
     let np = cur_p(c); let nl = cur_l(c); adv(c);
     let mut ann_ty = -1;
     if is_sym(c, ':') {
@@ -1685,6 +1692,7 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
         if fc > 0 && fc <= 16 && ssa_check_var_sroa_safe(c, fn_bt, np, nl) != 0 {
           // SROA 활성화! 힙 할당 0회, 필드를 개별 스칼라 SSA 변수로 분해!
           let vid = ssa_add_var(sc, np, nl, 100 + sid);
+          mem_set_i64(mem_get_i64(sc, 90), vid, is_mut);
           let sbase = mem_get_i64(sc, 19);
           mem_set_i64(mem_get_i64(sc, 23), vid, sbase);
           mem_set_i64(mem_get_i64(sc, 24), vid, fc);
@@ -1733,6 +1741,7 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     let mut vty = ssa_val_ty(sc, rhs);
     if ann_ty == 1 { vty = 1; }
     let vid = ssa_add_var(sc, np, nl, vty);
+    mem_set_i64(mem_get_i64(sc, 90), vid, is_mut);
     if ann_ty >= 100 && ann_ty < 200 { mem_set_i64(mem_get_i64(sc, 67), vid, ann_ty - 100); }
     else if mem_get_i64(sc, 80) >= 0 { mem_set_i64(mem_get_i64(sc, 67), vid, mem_get_i64(sc, 80)); }
     ssa_write_var(sc, mem_get_i64(sc, 18), vid, rhs);
@@ -1977,6 +1986,7 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     adv(c);
     let en_v = ssa_lower_expr(sc);
     let iv = ssa_add_var(sc, iv_p, iv_l, 0);
+    mem_set_i64(mem_get_i64(sc, 90), iv, 1);
     let cur_b = mem_get_i64(sc, 18);
     ssa_write_var(sc, cur_b, iv, st_v);
     let d = mem_get_i64(mem_get_i64(sc, 15), cur_b);
@@ -2052,6 +2062,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
       adv(c); adv(c);
       let vid = ssa_find_var(sc, np, nl);
       if vid < 0 { return ssa_fail(sc, 123); }
+      // 불변 변수 재대입은 레거시 경로로 폴백하여 E45 정확 방출
+      if mem_get_i64(mem_get_i64(sc, 90), vid) == 0 { return ssa_fail(sc, 130); }
       // own 바인딩 재대입 시 이전 힙 소유권 누수 방지를 위해 레거시 RAII 경로로 폴백
       let ocnt_a = mem_get_i64(sc, 79);
       let ovars_a = mem_get_i64(sc, 78);

@@ -13,6 +13,7 @@ pub fn tcb_is_iface_block_kw(s: i64, p: i64, l: i64) -> i64 effects { mem } {
   if eq7(s, p, l, 'e', 'f', 'f', 'e', 'c', 't', 's') { return 1; }
   if eq7(s, p, l, 'e', 'n', 's', 'u', 'r', 'e', 's') { return 1; }
   if l == 8 && eq4(s, p, 4, 'r', 'e', 'q', 'u') && eq4(s, p + 4, 4, 'i', 'r', 'e', 's') { return 1; }
+  if l == 11 && eq6(s, p, 6, 'm', 'a', 'c', 'r', 'o', '_') && eq5(s, p + 6, 5, 'r', 'u', 'l', 'e', 's') { return 1; }
   return 0;
 }
 
@@ -31,6 +32,7 @@ pub fn tcb_hash_opaque_interface(src: i64, start_off: i64, end_off: i64, out_hex
   let mut bdepth = 0;
   let mut skip_depth = -1;
   let mut keep_next_brace = 0;
+  let mut keep_iface_depth = -1;
   let mut last_ws = 1;
 
   while i < end_off && p + 4 < cap {
@@ -84,11 +86,14 @@ pub fn tcb_hash_opaque_interface(src: i64, start_off: i64, end_off: i64, out_hex
       }
       continue;
     }
-    // 중괄호 추적: 계약/타입 선언 블록은 보존, 일반 함수 본문 `{ ... }`은 불투명 스킵!
+    // 중괄호 추적: 계약/타입/매크로 선언 블록은 내부 중첩 중괄호까지 전부 보존, 일반 함수 본문 `{ ... }`만 불투명 스킵!
     if ch == '{' {
       if skip_depth < 0 {
-        if keep_next_brace != 0 {
+        if keep_iface_depth >= 0 {
+          mem_set_u8(ibuf, p, '{'); p = p + 1; last_ws = 0;
+        } else if keep_next_brace != 0 {
           keep_next_brace = 0;
+          keep_iface_depth = bdepth;
           mem_set_u8(ibuf, p, '{'); p = p + 1; last_ws = 0;
         } else {
           skip_depth = bdepth;
@@ -106,6 +111,7 @@ pub fn tcb_hash_opaque_interface(src: i64, start_off: i64, end_off: i64, out_hex
       if skip_depth >= 0 {
         if bdepth == skip_depth { skip_depth = -1; }
       } else {
+        if keep_iface_depth >= 0 && bdepth == keep_iface_depth { keep_iface_depth = -1; }
         mem_set_u8(ibuf, p, '}'); p = p + 1; last_ws = 0;
       }
       i = i + 1;

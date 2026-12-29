@@ -1,4 +1,5 @@
-//! Micro-TCB 정적 검증기 (`E45`, `E47`, `E72`, `E81`, `E82`, `E83`, `E86`, `E91`, `E92`)
+//! Micro-TCB 정적 검증기 (`E45`, `E47`, `E71`, `E75`, `E76`, `E77`, `E81`, `E82`, `E83`, `E86`, `E88`, `E89`, `E91`, `E92`)
+//! - 계약식(`requires`/`ensures`), 간접 호출(`CallExpr`/`FnRef`), 분기·루프 보안/동결/락 합류, 중첩 클로저까지 빈틈없이 검증
 
 use std::collections::{HashMap, HashSet};
 
@@ -10,7 +11,7 @@ struct ClosureSig {
     params: Vec<String>,
     param_types: Vec<Option<TypeRef>>,
     body: Vec<Stmt>,
-    captured_vars: HashMap<String, (bool, SecurityTag)>,
+    captured_vars: HashMap<String, VarInfo>,
     return_sec: SecurityTag,
 }
 
@@ -19,12 +20,16 @@ struct VarInfo {
     mutable: bool,
     security: SecurityTag,
     closure: Option<Box<ClosureSig>>,
+    fn_refs: HashSet<String>,
+    struct_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ExprInfo {
     security: SecurityTag,
     closure: Option<Box<ClosureSig>>,
+    fn_refs: HashSet<String>,
+    struct_type: Option<String>,
 }
 
 impl ExprInfo {
@@ -32,6 +37,8 @@ impl ExprInfo {
         Self {
             security: SecurityTag::Plain,
             closure: None,
+            fn_refs: HashSet::new(),
+            struct_type: None,
         }
     }
 
@@ -39,6 +46,8 @@ impl ExprInfo {
         Self {
             security,
             closure: None,
+            fn_refs: HashSet::new(),
+            struct_type: None,
         }
     }
 }
@@ -48,10 +57,13 @@ struct VerifyCtx<'a> {
     func: &'a FnDecl,
     forbid_unsafe: bool,
     fn_effects: &'a HashMap<String, u32>,
+    fn_ret_sec: &'a HashMap<String, SecurityTag>,
+    fn_param_secs: &'a HashMap<String, Vec<SecurityTag>>,
     fn_never_panics: &'a HashSet<&'a str>,
     fn_total: &'a HashSet<&'a str>,
     extern_set: &'a HashSet<&'a str>,
     enum_map: &'a HashMap<&'a str, Vec<&'a str>>,
+    nonzero_vars: &'a HashSet<String>,
     recheck_depth: usize,
 }
 
@@ -74,13 +86,257 @@ fn combine_ret_sec(acc: &mut Option<SecurityTag>, next: SecurityTag) {
     });
 }
 
+fn join_vars(base: &mut HashMap<String, VarInfo>, branch: &HashMap<String, VarInfo>) {
+    for (k, bv) in branch {
+        if let Some(cur) = base.get_mut(k) {
+            cur.security = merge_security(cur.security.clone(), bv.security.clone());
+            for fr in &bv.fn_refs {
+                cur.fn_refs.insert(fr.clone());
+            }
+            if cur.closure.is_none() {
+                cur.closure = bv.closure.clone();
+            }
+        }
+    }
+}
+
+fn join_locks(a: &[i64], b: &[i64]) -> Vec<i64> {
+    match (a.last(), b.last()) {
+        (Some(&ta), Some(&tb)) => {
+            if tb < ta {
+                b.to_vec()
+            } else {
+                a.to_vec()
+            }
+        }
+        (Some(_), None) => a.to_vec(),
+        (None, Some(_)) => b.to_vec(),
+        (None, None) => Vec::new(),
+    }
+}
+
+fn collect_nonzero_from_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Binary { op: BinOp::And, left, right, .. } => {
+            collect_nonzero_from_expr(left, out);
+            collect_nonzero_from_expr(right, out);
+        }
+        Expr::Binary { op, left, right, .. } => {
+            match (op, left.as_ref(), right.as_ref()) {
+                (BinOp::Ne, Expr::Ident { name, .. }, Expr::Int { value: 0, .. })
+                | (BinOp::Ne, Expr::Int { value: 0, .. }, Expr::Ident { name, .. }) => {
+                    out.insert(name.clone());
+                }
+                (BinOp::Gt, Expr::Ident { name, .. }, Expr::Int { value, .. }) if *value >= 0 => {
+                    out.insert(name.clone());
+                }
+                (BinOp::Ge, Expr::Ident { name, .. }, Expr::Int { value, .. }) if *value > 0 => {
+                    out.insert(name.clone());
+                }
+                (BinOp::Lt, Expr::Ident { name, .. }, Expr::Int { value, .. }) if *value <= 0 => {
+                    out.insert(name.clone());
+                }
+                (BinOp::Le, Expr::Ident { name, .. }, Expr::Int { value, .. }) if *value < 0 => {
+                    out.insert(name.clone());
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_const_int(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Int { value, .. } => Some(*value),
+        Expr::Unary { op: UnaryOp::Neg, operand, .. } => eval_const_int(operand)?.checked_neg(),
+        Expr::Binary { op, left, right, .. } => {
+            let l = eval_const_int(left)?;
+            let r = eval_const_int(right)?;
+            match op {
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div if r != 0 => l.checked_div(r),
+                BinOp::Rem if r != 0 => l.checked_rem(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn eval_const_bool(expr: &Expr) -> Option<bool> {
+    match expr {
+        Expr::Bool { value, .. } => Some(*value),
+        Expr::Int { value, .. } => Some(*value != 0),
+        Expr::Unary { op: UnaryOp::Not, operand, .. } => Some(!eval_const_bool(operand)?),
+        Expr::Binary { op, left, right, .. } => match op {
+            BinOp::And => Some(eval_const_bool(left)? && eval_const_bool(right)?),
+            BinOp::Or => Some(eval_const_bool(left)? || eval_const_bool(right)?),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let l = eval_const_int(left)?;
+                let r = eval_const_int(right)?;
+                Some(match op {
+                    BinOp::Eq => l == r,
+                    BinOp::Ne => l != r,
+                    BinOp::Lt => l < r,
+                    BinOp::Le => l <= r,
+                    BinOp::Gt => l > r,
+                    BinOp::Ge => l >= r,
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// 루프 본문에서 특정 변수의 단조 변경 방향을 계산한다 (0=불변, 1=증가, -1=감소, -2=비단조).
+fn body_var_dir(stmts: &[Stmt], var: &str) -> i32 {
+    let mut dir = 0i32;
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, value, .. } if name == var => {
+                let d1 = match value {
+                    Expr::Binary { op, left, right, .. } => match (left.as_ref(), right.as_ref()) {
+                        (Expr::Ident { name: ln, .. }, Expr::Int { value: kv, .. }) if ln == var => {
+                            match op {
+                                BinOp::Add if *kv > 0 => 1,
+                                BinOp::Sub if *kv > 0 => -1,
+                                BinOp::Div if *kv >= 2 => -1,
+                                _ => -2,
+                            }
+                        }
+                        _ => -2,
+                    },
+                    _ => -2,
+                };
+                if d1 == -2 {
+                    return -2;
+                }
+                if dir == 0 {
+                    dir = d1;
+                } else if dir != d1 {
+                    return -2;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                let dt = body_var_dir(then_body, var);
+                let de = body_var_dir(else_body, var);
+                if dt == -2 || de == -2 {
+                    return -2;
+                }
+                if dt != 0 && de != 0 && dt != de {
+                    return -2;
+                }
+                let d1 = if dt != 0 { dt } else { de };
+                if d1 != 0 {
+                    if dir == 0 {
+                        dir = d1;
+                    } else if dir != d1 {
+                        return -2;
+                    }
+                }
+            }
+            Stmt::While { body, .. }
+            | Stmt::Loop { body, .. }
+            | Stmt::Region { body, .. }
+            | Stmt::Unsafe { body, .. } => {
+                let di = body_var_dir(body, var);
+                if di != 0 {
+                    return -2;
+                }
+            }
+            _ => {}
+        }
+    }
+    dir
+}
+
+fn cond_lower_bounds_var(cond: &Expr, var: &str, body: &[Stmt]) -> bool {
+    match cond {
+        Expr::Binary { op: BinOp::And, left, right, .. } => {
+            cond_lower_bounds_var(left, var, body) || cond_lower_bounds_var(right, var, body)
+        }
+        Expr::Binary { op, left, right, .. } => match (op, left.as_ref(), right.as_ref()) {
+            (BinOp::Gt | BinOp::Ge, Expr::Ident { name, .. }, rhs) if name == var => match rhs {
+                Expr::Int { .. } => true,
+                Expr::Ident { name: bn, .. } => body_var_dir(body, bn) == 0,
+                _ => false,
+            },
+            (BinOp::Lt | BinOp::Le, lhs, Expr::Ident { name, .. }) if name == var => match lhs {
+                Expr::Int { .. } => true,
+                Expr::Ident { name: bn, .. } => body_var_dir(body, bn) == 0,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn cond_bounds_diff(cond: &Expr, a: &str, b: &str) -> bool {
+    match cond {
+        Expr::Binary { op: BinOp::And, left, right, .. } => {
+            cond_bounds_diff(left, a, b) || cond_bounds_diff(right, a, b)
+        }
+        Expr::Binary { op, left, right, .. } => match (op, left.as_ref(), right.as_ref()) {
+            (BinOp::Gt | BinOp::Ge, Expr::Ident { name: ln, .. }, Expr::Ident { name: rn, .. }) => {
+                ln == a && rn == b
+            }
+            (BinOp::Lt | BinOp::Le, Expr::Ident { name: ln, .. }, Expr::Ident { name: rn, .. }) => {
+                ln == b && rn == a
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn check_while_decreases_sound(cond: &Expr, dec: &Expr, body: &[Stmt]) -> bool {
+    match dec {
+        Expr::Ident { name, .. } => {
+            body_var_dir(body, name) == -1 && cond_lower_bounds_var(cond, name, body)
+        }
+        Expr::Binary { op: BinOp::Sub, left, right, .. } => {
+            if let (Expr::Ident { name: a, .. }, Expr::Ident { name: b, .. }) =
+                (left.as_ref(), right.as_ref())
+            {
+                let da = body_var_dir(body, a);
+                let db = body_var_dir(body, b);
+                let dec_ok = (da == -1 && (db == 0 || db == 1)) || (db == 1 && (da == 0 || da == -1));
+                dec_ok && cond_bounds_diff(cond, a, b)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     let mut fn_effects: HashMap<String, u32> = HashMap::new();
+    let mut fn_ret_sec: HashMap<String, SecurityTag> = HashMap::new();
+    let mut fn_param_secs: HashMap<String, Vec<SecurityTag>> = HashMap::new();
     let mut fn_never_panics: HashSet<&str> = HashSet::new();
     let mut fn_total: HashSet<&str> = HashSet::new();
+
     for f in &prog.functions {
         fn_effects.insert(f.name.clone(), f.effects_mask);
+        fn_ret_sec.insert(
+            f.name.clone(),
+            f.ret_ty
+                .as_ref()
+                .map(|t| t.security.clone())
+                .unwrap_or(SecurityTag::Plain),
+        );
+        fn_param_secs.insert(
+            f.name.clone(),
+            f.params.iter().map(|p| p.ty.security.clone()).collect(),
+        );
         if f.is_never_panics || f.is_total {
             fn_never_panics.insert(f.name.as_str());
         }
@@ -97,7 +353,8 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
         );
     }
 
-    // 최상위 `const` 초기식도 순수 컨텍스트로 정적 검사하여 `IfExpr`/`Closure` 우회를 차단한다.
+    // 최상위 `const` 초기식도 순수 컨텍스트로 정적 검사하고 결과를 모든 함수 스코프로 전파한다.
+    let mut const_vars: HashMap<String, VarInfo> = HashMap::new();
     if !prog.consts.is_empty() {
         let const_fn = FnDecl {
             name: "<const>".to_string(),
@@ -113,26 +370,39 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
             body: Vec::new(),
             span: Span { line: 1, col: 1 },
         };
+        let empty_nz = HashSet::new();
         let const_ctx = VerifyCtx {
             func: &const_fn,
             forbid_unsafe,
             fn_effects: &fn_effects,
+            fn_ret_sec: &fn_ret_sec,
+            fn_param_secs: &fn_param_secs,
             fn_never_panics: &fn_never_panics,
             fn_total: &fn_total,
             extern_set: &extern_set,
             enum_map: &enum_map,
+            nonzero_vars: &empty_nz,
             recheck_depth: 0,
         };
-        let mut const_vars: HashMap<String, VarInfo> = HashMap::new();
         let mut const_frozen: HashSet<String> = HashSet::new();
+        let mut const_locks: Vec<i64> = Vec::new();
         for c in &prog.consts {
-            let info = check_expr(&c.value, &const_ctx, &const_vars, &mut const_frozen, &mut diags);
+            let info = check_expr(
+                &c.value,
+                &const_ctx,
+                &const_vars,
+                &mut const_frozen,
+                &mut const_locks,
+                &mut diags,
+            );
             const_vars.insert(
                 c.name.clone(),
                 VarInfo {
                     mutable: false,
                     security: info.security,
                     closure: info.closure,
+                    fn_refs: info.fn_refs,
+                    struct_type: info.struct_type,
                 },
             );
         }
@@ -152,29 +422,79 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                 fix: "`effects { pure }` 또는 `effects { mem }`만 허용되도록 부수효과를 제거하세요.".to_string(),
             });
         }
-        let mut vars: HashMap<String, VarInfo> = HashMap::new();
+        let mut vars = const_vars.clone();
         for p in &f.params {
+            let st = if p.ty.name != "i64"
+                && p.ty.name != "i32"
+                && p.ty.name != "f64"
+                && p.ty.name != "bool"
+                && p.ty.name != "str"
+            {
+                Some(p.ty.name.clone())
+            } else {
+                None
+            };
             vars.insert(
                 p.name.clone(),
                 VarInfo {
                     mutable: false,
                     security: p.ty.security.clone(),
                     closure: None,
+                    fn_refs: HashSet::new(),
+                    struct_type: st,
                 },
             );
         }
+        let mut nz_vars = HashSet::new();
+        for req in &f.requires {
+            collect_nonzero_from_expr(req, &mut nz_vars);
+        }
+
         let mut frozen_islands: HashSet<String> = HashSet::new();
         let mut held_locks: Vec<i64> = Vec::new();
         let ctx = VerifyCtx {
             func: f,
             forbid_unsafe,
             fn_effects: &fn_effects,
+            fn_ret_sec: &fn_ret_sec,
+            fn_param_secs: &fn_param_secs,
             fn_never_panics: &fn_never_panics,
             fn_total: &fn_total,
             extern_set: &extern_set,
             enum_map: &enum_map,
+            nonzero_vars: &nz_vars,
             recheck_depth: 0,
         };
+
+        // 계약식(`requires` / `ensures`)도 정적 검증하여 계약 내부 우회를 완전 차단한다.
+        for req in &f.requires {
+            let mut req_frozen = frozen_islands.clone();
+            let mut req_locks = Vec::new();
+            let _ = check_expr(req, &ctx, &vars, &mut req_frozen, &mut req_locks, &mut diags);
+        }
+        if !f.ensures.is_empty() {
+            let mut ens_vars = vars.clone();
+            let rsec = f
+                .ret_ty
+                .as_ref()
+                .map(|t| t.security.clone())
+                .unwrap_or(SecurityTag::Plain);
+            ens_vars.insert(
+                "result".to_string(),
+                VarInfo {
+                    mutable: false,
+                    security: rsec,
+                    closure: None,
+                    fn_refs: HashSet::new(),
+                    struct_type: None,
+                },
+            );
+            for ens in &f.ensures {
+                let mut ens_frozen = frozen_islands.clone();
+                let mut ens_locks = Vec::new();
+                let _ = check_expr(ens, &ctx, &ens_vars, &mut ens_frozen, &mut ens_locks, &mut diags);
+            }
+        }
 
         let _ = check_stmts(
             &f.body,
@@ -190,46 +510,48 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
     diags
 }
 
-fn check_leveled_lock_call(
-    expr: &Expr,
+fn check_leveled_lock_direct(
+    callee: &str,
+    args: &[Expr],
+    span: Span,
     held_locks: &mut Vec<i64>,
     diags: &mut Vec<Diagnostic>,
 ) {
-    if let Expr::Call { callee, args, span } = expr {
-        if callee == "lock_acquire_level" {
-            match args.get(1) {
-                Some(Expr::Int { value: lvl, .. }) => {
-                    if let Some(&top) = held_locks.last() {
-                        if *lvl >= top {
-                            diags.push(Diagnostic {
-                                code: ERR_DEADLOCK.to_string(),
-                                id: "SN-DEADLOCK-001".to_string(),
-                                line: span.line,
-                                col: span.col,
-                                message: format!(
-                                    "계층 락 순서 위반: 보유 최상위 레벨 {} 이상인 레벨 {}을(를) 획득할 수 없습니다.",
-                                    top, lvl
-                                ),
-                                fix: "락은 반드시 엄격 감소 레벨 순서(new_level < held_top_level)로 획득하세요.".to_string(),
-                            });
-                            return;
-                        }
+    if callee == "lock_acquire_level" {
+        match args.get(1) {
+            Some(Expr::Int { value: lvl, .. }) => {
+                if let Some(&top) = held_locks.last() {
+                    if *lvl >= top {
+                        diags.push(Diagnostic {
+                            code: ERR_DEADLOCK.to_string(),
+                            id: "SN-DEADLOCK-001".to_string(),
+                            line: span.line,
+                            col: span.col,
+                            message: format!(
+                                "계층 락 순서 위반: 보유 최상위 레벨 {} 이상인 레벨 {}을(를) 획득할 수 없습니다.",
+                                top, lvl
+                            ),
+                            fix: "락은 반드시 엄격 감소 레벨 순서(new_level < held_top_level)로 획득하세요.".to_string(),
+                        });
+                        return;
                     }
-                    held_locks.push(*lvl);
                 }
-                _ => {
-                    diags.push(Diagnostic {
-                        code: ERR_DEADLOCK.to_string(),
-                        id: "SN-DEADLOCK-001".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: "`lock_acquire_level`의 2번째 인자(레벨)는 컴파일 타임 정수 상수여야 합니다.".to_string(),
-                        fix: "고정 정수 레벨(예: `lock_acquire_level(lk, 10)`)을 지정하세요.".to_string(),
-                    });
-                }
+                held_locks.push(*lvl);
             }
-        } else if callee == "lock_release_level" {
-            if let Some(Expr::Int { value: lvl, .. }) = args.get(1) {
+            _ => {
+                diags.push(Diagnostic {
+                    code: ERR_DEADLOCK.to_string(),
+                    id: "SN-DEADLOCK-001".to_string(),
+                    line: span.line,
+                    col: span.col,
+                    message: "`lock_acquire_level`의 2번째 인자(레벨)는 컴파일 타임 정수 상수여야 합니다.".to_string(),
+                    fix: "고정 정수 레벨(예: `lock_acquire_level(lk, 10)`)을 지정하세요.".to_string(),
+                });
+            }
+        }
+    } else if callee == "lock_release_level" {
+        match args.get(1) {
+            Some(Expr::Int { value: lvl, .. }) => {
                 if let Some(pos) = held_locks.iter().rposition(|&x| x == *lvl) {
                     held_locks.remove(pos);
                 } else {
@@ -243,8 +565,171 @@ fn check_leveled_lock_call(
                     });
                 }
             }
+            _ => {
+                diags.push(Diagnostic {
+                    code: ERR_DEADLOCK.to_string(),
+                    id: "SN-DEADLOCK-001".to_string(),
+                    line: span.line,
+                    col: span.col,
+                    message: "`lock_release_level`의 2번째 인자(레벨)는 컴파일 타임 정수 상수여야 합니다.".to_string(),
+                    fix: "고정 정수 레벨(예: `lock_release_level(lk, 10)`)을 지정하세요.".to_string(),
+                });
+            }
         }
     }
+}
+
+fn check_callee_policies(
+    callee: &str,
+    arg_secs: &[SecurityTag],
+    span: Span,
+    ctx: &VerifyCtx<'_>,
+    diags: &mut Vec<Diagnostic>,
+) -> SecurityTag {
+    // 1) #[never_panics] / #[total] 정책 검증
+    if ctx.func.is_never_panics {
+        if matches!(callee, "panic" | "assert") {
+            diags.push(Diagnostic {
+                code: ERR_NEVER_PANICS.to_string(),
+                id: "SN-TOTAL-001".to_string(),
+                line: span.line,
+                col: span.col,
+                message: format!(
+                    "`#[never_panics]` 함수 `{}`에서 패닉 가능 함수 `{}`를 호출할 수 없습니다.",
+                    ctx.func.name, callee
+                ),
+                fix: "`panic`/`assert` 호출을 제거하고 계약(`requires`/`prove`)으로 안전성을 증명하세요.".to_string(),
+            });
+        } else if ctx.fn_effects.contains_key(callee) && !ctx.fn_never_panics.contains(callee) {
+            diags.push(Diagnostic {
+                code: ERR_NEVER_PANICS.to_string(),
+                id: "SN-TOTAL-001".to_string(),
+                line: span.line,
+                col: span.col,
+                message: format!(
+                    "`#[never_panics]` 함수 `{}`는 `#[never_panics]`가 아닌 `{}`를 호출할 수 없습니다.",
+                    ctx.func.name, callee
+                ),
+                fix: format!("피호출 함수 `{}`에 `#[never_panics]` 속성을 부여하세요.", callee),
+            });
+        }
+    }
+    if ctx.func.is_total && ctx.fn_effects.contains_key(callee) {
+        if callee == ctx.func.name {
+            diags.push(Diagnostic {
+                code: ERR_TOTAL.to_string(),
+                id: "SN-TOTAL-002".to_string(),
+                line: span.line,
+                col: span.col,
+                message: format!(
+                    "`#[total]` 함수 `{}`의 무제한 자기 재귀는 종료성을 보장할 수 없습니다.",
+                    ctx.func.name
+                ),
+                fix: "유계 `while ... decreases { ... }` 반복문으로 전환하세요.".to_string(),
+            });
+        } else if !ctx.fn_total.contains(callee) {
+            diags.push(Diagnostic {
+                code: ERR_TOTAL.to_string(),
+                id: "SN-TOTAL-002".to_string(),
+                line: span.line,
+                col: span.col,
+                message: format!(
+                    "`#[total]` 함수 `{}`는 `#[total]`이 아닌 `{}`를 호출할 수 없습니다.",
+                    ctx.func.name, callee
+                ),
+                fix: format!("피호출 함수 `{}`에 `#[total]` 속성을 부여하세요.", callee),
+            });
+        }
+    }
+
+    // 2) 사용자 함수 파라미터 Tainted 전달 차단 (E81)
+    if let Some(psecs) = ctx.fn_param_secs.get(callee) {
+        for (i, asec) in arg_secs.iter().enumerate() {
+            let psec = psecs.get(i).cloned().unwrap_or(SecurityTag::Plain);
+            if *asec == SecurityTag::Tainted && psec != SecurityTag::Tainted {
+                diags.push(Diagnostic {
+                    code: ERR_TAINT.to_string(),
+                    id: "SN-SEC-001".to_string(),
+                    line: span.line,
+                    col: span.col,
+                    message: format!(
+                        "살균되지 않은 `Tainted<T>` 값을 `{}`의 비-Tainted 파라미터(#{})에 전달할 수 없습니다.",
+                        callee,
+                        i + 1
+                    ),
+                    fix: "`sanitize_i32(...)`로 살균된 `Trusted<T>` 값을 전달하세요.".to_string(),
+                });
+            }
+        }
+    }
+
+    // 3) 이펙트 검증 (E47 / E92)
+    let needed = if let Some(&fe) = ctx.fn_effects.get(callee) {
+        fe
+    } else if ctx.extern_set.contains(callee) {
+        EFF_FFI
+    } else {
+        required_effect_for_builtin(callee)
+    };
+    let missing = needed & !ctx.func.effects_mask;
+    if missing != 0 {
+        if (missing & EFF_GC) != 0 {
+            diags.push(Diagnostic {
+                code: ERR_GC_EFFECT_MISSING.to_string(),
+                id: "E_OWN_GC_EFFECT_MISSING".to_string(),
+                line: span.line,
+                col: span.col,
+                message: format!(
+                    "함수 `{}`가 `effects {{ gc }}` 선언 없이 Tier 3 Micro-GC API `{}`를 호출했습니다.",
+                    ctx.func.name, callee
+                ),
+                fix: "함수 시그니처에 `effects { ..., gc }`를 추가하세요.".to_string(),
+            });
+        } else {
+            let mut names = Vec::new();
+            for bit in [EFF_IO, EFF_MEM, EFF_FFI, EFF_FS, EFF_NET, EFF_SHELL] {
+                if (missing & bit) != 0 {
+                    names.push(effect_label(bit));
+                }
+            }
+            diags.push(Diagnostic {
+                code: ERR_EFFECT.to_string(),
+                id: "SN-EFF-001".to_string(),
+                line: span.line,
+                col: span.col,
+                message: format!(
+                    "함수 `{}`에서 선언되지 않은 이펙트({})가 필요한 `{}`를 호출했습니다.",
+                    ctx.func.name,
+                    names.join(", "),
+                    callee
+                ),
+                fix: format!("함수 시그니처에 `effects {{ {} }}`를 선언하세요.", names.join(", ")),
+            });
+        }
+    }
+
+    // 4) 반환 보안 태그 계산 (Secret/Tainted 무음 세탁 방지!)
+    if callee == "sanitize_i32" {
+        if arg_secs.iter().any(|s| *s == SecurityTag::Secret) {
+            return SecurityTag::Secret;
+        }
+        return SecurityTag::Trusted;
+    }
+    if let Some(rsec) = ctx.fn_ret_sec.get(callee) {
+        let mut out = rsec.clone();
+        if arg_secs.iter().any(|s| *s == SecurityTag::Secret) {
+            out = merge_security(out, SecurityTag::Secret);
+        }
+        return out;
+    }
+    // 순수/연산 내장함수 호출은 인자의 Secret/Tainted 태그를 보존한다.
+    let mut agg = SecurityTag::Plain;
+    for s in arg_secs {
+        if *s == SecurityTag::Secret || *s == SecurityTag::Tainted {
+            agg = merge_security(agg, s.clone());
+        }
+    }
+    agg
 }
 
 fn check_stmts(
@@ -262,41 +747,43 @@ fn check_stmts(
         let is_last = idx + 1 == stmts.len();
         match stmt {
             Stmt::Let { name, mutable, ty, value, .. } => {
-                check_leveled_lock_call(value, held_locks, diags);
-                let val_info = check_expr(value, ctx, vars, frozen_islands, diags);
+                let val_info = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
                 let declared_sec = ty
                     .as_ref()
                     .map(|t| t.security.clone())
                     .unwrap_or(SecurityTag::Plain);
-                let final_sec = match (&declared_sec, &val_info.security) {
-                    (SecurityTag::Trusted, SecurityTag::Tainted) => {
-                        diags.push(Diagnostic {
-                            code: ERR_TAINT.to_string(),
-                            id: "SN-SEC-001".to_string(),
-                            line: value.span().line,
-                            col: value.span().col,
-                            message: format!(
-                                "오염된(Tainted) 값을 검증 없이 Trusted 바인딩 '{}'에 대입할 수 없습니다.",
-                                name
-                            ),
-                            fix: "`sanitize_i32(val, min, max)` 같은 살균 함수를 거쳐 Trusted<T>로 승격하세요.".to_string(),
-                        });
-                        SecurityTag::Trusted
-                    }
-                    (SecurityTag::Plain, sec) if *sec != SecurityTag::Plain => sec.clone(),
-                    _ => declared_sec,
-                };
+                if declared_sec != SecurityTag::Tainted && val_info.security == SecurityTag::Tainted && ty.is_some() {
+                    diags.push(Diagnostic {
+                        code: ERR_TAINT.to_string(),
+                        id: "SN-SEC-001".to_string(),
+                        line: value.span().line,
+                        col: value.span().col,
+                        message: format!(
+                            "오염된(Tainted) 값을 검증 없이 비-Tainted 바인딩 '{}'에 대입할 수 없습니다.",
+                            name
+                        ),
+                        fix: "`sanitize_i32(val, min, max)` 같은 살균 함수를 거쳐 Trusted<T>로 승격하세요.".to_string(),
+                    });
+                }
+                // Secret<T>는 어떤 명시적 타입(`Trusted<i64>`, `i64`)으로도 다운그레이드될 수 없다!
+                let final_sec = merge_security(declared_sec, val_info.security);
+                let struct_type = ty
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .or(val_info.struct_type);
                 vars.insert(
                     name.clone(),
                     VarInfo {
                         mutable: *mutable,
                         security: final_sec,
                         closure: val_info.closure,
+                        fn_refs: val_info.fn_refs,
+                        struct_type,
                     },
                 );
             }
             Stmt::Assign { name, value, span } => {
-                let val_info = check_expr(value, ctx, vars, frozen_islands, diags);
+                let val_info = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
                 if let Some(info) = vars.get_mut(name) {
                     if !info.mutable {
                         diags.push(Diagnostic {
@@ -320,15 +807,15 @@ fn check_stmts(
                             ),
                             fix: "`sanitize_i32(val, min, max)` 같은 살균 함수를 거쳐 Trusted<T>로 승격하세요.".to_string(),
                         });
-                    } else if val_info.security != SecurityTag::Plain {
-                        info.security = val_info.security;
                     }
+                    info.security = merge_security(info.security.clone(), val_info.security);
                     info.closure = val_info.closure;
+                    info.fn_refs = val_info.fn_refs;
                 }
             }
             Stmt::FieldAssign { obj, value, span, .. } => {
-                let _ = check_expr(value, ctx, vars, frozen_islands, diags);
-                if let Some(info) = vars.get(obj) {
+                let val_info = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
+                if let Some(info) = vars.get_mut(obj) {
                     if !info.mutable {
                         diags.push(Diagnostic {
                             code: ERR_MUT.to_string(),
@@ -339,10 +826,14 @@ fn check_stmts(
                             fix: format!("`let mut {} = ...;`로 가변 선언하세요.", obj),
                         });
                     }
+                    info.security = merge_security(info.security.clone(), val_info.security);
+                    for fr in val_info.fn_refs {
+                        info.fn_refs.insert(fr);
+                    }
                 }
             }
             Stmt::IndexAssign { obj, index, value, span } => {
-                let idx_info = check_expr(index, ctx, vars, frozen_islands, diags);
+                let idx_info = check_expr(index, ctx, vars, frozen_islands, held_locks, diags);
                 if idx_info.security == SecurityTag::Secret {
                     diags.push(Diagnostic {
                         code: ERR_CONSTANT_TIME.to_string(),
@@ -353,11 +844,36 @@ fn check_stmts(
                         fix: "비밀값 인덱싱 대신 상수-시간 비트 마스크 선택을 사용하세요.".to_string(),
                     });
                 }
-                let _ = check_expr(value, ctx, vars, frozen_islands, diags);
-                let _ = obj;
+                let val_info = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
+                if let Some(info) = vars.get_mut(obj) {
+                    if !info.mutable {
+                        diags.push(Diagnostic {
+                            code: ERR_MUT.to_string(),
+                            id: "SN-MUT-001".to_string(),
+                            line: span.line,
+                            col: span.col,
+                            message: format!("불변 배열 '{}'의 원소를 수정할 수 없습니다.", obj),
+                            fix: format!("`let mut {} = ...;`로 가변 선언하세요.", obj),
+                        });
+                    }
+                    if info.security == SecurityTag::Secret {
+                        diags.push(Diagnostic {
+                            code: ERR_CONSTANT_TIME.to_string(),
+                            id: "SN-CT-001".to_string(),
+                            line: span.line,
+                            col: span.col,
+                            message: "`Secret<T>` 기본 포인터에 대한 배열 쓰기는 캐시 타이밍 부채널이 노출됩니다.".to_string(),
+                            fix: "비밀값 포인터 기반 인덱싱 대신 상수-시간 비트 마스크 선택을 사용하세요.".to_string(),
+                        });
+                    }
+                    info.security = merge_security(info.security.clone(), val_info.security);
+                    for fr in val_info.fn_refs {
+                        info.fn_refs.insert(fr);
+                    }
+                }
             }
             Stmt::If { cond, then_body, else_body, span } => {
-                let cinfo = check_expr(cond, ctx, vars, frozen_islands, diags);
+                let cinfo = check_expr(cond, ctx, vars, frozen_islands, held_locks, diags);
                 if cinfo.security == SecurityTag::Secret {
                     diags.push(Diagnostic {
                         code: ERR_CONSTANT_TIME.to_string(),
@@ -368,21 +884,46 @@ fn check_stmts(
                         fix: "비밀값 분기 대신 비트마스크 기반 상수-시간 선택(`ct_select`)을 사용하세요.".to_string(),
                     });
                 }
+                let mut then_nz = ctx.nonzero_vars.clone();
+                collect_nonzero_from_expr(cond, &mut then_nz);
+                let then_ctx = VerifyCtx { nonzero_vars: &then_nz, ..*ctx };
                 let mut then_vars = vars.clone();
                 let mut then_frozen = frozen_islands.clone();
                 let mut then_locks = held_locks.clone();
-                if let Some(s) = check_stmts(then_body, ctx, &mut then_vars, &mut then_frozen, &mut then_locks, diags, false) {
+                if let Some(s) = check_stmts(
+                    then_body,
+                    &then_ctx,
+                    &mut then_vars,
+                    &mut then_frozen,
+                    &mut then_locks,
+                    diags,
+                    false,
+                ) {
                     combine_ret_sec(&mut ret_sec, s);
                 }
                 let mut else_vars = vars.clone();
                 let mut else_frozen = frozen_islands.clone();
                 let mut else_locks = held_locks.clone();
-                if let Some(s) = check_stmts(else_body, ctx, &mut else_vars, &mut else_frozen, &mut else_locks, diags, false) {
+                if let Some(s) = check_stmts(
+                    else_body,
+                    ctx,
+                    &mut else_vars,
+                    &mut else_frozen,
+                    &mut else_locks,
+                    diags,
+                    false,
+                ) {
                     combine_ret_sec(&mut ret_sec, s);
                 }
+                // 분기 변이 합류 (Secret/Tainted/FnRef/Frozen/Lock 보수적 합집합!)
+                join_vars(vars, &then_vars);
+                join_vars(vars, &else_vars);
+                frozen_islands.extend(then_frozen);
+                frozen_islands.extend(else_frozen);
+                *held_locks = join_locks(&then_locks, &else_locks);
             }
             Stmt::While { cond, invariant, decreases, body, span } => {
-                let cinfo = check_expr(cond, ctx, vars, frozen_islands, diags);
+                let cinfo = check_expr(cond, ctx, vars, frozen_islands, held_locks, diags);
                 if cinfo.security == SecurityTag::Secret {
                     diags.push(Diagnostic {
                         code: ERR_CONSTANT_TIME.to_string(),
@@ -394,10 +935,20 @@ fn check_stmts(
                     });
                 }
                 if let Some(inv) = invariant {
-                    let _ = check_expr(inv, ctx, vars, frozen_islands, diags);
+                    let _ = check_expr(inv, ctx, vars, frozen_islands, held_locks, diags);
                 }
                 if let Some(dec) = decreases {
-                    let _ = check_expr(dec, ctx, vars, frozen_islands, diags);
+                    let _ = check_expr(dec, ctx, vars, frozen_islands, held_locks, diags);
+                    if ctx.func.is_total && !check_while_decreases_sound(cond, dec, body) {
+                        diags.push(Diagnostic {
+                            code: ERR_TOTAL.to_string(),
+                            id: "SN-TOTAL-002".to_string(),
+                            line: span.line,
+                            col: span.col,
+                            message: "`#[total]` 루프의 `decreases { ... }` 척도가 엄격 감소하거나 하한 유계됨을 증명할 수 없습니다.".to_string(),
+                            fix: "루프 조건으로 하한이 유계된 변수가 매 반복마다 엄격 감소하도록 작성하세요 (예: `while i > 0 decreases { i } { i = i - 1; }`).".to_string(),
+                        });
+                    }
                 } else if ctx.func.is_total {
                     diags.push(Diagnostic {
                         code: ERR_TOTAL.to_string(),
@@ -408,16 +959,30 @@ fn check_stmts(
                         fix: "`while i > 0 decreases { i } { ... }` 형태로 단조 감소 척도를 명시하세요.".to_string(),
                     });
                 }
+                let mut loop_nz = ctx.nonzero_vars.clone();
+                collect_nonzero_from_expr(cond, &mut loop_nz);
+                let loop_ctx = VerifyCtx { nonzero_vars: &loop_nz, ..*ctx };
                 let mut loop_vars = vars.clone();
                 let mut loop_frozen = frozen_islands.clone();
                 let mut loop_locks = held_locks.clone();
-                if let Some(s) = check_stmts(body, ctx, &mut loop_vars, &mut loop_frozen, &mut loop_locks, diags, false) {
+                if let Some(s) = check_stmts(
+                    body,
+                    &loop_ctx,
+                    &mut loop_vars,
+                    &mut loop_frozen,
+                    &mut loop_locks,
+                    diags,
+                    false,
+                ) {
                     combine_ret_sec(&mut ret_sec, s);
                 }
+                join_vars(vars, &loop_vars);
+                frozen_islands.extend(loop_frozen);
+                *held_locks = join_locks(held_locks, &loop_locks);
             }
             Stmt::Prove { expr, span } => {
-                let _ = check_expr(expr, ctx, vars, frozen_islands, diags);
-                if matches!(expr, Expr::Bool { value: false, .. } | Expr::Int { value: 0, .. }) {
+                let _ = check_expr(expr, ctx, vars, frozen_islands, held_locks, diags);
+                if eval_const_bool(expr) == Some(false) {
                     diags.push(Diagnostic {
                         code: ERR_PROVE.to_string(),
                         id: "SN-PROVE-001".to_string(),
@@ -445,6 +1010,9 @@ fn check_stmts(
                 if let Some(s) = check_stmts(body, ctx, &mut inner_vars, &mut inner_frozen, &mut inner_locks, diags, false) {
                     combine_ret_sec(&mut ret_sec, s);
                 }
+                join_vars(vars, &inner_vars);
+                frozen_islands.extend(inner_frozen);
+                *held_locks = join_locks(held_locks, &inner_locks);
             }
             Stmt::Region { body, .. } => {
                 let mut inner_vars = vars.clone();
@@ -453,6 +1021,9 @@ fn check_stmts(
                 if let Some(s) = check_stmts(body, ctx, &mut inner_vars, &mut inner_frozen, &mut inner_locks, diags, false) {
                     combine_ret_sec(&mut ret_sec, s);
                 }
+                join_vars(vars, &inner_vars);
+                frozen_islands.extend(inner_frozen);
+                *held_locks = inner_locks;
             }
             Stmt::Defer { body, .. } => {
                 let mut inner_vars = vars.clone();
@@ -477,9 +1048,12 @@ fn check_stmts(
                 if let Some(s) = check_stmts(body, ctx, &mut inner_vars, &mut inner_frozen, &mut inner_locks, diags, false) {
                     combine_ret_sec(&mut ret_sec, s);
                 }
+                join_vars(vars, &inner_vars);
+                frozen_islands.extend(inner_frozen);
+                *held_locks = inner_locks;
             }
             Stmt::Match { subject, arms, span } => {
-                let sinfo = check_expr(subject, ctx, vars, frozen_islands, diags);
+                let sinfo = check_expr(subject, ctx, vars, frozen_islands, held_locks, diags);
                 if sinfo.security == SecurityTag::Secret {
                     diags.push(Diagnostic {
                         code: ERR_CONSTANT_TIME.to_string(),
@@ -493,6 +1067,8 @@ fn check_stmts(
                 let mut has_wildcard = false;
                 let mut matched_enum: Option<&str> = None;
                 let mut covered: HashSet<&str> = HashSet::new();
+                let mut merged_locks = held_locks.clone();
+                let mut first_arm = true;
 
                 for arm in arms {
                     let mut arm_vars = vars.clone();
@@ -509,8 +1085,10 @@ fn check_stmts(
                                     b.clone(),
                                     VarInfo {
                                         mutable: false,
-                                        security: SecurityTag::Plain,
+                                        security: sinfo.security.clone(),
                                         closure: None,
+                                        fn_refs: sinfo.fn_refs.clone(),
+                                        struct_type: None,
                                     },
                                 );
                             }
@@ -521,7 +1099,16 @@ fn check_stmts(
                     if let Some(s) = check_stmts(&arm.body, ctx, &mut arm_vars, &mut arm_frozen, &mut arm_locks, diags, false) {
                         combine_ret_sec(&mut ret_sec, s);
                     }
+                    join_vars(vars, &arm_vars);
+                    frozen_islands.extend(arm_frozen);
+                    if first_arm {
+                        merged_locks = arm_locks;
+                        first_arm = false;
+                    } else {
+                        merged_locks = join_locks(&merged_locks, &arm_locks);
+                    }
                 }
+                *held_locks = merged_locks;
 
                 if !has_wildcard {
                     if let Some(ename) = matched_enum {
@@ -553,15 +1140,14 @@ fn check_stmts(
                 }
             }
             Stmt::Return { value: Some(v), .. } => {
-                let info = check_expr(v, ctx, vars, frozen_islands, diags);
+                let info = check_expr(v, ctx, vars, frozen_islands, held_locks, diags);
                 combine_ret_sec(&mut ret_sec, info.security);
             }
             Stmt::Return { value: None, .. } => {
                 combine_ret_sec(&mut ret_sec, SecurityTag::Plain);
             }
             Stmt::ExprStmt { expr: v, .. } => {
-                check_leveled_lock_call(v, held_locks, diags);
-                let info = check_expr(v, ctx, vars, frozen_islands, diags);
+                let info = check_expr(v, ctx, vars, frozen_islands, held_locks, diags);
                 if is_value_block && is_last {
                     combine_ret_sec(&mut ret_sec, info.security);
                 }
@@ -582,8 +1168,8 @@ fn required_effect_for_builtin(name: &str) -> u32 {
         | "mem_set_u8" | "mem_get_f64" | "mem_set_f64" | "island_new" | "island_alloc"
         | "island_freeze" | "freeze" | "island_drop" | "island_reset"
         | "island_share_clone" | "island_share_release" | "island_stats_bytes"
-        | "memfs_new" | "memfs_put" | "memfs_exists" | "memfs_get" | "memfs_free"
-        | "prov_new" | "prov_derive" | "prov_set_fs" | "prov_set_clock_at"
+        | "memfs_new" | "memfs_put" | "memfs_write_cstr" | "memfs_exists" | "memfs_get"
+        | "memfs_free" | "prov_new" | "prov_derive" | "prov_set_fs" | "prov_set_clock_at"
         | "mock_clock_advance" | "prov_free" | "svc_time_ms" | "svc_fs_exists"
         | "svc_fs_read" | "prop_tape_new" | "prop_tape_free" | "prop_i64"
         | "fut_scope_new" | "fut_scope_free" | "rt_tick"
@@ -609,29 +1195,17 @@ fn effect_label(bit: u32) -> &'static str {
     }
 }
 
-/// 호출 지점의 실제 인자 보안 태그와 현재 동결 아일랜드 집합을 반영해 클로저 본문을 재검증한다.
+/// 호출 지점의 실제 인자 보안 태그·클로저·동결 아일랜드·보유 락 스택을 반영해 클로저 본문을 재검증한다.
 fn recheck_closure_call(
     sig: &ClosureSig,
-    arg_secs: &[SecurityTag],
+    arg_infos: &[ExprInfo],
     call_span: Span,
     ctx: &VerifyCtx<'_>,
-    frozen_islands: &HashSet<String>,
+    frozen_islands: &mut HashSet<String>,
+    held_locks: &mut Vec<i64>,
     diags: &mut Vec<Diagnostic>,
 ) -> SecurityTag {
-    let mut call_vars: HashMap<String, VarInfo> = sig
-        .captured_vars
-        .iter()
-        .map(|(k, (mutable, sec))| {
-            (
-                k.clone(),
-                VarInfo {
-                    mutable: *mutable,
-                    security: sec.clone(),
-                    closure: None,
-                },
-            )
-        })
-        .collect();
+    let mut call_vars = sig.captured_vars.clone();
 
     for (idx, pname) in sig.params.iter().enumerate() {
         let decl_sec = sig
@@ -640,38 +1214,38 @@ fn recheck_closure_call(
             .and_then(|t| t.as_ref())
             .map(|t| t.security.clone())
             .unwrap_or(SecurityTag::Plain);
-        let arg_sec = arg_secs.get(idx).cloned().unwrap_or(SecurityTag::Plain);
-        let psec = match (&decl_sec, &arg_sec) {
-            (SecurityTag::Trusted, SecurityTag::Tainted) => {
-                diags.push(Diagnostic {
-                    code: ERR_TAINT.to_string(),
-                    id: "SN-SEC-001".to_string(),
-                    line: call_span.line,
-                    col: call_span.col,
-                    message: format!(
-                        "오염된(Tainted) 인자를 클로저의 Trusted 파라미터 '{}'에 전달할 수 없습니다.",
-                        pname
-                    ),
-                    fix: "`sanitize_i32(...)`로 살균된 Trusted<T> 값을 전달하세요.".to_string(),
-                });
-                SecurityTag::Trusted
-            }
-            (SecurityTag::Plain, sec) => sec.clone(),
-            (sec, SecurityTag::Plain) => sec.clone(),
-            _ => merge_security(decl_sec, arg_sec),
-        };
+        let ainfo = arg_infos.get(idx);
+        let arg_sec = ainfo
+            .map(|a| a.security.clone())
+            .unwrap_or(SecurityTag::Plain);
+        if decl_sec == SecurityTag::Trusted && arg_sec == SecurityTag::Tainted {
+            diags.push(Diagnostic {
+                code: ERR_TAINT.to_string(),
+                id: "SN-SEC-001".to_string(),
+                line: call_span.line,
+                col: call_span.col,
+                message: format!(
+                    "오염된(Tainted) 인자를 클로저의 Trusted 파라미터 '{}'에 전달할 수 없습니다.",
+                    pname
+                ),
+                fix: "`sanitize_i32(...)`로 살균된 Trusted<T> 값을 전달하세요.".to_string(),
+            });
+        }
+        let psec = merge_security(decl_sec, arg_sec);
         call_vars.insert(
             pname.clone(),
             VarInfo {
                 mutable: false,
                 security: psec,
-                closure: None,
+                closure: ainfo.and_then(|a| a.closure.clone()),
+                fn_refs: ainfo.map(|a| a.fn_refs.clone()).unwrap_or_default(),
+                struct_type: ainfo.and_then(|a| a.struct_type.clone()),
             },
         );
     }
 
     let mut call_frozen = frozen_islands.clone();
-    let mut call_locks: Vec<i64> = Vec::new();
+    let mut call_locks = held_locks.clone();
     let mut tmp_diags = Vec::new();
     let next_ctx = VerifyCtx {
         recheck_depth: ctx.recheck_depth + 1,
@@ -688,6 +1262,8 @@ fn recheck_closure_call(
     )
     .unwrap_or(SecurityTag::Plain);
 
+    frozen_islands.extend(call_frozen);
+    *held_locks = call_locks;
     for d in tmp_diags {
         let dup = diags
             .iter()
@@ -704,26 +1280,35 @@ fn check_expr(
     ctx: &VerifyCtx<'_>,
     vars: &HashMap<String, VarInfo>,
     frozen_islands: &mut HashSet<String>,
+    held_locks: &mut Vec<i64>,
     diags: &mut Vec<Diagnostic>,
 ) -> ExprInfo {
     match expr {
         Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::Str { .. } => {
             ExprInfo::plain()
         }
-        Expr::Ident { name, .. } => vars
-            .get(name)
-            .map(|v| ExprInfo {
-                security: v.security.clone(),
-                closure: v.closure.clone(),
-            })
-            .unwrap_or_else(ExprInfo::plain),
+        Expr::Ident { name, .. } => {
+            if let Some(v) = vars.get(name) {
+                return ExprInfo {
+                    security: v.security.clone(),
+                    closure: v.closure.clone(),
+                    fn_refs: v.fn_refs.clone(),
+                    struct_type: v.struct_type.clone(),
+                };
+            }
+            let mut info = ExprInfo::plain();
+            if ctx.fn_effects.contains_key(name) || ctx.extern_set.contains(name.as_str()) {
+                info.fn_refs.insert(name.clone());
+            }
+            info
+        }
         Expr::Unary { operand, .. } => {
-            let info = check_expr(operand, ctx, vars, frozen_islands, diags);
+            let info = check_expr(operand, ctx, vars, frozen_islands, held_locks, diags);
             ExprInfo::with_sec(info.security)
         }
         Expr::Binary { op, left, right, span } => {
-            let ls = check_expr(left, ctx, vars, frozen_islands, diags).security;
-            let rs = check_expr(right, ctx, vars, frozen_islands, diags).security;
+            let ls = check_expr(left, ctx, vars, frozen_islands, held_locks, diags).security;
+            let rs = check_expr(right, ctx, vars, frozen_islands, held_locks, diags).security;
             if matches!(op, BinOp::Div | BinOp::Rem) {
                 if ls == SecurityTag::Secret || rs == SecurityTag::Secret {
                     diags.push(Diagnostic {
@@ -735,52 +1320,74 @@ fn check_expr(
                         fix: "비밀값에는 상수-시간 비트 시프트/곱셈 역수를 사용하세요.".to_string(),
                     });
                 }
-                if let Expr::Int { value: 0, .. } = right.as_ref() {
+                if eval_const_int(right) == Some(0) {
                     diags.push(Diagnostic {
-                        code: ERR_CONTRACT_REQ.to_string(),
-                        id: "SN-SMT-DIV0".to_string(),
+                        code: ERR_DIV0.to_string(),
+                        id: "SN-DIV0-001".to_string(),
                         line: span.line,
                         col: span.col,
                         message: "컴파일 타임에 상수 0으로 나누는 연산이 감지되었습니다.".to_string(),
                         fix: "제수가 0이 아님을 보장하거나 `requires { count > 0 }` 계약을 추가하세요.".to_string(),
                     });
+                } else if ctx.func.is_never_panics {
+                    let proved_nz = match right.as_ref() {
+                        Expr::Int { value, .. } => *value != 0,
+                        Expr::Ident { name, .. } => ctx.nonzero_vars.contains(name),
+                        _ => eval_const_int(right).map_or(false, |v| v != 0),
+                    };
+                    if !proved_nz {
+                        diags.push(Diagnostic {
+                            code: ERR_NEVER_PANICS.to_string(),
+                            id: "SN-TOTAL-001".to_string(),
+                            line: span.line,
+                            col: span.col,
+                            message: format!(
+                                "`#[never_panics]` 함수 `{}`에서 0이 아님이 증명되지 않은 제수로 나눗셈/나머지를 수행했습니다.",
+                                ctx.func.name
+                            ),
+                            fix: "`requires { d != 0 }` 계약이나 `if d != 0 { ... }` 가드를 추가하세요.".to_string(),
+                        });
+                    }
                 }
             }
-            let sec = if ls == SecurityTag::Secret || rs == SecurityTag::Secret {
-                SecurityTag::Secret
-            } else if ls == SecurityTag::Tainted || rs == SecurityTag::Tainted {
-                SecurityTag::Tainted
-            } else {
-                SecurityTag::Plain
-            };
-            ExprInfo::with_sec(sec)
+            ExprInfo::with_sec(merge_security(ls, rs))
         }
         Expr::Call { callee, args, span } => {
+            let mut arg_infos = Vec::with_capacity(args.len());
             let mut arg_secs = Vec::with_capacity(args.len());
             for a in args {
-                arg_secs.push(check_expr(a, ctx, vars, frozen_islands, diags).security);
+                let ai = check_expr(a, ctx, vars, frozen_islands, held_locks, diags);
+                arg_secs.push(ai.security.clone());
+                arg_infos.push(ai);
             }
 
-            // 로컬 클로저 변수 호출인 경우 호출 시점 인자 보안 태그·동결 아일랜드로 재검증한다.
+            // 계층 락(E89) 검증은 최상위/표현식 내부를 가리지 않고 항상 수행한다.
+            check_leveled_lock_direct(callee, args, *span, held_locks, diags);
+
+            // 로컬 클로저/함수참조 변수 호출 처리
             if let Some(var_info) = vars.get(callee) {
                 if let Some(sig) = &var_info.closure {
-                    let has_sensitive_arg = arg_secs
-                        .iter()
-                        .any(|s| matches!(s, SecurityTag::Secret | SecurityTag::Tainted));
-                    let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH
-                        && (has_sensitive_arg || !frozen_islands.is_empty())
-                    {
-                        recheck_closure_call(sig, &arg_secs, *span, ctx, frozen_islands, diags)
+                    let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH {
+                        recheck_closure_call(sig, &arg_infos, *span, ctx, frozen_islands, held_locks, diags)
                     } else {
                         sig.return_sec.clone()
                     };
                     return ExprInfo::with_sec(ret_sec);
                 }
+                if !var_info.fn_refs.is_empty() {
+                    let mut out_sec = SecurityTag::Plain;
+                    for target in &var_info.fn_refs {
+                        let s = check_callee_policies(target, &arg_secs, *span, ctx, diags);
+                        out_sec = merge_security(out_sec, s);
+                    }
+                    return ExprInfo::with_sec(out_sec);
+                }
             }
 
-            // 1) Secret<T> 출력 유출 차단 (E82) & 메모리 인덱스 타이밍 누설 차단 (E88)
+            // 1) 메모리 기본 포인터(arg0) 및 인덱스(arg1) Secret 타이밍 누설 차단 (E88)
             if (callee.starts_with("mem_get_") || callee.starts_with("mem_set_"))
-                && arg_secs.get(1) == Some(&SecurityTag::Secret)
+                && (arg_secs.first() == Some(&SecurityTag::Secret)
+                    || arg_secs.get(1) == Some(&SecurityTag::Secret))
             {
                 diags.push(Diagnostic {
                     code: ERR_CONSTANT_TIME.to_string(),
@@ -788,76 +1395,33 @@ fn check_expr(
                     line: span.line,
                     col: span.col,
                     message: format!(
-                        "`Secret<T>` 기밀 값이 메모리 오프셋 인자로 `{}(...)`에 전달되어 캐시 타이밍 누설 위험이 있습니다.",
+                        "`Secret<T>` 기밀 값이 메모리 주소/오프셋 인자로 `{}(...)`에 전달되어 캐시 타이밍 누설 위험이 있습니다.",
                         callee
                     ),
-                    fix: "비밀값 기반 메모리 오프셋 대신 고정 스캔 + 비트마스크 선택을 사용하세요.".to_string(),
+                    fix: "비밀값 기반 메모리 주소·오프셋 대신 고정 스캔 + 비트마스크 선택을 사용하세요.".to_string(),
                 });
             }
-            if ctx.func.is_never_panics {
-                if matches!(callee.as_str(), "panic" | "assert") {
-                    diags.push(Diagnostic {
-                        code: ERR_NEVER_PANICS.to_string(),
-                        id: "SN-TOTAL-001".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: format!(
-                            "`#[never_panics]` 함수 `{}`에서 패닉 가능 함수 `{}`를 호출할 수 없습니다.",
-                            ctx.func.name, callee
-                        ),
-                        fix: "`panic`/`assert` 호출을 제거하고 계약(`requires`/`prove`)으로 안전성을 증명하세요.".to_string(),
-                    });
-                } else if ctx.fn_effects.contains_key(callee) && !ctx.fn_never_panics.contains(callee.as_str()) {
-                    diags.push(Diagnostic {
-                        code: ERR_NEVER_PANICS.to_string(),
-                        id: "SN-TOTAL-001".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: format!(
-                            "`#[never_panics]` 함수 `{}`는 `#[never_panics]`가 아닌 `{}`를 호출할 수 없습니다.",
-                            ctx.func.name, callee
-                        ),
-                        fix: format!("피호출 함수 `{}`에 `#[never_panics]` 속성을 부여하세요.", callee),
-                    });
-                }
-            }
-            if ctx.func.is_total
-                && ctx.fn_effects.contains_key(callee)
-                && callee != &ctx.func.name
-                && !ctx.fn_total.contains(callee.as_str())
-            {
-                diags.push(Diagnostic {
-                    code: ERR_TOTAL.to_string(),
-                    id: "SN-TOTAL-002".to_string(),
-                    line: span.line,
-                    col: span.col,
-                    message: format!(
-                        "`#[total]` 함수 `{}`는 `#[total]`이 아닌 `{}`를 호출할 수 없습니다.",
-                        ctx.func.name, callee
-                    ),
-                    fix: format!("피호출 함수 `{}`에 `#[total]` 속성을 부여하세요.", callee),
-                });
-            }
+
+            // 2) Secret<T> 출력 유출 차단 (E82)
             if matches!(
                 callee.as_str(),
                 "print_i64" | "print_i32" | "print_f64" | "print_str" | "println" | "sys_write_buf"
-            ) {
-                if arg_secs.iter().any(|s| *s == SecurityTag::Secret) {
-                    diags.push(Diagnostic {
-                        code: ERR_SECRET.to_string(),
-                        id: "SN-SEC-002".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: format!(
-                            "`Secret<T>` 기밀 값이 출력 싱크 `{}(...)`로 유출되는 시도가 정적 차단되었습니다.",
-                            callee
-                        ),
-                        fix: "비밀값(Secret)은 로그·표준출력으로 직접 출력하지 마세요.".to_string(),
-                    });
-                }
+            ) && arg_secs.iter().any(|s| *s == SecurityTag::Secret)
+            {
+                diags.push(Diagnostic {
+                    code: ERR_SECRET.to_string(),
+                    id: "SN-SEC-002".to_string(),
+                    line: span.line,
+                    col: span.col,
+                    message: format!(
+                        "`Secret<T>` 기밀 값이 출력 싱크 `{}(...)`로 유출되는 시도가 정적 차단되었습니다.",
+                        callee
+                    ),
+                    fix: "비밀값(Secret)은 로그·표준출력으로 직접 출력하지 마세요.".to_string(),
+                });
             }
 
-            // 2) Tainted<T> 싱크 차단 (E81)
+            // 3) Tainted<T> 싱크 차단 (E81)
             if matches!(callee.as_str(), "dll_open" | "dll_sym" | "mem_alloc")
                 && arg_secs.iter().any(|s| *s == SecurityTag::Tainted)
             {
@@ -874,7 +1438,7 @@ fn check_expr(
                 });
             }
 
-            // 3) OWN-ISLAND freeze() 이후 가변 할당 차단 (E91)
+            // 4) OWN-ISLAND freeze() 이후 가변 할당 차단 (E91)
             if matches!(callee.as_str(), "freeze" | "island_freeze") {
                 if let Some(Expr::Ident { name, .. }) = args.first() {
                     frozen_islands.insert(name.clone());
@@ -897,53 +1461,20 @@ fn check_expr(
                 }
             }
 
-            // 4) 이펙트 검증 (E47 / E92)
-            let needed = if let Some(&fe) = ctx.fn_effects.get(callee) {
-                fe
-            } else if ctx.extern_set.contains(callee.as_str()) {
-                EFF_FFI
-            } else {
-                required_effect_for_builtin(callee)
-            };
+            // 5) 이펙트 / #[total] / #[never_panics] / 파라미터·반환 보안 태그 정책
+            let ret_sec = check_callee_policies(callee, &arg_secs, *span, ctx, diags);
 
-            let missing = needed & !ctx.func.effects_mask;
-            if missing != 0 {
-                if (missing & EFF_GC) != 0 {
-                    diags.push(Diagnostic {
-                        code: ERR_GC_EFFECT_MISSING.to_string(),
-                        id: "E_OWN_GC_EFFECT_MISSING".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: format!(
-                            "함수 `{}`가 `effects {{ gc }}` 선언 없이 Tier 3 Micro-GC API `{}`를 호출했습니다.",
-                            ctx.func.name, callee
-                        ),
-                        fix: "함수 시그니처에 `effects { ..., gc }`를 추가하세요.".to_string(),
-                    });
-                } else {
-                    let mut names = Vec::new();
-                    for bit in [EFF_IO, EFF_MEM, EFF_FFI, EFF_FS, EFF_NET, EFF_SHELL] {
-                        if (missing & bit) != 0 {
-                            names.push(effect_label(bit));
-                        }
-                    }
-                    diags.push(Diagnostic {
-                        code: ERR_EFFECT.to_string(),
-                        id: "SN-EFF-001".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: format!(
-                            "함수 `{}`에서 선언되지 않은 이펙트({})가 필요한 `{}`를 호출했습니다.",
-                            ctx.func.name,
-                            names.join(", "),
-                            callee
-                        ),
-                        fix: format!("함수 시그니처에 `effects {{ {} }}`를 선언하세요.", names.join(", ")),
-                    });
+            // 6) `fn_addr(f)` 함수 참조 보존
+            if callee == "fn_addr" {
+                let mut info = ExprInfo::with_sec(ret_sec);
+                if let Some(a0) = arg_infos.first() {
+                    info.fn_refs = a0.fn_refs.clone();
+                    info.closure = a0.closure.clone();
                 }
+                return info;
             }
 
-            // 5) `dll_call*` 간접 콜백 경유 클로저 호출도 인자 보안 태그·동결 아일랜드로 재검증한다.
+            // 7) `dll_call*` 간접 콜백 경유 클로저/함수참조 재검증
             if matches!(
                 callee.as_str(),
                 "dll_call0"
@@ -954,102 +1485,158 @@ fn check_expr(
                     | "dll_call5"
                     | "dll_call6"
             ) {
-                if let Some(Expr::Ident { name, .. }) = args.first() {
-                    if let Some(sig) = vars.get(name).and_then(|v| v.closure.as_deref()) {
-                        let rest_secs = &arg_secs[1..];
-                        let has_sensitive = rest_secs
-                            .iter()
-                            .any(|s| matches!(s, SecurityTag::Secret | SecurityTag::Tainted));
-                        let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH
-                            && (has_sensitive || !frozen_islands.is_empty())
-                        {
-                            recheck_closure_call(sig, rest_secs, *span, ctx, frozen_islands, diags)
+                if let Some(target_info) = arg_infos.first() {
+                    let rest_infos = &arg_infos[1..];
+                    let rest_secs = &arg_secs[1..];
+                    if let Some(sig) = &target_info.closure {
+                        let rsec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH {
+                            recheck_closure_call(sig, rest_infos, *span, ctx, frozen_islands, held_locks, diags)
                         } else {
                             sig.return_sec.clone()
                         };
-                        return ExprInfo::with_sec(ret_sec);
+                        return ExprInfo::with_sec(rsec);
+                    }
+                    if !target_info.fn_refs.is_empty() {
+                        let mut out_sec = SecurityTag::Plain;
+                        for fname in &target_info.fn_refs {
+                            let s = check_callee_policies(fname, rest_secs, *span, ctx, diags);
+                            out_sec = merge_security(out_sec, s);
+                        }
+                        return ExprInfo::with_sec(out_sec);
                     }
                 }
             }
 
-            if callee == "sanitize_i32" {
-                ExprInfo::with_sec(SecurityTag::Trusted)
-            } else {
-                ExprInfo::plain()
-            }
+            ExprInfo::with_sec(ret_sec)
         }
         Expr::CallExpr { callee, args, span } => {
-            let callee_info = check_expr(callee, ctx, vars, frozen_islands, diags);
+            // `obj.method(args)` impl 메서드 호출 정적 검증
+            if let Expr::Field { obj, field, .. } = callee.as_ref() {
+                let obj_info = check_expr(obj, ctx, vars, frozen_islands, held_locks, diags);
+                let mut arg_secs = vec![obj_info.security.clone()];
+                for a in args {
+                    arg_secs.push(check_expr(a, ctx, vars, frozen_islands, held_locks, diags).security);
+                }
+                if let Some(st) = &obj_info.struct_type {
+                    let mname = format!("{}::{}", st, field);
+                    if ctx.fn_effects.contains_key(&mname) {
+                        let rsec = check_callee_policies(&mname, &arg_secs, *span, ctx, diags);
+                        return ExprInfo::with_sec(rsec);
+                    }
+                }
+                return ExprInfo::with_sec(obj_info.security);
+            }
+
+            let callee_info = check_expr(callee, ctx, vars, frozen_islands, held_locks, diags);
+            let mut arg_infos = Vec::with_capacity(args.len());
             let mut arg_secs = Vec::with_capacity(args.len());
             for a in args {
-                arg_secs.push(check_expr(a, ctx, vars, frozen_islands, diags).security);
+                let ai = check_expr(a, ctx, vars, frozen_islands, held_locks, diags);
+                arg_secs.push(ai.security.clone());
+                arg_infos.push(ai);
             }
+
+            let mut out_sec = callee_info.security;
             if let Some(sig) = callee_info.closure {
-                let has_sensitive_arg = arg_secs
-                    .iter()
-                    .any(|s| matches!(s, SecurityTag::Secret | SecurityTag::Tainted));
-                let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH
-                    && (has_sensitive_arg || !frozen_islands.is_empty())
-                {
-                    recheck_closure_call(&sig, &arg_secs, *span, ctx, frozen_islands, diags)
+                let rsec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH {
+                    recheck_closure_call(&sig, &arg_infos, *span, ctx, frozen_islands, held_locks, diags)
                 } else {
                     sig.return_sec
                 };
-                return ExprInfo::with_sec(ret_sec);
+                out_sec = merge_security(out_sec, rsec);
             }
-            ExprInfo::plain()
+            for fname in &callee_info.fn_refs {
+                let s = check_callee_policies(fname, &arg_secs, *span, ctx, diags);
+                out_sec = merge_security(out_sec, s);
+            }
+            ExprInfo::with_sec(out_sec)
         }
         Expr::Field { obj, .. } => {
-            let info = check_expr(obj, ctx, vars, frozen_islands, diags);
-            ExprInfo::with_sec(info.security)
+            let info = check_expr(obj, ctx, vars, frozen_islands, held_locks, diags);
+            ExprInfo {
+                security: info.security,
+                closure: None,
+                fn_refs: info.fn_refs,
+                struct_type: None,
+            }
         }
         Expr::Index { obj, index, span } => {
-            let idx_info = check_expr(index, ctx, vars, frozen_islands, diags);
-            if idx_info.security == SecurityTag::Secret {
+            let info = check_expr(obj, ctx, vars, frozen_islands, held_locks, diags);
+            let idx_info = check_expr(index, ctx, vars, frozen_islands, held_locks, diags);
+            if info.security == SecurityTag::Secret || idx_info.security == SecurityTag::Secret {
                 diags.push(Diagnostic {
                     code: ERR_CONSTANT_TIME.to_string(),
                     id: "SN-CT-001".to_string(),
                     line: span.line,
                     col: span.col,
-                    message: "`Secret<T>` 기밀 값을 배열 인덱스로 사용할 수 없습니다 (캐시 타이밍 부채널 차단).".to_string(),
+                    message: "`Secret<T>` 기밀 값을 배열 기본 포인터 또는 인덱스로 사용할 수 없습니다 (캐시 타이밍 부채널 차단).".to_string(),
                     fix: "비밀값 인덱싱 대신 상수-시간 비트 마스크 선택을 사용하세요.".to_string(),
                 });
             }
-            let info = check_expr(obj, ctx, vars, frozen_islands, diags);
-            ExprInfo::with_sec(info.security)
+            ExprInfo {
+                security: info.security,
+                closure: info.closure,
+                fn_refs: info.fn_refs,
+                struct_type: None,
+            }
         }
         Expr::ArrayLit { items, .. } => {
             let mut agg = SecurityTag::Plain;
+            let mut fn_refs = HashSet::new();
+            let mut first_closure = None;
             for item in items {
-                let s = check_expr(item, ctx, vars, frozen_islands, diags).security;
-                if s == SecurityTag::Secret || s == SecurityTag::Tainted {
-                    agg = merge_security(agg, s);
+                let ii = check_expr(item, ctx, vars, frozen_islands, held_locks, diags);
+                if ii.security == SecurityTag::Secret || ii.security == SecurityTag::Tainted {
+                    agg = merge_security(agg, ii.security);
+                }
+                fn_refs.extend(ii.fn_refs);
+                if first_closure.is_none() {
+                    first_closure = ii.closure;
                 }
             }
-            ExprInfo::with_sec(agg)
+            ExprInfo {
+                security: agg,
+                closure: first_closure,
+                fn_refs,
+                struct_type: None,
+            }
         }
-        Expr::StructLit { fields, .. } => {
+        Expr::StructLit { name, fields, .. } => {
             let mut agg = SecurityTag::Plain;
+            let mut fn_refs = HashSet::new();
             for (_, v) in fields {
-                let s = check_expr(v, ctx, vars, frozen_islands, diags).security;
-                if s == SecurityTag::Secret || s == SecurityTag::Tainted {
-                    agg = merge_security(agg, s);
+                let vi = check_expr(v, ctx, vars, frozen_islands, held_locks, diags);
+                if vi.security == SecurityTag::Secret || vi.security == SecurityTag::Tainted {
+                    agg = merge_security(agg, vi.security);
                 }
+                fn_refs.extend(vi.fn_refs);
             }
-            ExprInfo::with_sec(agg)
+            ExprInfo {
+                security: agg,
+                closure: None,
+                fn_refs,
+                struct_type: Some(name.clone()),
+            }
         }
         Expr::EnumLit { args, .. } => {
             let mut agg = SecurityTag::Plain;
+            let mut fn_refs = HashSet::new();
             for a in args {
-                let s = check_expr(a, ctx, vars, frozen_islands, diags).security;
-                if s == SecurityTag::Secret || s == SecurityTag::Tainted {
-                    agg = merge_security(agg, s);
+                let ai = check_expr(a, ctx, vars, frozen_islands, held_locks, diags);
+                if ai.security == SecurityTag::Secret || ai.security == SecurityTag::Tainted {
+                    agg = merge_security(agg, ai.security);
                 }
+                fn_refs.extend(ai.fn_refs);
             }
-            ExprInfo::with_sec(agg)
+            ExprInfo {
+                security: agg,
+                closure: None,
+                fn_refs,
+                struct_type: None,
+            }
         }
         Expr::IfExpr { cond, then_branch, else_branch, span } => {
-            let cinfo = check_expr(cond, ctx, vars, frozen_islands, diags);
+            let cinfo = check_expr(cond, ctx, vars, frozen_islands, held_locks, diags);
             if cinfo.security == SecurityTag::Secret {
                 diags.push(Diagnostic {
                     code: ERR_CONSTANT_TIME.to_string(),
@@ -1062,18 +1649,20 @@ fn check_expr(
             }
             let mut tv = vars.clone();
             let mut tf = frozen_islands.clone();
-            let mut tl = Vec::new();
+            let mut tl = held_locks.clone();
             let ts = check_stmts(then_branch, ctx, &mut tv, &mut tf, &mut tl, diags, true)
                 .unwrap_or(SecurityTag::Plain);
             let mut ev = vars.clone();
             let mut ef = frozen_islands.clone();
-            let mut el = Vec::new();
+            let mut el = held_locks.clone();
             let es = check_stmts(else_branch, ctx, &mut ev, &mut ef, &mut el, diags, true)
                 .unwrap_or(SecurityTag::Plain);
+            frozen_islands.extend(tf);
+            frozen_islands.extend(ef);
+            *held_locks = join_locks(&tl, &el);
             ExprInfo::with_sec(merge_security(ts, es))
         }
         Expr::Closure { params, param_types, body, .. } => {
-            // 클로저 파라미터 바인딩과 본문 문장/표현식 전체를 정밀 재귀 검사한다.
             let mut closure_vars = vars.clone();
             for (idx, pname) in params.iter().enumerate() {
                 let psec = param_types
@@ -1087,27 +1676,35 @@ fn check_expr(
                         mutable: false,
                         security: psec,
                         closure: None,
+                        fn_refs: HashSet::new(),
+                        struct_type: None,
                     },
                 );
             }
             let mut closure_frozen = frozen_islands.clone();
-            let mut closure_locks = Vec::new();
-            let return_sec = check_stmts(body, ctx, &mut closure_vars, &mut closure_frozen, &mut closure_locks, diags, true)
-                .unwrap_or(SecurityTag::Plain);
+            let mut closure_locks = held_locks.clone();
+            let return_sec = check_stmts(
+                body,
+                ctx,
+                &mut closure_vars,
+                &mut closure_frozen,
+                &mut closure_locks,
+                diags,
+                true,
+            )
+            .unwrap_or(SecurityTag::Plain);
 
-            let captured_vars: HashMap<String, (bool, SecurityTag)> = vars
-                .iter()
-                .map(|(k, v)| (k.clone(), (v.mutable, v.security.clone())))
-                .collect();
             ExprInfo {
                 security: SecurityTag::Plain,
                 closure: Some(Box::new(ClosureSig {
                     params: params.clone(),
                     param_types: param_types.clone(),
                     body: body.clone(),
-                    captured_vars,
+                    captured_vars: vars.clone(),
                     return_sec,
                 })),
+                fn_refs: HashSet::new(),
+                struct_type: None,
             }
         }
     }

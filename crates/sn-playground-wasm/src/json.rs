@@ -40,6 +40,7 @@ pub fn serialize_response(
     out.push_str(&format!("\"mode\":\"{}\",", escape_json(mode)));
     out.push_str(&format!("\"exitCode\":{},", exit_code));
     out.push_str(&format!("\"returnValue\":{},", return_value));
+    out.push_str(&format!("\"returnValueStr\":\"{}\",", return_value));
     out.push_str(&format!("\"stdout\":\"{}\",", escape_json(stdout)));
     out.push_str(&format!("\"fnCount\":{},", fn_count));
 
@@ -83,11 +84,22 @@ pub fn serialize_response(
             _ => "add requires { ... } or branch guard",
         };
         out.push_str(&format!(
-            "\"smtWitness\":{{\"kind\":\"{}\",\"line\":{},\"counterexample\":{},\"bound\":{},\"knownFacts\":[],\"suggestedContract\":\"{}\"}},",
+            "\"smtWitness\":{{\"kind\":\"{}\",\"line\":{},\"counterexample\":{},\"bound\":{},\"knownFacts\":[",
             escape_json(w.kind),
             w.line,
             w.counterexample,
-            w.bound,
+            w.bound
+        ));
+        for (idx, f) in w.known_facts.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(&escape_json(f));
+            out.push('"');
+        }
+        out.push_str(&format!(
+            "],\"suggestedContract\":\"{}\"}},",
             escape_json(suggestion)
         ));
     } else {

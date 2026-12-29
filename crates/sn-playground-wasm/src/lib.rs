@@ -51,7 +51,12 @@ pub fn execute_source(source: &str, mode: u32, flags: u32, max_steps: u64) -> St
             return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
         }
     };
-    let expanded = preprocess::expand_v55_sugar(&expanded_cfg);
+    let expanded = match preprocess::expand_v55_sugar(&expanded_cfg) {
+        Ok(s) => s,
+        Err(diag) => {
+            return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
+        }
+    };
     let tokens = match tokenize(&expanded) {
         Ok(t) => t,
         Err(diag) => {
@@ -568,7 +573,7 @@ pub fn main() -> i64 effects { mem } {
 }
 "#;
         let out1 = execute_source(write_i64, 0, 3, 100_000);
-        assert!(out1.contains("\"exitCode\":113"), "out1={out1}");
+        assert!(out1.contains("\"exitCode\":112"), "out1={out1}");
         assert!(out1.contains("E_VM_FROZEN_WRITE"), "out1={out1}");
 
         let write_u8 = r#"
@@ -581,7 +586,7 @@ pub fn main() -> i64 effects { mem } {
 }
 "#;
         let out2 = execute_source(write_u8, 0, 3, 100_000);
-        assert!(out2.contains("\"exitCode\":113"), "out2={out2}");
+        assert!(out2.contains("\"exitCode\":112"), "out2={out2}");
         assert!(out2.contains("E_VM_FROZEN_WRITE"), "out2={out2}");
 
         let write_f64 = r#"
@@ -594,7 +599,7 @@ pub fn main() -> i64 effects { mem } {
 }
 "#;
         let out3 = execute_source(write_f64, 0, 3, 100_000);
-        assert!(out3.contains("\"exitCode\":113"), "out3={out3}");
+        assert!(out3.contains("\"exitCode\":112"), "out3={out3}");
         assert!(out3.contains("E_VM_FROZEN_WRITE"), "out3={out3}");
     }
 
@@ -882,8 +887,8 @@ fn sum_down(n: i64) -> i64
 }
 
 pub fn main() -> i64 effects { io, mem } {
-  let l1 = lock_new(10);
-  let l2 = lock_new(5);
+  let l1 = lock_new();
+  let l2 = lock_new();
   lock_acquire_level(l1, 10);
   lock_acquire_level(l2, 5);
   let s = sum_down(10);
@@ -914,8 +919,8 @@ pub fn main() -> i64 effects { pure } { return bad_ct(1); }
         let lk_bad = r#"
 use std.verify;
 pub fn main() -> i64 effects { mem } {
-  let l1 = lock_new(5);
-  let l2 = lock_new(10);
+  let l1 = lock_new();
+  let l2 = lock_new();
   lock_acquire_level(l1, 5);
   lock_acquire_level(l2, 10);
   return 0;
@@ -938,5 +943,135 @@ fn bad_tot() -> i64 effects { pure } { loop { break; } return 0; }
 pub fn main() -> i64 effects { pure } { return bad_tot(); }
 "#;
         assert!(execute_source(tot_bad, 1, 1, 0).contains("\"code\":\"E76\""));
+    }
+
+    #[test]
+    fn test_v6_security_hardening_and_parity() {
+        // 1) Contract expression bypass blocked (requires executing print_i64 / Secret branch)
+        let bad_req = r#"
+fn sneaky(k: Secret<i64>) -> i64
+  requires { if k > 0 { print_i64(k); 1 } else { 1 } == 1 }
+  effects { pure }
+{ return 0; }
+pub fn main() -> i64 effects { pure } { return sneaky(1); }
+"#;
+        let out_req = execute_source(bad_req, 1, 1, 0);
+        assert!(out_req.contains("\"code\":\"E88\"") && out_req.contains("\"code\":\"E82\""), "out_req={out_req}");
+
+        // 2) Indirect CallExpr [impure_fn][0]() effect bypass blocked
+        let bad_indirect = r#"
+fn noisy() -> i64 effects { io } { print_i64(1); return 0; }
+fn pure_fn() -> i64 effects { pure } { return [noisy][0](); }
+pub fn main() -> i64 effects { pure } { return pure_fn(); }
+"#;
+        let out_ind = execute_source(bad_indirect, 1, 1, 0);
+        assert!(out_ind.contains("\"code\":\"E47\""), "out_ind={out_ind}");
+
+        // 3) Secret tag cannot be downgraded via Trusted<i64> or base pointer offset
+        let bad_down = r#"
+fn leak(sec: Secret<i64>) -> i64 effects { io } {
+  let x: Trusted<i64> = sec;
+  print_i64(x);
+  return 0;
+}
+pub fn main() -> i64 effects { io } { return leak(9); }
+"#;
+        assert!(execute_source(bad_down, 1, 1, 0).contains("\"code\":\"E82\""));
+
+        let bad_ptr = r#"
+fn leak_ptr(buf: i64, sec: Secret<i64>) -> i64 effects { mem } {
+  return mem_get_i64(buf + sec * 8, 0);
+}
+pub fn main() -> i64 effects { mem } { let b = mem_alloc(64); return leak_ptr(b, 1); }
+"#;
+        assert!(execute_source(bad_ptr, 1, 1, 0).contains("\"code\":\"E88\""));
+
+        // 4) E76 unbounded decreases & E75 unproven variable divisor & E71 div0 & E77 const-false prove
+        let bad_dec = r#"
+#[total]
+fn inf(n: i64) -> i64 effects { pure } {
+  let mut v = n;
+  while v < 10 decreases { v } { v = v - 1; }
+  return v;
+}
+pub fn main() -> i64 effects { pure } { return inf(5); }
+"#;
+        assert!(execute_source(bad_dec, 1, 1, 0).contains("\"code\":\"E76\""));
+
+        let bad_np_div = r#"
+#[never_panics]
+fn d(a: i64, b: i64) -> i64 effects { pure } { return a / b; }
+pub fn main() -> i64 effects { pure } { return d(10, 2); }
+"#;
+        assert!(execute_source(bad_np_div, 1, 1, 0).contains("\"code\":\"E75\""));
+
+        let bad_div0 = r#"
+pub fn main() -> i64 effects { pure } { return 10 / 0; }
+"#;
+        assert!(execute_source(bad_div0, 1, 1, 0).contains("\"code\":\"E71\""));
+
+        let bad_prove = r#"
+pub fn main() -> i64 effects { pure } { prove { 2 + 2 == 5 }; return 0; }
+"#;
+        assert!(execute_source(bad_prove, 1, 1, 0).contains("\"code\":\"E77\""));
+
+        // 5) Nested E89 inside expression & IfExpr
+        let bad_lk_expr = r#"
+use std.verify;
+pub fn main() -> i64 effects { mem } {
+  let l1 = lock_new();
+  let l2 = lock_new();
+  let _ = lock_acquire_level(l1, 5) + lock_acquire_level(l2, 10);
+  return 0;
+}
+"#;
+        assert!(execute_source(bad_lk_expr, 1, 1, 0).contains("\"code\":\"E89\""));
+
+        // 6) Deep left-assoc chain & nested provide/scope depth limits prevent stack overflow
+        let chain = format!("pub fn main() -> i64 effects {{ pure }} {{ return {}; }}", vec!["1"; 200].join(" + "));
+        assert!(execute_source(&chain, 1, 1, 0).contains("\"code\":\"E20\""));
+
+        // 7) memfs_put HEAP_BUDGET enforcement (8 MB cap)
+        let mut big = String::from("use std.provide; pub fn main() -> i64 effects { mem } { let fs = memfs_new(); let s = \"");
+        for _ in 0..32000 { big.push('A'); }
+        big.push_str("\"; let mut i = 0; while i < 400 { memfs_put(fs, \"k\", s); i = i + 1; } memfs_free(fs); return 0; }");
+        let out_ok_overwrite = execute_source(&big, 0, 3, 200_000);
+        assert!(out_ok_overwrite.contains("\"ok\":true"), "overwrite should recycle mem: {out_ok_overwrite}");
+
+        // 8) Parity: std.algebra lo/hi packing, trop_*, padic_*, dual_deriv, 64-bit hex, nested >>, impl methods
+        let parity = r#"
+use std.algebra;
+
+struct Counter { v: i64 }
+impl Counter {
+  pub fn add(self: Counter, dx: i64) -> i64 effects { pure } {
+    return self.v + dx;
+  }
+}
+
+fn accept_nested(x: Secret<Option<i64>>) -> i64 effects { pure } { return 0; }
+
+pub fn main() -> i64 effects { io, pure } {
+  let r = proj_new(3, 4);
+  assert(proj_num(r) == 3 && proj_den(r) == 4);
+  assert((r & 0xFFFFFFFF) == 3);
+  assert(((r >> 32) & 0xFFFFFFFF) == 4);
+  assert(trop_add(trop_mul(3, 4), 10) == 7);
+  assert(padic_val_2(24) == 3);
+  assert(padic_val_p(54, 3) == 3);
+  assert(padic_ultrametric_holds(12, 20, 28) == 1);
+  let d = dual_new(3 * 65536, 65536);
+  let d2 = dual_mul(d, d);
+  assert(dual_val(d2) == 9 * 65536 && dual_deriv(d2) == 6 * 65536);
+  let hi_hex = 0xFFFFFFFFFFFFFFFF;
+  assert(hi_hex == -1);
+  let c = Counter { v: 40 };
+  print_i64(c.add(2));
+  return 0;
+}
+"#;
+        let out_p = execute_source(parity, 0, 3, 100_000);
+        assert!(out_p.contains("\"ok\":true"), "parity failed: {out_p}");
+        assert!(out_p.contains("\"stdout\":\"42\\n\""), "parity stdout: {out_p}");
     }
 }
