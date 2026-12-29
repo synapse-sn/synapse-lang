@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.5.0
+﻿# ⚡ Synapse Lang (`snc`) v6.1.0
 
 > **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v5.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.5.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v6.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.1.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -44,14 +44,14 @@ winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,107,904 B`, Windows AVX2/FMA3 4-Way Fixed Point), `snc-sse2.exe` (`2,105,344 B`, 0-VEX SSE2 Baseline), or `snc-linux-x86_64` (`2,106,023 B`, Static PIE ELF64) from [v5.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.5.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,082,304 B`, Windows AVX2/FMA3 3-Stage Fixed Point), `snc-sse2.exe` (`2,078,720 B`, 0-VEX SSE2 Baseline), or `snc-linux-x86_64` (`2,080,682 B`, Static PIE ELF64) from [v6.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.1.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v5.5.0 --release 4-Way Fixed Point)
+# Verify SHA-256 checksums (v6.1.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      9815AF2CA3179818078C4934D70F8B94B083CA835633B7EC169C1AA45106B903
-# snc-sse2.exe (SSE2 0-VEX): 3E6B450026BF6C8FD9792090FDA363C301E7AAB671EED6BDE6DA20E672215459
-# snc-linux-x86_64 (ELF64): 9BEFE204DB6BE175F799565B86CD65968B72730DA67610CA8CECCCDA81070376
+# snc.exe (AVX2/FMA3):      5FBBE6429A787621CCF2811BEE2180785DAA40824F30481BE94B9877A024489D
+# snc-sse2.exe (SSE2 0-VEX): A46C345BCFDB6EC008F6D30922BDA11A12CA12D8BECD3D2524D2CDC1F6F22431
+# snc-linux-x86_64 (ELF64): D0E0B27BFE2E21DF40DF585EC883B48F0A91474118B939F5A92154E6ECD52477
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
