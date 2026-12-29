@@ -3,8 +3,8 @@ set -euo pipefail
 
 # 공급망 무결성(SLSA): 원격 셸 파이프(curl | sh) 및 플로팅 latest 태그 금지
 # -> 명시적 릴리즈 버전 태그 고정 + SHA256SUMS 정확 매칭 검증 (+ 기본 버전 핀닝 해시 이중 검증)
-DEFAULT_SNC_VERSION="v5.4.0"
-DEFAULT_SNC_LINUX_SHA256="731ec0286747d76535cd517d3d4c9fcc529b9bb719bb2d2162fdca74c13edffe"
+DEFAULT_SNC_VERSION="v5.5.0"
+DEFAULT_SNC_LINUX_SHA256="9befe204db6be175f799565b86cd65968b72730da67610ca8cecccda81070376"
 
 SNC_VERSION="${SNC_VERSION:-${DEFAULT_SNC_VERSION}}"
 if [[ ! "${SNC_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then

@@ -938,7 +938,7 @@ pub fn snn_save(net: i64, path: i64) -> i64 effects { fs_write, mem } {
   while i < n_hid { p = snn_put_i64(buf, p, mem_get_i64(b1, i)); i = i + 1; }
   i = 0;
   while i < n_out { p = snn_put_i64(buf, p, mem_get_i64(b2, i)); i = i + 1; }
-  let ck = snn_fnv64(buf, 96, p - 96);
+  let ck = bit_xor(snn_fnv64(buf, 0, 88), snn_fnv64(buf, 96, p - 96));
   snn_put_i64(buf, 88, ck);
   let wr = fs_write_bytes(path, buf, p);
   mem_free(buf);
@@ -979,21 +979,23 @@ pub fn snn_load(path: i64) -> i64 effects { fs_read, mem } {
   mem_free(hdr);
 
   if n_in <= 0 || n_hid <= 0 || n_out <= 0 || n_in > 16384 || n_hid > 16384 || n_out > 16384 { return 0; }
+  if leak < 0 || leak > 65536 || theta <= 0 || refract < 0 || refract > 1024 { return 0; }
   let w1_n = n_in * n_hid;
   let w2_n = n_hid * n_out;
-  if w1_n > 33554432 || w2_n > 33554432 { return 0; }
+  if w1_n > 2097152 || w2_n > 2097152 { return 0; }
   let mut hdr_sz = 80;
   let mut total = 80 + (w1_n + w2_n) * 8;
   if is_v3 != 0 {
     hdr_sz = 96;
     total = 96 + (w1_n + w2_n + n_hid + n_out) * 8;
   }
+  if total <= hdr_sz || total > 16777216 { return 0; }
   let buf = mem_alloc(total);
   if buf == 0 { return 0; }
   let n = fs_read_bytes(path, buf, total);
   if n != total { mem_free(buf); return 0; }
   let mut calc_ck = 0;
-  if is_v3 != 0 { calc_ck = snn_fnv64(buf, hdr_sz, total - hdr_sz); }
+  if is_v3 != 0 { calc_ck = bit_xor(snn_fnv64(buf, 0, 88), snn_fnv64(buf, hdr_sz, total - hdr_sz)); }
   else { calc_ck = snn_fnv_legacy(buf, hdr_sz, total - hdr_sz); }
   if calc_ck != saved_ck { mem_free(buf); return 0; }
 

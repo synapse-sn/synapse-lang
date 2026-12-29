@@ -49,6 +49,40 @@ impl Value {
         }
     }
 
+    pub fn as_f64_arith(&self) -> f64 {
+        match self {
+            Value::Float(f) => *f,
+            Value::Int(v) => *v as f64,
+            Value::Bool(b) => if *b { 1.0 } else { 0.0 },
+            _ => 0.0,
+        }
+    }
+
+    pub fn eq_value(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) => a == b,
+            (Value::FnRef(a), Value::FnRef(b)) => a == b,
+            (
+                Value::Enum { enum_name: e1, variant: v1, fields: f1 },
+                Value::Enum { enum_name: e2, variant: v2, fields: f2 },
+            ) => {
+                e1 == e2
+                    && v1 == v2
+                    && f1.len() == f2.len()
+                    && f1.iter().zip(f2.iter()).all(|(x, y)| x.eq_value(y))
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_value(y))
+            }
+            _ => self.as_i64() == other.as_i64(),
+        }
+    }
+
     pub fn as_bool(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
@@ -880,6 +914,7 @@ impl<'a> SandboxVm<'a> {
             });
         }
         let freed_len = block.data.len();
+        block.data = Vec::new();
         block.freed = true;
         block.free_line = line;
         self.release_mem(freed_len);
@@ -1272,11 +1307,17 @@ impl<'a> SandboxVm<'a> {
             }
             Stmt::If { cond, then_body, else_body, span } => {
                 self.tick(span.line)?;
-                if self.eval_expr(cond, env)?.as_bool() {
-                    self.exec_block(then_body, env, defers, owned_ptrs)
+                let mut blk_defers = Vec::new();
+                let mut blk_owned = Vec::new();
+                let res = if self.eval_expr(cond, env)?.as_bool() {
+                    self.exec_block(then_body, env, &mut blk_defers, &mut blk_owned)
                 } else {
-                    self.exec_block(else_body, env, defers, owned_ptrs)
-                }
+                    self.exec_block(else_body, env, &mut blk_defers, &mut blk_owned)
+                };
+                let cln = self.run_scope_cleanup(env, blk_defers, blk_owned);
+                let flow = res?;
+                cln?;
+                Ok(flow)
             }
             Stmt::While { cond, invariant, decreases: _, body, span } => {
                 loop {
@@ -1294,7 +1335,13 @@ impl<'a> SandboxVm<'a> {
                     if !self.eval_expr(cond, env)?.as_bool() {
                         break;
                     }
-                    match self.exec_block(body, env, defers, owned_ptrs)? {
+                    let mut blk_defers = Vec::new();
+                    let mut blk_owned = Vec::new();
+                    let res = self.exec_block(body, env, &mut blk_defers, &mut blk_owned);
+                    let cln = self.run_scope_cleanup(env, blk_defers, blk_owned);
+                    let flow = res?;
+                    cln?;
+                    match flow {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -1318,7 +1365,13 @@ impl<'a> SandboxVm<'a> {
             Stmt::Loop { body, span } => {
                 loop {
                     self.tick(span.line)?;
-                    match self.exec_block(body, env, defers, owned_ptrs)? {
+                    let mut blk_defers = Vec::new();
+                    let mut blk_owned = Vec::new();
+                    let res = self.exec_block(body, env, &mut blk_defers, &mut blk_owned);
+                    let cln = self.run_scope_cleanup(env, blk_defers, blk_owned);
+                    let flow = res?;
+                    cln?;
+                    match flow {
                         Flow::None | Flow::Continue => {}
                         Flow::Break => break,
                         Flow::Return(v) => return Ok(Flow::Return(v)),
@@ -1356,7 +1409,13 @@ impl<'a> SandboxVm<'a> {
                         _ => false,
                     };
                     if matched {
-                        return self.exec_block(&arm.body, env, defers, owned_ptrs);
+                        let mut blk_defers = Vec::new();
+                        let mut blk_owned = Vec::new();
+                        let res = self.exec_block(&arm.body, env, &mut blk_defers, &mut blk_owned);
+                        let cln = self.run_scope_cleanup(env, blk_defers, blk_owned);
+                        let flow = res?;
+                        cln?;
+                        return Ok(flow);
                     }
                 }
                 Ok(Flow::None)
@@ -1461,9 +1520,15 @@ impl<'a> SandboxVm<'a> {
                 }
                 let lv = self.eval_expr(left, env)?;
                 let rv = self.eval_expr(right, env)?;
+                if matches!(op, BinOp::Eq) {
+                    return Ok(Value::Bool(lv.eq_value(&rv)));
+                }
+                if matches!(op, BinOp::Ne) {
+                    return Ok(Value::Bool(!lv.eq_value(&rv)));
+                }
                 if matches!(lv, Value::Float(_)) || matches!(rv, Value::Float(_)) {
-                    let a = lv.as_f64();
-                    let b = rv.as_f64();
+                    let a = lv.as_f64_arith();
+                    let b = rv.as_f64_arith();
                     return Ok(match op {
                         BinOp::Add => Value::Float(a + b),
                         BinOp::Sub => Value::Float(a - b),
@@ -1679,6 +1744,11 @@ impl<'a> SandboxVm<'a> {
                 res
             }
             Expr::Field { obj, field, .. } => {
+                if let Expr::Ident { name, .. } = obj.as_ref() {
+                    if let Some(Value::Struct { fields, .. }) = env.vars.get(name) {
+                        return Ok(fields.get(field).cloned().unwrap_or(Value::Int(0)));
+                    }
+                }
                 let ov = self.eval_expr(obj, env)?;
                 match ov {
                     Value::Struct { mut fields, .. } => {
@@ -1688,6 +1758,19 @@ impl<'a> SandboxVm<'a> {
                 }
             }
             Expr::Index { obj, index, span } => {
+                if let Expr::Ident { name, .. } = obj.as_ref() {
+                    let idx = self.eval_expr(index, env)?.as_i64();
+                    if let Some(Value::Array(items)) = env.vars.get(name) {
+                        let len = items.len();
+                        let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
+                            exit_code: TRAP_OOB,
+                            code: "E_VM_OOB",
+                            line: span.line,
+                            message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, len),
+                        })?;
+                        return Ok(items[u].clone());
+                    }
+                }
                 let ov = self.eval_expr(obj, env)?;
                 let idx = self.eval_expr(index, env)?.as_i64();
                 match ov {
@@ -2181,6 +2264,7 @@ impl<'a> SandboxVm<'a> {
                     if let Some(blk) = self.heap.get_mut(slot) {
                         if !blk.freed {
                             let freed_len = blk.data.len();
+                            blk.data = Vec::new();
                             blk.freed = true;
                             blk.free_line = line;
                             self.release_mem(freed_len);
@@ -2295,6 +2379,7 @@ impl<'a> SandboxVm<'a> {
                     if let Some(blk) = self.heap.get_mut(hs) {
                         if !blk.freed {
                             let freed_len = blk.data.len();
+                            blk.data = Vec::new();
                             blk.freed = true;
                             blk.free_line = line;
                             self.release_mem(freed_len);
@@ -2331,6 +2416,7 @@ impl<'a> SandboxVm<'a> {
                     if let Some(blk) = self.heap.get_mut(hs) {
                         if !blk.freed {
                             let freed_len = blk.data.len();
+                            blk.data = Vec::new();
                             blk.freed = true;
                             blk.free_line = line;
                             self.release_mem(freed_len);

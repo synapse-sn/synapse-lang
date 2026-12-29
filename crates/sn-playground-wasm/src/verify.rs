@@ -1,6 +1,7 @@
 //! Micro-TCB 정적 검증기 (`E45`, `E47`, `E71`, `E75`, `E76`, `E77`, `E81`, `E82`, `E83`, `E86`, `E88`, `E89`, `E91`, `E92`)
 //! - 계약식(`requires`/`ensures`), 간접 호출(`CallExpr`/`FnRef`), 분기·루프 보안/동결/락 합류, 중첩 클로저까지 빈틈없이 검증
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
@@ -65,6 +66,7 @@ struct VerifyCtx<'a> {
     enum_map: &'a HashMap<&'a str, Vec<&'a str>>,
     nonzero_vars: &'a HashSet<String>,
     recheck_depth: usize,
+    budget: &'a Cell<usize>,
 }
 
 fn merge_security(a: SecurityTag, b: SecurityTag) -> SecurityTag {
@@ -228,10 +230,13 @@ fn body_var_dir(stmts: &[Stmt], var: &str) -> i32 {
                 if dt == -2 || de == -2 {
                     return -2;
                 }
-                if dt != 0 && de != 0 && dt != de {
+                if dt == 0 && de == 0 {
+                    continue;
+                }
+                if dt != de {
                     return -2;
                 }
-                let d1 = if dt != 0 { dt } else { de };
+                let d1 = dt;
                 if d1 != 0 {
                     if dir == 0 {
                         dir = d1;
@@ -371,6 +376,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
             span: Span { line: 1, col: 1 },
         };
         let empty_nz = HashSet::new();
+        let const_budget = Cell::new(50_000usize);
         let const_ctx = VerifyCtx {
             func: &const_fn,
             forbid_unsafe,
@@ -383,6 +389,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
             enum_map: &enum_map,
             nonzero_vars: &empty_nz,
             recheck_depth: 0,
+            budget: &const_budget,
         };
         let mut const_frozen: HashSet<String> = HashSet::new();
         let mut const_locks: Vec<i64> = Vec::new();
@@ -452,6 +459,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
 
         let mut frozen_islands: HashSet<String> = HashSet::new();
         let mut held_locks: Vec<i64> = Vec::new();
+        let verify_budget = Cell::new(50_000usize);
         let ctx = VerifyCtx {
             func: f,
             forbid_unsafe,
@@ -464,6 +472,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
             enum_map: &enum_map,
             nonzero_vars: &nz_vars,
             recheck_depth: 0,
+            budget: &verify_budget,
         };
 
         // 계약식(`requires` / `ensures`)도 정적 검증하여 계약 내부 우회를 완전 차단한다.
@@ -1244,6 +1253,12 @@ fn recheck_closure_call(
         );
     }
 
+    let rem = ctx.budget.get();
+    if rem == 0 {
+        return sig.return_sec.clone();
+    }
+    ctx.budget.set(rem.saturating_sub(1));
+
     let mut call_frozen = frozen_islands.clone();
     let mut call_locks = held_locks.clone();
     let mut tmp_diags = Vec::new();
@@ -1309,6 +1324,18 @@ fn check_expr(
         Expr::Binary { op, left, right, span } => {
             let ls = check_expr(left, ctx, vars, frozen_islands, held_locks, diags).security;
             let rs = check_expr(right, ctx, vars, frozen_islands, held_locks, diags).security;
+            if matches!(op, BinOp::And | BinOp::Or)
+                && (ls == SecurityTag::Secret || rs == SecurityTag::Secret)
+            {
+                diags.push(Diagnostic {
+                    code: ERR_CONSTANT_TIME.to_string(),
+                    id: "SN-CT-001".to_string(),
+                    line: span.line,
+                    col: span.col,
+                    message: "`Secret<T>` 기밀 값이 단락 평가(`&&`/`||`) 분기 조건에 사용되어 타이밍 누설 위험이 있습니다.".to_string(),
+                    fix: "단락 평가 대신 비트 연산(`bit_and`/`bit_or`) 상수-시간 마스크를 사용하세요.".to_string(),
+                });
+            }
             if matches!(op, BinOp::Div | BinOp::Rem) {
                 if ls == SecurityTag::Secret || rs == SecurityTag::Secret {
                     diags.push(Diagnostic {

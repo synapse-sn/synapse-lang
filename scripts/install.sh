@@ -33,7 +33,13 @@ case "$OS" in
 esac
 
 if [ "$VERSION" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  # latest 태그를 먼저 단일 버전 태그로 고정해 바이너리·SHA256SUMS.txt 간 릴리즈 교체 경합(TOCTOU) 방지
+  RESOLVED_URL="$(curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest" 2>/dev/null || true)"
+  TAG="${RESOLVED_URL##*/}"
+  case "$TAG" in
+    v[0-9]*) BASE_URL="https://github.com/${REPO}/releases/download/${TAG}" ;;
+    *) BASE_URL="https://github.com/${REPO}/releases/latest/download" ;;
+  esac
 else
   case "$VERSION" in
     v*) TAG="$VERSION" ;;
@@ -55,21 +61,23 @@ cleanup() {
 trap cleanup EXIT
 
 echo "[synapse] 다운로드 중: ${URL}"
-if ! curl -fsSL "$URL" -o "$TMP_BIN" 2>/dev/null; then
+if ! curl -fsSL --proto '=https' --tlsv1.2 "$URL" -o "$TMP_BIN" 2>/dev/null; then
   echo "[synapse] 현재 릴리즈에 ${ASSET} 프리빌드 바이너리가 첨부되어 있지 않습니다." >&2
   echo "[synapse] 공식 설치 가이드: https://sn.minseok.online/install" >&2
   exit 1
 fi
 
 if [ "$SKIP_CHECKSUM" != "1" ]; then
-  if ! curl -fsSL "$SUMS_URL" -o "$TMP_SUMS" 2>/dev/null; then
+  if ! curl -fsSL --proto '=https' --tlsv1.2 "$SUMS_URL" -o "$TMP_SUMS" 2>/dev/null; then
     echo "[synapse] 오류: SHA256SUMS.txt 다운로드에 실패해 설치를 중단합니다 (Fail-Closed)." >&2
     echo "[synapse] 검증을 건너뛰려면 SYNAPSE_SKIP_CHECKSUM=1을 명시적으로 지정하세요." >&2
     exit 1
   fi
-  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print tolower($1); exit }' "$TMP_SUMS")"
-  if [ -z "$EXPECTED" ]; then
-    echo "[synapse] 오류: SHA256SUMS.txt에서 ${ASSET} 항목을 찾지 못해 설치를 중단합니다 (Fail-Closed)." >&2
+  EXPECTED_LINES="$(tr -d '\r' < "$TMP_SUMS" | awk -v f="$ASSET" '$2 == f || $2 == "*"f { print tolower($1) }')"
+  EXPECTED_CNT="$(printf '%s\n' "$EXPECTED_LINES" | awk 'NF { c++ } END { print c + 0 }')"
+  EXPECTED="$(printf '%s\n' "$EXPECTED_LINES" | awk 'NF { print; exit }')"
+  if [ "$EXPECTED_CNT" -ne 1 ] || ! printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+    echo "[synapse] 오류: SHA256SUMS.txt에서 ${ASSET}의 유효한 단일 SHA-256 항목을 찾지 못했습니다 (Fail-Closed)." >&2
     exit 1
   fi
   if command -v sha256sum >/dev/null 2>&1; then

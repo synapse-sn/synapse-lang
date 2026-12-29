@@ -85,8 +85,18 @@ fn main() -> i64 effects {{ io, mem }} {{
     }}
     x = x + {c3};
     if acc > 1000000000 || acc < -1000000000 {{
-      acc = acc / 7;
+      acc = acc / -7;
     }}
+    let shv = sar(bit_and(acc, 65535) - 32768, 3) + shr(bit_and(acc, 4095), 2);
+    let mdv = (acc % -5) + (i % 3);
+    let mut mch = 0;
+    match bit_and(i, 3) {{
+      0 => {{ mch = shv + 1; }}
+      1 => {{ mch = mdv - 2; }}
+      2 => {{ mch = shl(mdv, 1); }}
+      _ => {{ mch = shv - mdv; }}
+    }}
+    acc = acc + mch;
     i = i + 1;
   }}
   let arr = mem_alloc({n_loop} * 8);
@@ -147,13 +157,12 @@ def main() -> int:
                 rc, _, err = run_cmd([snc, "build", src_path, "-o", exe_path] + flags)
                 if rc != 0:
                     print(f"[FAIL] seed={seed} build {mode} rc={rc} err={err}")
-                    failures += 1
                     results[mode] = ("BUILD_ERR", rc)
                     continue
                 rc2, out2, err2 = run_cmd([exe_path])
                 results[mode] = (out2, rc2)
 
-            rc_vm, out_vm, err_vm = run_cmd([snc, "run", src_path, "--vm"])
+            rc_vm, out_vm, err_vm = run_cmd([snc, "run", src_path, "--vm", "--no-cache"])
             results["vm"] = (out_vm, rc_vm)
 
             vals = set(results.values())

@@ -1,4 +1,4 @@
-// Synapse Lang v4.1.0 순수 .sn 0-Dep DAP (Debug Adapter Protocol) 서버 (selfhost/snc_dap.sn)
+// Synapse Lang v6.0.0 순수 .sn 0-Dep DAP (Debug Adapter Protocol) 서버 (selfhost/snc_dap.sn)
 // - `snc dap` stdio JSON-RPC (Content-Length 프레이밍, LSP 프레이머 공유)
 // - `launch` 시 대상 `.sn` 소스를 실제 파싱해 함수 스택 프레임(`stackTrace`) 및 변수 목록(`variables`) 반환!
 
@@ -8,7 +8,13 @@ pub fn dap_send_resp(out: i64, seq: i64, req_seq: i64, cmd_p: i64, cmd_l: i64, b
   p = b_append_cstr(out, p, ",\"type\":\"response\",\"request_seq\":");
   p = b_append_u64(out, p, req_seq);
   p = b_append_cstr(out, p, ",\"success\":true,\"command\":\"");
-  p = b_append_slice(out, p, cmd_p, 0, cmd_l);
+  let mut ci = 0;
+  while ci < cmd_l {
+    let ch = mem_get_u8(cmd_p, ci);
+    if ch == '"' || ch == '\\' { p = b_ch(out, p, '\\'); }
+    if ch >= 32 { p = b_ch(out, p, ch); }
+    ci = ci + 1;
+  }
   p = b_append_cstr(out, p, "\",\"body\":");
   p = b_append_cstr(out, p, body_json);
   p = b_ch(out, p, '}');
@@ -75,6 +81,13 @@ pub fn dap_scan_source(src: i64, slen: i64, fn_np: i64, fn_nl: i64, fn_ln: i64, 
 
 // 표현식을 바이트코드 VM(`snc_vm.sn`)으로 즉시 실행하여 결과(out_val) 반환 (성공=1, 실패=0)
 pub fn dap_vm_eval_expr(expr_p: i64, expr_l: i64, out_val: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
+  // 최상위 블록 탈출 코드 주입(`;`, `{`, `}`, `\n`) 차단
+  let mut ei = 0;
+  while ei < expr_l {
+    let ch = mem_get_u8(expr_p, ei);
+    if ch == ';' || ch == '{' || ch == '}' || ch == '\n' || ch == '\r' { return 0; }
+    ei = ei + 1;
+  }
   let c = ctx_new();
   let s = cget(c, 0);
   let mut sp = b_append_cstr(s, 0, "pub fn main() -> i64 effects { io, mem } { return ");
@@ -202,12 +215,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         if el > 0 && dap_vm_eval_expr(expr_buf, el, eval_box) != 0 {
           let ev = mem_get_i64(eval_box, 0);
           p = b_append_cstr(jbuf, 0, "{\"result\":\"");
-          if ev < 0 {
-            p = b_ch(jbuf, p, '-');
-            p = b_append_u64(jbuf, p, 0 - ev);
-          } else {
-            p = b_append_u64(jbuf, p, ev);
-          }
+          p = b_append_u64(jbuf, p, ev);
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0}");
         } else {
           p = b_append_cstr(jbuf, 0, "{\"result\":\"<eval-error>\",\"type\":\"error\",\"variablesReference\":0}");
@@ -280,8 +288,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
           p = b_append_cstr(jbuf, p, "\",\"type\":\"bool\",\"variablesReference\":0},{\"name\":\"__vm_line\",\"value\":\"");
           p = b_append_u64(jbuf, p, cur_ln_v);
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_return\",\"value\":\"");
-          if vm_ret < 0 { p = b_ch(jbuf, p, '-'); p = b_append_u64(jbuf, p, 0 - vm_ret); }
-          else { p = b_append_u64(jbuf, p, vm_ret); }
+          p = b_append_u64(jbuf, p, vm_ret);
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_steps\",\"value\":\"");
           p = b_append_u64(jbuf, p, vm_steps);
           p = b_append_cstr(jbuf, p, "\",\"type\":\"i64\",\"variablesReference\":0},{\"name\":\"__vm_exit\",\"value\":\"");
@@ -300,8 +307,7 @@ pub fn cmd_dap() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
           p = b_append_cstr(jbuf, p, "\",\"value\":\"");
           if live_locs != 0 {
             let lv = mem_get_i64(live_locs, live_bp + vi);
-            if lv < 0 { p = b_ch(jbuf, p, '-'); p = b_append_u64(jbuf, p, 0 - lv); }
-            else { p = b_append_u64(jbuf, p, lv); }
+            p = b_append_u64(jbuf, p, lv);
           } else {
             p = b_append_cstr(jbuf, p, "line ");
             p = b_append_u64(jbuf, p, mem_get_i64(var_ln, vi));

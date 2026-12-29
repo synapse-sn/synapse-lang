@@ -2,16 +2,36 @@
 // - Windows `std/https.sn`과 대칭되는 POSIX TLS 클라이언트 (libcurl 동적 로드 기반, 0 컴파일 의존성)
 // - Linux(`libcurl.so.4`) 및 macOS(`libcurl.4.dylib`) 자동 탐지
 
+fn https_is_safe_host_ch(ch: i64) -> i64 effects { pure } {
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') { return 1; }
+  if ch == '.' || ch == '-' || ch == '_' || ch == ':' { return 1; }
+  return 0;
+}
+
+fn https_is_safe_path_ch(ch: i64) -> i64 effects { pure } {
+  if ch <= 32 || ch >= 127 { return 0; }
+  if ch == 39 || ch == '"' || ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>' || ch == '\\' || ch == '[' || ch == ']' || ch == '{' || ch == '}' { return 0; }
+  return 1;
+}
+
 pub fn https_posix_build_url(host: i64, port: i64, path: i64, out_url: i64, cap: i64) -> i64 effects { mem } {
+  if host == 0 || out_url == 0 || cap < 16 || port < 0 || port > 65535 { return -1; }
   let mut p = 0;
   let pref = "https://";
   let mut i = 0;
   while mem_get_u8(pref, i) != 0 && p + 2 < cap { mem_set_u8(out_url, p, mem_get_u8(pref, i)); p = p + 1; i = i + 1; }
   i = 0;
-  while mem_get_u8(host, i) != 0 && p + 2 < cap { mem_set_u8(out_url, p, mem_get_u8(host, i)); p = p + 1; i = i + 1; }
+  let mut hlen = 0;
+  while mem_get_u8(host, i) != 0 && p + 2 < cap {
+    let ch = mem_get_u8(host, i);
+    if https_is_safe_host_ch(ch) == 0 { return -1; }
+    mem_set_u8(out_url, p, ch); p = p + 1; i = i + 1; hlen = hlen + 1;
+  }
+  if hlen == 0 { return -1; }
   if port > 0 && port != 443 {
     mem_set_u8(out_url, p, ':'); p = p + 1;
     let tmp = mem_alloc(24);
+    if tmp == 0 { return -1; }
     let mut k = 0; let mut v = port;
     while v > 0 && k < 16 { mem_set_u8(tmp, k, '0' + (v % 10)); v = v / 10; k = k + 1; }
     while k > 0 && p + 2 < cap { k = k - 1; mem_set_u8(out_url, p, mem_get_u8(tmp, k)); p = p + 1; }
@@ -20,7 +40,11 @@ pub fn https_posix_build_url(host: i64, port: i64, path: i64, out_url: i64, cap:
   if path != 0 && mem_get_u8(path, 0) != '/' && p + 2 < cap { mem_set_u8(out_url, p, '/'); p = p + 1; }
   if path != 0 {
     i = 0;
-    while mem_get_u8(path, i) != 0 && p + 1 < cap { mem_set_u8(out_url, p, mem_get_u8(path, i)); p = p + 1; i = i + 1; }
+    while mem_get_u8(path, i) != 0 && p + 1 < cap {
+      let ch = mem_get_u8(path, i);
+      if https_is_safe_path_ch(ch) == 0 { return -1; }
+      mem_set_u8(out_url, p, ch); p = p + 1; i = i + 1;
+    }
   }
   mem_set_u8(out_url, p, 0);
   return p;
@@ -36,34 +60,63 @@ pub fn https_posix_available() -> i64 effects { ffi, mem } {
   return 0;
 }
 
-// POSIX HTTPS GET 요청 (TLS 검증 기본 활성, 실패 시 음수 코드)
+// POSIX HTTPS GET 요청 (엄격 URL 검증 · TLS 1.2+ 강제 · 고유 임시 파일 · 심볼릭 링크 방어)
 pub fn https_posix_get(host_ascii: i64, port: i64, path_ascii: i64, out_buf: i64, max_bytes: i64) -> i64 effects { ffi, fs_read, fs_write, shell, mem } {
-  if host_ascii == 0 || out_buf == 0 || max_bytes < 2 { return -1; }
+  if host_ascii == 0 || out_buf == 0 || max_bytes < 2 || port < 0 || port > 65535 { return -1; }
   let url = mem_alloc(1024);
-  https_posix_build_url(host_ascii, port, path_ascii, url, 1000);
-  let tmp_p = "/tmp/.synapse_https_resp.tmp";
-  let cmd = mem_alloc(1400);
-  let mut p = 0;
-  let s1 = "curl -fsSL --max-time 30 -o ";
+  if url == 0 { return -1; }
+  let ulen = https_posix_build_url(host_ascii, port, path_ascii, url, 1000);
+  if ulen <= 8 { mem_free(url); return -1; }
+  // 공용 /tmp 고정 경로 심볼릭 링크 공격 방지: 힙 주소+URL 해시 기반 고유 경로 생성 후 기존 링크 제거
+  let tmp_p = mem_alloc(128);
+  let cmd = mem_alloc(1536);
+  if tmp_p == 0 || cmd == 0 {
+    if tmp_p != 0 { mem_free(tmp_p); }
+    if cmd != 0 { mem_free(cmd); }
+    mem_free(url);
+    return -1;
+  }
+  let mut h = bit_xor(url, 1469598103934665603);
   let mut i = 0;
+  while i < ulen {
+    h = bit_xor(h, mem_get_u8(url, i)) * 1099511628211;
+    i = i + 1;
+  }
+  let mut tp = 0;
+  let tpref = "/tmp/.sn_https_";
+  i = 0;
+  while mem_get_u8(tpref, i) != 0 { mem_set_u8(tmp_p, tp, mem_get_u8(tpref, i)); tp = tp + 1; i = i + 1; }
+  let hex = "0123456789abcdef";
+  i = 0;
+  while i < 16 {
+    mem_set_u8(tmp_p, tp, mem_get_u8(hex, bit_and(shr(h, i * 4), 15)));
+    tp = tp + 1;
+    i = i + 1;
+  }
+  mem_set_u8(tmp_p, tp, 0);
+  fs_remove(tmp_p);
+
+  let mut p = 0;
+  let s1 = "curl -fsSLg --proto =https --tlsv1.2 --max-time 30 -o ";
+  i = 0;
   while mem_get_u8(s1, i) != 0 { mem_set_u8(cmd, p, mem_get_u8(s1, i)); p = p + 1; i = i + 1; }
   i = 0;
   while mem_get_u8(tmp_p, i) != 0 { mem_set_u8(cmd, p, mem_get_u8(tmp_p, i)); p = p + 1; i = i + 1; }
   mem_set_u8(cmd, p, ' '); p = p + 1;
   mem_set_u8(cmd, p, 39); p = p + 1;
   i = 0;
-  while mem_get_u8(url, i) != 0 && p + 4 < 1390 {
-    let ch = mem_get_u8(url, i);
-    if ch != 39 { mem_set_u8(cmd, p, ch); p = p + 1; }
+  while i < ulen && p + 4 < 1520 {
+    mem_set_u8(cmd, p, mem_get_u8(url, i)); p = p + 1;
     i = i + 1;
   }
   mem_set_u8(cmd, p, 39); p = p + 1;
   mem_set_u8(cmd, p, 0);
   let rc = proc_run(cmd);
   mem_free(cmd); mem_free(url);
-  if rc != 0 { fs_remove(tmp_p); return -2; }
+  if rc != 0 { fs_remove(tmp_p); mem_free(tmp_p); return -2; }
   let n = fs_read_bytes(tmp_p, out_buf, max_bytes - 1);
   fs_remove(tmp_p);
+  mem_free(tmp_p);
   if n < 0 { return -3; }
   mem_set_u8(out_buf, n, 0);
   return n;

@@ -27,15 +27,20 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   let text_off = 1024;
   let text_end = text_off + clen;
   let linkedit_off = bit_and(text_end + page_sz - 1, 0 - page_sz);
+  // __LINKEDIT: [0..48] dyld_chained_fixups, [48..56] exports_trie, [56..64] symtab strtab, [64..] LC_CODE_SIGNATURE (16B 정렬)
+  let le_meta_sz = 64;
+  let sig_off = linkedit_off + le_meta_sz;
   // 가변 다중 페이지 SHA-256 CodeDirectory (16KB 페이지당 32B 해시 슬롯!)
-  let mut n_pages = shr(linkedit_off, 14);
+  let mut n_pages = shr(sig_off + page_sz - 1, 14);
   if n_pages < 1 { n_pages = 1; }
 
   // 코드서명 크기 (SuperBlob 20B + v0x20400 CodeDirectory 88B + ident 8B + n_pages * 32B SHA-256)
   let cd_sz = 88 + 8 + n_pages * 32;
   let sig_sz = 20 + cd_sz;
-  let linkedit_vmsz = bit_and(sig_sz + page_sz - 1, 0 - page_sz);
-  let total = linkedit_off + sig_sz;
+  let linkedit_fsz = le_meta_sz + sig_sz;
+  let linkedit_vmsz = bit_and(linkedit_fsz + page_sz - 1, 0 - page_sz);
+  let total = sig_off + sig_sz;
+  if total >= 6291000 { return -1; }
 
   let mut i = 0;
   while i < total { mem_set_u8(out, i, 0); i = i + 1; }
@@ -45,8 +50,8 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(out, 4, 0x0100000C);   // CPU_TYPE_ARM64
   buf_u32(out, 8, 0);            // CPU_SUBTYPE_ARM64_ALL
   buf_u32(out, 12, 2);           // MH_EXECUTE
-  buf_u32(out, 16, 9);           // ncmds: PAGEZERO, TEXT, LINKEDIT, MAIN, LOAD_DYLINKER, LOAD_DYLIB, UUID, BUILD_VERSION, CODE_SIGNATURE
-  buf_u32(out, 20, 72 + 152 + 72 + 24 + 32 + 56 + 24 + 24 + 16); // sizeofcmds = 472
+  buf_u32(out, 16, 13);          // ncmds: PAGEZERO, TEXT, LINKEDIT, DYLD_CHAINED_FIXUPS, DYLD_EXPORTS_TRIE, SYMTAB, DYSYMTAB, MAIN, LOAD_DYLINKER, LOAD_DYLIB, UUID, BUILD_VERSION, CODE_SIGNATURE
+  buf_u32(out, 20, 72 + 152 + 72 + 16 + 16 + 24 + 80 + 24 + 32 + 56 + 24 + 24 + 16); // sizeofcmds = 608
   buf_u32(out, 24, 0x00200085);  // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
   buf_u32(out, 28, 0);
 
@@ -85,10 +90,32 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u64(out, p + 24, 0x100000000 + linkedit_off);
   buf_u64(out, p + 32, linkedit_vmsz);
   buf_u64(out, p + 40, linkedit_off);
-  buf_u64(out, p + 48, sig_sz);
+  buf_u64(out, p + 48, linkedit_fsz);
   buf_u32(out, p + 56, 1); // R
   buf_u32(out, p + 60, 1); // R
   p = p + 72;
+
+  // 4b) LC_DYLD_CHAINED_FIXUPS (16B, 0x80000034) — macOS 14/15 Apple Silicon dyld 필수
+  buf_u32(out, p, 0x80000034); buf_u32(out, p + 4, 16);
+  buf_u32(out, p + 8, linkedit_off);
+  buf_u32(out, p + 12, 48);
+  p = p + 16;
+
+  // 4c) LC_DYLD_EXPORTS_TRIE (16B, 0x80000033)
+  buf_u32(out, p, 0x80000033); buf_u32(out, p + 4, 16);
+  buf_u32(out, p + 8, linkedit_off + 48);
+  buf_u32(out, p + 12, 8);
+  p = p + 16;
+
+  // 4d) LC_SYMTAB (24B, 0x02) + LC_DYSYMTAB (80B, 0x0B)
+  buf_u32(out, p, 0x02); buf_u32(out, p + 4, 24);
+  buf_u32(out, p + 8, linkedit_off + 56);  // symoff
+  buf_u32(out, p + 12, 0);                 // nsyms
+  buf_u32(out, p + 16, linkedit_off + 56); // stroff
+  buf_u32(out, p + 20, 8);                 // strsize
+  p = p + 24;
+  buf_u32(out, p, 0x0B); buf_u32(out, p + 4, 80);
+  p = p + 80;
 
   // 5) LC_MAIN (24B, 0x80000028)
   buf_u32(out, p, 0x80000028); buf_u32(out, p + 4, 24);
@@ -136,15 +163,24 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
 
   // 10) LC_CODE_SIGNATURE (16B, 0x1D)
   buf_u32(out, p, 0x1D); buf_u32(out, p + 4, 16);
-  buf_u32(out, p + 8, linkedit_off);
+  buf_u32(out, p + 8, sig_off);
   buf_u32(out, p + 12, sig_sz);
 
-  // 9) AArch64 기계어 복사
+  // 11) AArch64 기계어 복사 + __LINKEDIT 최소 dyld_chained_fixups 헤더 기록
   i = 0;
   while i < clen { mem_set_u8(out, text_off + i, mem_get_u8(code, i)); i = i + 1; }
+  // dyld_chained_fixups_header (32B) + dyld_chained_starts_in_image (16B, seg_count=3)
+  buf_u32(out, linkedit_off + 0, 0);   // fixups_version = 0
+  buf_u32(out, linkedit_off + 4, 32);  // starts_offset = 32
+  buf_u32(out, linkedit_off + 8, 48);  // imports_offset = 48
+  buf_u32(out, linkedit_off + 12, 48); // symbols_offset = 48
+  buf_u32(out, linkedit_off + 16, 0);  // imports_count = 0
+  buf_u32(out, linkedit_off + 20, 1);  // imports_format = DYLD_CHAINED_IMPORT
+  buf_u32(out, linkedit_off + 24, 0);  // symbols_format = 0
+  buf_u32(out, linkedit_off + 32, 3);  // starts_in_image.seg_count = 3 (__PAGEZERO, __TEXT, __LINKEDIT)
 
-  // 10) Ad-Hoc Apple Silicon 다중 페이지 코드서명 (CSMAGIC_EMBEDDED_SIGNATURE + CodeDirectory + 페이지별 SHA-256!)
-  let sp = linkedit_off;
+  // 12) Ad-Hoc Apple Silicon 다중 페이지 코드서명 (CSMAGIC_EMBEDDED_SIGNATURE + CodeDirectory + 페이지별 SHA-256!)
+  let sp = sig_off;
   mo_be32(out, sp + 0, 0xFADE0CC0); // CSMAGIC_EMBEDDED_SIGNATURE
   mo_be32(out, sp + 4, sig_sz);
   mo_be32(out, sp + 8, 1);          // count = 1 (CodeDirectory)
@@ -160,7 +196,7 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   mo_be32(out, cd + 20, 88);        // identOffset = 88
   mo_be32(out, cd + 24, 0);         // nSpecialSlots
   mo_be32(out, cd + 28, n_pages);   // nCodeSlots (다중 16KB 페이지!)
-  mo_be32(out, cd + 32, linkedit_off); // codeLimit
+  mo_be32(out, cd + 32, sig_off);   // codeLimit (LC_CODE_SIGNATURE 시작 오프셋)
   mem_set_u8(out, cd + 36, 32);     // hashSize = 32 (SHA-256)
   mem_set_u8(out, cd + 37, 2);      // hashType = SHA-256
   mem_set_u8(out, cd + 39, 14);     // pageSize = 2^14 = 16384
@@ -174,7 +210,7 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   while pg < n_pages {
     let pg_off = pg * page_sz;
     let mut pg_len = page_sz;
-    if pg_off + pg_len > linkedit_off { pg_len = linkedit_off - pg_off; }
+    if pg_off + pg_len > sig_off { pg_len = sig_off - pg_off; }
     sha256_hash(out + pg_off, pg_len, dig);
     i = 0;
     while i < 32 { mem_set_u8(out, cd + 96 + pg * 32 + i, mem_get_u8(dig, i)); i = i + 1; }

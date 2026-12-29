@@ -341,6 +341,19 @@ fn expand_v55_sugar_inner(source: &str, depth: usize) -> Result<String, Diagnost
             out.push_str(&source[start..i]);
             continue;
         }
+        if ch == b'\'' {
+            let start = i;
+            if i + 2 < n && bytes[i + 1] != b'\\' && bytes[i + 2] == b'\'' {
+                i += 3;
+                out.push_str(&source[start..i]);
+                continue;
+            }
+            if i + 3 < n && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                i += 4;
+                out.push_str(&source[start..i]);
+                continue;
+            }
+        }
         if ch == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
             let start = i;
             while i < n && bytes[i] != b'\n' {

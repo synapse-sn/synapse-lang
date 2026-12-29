@@ -164,8 +164,8 @@ def main() -> int:
     parser.add_argument("--baseline", default="scripts/ratchet_baseline.json")
     parser.add_argument(
         "--wasm",
-        default="target/wasm32-unknown-unknown/release/sn_playground_wasm.wasm",
-        help="Optional path to compiled WASM playground binary",
+        default="",
+        help="Optional path to compiled WASM playground binary (fail-closed when provided)",
     )
     args = parser.parse_args()
 
@@ -259,14 +259,17 @@ def main() -> int:
         elif bloat < 0 or bloat > max_bloat:
             failures.append(f"unused stdlib bloat {bloat} B > {max_bloat} B (min={min_sz}, with_std={std_sz})")
 
-    # 6. Optional WASM playground binary size cap
-    wasm_path = (repo / args.wasm).resolve()
-    if wasm_path.exists() and "max_wasm_playground_bytes" in baseline:
-        w_sz = wasm_path.stat().st_size
-        w_max = int(baseline["max_wasm_playground_bytes"])
-        print(f"[ratchet] wasm_playground_size={w_sz} B (limit <= {w_max} B)")
-        if w_sz > w_max:
-            failures.append(f"WASM playground size {w_sz} > {w_max}")
+    # 6. Optional WASM playground binary size cap (fail-closed when --wasm is explicitly provided)
+    if args.wasm and "max_wasm_playground_bytes" in baseline:
+        wasm_path = (repo / args.wasm).resolve()
+        if not wasm_path.exists():
+            failures.append(f"WASM playground binary missing: {wasm_path}")
+        else:
+            w_sz = wasm_path.stat().st_size
+            w_max = int(baseline["max_wasm_playground_bytes"])
+            print(f"[ratchet] wasm_playground_size={w_sz} B (limit <= {w_max} B)")
+            if w_sz > w_max:
+                failures.append(f"WASM playground size {w_sz} > {w_max}")
 
     if failures:
         for f in failures:

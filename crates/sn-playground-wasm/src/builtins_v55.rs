@@ -157,7 +157,7 @@ impl V55State {
                 self.provs.insert(id, parent);
                 Ok(Value::Int(id))
             }
-            "prov_set_fs" => {
+            "prov_set_fs" | "prov_set_memfs" => {
                 let Some(p) = self.provs.get_mut(&a0) else {
                     return Some(Err(uaf_prov(line)));
                 };
@@ -171,7 +171,7 @@ impl V55State {
                 p.clock_ms = a1;
                 Ok(Value::Int(0))
             }
-            "mock_clock_advance" => {
+            "mock_clock_advance" | "clock_mock_advance" => {
                 let Some(p) = self.provs.get_mut(&a0) else {
                     return Some(Err(uaf_prov(line)));
                 };
@@ -494,11 +494,11 @@ impl V55State {
                 }
             }
 
-            // std.verify Leveled Lock 스텁 (0인자 `lock_new()` 및 구 1인자 호환, 정적 E89와 연동)
+            // std.verify Leveled Lock 스텁 (0인자 `lock_new()` 및 구 1인자 호환, 네이티브와 동일하게 level 반환)
             "lock_new" => Ok(Value::Int(if args.is_empty() { 1 } else { a0.max(1) })),
             "lock_free" => Ok(Value::Int(0)),
-            "lock_acquire_level" => Ok(Value::Int(1)),
-            "lock_release_level" => Ok(Value::Int(1)),
+            "lock_acquire_level" => Ok(Value::Int(a1)),
+            "lock_release_level" => Ok(Value::Int(a1)),
             _ => return None,
         };
         Some(res)

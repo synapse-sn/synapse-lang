@@ -272,6 +272,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
   if n_is_const != 0 {
     n_const_v = ssa_const_i_val(sc, n_val);
   } else {
+    let n_bb = mem_get_i64(mem_get_i64(sc, 3), n_val);
+    if n_bb < 0 || ssa_dom(sc, n_bb, pre_bb) == 0 { return 0; }
     r_n = mem_get_i64(reg_of, n_val);
     if r_n < 0 || r_n >= 16 { return 0; }
   }
@@ -288,14 +290,19 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
     return 0;
   }
 
-  // hdr_bb의 PHI 목록 수집 (iv_phi + 선택적 acc_phi 1개만 허용)
+  // hdr_bb의 PHI 목록 수집 (iv_phi + 선택적 acc_phi 1개만 허용, 부작용/비-PHI 명령어 금지)
   let mut phi_cnt = 0;
   let mut acc_phi = -1;
   let mut hid = mem_get_i64(heads, hdr_bb);
   while hid >= 0 {
-    if bit_and(mem_get_i64(flags, hid), 1) == 0 && mem_get_i64(ops, hid) == 4 {
-      phi_cnt = phi_cnt + 1;
-      if hid != iv_phi { acc_phi = hid; }
+    if bit_and(mem_get_i64(flags, hid), 1) == 0 {
+      let hop = mem_get_i64(ops, hid);
+      if hop == 4 {
+        phi_cnt = phi_cnt + 1;
+        if hid != iv_phi { acc_phi = hid; }
+      } else if hop != 1 && hid != hcond && hid != htm {
+        return 0;
+      }
     }
     hid = mem_get_i64(inext, hid);
   }

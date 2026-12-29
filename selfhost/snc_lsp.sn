@@ -418,6 +418,7 @@ pub fn lsp_store_put(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, uri
 
 // file:// URI를 로컬 경로로 변환 후 use 모듈 병합 분석 (실패 시 단일 버퍼 분석으로 자동 폴백)
 pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects { io, fs_read, mem } {
+  ctx_reset(c);
   let s = cget(c, 0);
   let mut i = 0;
   while i < dlen && i < 1040000 {
@@ -458,18 +459,16 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
     load_uses(c, fpath);
     mem_free(fpath);
   }
-  cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0); cset(c, 11, 0);
-  cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0); cset(c, 30, 0);
-  cset(c, 37, -1); cset(c, 56, host_default_target()); cset(c, 75, 0); cset(c, 78, 0);
-  cset(c, 86, 0); cset(c, 97, 0); cset(c, 101, 0);
-  cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0); cset(c, 120, 0); cset(c, 125, 0);
-  cset(c, 129, 0); cset(c, 142, 0); cset(c, 147, 0); cset(c, 150, 0); cset(c, 157, 0);
+  cset(c, 56, host_default_target());
   if tokenize(c) != 0 { return 5; }
   let sec_rc = verify_tokens_security(c);
   if sec_rc != 0 { cset(c, 30, sec_rc); return sec_rc; }
   let smt_rc = smt_verify_contracts_strict(c, 0, 1);
   if smt_rc != 0 { cset(c, 30, smt_rc); return smt_rc; }
-  if own_check_tokens(c, 0, 0) != 0 { cset(c, 30, 48); return 48; }
+  if own_check_tokens(c, 0, 0) != 0 {
+    if cget(c, 30) == 0 { cset(c, 30, 48); }
+    return cget(c, 30);
+  }
   init_rt_labels(c);
   scan_functions(c);
   emit_runtime_helpers(c);
@@ -655,7 +654,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         // initialize
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"4.2.0\"}}}");
+          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"6.0.0\"}}}");
           lsp_send_frame(out, p);
         }
       } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
@@ -663,10 +662,17 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         shut = 1;
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_ch(out, p, 'n'); p = b_ch(out, p, 'u'); p = b_ch(out, p, 'l'); p = b_ch(out, p, 'l'); p = b_ch(out, p, '}');
+          p = b_append_cstr(out, p, "null}");
           lsp_send_frame(out, p);
         }
       } else if eq4(method, 0, ml, 'e', 'x', 'i', 't') {
+        let mut fi_e = 0;
+        let dcnt_e = mem_get_i64(cnt_box, 0);
+        while fi_e < dcnt_e {
+          if mem_get_i64(uri_tbl, fi_e) != 0 { mem_free(mem_get_i64(uri_tbl, fi_e)); }
+          if mem_get_i64(buf_tbl, fi_e) != 0 { mem_free(mem_get_i64(buf_tbl, fi_e)); }
+          fi_e = fi_e + 1;
+        }
         ctx_free(c);
         mem_free(body); mem_free(doc); mem_free(doc_uri);
         mem_free(uri_tbl); mem_free(buf_tbl); mem_free(len_tbl); mem_free(cnt_box);
@@ -1034,13 +1040,17 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let last_err = cget(c, 30);
           let mut p = lsp_append_prefix(out, id_buf);
           if last_err == 47 {
-            p = b_append_cstr(out, p, "[{\"title\":\"Add missing effects { io, mem } declaration\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Inspect callee effect signature\",\"kind\":\"quickfix\"}]}");
-          } else if last_err == 46 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Add missing capability to function effects { ... }\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Inspect callee effect signature\",\"kind\":\"quickfix\"}]}");
+          } else if last_err == 45 {
             p = b_append_cstr(out, p, "[{\"title\":\"Add mut qualifier to variable binding\",\"kind\":\"quickfix\",\"isPreferred\":true}]}");
+          } else if last_err == 46 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Guard against zero divisor before / or %\",\"kind\":\"quickfix\",\"isPreferred\":true}]}");
           } else if last_err == 41 || last_err == 40 {
             p = b_append_cstr(out, p, "[{\"title\":\"Import missing module with use statement\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Declare missing symbol stub\",\"kind\":\"quickfix\"}]}");
-          } else if last_err >= 70 && last_err <= 85 {
-            p = b_append_cstr(out, p, "[{\"title\":\"Add requires guard / nonzero divisor check\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Borrow reference instead of moving ownership\",\"kind\":\"quickfix\"}]}");
+          } else if last_err >= 70 && last_err <= 89 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Add requires guard / constant-time mask / lock level order\",\"kind\":\"quickfix\",\"isPreferred\":true},{\"title\":\"Borrow reference instead of moving ownership\",\"kind\":\"quickfix\"}]}");
+          } else if last_err >= 90 && last_err <= 95 {
+            p = b_append_cstr(out, p, "[{\"title\":\"Keep island pointer scoped or add effects { gc }\",\"kind\":\"quickfix\",\"isPreferred\":true}]}");
           } else {
             p = b_append_cstr(out, p, "[{\"title\":\"Add requires contract precondition\",\"kind\":\"refactor.rewrite\"},{\"title\":\"Extract pure helper function\",\"kind\":\"refactor.extract\"}]}");
           }

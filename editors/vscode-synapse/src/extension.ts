@@ -221,10 +221,16 @@ function runSncInTerminal(args: string[], label: string): void {
   }
   const snc = resolveSncPath();
   const filePath = editor.document.uri.fsPath;
-  const term = vscode.window.createTerminal(`Synapse: ${label}`);
-  term.show();
-  const cmdArgs = args.map((a) => (a === '${file}' ? `"${filePath}"` : a)).join(' ');
-  term.sendText(`"${snc}" ${cmdArgs}`);
+  const resolvedArgs = args.map((a) => (a === '${file}' ? filePath : a));
+  const exec = new vscode.ProcessExecution(snc, resolvedArgs);
+  const task = new vscode.Task(
+    { type: 'synapse', command: label },
+    vscode.TaskScope.Workspace,
+    label,
+    'Synapse',
+    exec
+  );
+  vscode.tasks.executeTask(task);
 }
 
 let lspClient: SynapseLspClient | null = null;
@@ -326,6 +332,22 @@ export function activate(context: any): void {
       }
     }),
 
+    vscode.languages.registerDocumentSymbolProvider(sel, {
+      async provideDocumentSymbols(doc: any) {
+        const res = await lspClient?.sendRequest('textDocument/documentSymbol', {
+          textDocument: { uri: doc.uri.toString() }
+        });
+        if (!Array.isArray(res)) return [];
+        return res.map((s: any) => new vscode.DocumentSymbol(
+          String(s.name ?? ''),
+          '',
+          typeof s.kind === 'number' ? s.kind : vscode.SymbolKind.Function,
+          toVscodeRange(s.range),
+          toVscodeRange(s.selectionRange ?? s.range)
+        ));
+      }
+    }),
+
     vscode.languages.registerCodeActionsProvider(sel, {
       async provideCodeActions(doc: any, range: any) {
         const res = await lspClient?.sendRequest('textDocument/codeAction', {
@@ -336,7 +358,11 @@ export function activate(context: any): void {
           }
         });
         if (!Array.isArray(res)) return [];
-        return res.map((a: any) => new vscode.CodeAction(a.title || 'Synapse Fix', vscode.CodeActionKind.QuickFix));
+        return res.map((a: any) => {
+          const act = new vscode.CodeAction(a.title || 'Synapse Fix', vscode.CodeActionKind.QuickFix);
+          if (a.isPreferred) act.isPreferred = true;
+          return act;
+        });
       }
     }),
 
@@ -353,7 +379,10 @@ export function activate(context: any): void {
     vscode.commands.registerCommand('synapse.buildHardened', () => runSncInTerminal(['build', '${file}', '--hardened', '--fuel', '10000000'], 'Hardened Build')),
     vscode.commands.registerCommand('synapse.runVm', () => runSncInTerminal(['run', '${file}', '--vm', '--sandbox', '--leak-fail'], 'VM Run')),
     vscode.commands.registerCommand('synapse.restartLsp', () => {
-      lspClient?.start();
+      const freshPath = resolveSncPath();
+      lspClient?.dispose();
+      lspClient = new SynapseLspClient(freshPath, diagnostics, output);
+      lspClient.start();
       vscode.window.showInformationMessage('Synapse LSP 3.0 서버를 재시작했습니다.');
     })
   );

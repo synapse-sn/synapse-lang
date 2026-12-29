@@ -45,25 +45,51 @@ pub fn rng_range(r: i64, lo: i64, hi_excl: i64) -> i64 effects { mem } {
   return lo + (bit_and(rng_next(r), max_pos) % span);
 }
 
-// OS CSPRNG 64비트 엔트로피 (Windows bcrypt.dll BCryptGenRandom, 폴백 시 SplitMix64)
-pub fn rng_os_u64() -> i64 effects { io, ffi, mem } {
-  let h = dll_open("bcrypt.dll");
-  if h != 0 {
-    let fp = dll_sym(h, "BCryptGenRandom");
+// Fail-Closed OS CSPRNG 프로브 (성공=1 + out_box[0]에 64비트 엔트로피 기록, 실패=0)
+// - Windows: bcrypt.dll BCryptGenRandom (32비트 NTSTATUS 마스킹)
+// - Linux:   libc.so.6 getrandom(buf, 8, 0)
+// - macOS:   libSystem.B.dylib arc4random_buf(buf, 8)
+pub fn rng_csprng_try(out_box: i64) -> i64 effects { ffi, mem } {
+  if out_box == 0 { return 0; }
+  let h_win = dll_open("bcrypt.dll");
+  if h_win != 0 {
+    let fp = dll_sym(h_win, "BCryptGenRandom");
     if fp != 0 {
-      let box = mem_alloc(8);
-      if box != 0 {
-        let st = dll_call4(fp, 0, box, 8, 2); // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 2
-        let v = mem_get_i64(box, 0);
-        mem_free(box);
-        if st == 0 { return v; }
-      }
+      let st = dll_call4(fp, 0, out_box, 8, 2);
+      if bit_and(st, 0xFFFFFFFF) == 0 { return 1; }
     }
   }
+  let h_lin = dll_open("libc.so.6");
+  if h_lin != 0 {
+    let fp2 = dll_sym(h_lin, "getrandom");
+    if fp2 != 0 {
+      if dll_call3(fp2, out_box, 8, 0) == 8 { return 1; }
+    }
+  }
+  let h_mac = dll_open("/usr/lib/libSystem.B.dylib");
+  if h_mac != 0 {
+    let fp3 = dll_sym(h_mac, "arc4random_buf");
+    if fp3 != 0 {
+      dll_call2(fp3, out_box, 8);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// OS CSPRNG 64비트 엔트로피 (Windows BCrypt / Linux getrandom / macOS arc4random_buf; 샌드박스 비-FFI 환경 전용 폴백)
+pub fn rng_os_u64() -> i64 effects { io, ffi, mem } {
+  let box = mem_alloc(8);
+  if box != 0 {
+    let ok = rng_csprng_try(box);
+    let v = mem_get_i64(box, 0);
+    mem_free(box);
+    if ok != 0 { return v; }
+  }
   let r = rng_new(sys_time_ms() + 0x9E3779B97F4A7C15);
-  let v = rng_next(r);
+  let v2 = rng_next(r);
   rng_free(r);
-  return v;
+  return v2;
 }
 
 pub fn rng_free(r: i64) -> i64 effects { mem } {
