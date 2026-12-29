@@ -62,27 +62,36 @@ if ! curl -fsSL "$URL" -o "$TMP_BIN" 2>/dev/null; then
 fi
 
 if [ "$SKIP_CHECKSUM" != "1" ]; then
-  if curl -fsSL "$SUMS_URL" -o "$TMP_SUMS" 2>/dev/null; then
-    EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print tolower($1); exit }' "$TMP_SUMS")"
-    if [ -n "$EXPECTED" ]; then
-      if command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL="$(sha256sum "$TMP_BIN" | awk '{ print tolower($1) }')"
-      elif command -v shasum >/dev/null 2>&1; then
-        ACTUAL="$(shasum -a 256 "$TMP_BIN" | awk '{ print tolower($1) }')"
-      else
-        ACTUAL=""
-      fi
-      if [ -n "$ACTUAL" ]; then
-        if [ "$ACTUAL" != "$EXPECTED" ]; then
-          echo "[synapse] 오류: SHA-256 체크섬이 일치하지 않습니다!" >&2
-          echo "  기대값: ${EXPECTED}" >&2
-          echo "  실제값: ${ACTUAL}" >&2
-          exit 1
-        fi
-        echo "[synapse] SHA-256 무결성 검증 통과: ${ACTUAL}"
-      fi
-    fi
+  if ! curl -fsSL "$SUMS_URL" -o "$TMP_SUMS" 2>/dev/null; then
+    echo "[synapse] 오류: SHA256SUMS.txt 다운로드에 실패해 설치를 중단합니다 (Fail-Closed)." >&2
+    echo "[synapse] 검증을 건너뛰려면 SYNAPSE_SKIP_CHECKSUM=1을 명시적으로 지정하세요." >&2
+    exit 1
   fi
+  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f { print tolower($1); exit }' "$TMP_SUMS")"
+  if [ -z "$EXPECTED" ]; then
+    echo "[synapse] 오류: SHA256SUMS.txt에서 ${ASSET} 항목을 찾지 못해 설치를 중단합니다 (Fail-Closed)." >&2
+    exit 1
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "$TMP_BIN" | awk '{ print tolower($1) }')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "$TMP_BIN" | awk '{ print tolower($1) }')"
+  elif command -v openssl >/dev/null 2>&1; then
+    ACTUAL="$(openssl dgst -sha256 "$TMP_BIN" | awk '{ print tolower($NF) }')"
+  else
+    echo "[synapse] 오류: sha256sum/shasum/openssl 도구가 없어 무결성 검증을 수행할 수 없습니다 (Fail-Closed)." >&2
+    echo "[synapse] 검증을 건너뛰려면 SYNAPSE_SKIP_CHECKSUM=1을 명시적으로 지정하세요." >&2
+    exit 1
+  fi
+  if [ "$ACTUAL" != "$EXPECTED" ]; then
+    echo "[synapse] 오류: SHA-256 체크섬이 일치하지 않습니다!" >&2
+    echo "  기대값: ${EXPECTED}" >&2
+    echo "  실제값: ${ACTUAL}" >&2
+    exit 1
+  fi
+  echo "[synapse] SHA-256 무결성 검증 통과: ${ACTUAL}"
+else
+  echo "[synapse] 경고: SYNAPSE_SKIP_CHECKSUM=1 설정으로 SHA-256 검증을 건너뜁니다."
 fi
 
 chmod +x "$TMP_BIN"

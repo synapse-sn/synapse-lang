@@ -1,7 +1,7 @@
 //! 0-Dep JSON 직렬화 유틸리티
 
 use crate::ast::Diagnostic;
-use crate::vm::{VmStats, VmTrap};
+use crate::vm::{SmtWitness, VmStats, VmTrap};
 
 pub fn escape_json(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
@@ -21,6 +21,7 @@ pub fn escape_json(s: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn serialize_response(
     ok: bool,
     mode: &str,
@@ -29,6 +30,7 @@ pub fn serialize_response(
     stdout: &str,
     diagnostics: &[Diagnostic],
     trap: Option<&VmTrap>,
+    smt_witness: Option<&SmtWitness>,
     stats: Option<&VmStats>,
     fn_count: usize,
 ) -> String {
@@ -70,6 +72,19 @@ pub fn serialize_response(
         ));
     } else {
         out.push_str("\"trap\":null,");
+    }
+
+    // Concrete SMT counterexample witness (v5.5.0)
+    if let Some(w) = smt_witness {
+        out.push_str(&format!(
+            "\"smtWitness\":{{\"kind\":\"{}\",\"line\":{},\"counterexample\":{},\"bound\":{}}},",
+            escape_json(w.kind),
+            w.line,
+            w.counterexample,
+            w.bound
+        ));
+    } else {
+        out.push_str("\"smtWitness\":null,");
     }
 
     // Stats object

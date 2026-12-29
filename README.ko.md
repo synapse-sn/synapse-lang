@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.3.1
+﻿# ⚡ Synapse Lang (`snc`) v5.5.0
 
 > **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `OWN-ISLAND 5계층 하이브리드 메모리`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz 뉴로모픽 SNN 오디오 DSP`, `Zero-WebView HTML/CSS UI`, `#[cfg(vm|aot)]` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **공식 사이트 & 문서 포털**: [**sn.minseok.online**](https://sn.minseok.online) ([웹 Playground (WASM)](https://sn.minseok.online/playground) · [공식 문서](https://sn.minseok.online/docs/overview) · [설치](https://sn.minseok.online/install) · [벤치마크](https://sn.minseok.online/benchmarks) · [실전 예제](https://sn.minseok.online/examples))  
 > ☁️ **무설치 클라우드 IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v5.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.5.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -39,19 +39,19 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.3.1)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.3.1
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/5.5.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.5.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v5.3.1 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1)에서 `snc.exe` (`2,141,184 B`, AVX2/FMA3 + 아이콘 3-Stage 고정점), `snc-sse2.exe` (`2,139,648 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,107,744 B`, 정적 PIE ELF64)를 바로 내려받아 사용할 수 있습니다.
+[v5.5.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.5.0)에서 `snc.exe` (`2,107,904 B`, AVX2/FMA3 4-Way 고정점), `snc-sse2.exe` (`2,105,344 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,106,023 B`, 정적 PIE ELF64)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v5.3.1 --release --icon 3-Stage 고정점)
+# SHA-256 무결성 검증 (v5.5.0 --release 4-Way 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      508941824C16F2D6F65E58E23BC5B8E6364802CD5700342552264F259B3095BD
-# snc-sse2.exe (SSE2 0-VEX): E354BE0F76F9A9B6001A887D2273E0267E9830A6310558B8BEA3110C2B934C6D
-# snc-linux-x86_64 (ELF64): 813772139DCE6823D2581255ADD3D0D4F7EAF592CDF5C9A9CEF23BD24355943E
+# snc.exe (AVX2/FMA3):      9815AF2CA3179818078C4934D70F8B94B083CA835633B7EC169C1AA45106B903
+# snc-sse2.exe (SSE2 0-VEX): 3E6B450026BF6C8FD9792090FDA363C301E7AAB671EED6BDE6DA20E672215459
+# snc-linux-x86_64 (ELF64): 9BEFE204DB6BE175F799565B86CD65968B72730DA67610CA8CECCCDA81070376
 
 # VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc
@@ -75,6 +75,11 @@ snc run src\main.sn --sandbox --leak-fail
 snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ `v5.5.0` & `v5.4.0` 주요 개편 사항
+- **AOT + VM 완전 일치 & 결정론 테스트 (`snc_vm.sn`, `snc_cli.sn`, `snc_tcb_kernel.sn`, `std/prop.sn`)**: `snc test --vm`에서 `fn prop_*` 속성 테스트 자동 스캔·축소(`prop_i64`/`prop_bytes`/`prop_cegar_hint`), `--seed`/`--cases`/`--replay`, 다중 파일 `.snc_cache/test_b5_<hash>.cache` 증분 캐시, `--mock-time <ms>` 결정론 시계 브리지, `--emit-verdict` JSON 구체 반례 `smtWitness`를 지원합니다.
+- **RAII `provide` 모킹 · 구조적 `scope` · `#[derive(Json, Cli, SqlRow)]`**: 전역 상태 없는 `MemFs`/`MockClockAt`/`HttpLoopback`(GET/POST·라이브 훅) 모킹, `async fn` 내부 논블로킹 `race`/`timeout` `.await` 전개, 조기 `return` 안전 RAII `scope sc { ... }`, `rt_tick`, `i64`/`f64`/`bool`/`str` 4종 필드 선언적 `#[derive]`를 제공합니다.
+- **8종 통일 대수 · OCP MX SNN · STDP 스트림 & SEC-01..09 하드닝**: `std.algebra`(`DualQ16`/`IvQ16`/`GF(2^8)` 포함 8종 완성), `std.snn_stream`(16 ns/샘플 드리프트 이상 탐지 + 바이너리/텍스트 인과 규칙 영속화), SNN v5.0 / MDW v2 + RFC 8032 Ed25519, Fail-Closed 설치 스크립트 체크섬 검증 (`941 fns | smt=0 | 2.01 MB`).
 
 ### ✨ `v5.3.1` & `v5.3.0` 주요 개편 사항
 - **프로덕션 바이트코드 VM 인터프리터 & `#[cfg(vm|aot)]` (`snc_vm.sn`, `snc_cfg.sn`, `snc_dap.sn`)**: 일반 `--vm`을 스텝 무제한 · 512 MB 기본 힙 · O(1) 해시 슬롯 재활용/동적 확장(최대 100만 객체) · O(1) 꼬리 호출(`OP_TAIL_CALL`) · 캡처 클로저(`OP_CALL_CLOSURE`) · 태그드 `fn_addr` · `extern "C"` FFI · SIMD 직결 · `.snb` 캐시 및 `#[cfg(vm|aot|engine)]` 분기까지 갖춘 프로덕션 엔진으로 개편 — VM 호환 테스트 **49 / 49 (100%)**, 5-모드 차등 퍼저 **500 / 500** 통과.

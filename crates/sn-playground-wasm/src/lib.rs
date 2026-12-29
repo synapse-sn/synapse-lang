@@ -3,6 +3,7 @@
 //! - 브라우저 선형 메모리 C-ABI: `sn_alloc`, `sn_dealloc`, `sn_execute`, `sn_result_ptr`, `sn_result_len`
 
 pub mod ast;
+pub mod builtins_v55;
 pub mod config;
 pub mod json;
 pub mod lexer;
@@ -41,19 +42,20 @@ pub fn execute_source(source: &str, mode: u32, flags: u32, max_steps: u64) -> St
             message: format!("소스 크기({}B)가 플레이그라운드 허용 상한({}B)을 초과했습니다.", source.len(), MAX_SOURCE_BYTES),
             fix: "코드 크기를 줄이거나 로컬 CLI(snc)에서 실행하세요.".to_string(),
         };
-        return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, 0);
+        return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
     }
 
-    let expanded = match expand_cfg(source) {
+    let expanded_cfg = match expand_cfg(source) {
         Ok(s) => s,
         Err(diag) => {
-            return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, 0);
+            return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
         }
     };
+    let expanded = preprocess::expand_v55_sugar(&expanded_cfg);
     let tokens = match tokenize(&expanded) {
         Ok(t) => t,
         Err(diag) => {
-            return serialize_response(false, mode_label, 5, 0, "", &[diag], None, None, 0);
+            return serialize_response(false, mode_label, 5, 0, "", &[diag], None, None, None, 0);
         }
     };
 
@@ -61,18 +63,18 @@ pub fn execute_source(source: &str, mode: u32, flags: u32, max_steps: u64) -> St
     let prog = match parser.parse_program() {
         Ok(p) => p,
         Err(diag) => {
-            return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, 0);
+            return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
         }
     };
 
     let fn_count = prog.functions.len();
     let diags = verify_program(&prog, forbid_unsafe);
     if !diags.is_empty() {
-        return serialize_response(false, mode_label, 7, 0, "", &diags, None, None, fn_count);
+        return serialize_response(false, mode_label, 7, 0, "", &diags, None, None, None, fn_count);
     }
 
     if mode == 1 {
-        return serialize_response(true, "verify", 0, 0, "", &[], None, None, fn_count);
+        return serialize_response(true, "verify", 0, 0, "", &[], None, None, None, fn_count);
     }
 
     let step_budget = if max_steps == 0 {
@@ -92,6 +94,7 @@ pub fn execute_source(source: &str, mode: u32, flags: u32, max_steps: u64) -> St
         &outcome.stdout,
         &[],
         outcome.trap.as_ref(),
+        outcome.smt_witness.as_ref(),
         Some(&outcome.stats),
         fn_count,
     )
@@ -785,5 +788,74 @@ pub fn main() -> i64 effects { pure } {
 "#;
         let out_ok = execute_source(ok_src, 0, 3, 100_000);
         assert!(out_ok.contains("\"ok\":true"), "out_ok={out_ok}");
+    }
+
+    #[test]
+    fn test_v55_provide_scope_algebra_prop_and_smt_witness() {
+        let src = r#"
+use std.provide;
+use std.algebra;
+use std.prop;
+
+pub fn main() -> i64 effects { io, mem } {
+  let fs = memfs_new();
+  memfs_put(fs, "/cfg.txt", "ok");
+  let mut dt = 0;
+  provide env { MemFs(fs), MockClockAt(1700000000000) } {
+    let t0 = svc_time_ms(env);
+    provide inner from env { MockClockAt(1700000005000) } {
+      dt = svc_time_ms(inner) - t0;
+      assert(svc_fs_exists(inner, "/cfg.txt") == 1);
+    }
+  }
+  memfs_free(fs);
+
+  let mut tick_val = 0;
+  scope sc {
+    tick_val = rt_tick(sc);
+  }
+  assert(tick_val == 1);
+
+  // DualQ16: f(x) = x^2 at x = 3.0 -> val=9.0, der=6.0 (Q16.16)
+  let x = dual_var(3 * 65536);
+  let y = dual_mul(x, x);
+  assert(dual_val(y) == 9 * 65536);
+  assert(dual_der(y) == 6 * 65536);
+
+  // GF(2^8): a * inv(a) == 1
+  let inv = gf256_inv(83);
+  assert(gf256_mul(83, inv) == 1);
+
+  // SplitMix64 deterministic prop tape
+  let tape = prop_tape_new(42);
+  let v = prop_i64(tape, 10, 20);
+  assert(v >= 10 && v <= 20);
+  prop_tape_free(tape);
+
+  let res = timeout(5, -1) { dt + 42 };
+  print_i64(res);
+  return 0;
+}
+"#;
+        let out = execute_source(src, 0, 3, 200_000);
+        assert!(out.contains("\"ok\":true"), "out={out}");
+        assert!(out.contains("\"stdout\":\"5042\\n\""), "out={out}");
+
+        // Concrete SMT witness JSON on contract violation
+        let bad_contract = r#"
+fn need_ge_5(x: i64) -> i64
+  requires { x >= 5 }
+  effects { pure }
+{
+  return x;
+}
+pub fn main() -> i64 effects { pure } {
+  return need_ge_5(2);
+}
+"#;
+        let out_w = execute_source(bad_contract, 0, 3, 50_000);
+        assert!(out_w.contains("\"ok\":false"), "out_w={out_w}");
+        assert!(out_w.contains("\"smtWitness\":{\"kind\":\"requires\""), "out_w={out_w}");
+        assert!(out_w.contains("\"counterexample\":2,\"bound\":5"), "out_w={out_w}");
     }
 }

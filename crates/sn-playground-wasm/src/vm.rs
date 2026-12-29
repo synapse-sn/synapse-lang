@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
+use crate::builtins_v55::V55State;
 use crate::config::*;
 
 #[derive(Debug, Clone)]
@@ -223,11 +224,20 @@ pub struct VmStats {
 }
 
 #[derive(Debug, Clone)]
+pub struct SmtWitness {
+    pub kind: &'static str,
+    pub line: usize,
+    pub counterexample: i64,
+    pub bound: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct VmOutcome {
     pub exit_code: i32,
     pub return_value: i64,
     pub stdout: String,
     pub trap: Option<VmTrap>,
+    pub smt_witness: Option<SmtWitness>,
     pub stats: VmStats,
 }
 
@@ -260,6 +270,8 @@ pub struct SandboxVm<'a> {
     island_bytes_total: usize,
     call_depth: usize,
     stdout: String,
+    v55: V55State,
+    smt_witness: Option<SmtWitness>,
 }
 
 impl<'a> SandboxVm<'a> {
@@ -287,6 +299,8 @@ impl<'a> SandboxVm<'a> {
             island_bytes_total: 0,
             call_depth: 0,
             stdout: String::new(),
+            v55: V55State::new(),
+            smt_witness: None,
         }
     }
 
@@ -369,6 +383,7 @@ impl<'a> SandboxVm<'a> {
             return_value,
             stdout: self.stdout,
             trap,
+            smt_witness: self.smt_witness,
             stats: VmStats {
                 steps: self.steps,
                 allocs: self.allocs,
@@ -880,6 +895,7 @@ impl<'a> SandboxVm<'a> {
                 match self.eval_expr(req, &env) {
                     Ok(v) if v.as_bool() => {}
                     Ok(_) => {
+                        self.record_witness("requires", req, &env);
                         req_err = Some(VmTrap {
                             exit_code: TRAP_CONTRACT,
                             code: "E_VM_CONTRACT_REQ",
@@ -952,6 +968,7 @@ impl<'a> SandboxVm<'a> {
                     match self.eval_expr(ens, &env) {
                         Ok(v) if v.as_bool() => {}
                         Ok(_) => {
+                            self.record_witness("ensures", ens, &env);
                             ens_err = Some(VmTrap {
                                 exit_code: TRAP_CONTRACT,
                                 code: "E_VM_CONTRACT_ENS",
@@ -2138,12 +2155,34 @@ impl<'a> SandboxVm<'a> {
                 line,
                 message: format!("브라우저 WASM 샌드박스에서는 OS FFI/셸 호출 `{}`가 차단됩니다.", name),
             }),
-            _ => Err(VmTrap {
-                exit_code: 1,
-                code: "E_VM_UNKNOWN_BUILTIN",
-                line,
-                message: format!("지원되지 않는 내장 함수 `{}`입니다.", name),
-            }),
+            _ => {
+                if let Some(res) = self.v55.try_call(name, &args, line) {
+                    return res;
+                }
+                Err(VmTrap {
+                    exit_code: 1,
+                    code: "E_VM_UNKNOWN_BUILTIN",
+                    line,
+                    message: format!("지원되지 않는 내장 함수 `{}`입니다.", name),
+                })
+            }
         }
+    }
+
+    fn record_witness(&mut self, kind: &'static str, expr: &Expr, env: &EnvFrame) {
+        let (counterexample, bound) = match expr {
+            Expr::Binary { left, right, .. } => {
+                let lv = self.eval_expr(left, env).map(|v| v.as_i64()).unwrap_or(0);
+                let rv = self.eval_expr(right, env).map(|v| v.as_i64()).unwrap_or(0);
+                (lv, rv)
+            }
+            _ => (0, 0),
+        };
+        self.smt_witness = Some(SmtWitness {
+            kind,
+            line: expr.span().line,
+            counterexample,
+            bound,
+        });
     }
 }

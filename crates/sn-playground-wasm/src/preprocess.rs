@@ -295,3 +295,219 @@ fn skip_item(source: &str, bytes: &[u8], start: usize) -> usize {
     }
     bytes.len()
 }
+
+/// v5.5.0 RAII `provide` / `scope` / `timeout` 설탕 문법을 코어 문법으로 전개한다 (줄 번호 보존).
+pub fn expand_v55_sugar(source: &str) -> String {
+    if !source.contains("provide ") && !source.contains("scope ") && !source.contains("timeout(") {
+        return source.to_string();
+    }
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 128);
+    let mut i = 0usize;
+
+    while i < n {
+        let ch = bytes[i];
+        if ch == b'"' {
+            let start = i;
+            i += 1;
+            while i < n && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < n {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if ch == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            let start = i;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if ch == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < n && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            if i + 1 < n {
+                i += 2;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && source[i..].starts_with("provide") && i + 7 < n && bytes[i + 7].is_ascii_whitespace() {
+            if let Some((expanded, next_i)) = try_expand_provide(source, bytes, i) {
+                out.push_str(&expanded);
+                i = next_i;
+                continue;
+            }
+        }
+        if !prev_is_ident && source[i..].starts_with("scope") && i + 5 < n && bytes[i + 5].is_ascii_whitespace() {
+            if let Some((expanded, next_i)) = try_expand_scope(source, bytes, i) {
+                out.push_str(&expanded);
+                i = next_i;
+                continue;
+            }
+        }
+        if !prev_is_ident && source[i..].starts_with("timeout") {
+            let mut k = i + 7;
+            while k < n && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < n && bytes[k] == b'(' {
+                if let Some(paren_end) = skip_balanced(bytes, k, b'(', b')') {
+                    let mut bstart = paren_end;
+                    while bstart < n && bytes[bstart].is_ascii_whitespace() {
+                        bstart += 1;
+                    }
+                    if bstart < n && bytes[bstart] == b'{' {
+                        if let Some(bend) = skip_balanced(bytes, bstart, b'{', b'}') {
+                            let inner = source[bstart + 1..bend - 1].trim();
+                            let nl_before = source[i..bstart + 1].bytes().filter(|&b| b == b'\n').count();
+                            for _ in 0..nl_before {
+                                out.push('\n');
+                            }
+                            out.push('(');
+                            out.push_str(inner);
+                            out.push(')');
+                            i = bend;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(c) = source[i..].chars().next() {
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn read_ident<'a>(source: &'a str, bytes: &[u8], mut i: usize) -> Option<(&'a str, usize)> {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && is_ident_byte(bytes[i]) {
+        i += 1;
+    }
+    if i > start {
+        Some((&source[start..i], i))
+    } else {
+        None
+    }
+}
+
+fn try_expand_scope(source: &str, bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let (name, mut p) = read_ident(source, bytes, start + 5)?;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b'{' {
+        return None;
+    }
+    let body_end = skip_balanced(bytes, p, b'{', b'}')?;
+    let body = expand_v55_sugar(&source[p + 1..body_end - 1]);
+    let nl_hdr = source[start..p + 1].bytes().filter(|&b| b == b'\n').count();
+    let mut res = String::new();
+    res.push_str("if true { let ");
+    res.push_str(name);
+    res.push_str(" = fut_scope_new(); defer { fut_scope_free(");
+    res.push_str(name);
+    res.push_str("); }");
+    for _ in 0..nl_hdr {
+        res.push('\n');
+    }
+    res.push_str(&body);
+    res.push('}');
+    Some((res, body_end))
+}
+
+fn try_expand_provide(source: &str, bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let (name, mut p) = read_ident(source, bytes, start + 7)?;
+    let mut parent: Option<&str> = None;
+    let save = p;
+    if let Some((kw, after_kw)) = read_ident(source, bytes, p) {
+        if kw == "from" {
+            let (par, after_par) = read_ident(source, bytes, after_kw)?;
+            parent = Some(par);
+            p = after_par;
+        } else {
+            p = save;
+        }
+    }
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b'{' {
+        return None;
+    }
+    let spec_end = skip_balanced(bytes, p, b'{', b'}')?;
+    let spec_str = &source[p + 1..spec_end - 1];
+    let mut bstart = spec_end;
+    while bstart < bytes.len() && bytes[bstart].is_ascii_whitespace() {
+        bstart += 1;
+    }
+    if bstart >= bytes.len() || bytes[bstart] != b'{' {
+        return None;
+    }
+    let body_end = skip_balanced(bytes, bstart, b'{', b'}')?;
+    let body = expand_v55_sugar(&source[bstart + 1..body_end - 1]);
+    let nl_hdr = source[start..bstart + 1].bytes().filter(|&b| b == b'\n').count();
+
+    let mut res = String::new();
+    res.push_str("if true { let ");
+    res.push_str(name);
+    if let Some(par) = parent {
+        res.push_str(" = prov_derive(");
+        res.push_str(par);
+        res.push_str("); ");
+    } else {
+        res.push_str(" = prov_new(); ");
+    }
+    for item in split_args(spec_str) {
+        let t = item.trim();
+        if let Some(arg) = strip_call(t, "MemFs") {
+            res.push_str("prov_set_fs(");
+            res.push_str(name);
+            res.push_str(", ");
+            res.push_str(arg.trim());
+            res.push_str("); ");
+        } else if let Some(arg) = strip_call(t, "MockClockAt") {
+            res.push_str("prov_set_clock_at(");
+            res.push_str(name);
+            res.push_str(", ");
+            res.push_str(arg.trim());
+            res.push_str("); ");
+        }
+    }
+    res.push_str("defer { prov_free(");
+    res.push_str(name);
+    res.push_str("); }");
+    for _ in 0..nl_hdr {
+        res.push('\n');
+    }
+    res.push_str(&body);
+    res.push('}');
+    Some((res, body_end))
+}

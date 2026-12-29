@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v5.3.1
+﻿# ⚡ Synapse Lang (`snc`) v5.5.0
 
 > **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v5.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.5.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -39,19 +39,19 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.3.1)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.3.1
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/5.5.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\5.5.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,141,184 B`, Windows AVX2/FMA3 + icon 3-Stage Fixed Point), `snc-sse2.exe` (`2,139,648 B`, 0-VEX SSE2 Baseline), or `snc-linux-x86_64` (`2,107,744 B`, Static PIE ELF64) from [v5.3.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.3.1). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,107,904 B`, Windows AVX2/FMA3 4-Way Fixed Point), `snc-sse2.exe` (`2,105,344 B`, 0-VEX SSE2 Baseline), or `snc-linux-x86_64` (`2,106,023 B`, Static PIE ELF64) from [v5.5.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v5.5.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v5.3.1 --release --icon 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v5.5.0 --release 4-Way Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      508941824C16F2D6F65E58E23BC5B8E6364802CD5700342552264F259B3095BD
-# snc-sse2.exe (SSE2 0-VEX): E354BE0F76F9A9B6001A887D2273E0267E9830A6310558B8BEA3110C2B934C6D
-# snc-linux-x86_64 (ELF64): 813772139DCE6823D2581255ADD3D0D4F7EAF592CDF5C9A9CEF23BD24355943E
+# snc.exe (AVX2/FMA3):      9815AF2CA3179818078C4934D70F8B94B083CA835633B7EC169C1AA45106B903
+# snc-sse2.exe (SSE2 0-VEX): 3E6B450026BF6C8FD9792090FDA363C301E7AAB671EED6BDE6DA20E672215459
+# snc-linux-x86_64 (ELF64): 9BEFE204DB6BE175F799565B86CD65968B72730DA67610CA8CECCCDA81070376
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
@@ -75,6 +75,11 @@ snc run src\main.sn --sandbox --leak-fail
 snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ What's New in `v5.5.0` & `v5.4.0`
+- **Full AOT + VM Parity & Deterministic Testing (`snc_vm.sn`, `snc_cli.sn`, `snc_tcb_kernel.sn`, `std/prop.sn`)**: `snc test --vm` now auto-discovers and executes `fn prop_*` property tests with SplitMix64 shrinking (`prop_i64`/`prop_bytes`/`prop_cegar_hint`), `--seed`/`--cases`/`--replay`, per-file `.snc_cache/test_b5_<hash>.cache` incremental caching, deterministic `--mock-time <ms>` clock bridging, and concrete JSON `smtWitness` counterexamples in `--emit-verdict`.
+- **RAII `provide` Mocking, Structured Concurrency `scope` & Declarative `#[derive]` (`snc_island.sn`, `snc_async.sn`, `snc_macro.sn`, `std/provide.sn`, `std/async_rt.sn`)**: Scoped zero-global-state mocking (`MemFs`, `MockClockAt`, `HttpLoopback` GET/POST & live hook), non-blocking `.await` for `race`/`timeout` inside `async fn`, early-return-safe RAII `scope sc { ... }`, single-tick `rt_tick`, and `#[derive(Json, Cli, SqlRow)]` supporting `i64`/`f64`/`bool`/`str` fields.
+- **Complete 8-System Algebra, OCP MX SNN & Real-Time STDP Stream (`std/algebra.sn`, `std/snn_mx.sn`, `std/snn_stream.sn`, `std/snn_jev.sn`, `std/snn_md.sn`)**: Added `DualQ16` autodiff, `IvQ16` intervals, and `GF(2^8)` alongside projective rationals, `CxQ16`, `Z_n`, tropical Min-Plus, and `p`-adic ultrametrics; 16 ns/sample Zero-MAC STDP anomaly detection with binary FNV-64 & text causal persistence; SNN v5.0 / MDW v2 0-Copy SNJV v2 + RFC 8032 Ed25519; SEC-01..SEC-09 hardening & Fail-Closed installer checksums (`941 fns | smt=0 | 2.01 MB`).
 
 ### ✨ What's New in `v5.3.1` & `v5.3.0`
 - **Production Bytecode VM Interpreter & `#[cfg(vm|aot)]` (`snc_vm.sn`, `snc_cfg.sn`, `snc_dap.sn`)**: Upgraded `--vm` to a production engine with unlimited default steps, 512 MB default cap, O(1) MRU + open-addressing hash heap slot recycling & dynamic growth (up to 1M live objects), O(1) tail-call optimization (`OP_TAIL_CALL`), lexical capture closures (`OP_CALL_CLOSURE`), tagged `fn_addr` callbacks, `extern "C"` FFI (`OP_CALL_EXT`), native SIMD intrinsics, `.snb` bytecode cache, and `#[cfg(vm)]` / `#[cfg(aot)]` / `#[cfg(engine = "vm"|"aot")]` conditional compilation — verified **49 / 49 (100%)** across all VM-compatible tests and **500 / 500** in 5-mode differential fuzzing (`-O0`/`-O1`/`avx2`/`sse2`/`--vm`).

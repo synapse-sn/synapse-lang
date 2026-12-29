@@ -1,6 +1,6 @@
-# Synapse Lang (`.sn` v5.2.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v5.5.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 5.2.0 (풀 프로덕션 0-Dep 크로스-OS 셀프호스팅 `snc` v5.2.0 — ARM64 확장 레지스터 `SP` & 풀 SSA OpCode(`SXTW`/`f32`/`mem_*_f32`) + SSA 1024 로컬 & `let own` 커스텀 `Drop` 건전성 + 전처리기 문자 리터럴/블록 주석 완전 대응 + `async fn` v2(`else if`/`break`/`continue`/128 스텝·로컬/`effects` 보존/줄 번호 유지) + `b4:` 전량 콘텐츠 증분 캐시 + 크로스플랫폼 `std/async_io`·`sync`·`thread` + 멀티파일 LSP `Go to Definition` + Linux `snc bootstrap`)
+> **버전**: 5.5.0 (풀 프로덕션 0-Dep 크로스-OS 4-Way 고정점 셀프호스팅 `snc` v5.5.0 — `2.01 MB` · `941 fns | smt=0` · AOT+VM 완전 일치 · `OWN-ISLAND` 5계층 하이브리드 메모리 · RAII `provide`/`scope` · `race`/`timeout` · CEGAR 축소 PBT(`prop_*`) · `smtWitness` 구체 반례 JSON · `#[derive(Json, Cli, SqlRow)]` 4종 필드 · `std.algebra` 8종 · SNN v5.0/MDW v2/STDP 스트림 · Zero-WebView UI · RFC 8032 Ed25519 · 62개 표준 모듈)
 > **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` / macOS Apple Silicon 7-Cmd Mach-O `arm64-macos`) · WebAssembly SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
@@ -43,9 +43,13 @@
 
 ---
 
-## 3. 소유권 v2 & 리전 메모리 모델 (`selfhost/snc_own.sn`)
+## 3. 소유권 v2 · OWN-ISLAND 5계층 · RAII `provide` / `scope` (`selfhost/snc_own.sn`, `snc_island.sn`)
 
 - **소유 바인딩**: `let own p = mem_alloc(n);` 또는 `owned let p = ...;` — 스코프·루프 반복·`break`/`continue`/`return` 탈출 시 역순 자동 `mem_free` (`Drop` 구현 시 사용자 `drop` 호출).
+- **OWN-ISLAND 5계층**: 정적 FBIP(`@fbip`) · SSA 인라인 범프 Owned Island(`island_new`/`island_alloc`/`island_drop`) · 0B 헤더 Side-Bitmap Micro-GC(`effects { gc }`, `cslab_*`) · 이종 순환 도메인(`gcdom_*`) · 제로-카피 불변 Frozen Island(`freeze()`, `E91` 가변 차단).
+- **RAII `provide` & 구조적 `scope`**:
+  - `provide env { MemFs(fs), MockClockAt(ms), HttpLoopback(lb) } { ... }` 및 `provide inner from parent { ... }` — 전역 상태 없는 스코프 의존성 주입 및 조기 `return` 자동 해제.
+  - `scope sc { fut_scope_spawn(sc, ...); ... }` — 조기 `return` 시에도 `fut_scope_free(sc)` 자동 호출로 누수 0B 보장. `async fn` 내부 `race { ... }`·`timeout(ticks, fallback) { ... }`는 논블로킹 `.await`로 자동 전개.
 - **이동(Move) & 차용(Borrow)**:
   - `move(x)` 및 `own` 파라미터 전달 시 소유권 이전; 이후 재사용(UAF) 및 이중 해제(Double-Free) 정적 차단 (`E48`/`E79`).
   - `while`/`for` 루프 2-Pass 분석 + `if / else if / else` 분기 합류(`MAYBE_MOVED`) 정적 검증.
@@ -79,6 +83,7 @@ snc verify <file.sn> --strict --emit-verdict verdict.assumptions.json
 - 캐시를 일절 신뢰하지 않고 원시 바이트에서 FIPS 180-4 `moduleSha256`과 `interfaceSha256`을 계산한다.
 - 보안 스캔, 소유권 v2(`--strict`), 관계형 구간 SMT(`--strict`), 정적 타입/효과 검사를 모두 재수행한다.
 - `extern "C"` 및 `dll_open` 경계를 `assumptions` 배열에 명시적으로 기록한다 (순수 모듈은 `assumptionCount: 0`, `assumptions: []`).
+- SMT 계약 위반 시 구체 반례를 `smtWitness` 필드(`kind`, `line`, `counterexample`, `bound`)로 함께 출력한다.
 - 정규 판정 다이제스트 `verdictSha256`을 포함한 `formatVersion: 1` JSON을 발행한다.
 
 ---
@@ -102,16 +107,17 @@ v2:<entry_body_sha256>:<deps_opaque_interface_sha256>:<strict>:<entry_path>
 
 ---
 
-## 8. CLI 레퍼런스 (`snc v5.2.0`)
+## 8. CLI 레퍼런스 (`snc v5.5.0`)
 
 ```bash
-snc build <in.sn> [--release|-O3|-O1|-O0] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--trace <file.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]
-snc run <in.sn> [--release|-O3] [--vm] [--sandbox] [--max-steps N] [--json]
+snc build <in.sn> [--release|-O3|-O1|-O0] [--cpu avx2|sse2] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--trace <file.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]
+snc run <in.sn> [--release|-O3] [--vm] [--sandbox] [--leak-fail] [--max-steps N] [--mock-time <ms>] [--json]
 snc check <in.sn> [--strict] [--no-cache] [--json]
 snc verify <in.sn> [--strict] [--forbid-unsafe|--require-unsafe-blocks] [--emit-verdict <path>]
-snc test <in.sn> [--release|-O3] [--vm] [--leak-fail]
+snc test <in.sn> [--release|-O3] [--vm] [--sandbox] [--leak-fail] [--seed <N>] [--cases <N>] [--replay <seed>] [--incremental] [--mock-time <ms>]
 snc eval "<expr>" [--json]
 snc repl | vm-rpc | lsp | dap
+snc snn status|bench|compile-md|keygen|sign|verify|export-md|inspect
 snc cimport | rsimport | cppimport <header> --dll <lib> [-o <out.sn>]
 snc bindgen <in.sn> --tauri --dll <lib.dll> -o <dir>
 snc pkg list|add|lock|verify|sync|sign|verify-sig|resolve|keygen|sign-pk|verify-pk

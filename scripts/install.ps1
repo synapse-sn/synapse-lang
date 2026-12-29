@@ -142,36 +142,42 @@ function Resolve-SynapseReleaseBase([string]$Repo, [string]$Version) {
 }
 
 function Verify-SynapseChecksum([string]$FilePath, [string]$AssetName, [string]$BaseUrl) {
-  if ($env:SYNAPSE_SKIP_CHECKSUM -eq '1') { return }
+  if ($env:SYNAPSE_SKIP_CHECKSUM -eq '1') {
+    Write-Output "[synapse] 경고: SYNAPSE_SKIP_CHECKSUM=1 설정으로 SHA-256 검증을 건너뜁니다."
+    return
+  }
   $sumsUrl = "$BaseUrl/SHA256SUMS.txt"
   try {
     $resp = Invoke-WebRequest -Uri $sumsUrl -UseBasicParsing -TimeoutSec 20
-    $sumsText = if ($resp.Content -is [byte[]]) {
-      [System.Text.Encoding]::UTF8.GetString($resp.Content)
-    } else {
-      [string]$resp.Content
-    }
-    $expected = $null
-    foreach ($line in ($sumsText -split "`r?`n")) {
-      $trim = $line.Trim()
-      if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-        if ($Matches[2].Trim() -eq $AssetName) {
-          $expected = $Matches[1].ToUpperInvariant()
-          break
-        }
-      }
-    }
-    if ($expected) {
-      $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
-      if ($actual -ne $expected) {
-        Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
-        throw "SHA-256 무결성 검증 실패 ($AssetName): 기대값=$expected, 실제값=$actual"
-      }
-      Write-Output "[synapse] SHA-256 무결성 검증 통과 ($AssetName): $actual"
-    }
-  } catch [System.Net.WebException] {
-    # 구형 릴리즈 태그에 SHA256SUMS.txt가 없는 경우에만 조용히 건너뜀
+  } catch {
+    Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
+    throw "SHA256SUMS.txt 다운로드에 실패해 설치를 중단합니다 (Fail-Closed). 오프라인/구버전 강제 설치 시에만 SYNAPSE_SKIP_CHECKSUM=1을 지정하세요. ($($_.Exception.Message))"
   }
+  $sumsText = if ($resp.Content -is [byte[]]) {
+    [System.Text.Encoding]::UTF8.GetString($resp.Content)
+  } else {
+    [string]$resp.Content
+  }
+  $expected = $null
+  foreach ($line in ($sumsText -split "`r?`n")) {
+    $trim = $line.Trim()
+    if ($trim -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+      if ($Matches[2].Trim() -eq $AssetName) {
+        $expected = $Matches[1].ToUpperInvariant()
+        break
+      }
+    }
+  }
+  if (-not $expected) {
+    Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
+    throw "SHA256SUMS.txt에서 $AssetName 항목을 찾지 못해 설치를 중단합니다 (Fail-Closed)."
+  }
+  $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToUpperInvariant()
+  if ($actual -ne $expected) {
+    Remove-Item $FilePath -Force -ErrorAction SilentlyContinue
+    throw "SHA-256 무결성 검증 실패 ($AssetName): 기대값=$expected, 실제값=$actual"
+  }
+  Write-Output "[synapse] SHA-256 무결성 검증 통과 ($AssetName): $actual"
 }
 
 try {

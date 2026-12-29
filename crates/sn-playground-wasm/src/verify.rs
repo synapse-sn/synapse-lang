@@ -393,7 +393,12 @@ fn required_effect_for_builtin(name: &str) -> u32 {
         "mem_alloc" | "mem_free" | "mem_get_i64" | "mem_set_i64" | "mem_get_u8"
         | "mem_set_u8" | "mem_get_f64" | "mem_set_f64" | "island_new" | "island_alloc"
         | "island_freeze" | "freeze" | "island_drop" | "island_reset"
-        | "island_share_clone" | "island_share_release" | "island_stats_bytes" => EFF_MEM,
+        | "island_share_clone" | "island_share_release" | "island_stats_bytes"
+        | "memfs_new" | "memfs_put" | "memfs_exists" | "memfs_get" | "memfs_free"
+        | "prov_new" | "prov_derive" | "prov_set_fs" | "prov_set_clock_at"
+        | "mock_clock_advance" | "prov_free" | "svc_time_ms" | "svc_fs_exists"
+        | "svc_fs_read" | "prop_tape_new" | "prop_tape_free" | "prop_i64"
+        | "fut_scope_new" | "fut_scope_free" | "rt_tick" => EFF_MEM,
         "cslab_new" | "cslab_alloc" | "cslab_pin" | "cslab_unpin" | "cslab_collect_full"
         | "cslab_live_count" | "cslab_get_ptr" | "cslab_free" | "gcdom_new" => EFF_GC,
         "dll_open" | "dll_sym" | "dll_call0" | "dll_call1" | "dll_call2" | "dll_call3"
