@@ -12,6 +12,12 @@ pub fn mo_be32(b: i64, p: i64, v: i64) -> i64 effects { mem } {
   return p + 4;
 }
 
+pub fn mo_be64(b: i64, p: i64, v: i64) -> i64 effects { mem } {
+  mo_be32(b, p, shr(v, 32));
+  mo_be32(b, p + 4, bit_and(v, 4294967295));
+  return p + 8;
+}
+
 pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   let code = cget(c, 8);
   let clen = cget(c, 9);
@@ -25,9 +31,10 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   let mut n_pages = shr(linkedit_off, 14);
   if n_pages < 1 { n_pages = 1; }
 
-  // 코드서명 크기 (SuperBlob 20B + CodeDirectory 44B + ident 8B + n_pages * 32B SHA-256)
-  let cd_sz = 44 + 8 + n_pages * 32;
+  // 코드서명 크기 (SuperBlob 20B + v0x20400 CodeDirectory 88B + ident 8B + n_pages * 32B SHA-256)
+  let cd_sz = 88 + 8 + n_pages * 32;
   let sig_sz = 20 + cd_sz;
+  let linkedit_vmsz = bit_and(sig_sz + page_sz - 1, 0 - page_sz);
   let total = linkedit_off + sig_sz;
 
   let mut i = 0;
@@ -76,7 +83,7 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   buf_u32(out, p, 0x19); buf_u32(out, p + 4, 72);
   b_append_cstr(out, p + 8, "__LINKEDIT");
   buf_u64(out, p + 24, 0x100000000 + linkedit_off);
-  buf_u64(out, p + 32, page_sz);
+  buf_u64(out, p + 32, linkedit_vmsz);
   buf_u64(out, p + 40, linkedit_off);
   buf_u64(out, p + 48, sig_sz);
   buf_u32(out, p + 56, 1); // R
@@ -147,17 +154,21 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
   let cd = sp + 20;
   mo_be32(out, cd + 0, 0xFADE0C02); // CSMAGIC_CODEDIRECTORY
   mo_be32(out, cd + 4, cd_sz);
-  mo_be32(out, cd + 8, 0x20400);    // version 2.4.0
+  mo_be32(out, cd + 8, 0x20400);    // version 2.4.0 (CS_SUPPORTSEXECSEG, 88B 헤더)
   mo_be32(out, cd + 12, 0x20002);   // CS_ADHOC | CS_LINKER_SIGNED
-  mo_be32(out, cd + 16, 44 + 8);    // hashOffset
-  mo_be32(out, cd + 20, 44);        // identOffset
+  mo_be32(out, cd + 16, 88 + 8);    // hashOffset = 96
+  mo_be32(out, cd + 20, 88);        // identOffset = 88
   mo_be32(out, cd + 24, 0);         // nSpecialSlots
   mo_be32(out, cd + 28, n_pages);   // nCodeSlots (다중 16KB 페이지!)
   mo_be32(out, cd + 32, linkedit_off); // codeLimit
   mem_set_u8(out, cd + 36, 32);     // hashSize = 32 (SHA-256)
   mem_set_u8(out, cd + 37, 2);      // hashType = SHA-256
   mem_set_u8(out, cd + 39, 14);     // pageSize = 2^14 = 16384
-  b_append_cstr(out, cd + 44, "synapse"); // 8B null-terminated ident
+  // cd + 40..64: spare2(0), scatterOffset(0), teamOffset(0), spare3(0), codeLimit64(0)
+  mo_be64(out, cd + 64, 0);            // execSegBase (__TEXT fileoff = 0)
+  mo_be64(out, cd + 72, linkedit_off); // execSegLimit (__TEXT filesize)
+  mo_be64(out, cd + 80, 1);            // execSegFlags = CS_EXECSEG_MAIN_BINARY
+  b_append_cstr(out, cd + 88, "synapse"); // 8B null-terminated ident
   let dig = mem_alloc(32);
   let mut pg = 0;
   while pg < n_pages {
@@ -166,7 +177,7 @@ pub fn build_macho_arm64_exe(c: i64) -> i64 effects { mem } {
     if pg_off + pg_len > linkedit_off { pg_len = linkedit_off - pg_off; }
     sha256_hash(out + pg_off, pg_len, dig);
     i = 0;
-    while i < 32 { mem_set_u8(out, cd + 52 + pg * 32 + i, mem_get_u8(dig, i)); i = i + 1; }
+    while i < 32 { mem_set_u8(out, cd + 96 + pg * 32 + i, mem_get_u8(dig, i)); i = i + 1; }
     pg = pg + 1;
   }
   mem_free(dig);
