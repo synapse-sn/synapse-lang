@@ -8,7 +8,15 @@ REPO="${SYNAPSE_REPO:-synapse-sn/synapse-lang}"
 VERSION="${SYNAPSE_VERSION:-latest}"
 INSTALL_DIR="${SYNAPSE_INSTALL_DIR:-$HOME/.synapse}"
 SKIP_CHECKSUM="${SYNAPSE_SKIP_CHECKSUM:-0}"
+DO_UNINSTALL="${SYNAPSE_UNINSTALL:-0}"
 BIN_DIR="$INSTALL_DIR/bin"
+STD_DIR="$INSTALL_DIR/std"
+
+if [ "$DO_UNINSTALL" = "1" ]; then
+  rm -rf "$INSTALL_DIR"
+  echo "[synapse] 제거 완료: ${INSTALL_DIR}"
+  exit 0
+fi
 
 OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH="$(uname -m)"
@@ -23,8 +31,19 @@ case "$ARCH" in
 esac
 
 case "$OS" in
-  linux)  ASSET="snc-linux-${ARCH}" ;;
-  darwin) ASSET="snc-darwin-${ARCH}" ;;
+  linux)
+    if [ "$ARCH" != "x86_64" ]; then
+      echo "[synapse] 현재 공식 프리빌드 Linux 바이너리는 x86_64만 제공됩니다 (감지: linux-${ARCH})." >&2
+      echo "[synapse] 안내: https://sn.minseok.online/install" >&2
+      exit 1
+    fi
+    ASSET="snc-linux-${ARCH}"
+    ;;
+  darwin)
+    echo "[synapse] 현재 공식 프리빌드 바이너리는 Windows x86_64 및 Linux x86_64만 제공됩니다 (macOS는 소스 크로스 빌드 지원)." >&2
+    echo "[synapse] 안내: https://sn.minseok.online/install" >&2
+    exit 1
+    ;;
   *)
     echo "[synapse] Windows에서는 PowerShell 1줄 설치를 사용하세요:" >&2
     echo "  irm https://synapse.minseok.online/install.ps1 | iex" >&2
@@ -54,9 +73,12 @@ SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 mkdir -p "$BIN_DIR"
 TMP_BIN="${BIN_DIR}/snc.tmp"
 TMP_SUMS="${BIN_DIR}/SHA256SUMS.tmp"
+TMP_STD_TGZ="${INSTALL_DIR}/synapse-std.tmp.tar.gz"
+TMP_STD_DIR="${INSTALL_DIR}/synapse-std.tmp.dir"
 
 cleanup() {
-  rm -f "$TMP_BIN" "$TMP_SUMS"
+  rm -f "$TMP_BIN" "$TMP_SUMS" "$TMP_STD_TGZ"
+  rm -rf "$TMP_STD_DIR"
 }
 trap cleanup EXIT
 
@@ -104,6 +126,26 @@ fi
 
 chmod +x "$TMP_BIN"
 mv -f "$TMP_BIN" "${BIN_DIR}/snc"
+
+# 표준 라이브러리(std/*.sn) 동반 설치 (저장소 외부 경로에서도 `use std.*;` 즉시 동작)
+if [ -n "${TAG:-}" ] && [ "$TAG" != "latest" ]; then
+  STD_URL="https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz"
+else
+  STD_URL="https://github.com/${REPO}/archive/refs/heads/main.tar.gz"
+fi
+mkdir -p "$STD_DIR" "$TMP_STD_DIR"
+if curl -fsSL --proto '=https' --tlsv1.2 "$STD_URL" -o "$TMP_STD_TGZ" 2>/dev/null; then
+  tar -xzf "$TMP_STD_TGZ" -C "$TMP_STD_DIR" 2>/dev/null || true
+  STD_CNT=0
+  for f in "$TMP_STD_DIR"/*/std/*.sn; do
+    [ -f "$f" ] || continue
+    cp -f "$f" "${STD_DIR}/$(basename "$f")"
+    STD_CNT=$((STD_CNT + 1))
+  done
+  echo "[synapse] 표준 라이브러리 설치 완료: ${STD_DIR} (${STD_CNT}개 .sn 모듈)"
+else
+  echo "[synapse] 경고: std/*.sn 다운로드에 실패했습니다. (${STD_URL})" >&2
+fi
 
 echo "[synapse] 설치 완료: ${BIN_DIR}/snc"
 "${BIN_DIR}/snc" --version || true

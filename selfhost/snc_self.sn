@@ -58,13 +58,13 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 5, mem_alloc(8388608));  // 5: tok_len
   mem_set_i64(c, 6, 0);                   // 6: tok_count
   mem_set_i64(c, 7, 0);                   // 7: tok_i
-  mem_set_i64(c, 8, mem_alloc(4194304));  // 8: code (4MB)
+  mem_set_i64(c, 8, mem_alloc(8388608));  // 8: code (8MB — ARM64 셀프호스팅 여유 포함)
   mem_set_i64(c, 9, 0);                   // 9: code_len
-  mem_set_i64(c, 10, mem_alloc(1048576)); // 10: lbl_off (131072 * 8)
+  mem_set_i64(c, 10, mem_alloc(2097152)); // 10: lbl_off (262144 * 8)
   mem_set_i64(c, 11, 0);                  // 11: lbl_count
-  mem_set_i64(c, 12, mem_alloc(1048576)); // 12: fix_pos (131072 * 8)
-  mem_set_i64(c, 13, mem_alloc(1048576)); // 13: fix_next
-  mem_set_i64(c, 14, mem_alloc(1048576)); // 14: fix_lbl
+  mem_set_i64(c, 12, mem_alloc(2097152)); // 12: fix_pos (262144 * 8)
+  mem_set_i64(c, 13, mem_alloc(2097152)); // 13: fix_next
+  mem_set_i64(c, 14, mem_alloc(2097152)); // 14: fix_lbl
   mem_set_i64(c, 15, 0);                  // 15: fix_count
   mem_set_i64(c, 16, mem_alloc(65536));   // 16: iat_pos (8192 * 8)
   mem_set_i64(c, 17, mem_alloc(65536));   // 17: iat_next
@@ -91,7 +91,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 38, mem_alloc(1024));    // 38: in_path
   mem_set_i64(c, 39, mem_alloc(1024));    // 39: out_path
   mem_set_i64(c, 40, mem_alloc(8388608)); // 40: tmp_buf (8MB)
-  mem_set_i64(c, 41, mem_alloc(6291456)); // 41: pe_buf (6MB)
+  mem_set_i64(c, 41, mem_alloc(10485760)); // 41: pe_buf (10MB — ARM64 셀프호스팅 여유 포함)
   mem_set_i64(c, 42, mem_alloc(1024));    // 42: path_tmp
   mem_set_i64(c, 43, 0);                  // 43: rt_mkdir
   mem_set_i64(c, 44, 0);                  // 44: rt_remove
@@ -369,7 +369,7 @@ fn fail_err(c: i64, code: i64) -> i64 effects { mem } {
 
 fn e1(c: i64, b: i64) -> i64 effects { mem } {
   let p = cget(c, 9);
-  if p >= 4194000 { return fail_err(c, 60); }
+  if p >= 8388000 { return fail_err(c, 60); }
   mem_set_u8(cget(c, 8), p, bit_and(b, 0xFF));
   cset(c, 9, p + 1);
   return 0;
@@ -419,20 +419,20 @@ fn buf_u64(b: i64, off: i64, v: i64) -> i64 effects { mem } {
 
 fn new_lbl(c: i64) -> i64 effects { mem } {
   let id = cget(c, 11);
-  if id >= 131000 { return fail_err(c, 61); }
+  if id >= 262000 { return fail_err(c, 61); }
   mem_set_i64(cget(c, 10), id, -1);
   cset(c, 11, id + 1);
   return id;
 }
 
 fn bind_lbl(c: i64, id: i64) -> i64 effects { mem } {
-  if id < 0 || id >= 131000 { return fail_err(c, 61); }
+  if id < 0 || id >= 262000 { return fail_err(c, 61); }
   return mem_set_i64(cget(c, 10), id, cget(c, 9));
 }
 
 fn add_fix(c: i64, ppos: i64, nrip: i64, lbl: i64) -> i64 effects { mem } {
   let n = cget(c, 15);
-  if n >= 131000 { return fail_err(c, 62); }
+  if n >= 262000 { return fail_err(c, 62); }
   mem_set_i64(cget(c, 12), n, ppos);
   mem_set_i64(cget(c, 13), n, nrip);
   mem_set_i64(cget(c, 14), n, lbl);
@@ -1532,93 +1532,8 @@ fn emit_user_fn_call(c: i64, np: i64, nl: i64, fidx: i64) -> i64 effects { mem }
   return emit_user_fn_call_gen(c, np, nl, fidx, -1);
 }
 
-fn parse_primary(c: i64) -> i64 effects { mem } {
-  let k = cur_k(c);
-  if k == 1 {
-    let v = cur_v(c);
-    adv(c);
-    cset(c, 92, 0);
-    cset(c, 134, 0);
-    return e_mov_imm(c, 0, v);
-  }
-  if k == 6 {
-    let fv = cur_v(c);
-    adv(c);
-    cset(c, 92, 1);
-    cset(c, 134, 0);
-    return e_mov_imm(c, 0, fv);
-  }
-  if k == 3 {
-    let slbl = add_str_lit(c, cur_p(c), cur_l(c));
-    adv(c);
-    cset(c, 92, 3);
-    cset(c, 134, 0);
-    return e_lea_rip(c, slbl);
-  }
-  if is_kw(c, "true") {
-    adv(c);
-    cset(c, 92, 0);
-    cset(c, 134, 0);
-    return e_mov_ri32(c, 0, 1);
-  }
-  if is_kw(c, "false") {
-    adv(c);
-    cset(c, 92, 0);
-    cset(c, 134, 0);
-    return e_xor_rr(c, 0, 0);
-  }
-  if is_sym(c, '[') { // 배열 리터럴 [e0, e1, ...] (원소 보안 태그 컨테이너 전파)
-    adv(c);
-    let disps = mem_alloc(512);
-    let mut cnt = 0;
-    let mut arr_sec = 0;
-    if !is_sym(c, ']') {
-      parse_expr(c);
-      arr_sec = sec_to_container(arr_sec, cget(c, 134));
-      mem_set_i64(disps, cnt, push_tmp(c, 0));
-      cnt = cnt + 1;
-      while is_sym(c, ',') && cnt < 64 {
-        adv(c);
-        if !is_sym(c, ']') {
-          parse_expr(c);
-          arr_sec = sec_to_container(arr_sec, cget(c, 134));
-          mem_set_i64(disps, cnt, push_tmp(c, 0));
-          cnt = cnt + 1;
-        }
-      }
-    }
-    expect_sym(c, ']');
-    let mut alloc_n = cnt;
-    if alloc_n <= 0 { alloc_n = 1; }
-    e_mov_imm(c, 1, alloc_n * 8);
-    e_call(c, cget(c, 32)); // rt_alloc
-    let mut j = 0;
-    while j < cnt {
-      e_mov_rm_rbp(c, 2, mem_get_i64(disps, j));
-      e3(c, 0x48, 0x89, 0x90); e_u32(c, j * 8); // mov [rax + j*8], rdx
-      j = j + 1;
-    }
-    cset(c, 28, cget(c, 28) - cnt);
-    cset(c, 92, 0);
-    cset(c, 134, arr_sec);
-    return 0;
-  }
-  if is_sym(c, '|') || is_sym(c, '|' * 256 + '|') { // 인라인 람다 / 렉시컬 캡처 클로저
-    return emit_lambda_or_closure(c);
-  }
-  if is_sym(c, '(') {
-    adv(c);
-    parse_expr(c);
-    expect_sym(c, ')');
-    return 0;
-  }
-  if k == 2 {
-    let np = cur_p(c);
-    let nl = cur_l(c);
-    adv(c);
-    if is_sym(c, '(') {
-      adv(c);
-      let bid = match_builtin(cget(c, 0), np, nl);
+// 내장 함수 파싱·코드젠 Part A (IO/메모리/수치/패킹/소유권/패닉/비트/clamp/mem_set)
+fn parse_primary_builtin_a(c: i64, bid: i64) -> i64 effects { mem } {
       if bid == 10 || bid == 11 { // print_i64 / print_i32
         require_eff(c, 2);
         parse_expr(c);
@@ -1978,6 +1893,11 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         cset(c, 134, 0);
         return e_xor_rr(c, 0, 0);
       }
+      return 0;
+}
+
+// 내장 함수 파싱·코드젠 Part B (OS IO/FS/Proc/DLL/fn_addr)
+fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
       if bid == 20 || bid == 44 { // sys_write_buf / sys_read_stdin
         require_eff(c, 2);
         parse_expr(c);
@@ -2134,6 +2054,104 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         if cflbl < 0 { fail_err(c, 40); return 0; }
         return e_lea_rip(c, cflbl);
       }
+      return 0;
+}
+
+fn parse_primary_builtin(c: i64, bid: i64) -> i64 effects { mem } {
+  if (bid >= 18 && bid <= 33) || (bid >= 44 && bid <= 53) || (bid >= 92 && bid <= 95) {
+    return parse_primary_builtin_b(c, bid);
+  }
+  return parse_primary_builtin_a(c, bid);
+}
+
+fn parse_primary(c: i64) -> i64 effects { mem } {
+  let k = cur_k(c);
+  if k == 1 {
+    let v = cur_v(c);
+    adv(c);
+    cset(c, 92, 0);
+    cset(c, 134, 0);
+    return e_mov_imm(c, 0, v);
+  }
+  if k == 6 {
+    let fv = cur_v(c);
+    adv(c);
+    cset(c, 92, 1);
+    cset(c, 134, 0);
+    return e_mov_imm(c, 0, fv);
+  }
+  if k == 3 {
+    let slbl = add_str_lit(c, cur_p(c), cur_l(c));
+    adv(c);
+    cset(c, 92, 3);
+    cset(c, 134, 0);
+    return e_lea_rip(c, slbl);
+  }
+  if is_kw(c, "true") {
+    adv(c);
+    cset(c, 92, 0);
+    cset(c, 134, 0);
+    return e_mov_ri32(c, 0, 1);
+  }
+  if is_kw(c, "false") {
+    adv(c);
+    cset(c, 92, 0);
+    cset(c, 134, 0);
+    return e_xor_rr(c, 0, 0);
+  }
+  if is_sym(c, '[') { // 배열 리터럴 [e0, e1, ...] (원소 보안 태그 컨테이너 전파)
+    adv(c);
+    let disps = mem_alloc(512);
+    let mut cnt = 0;
+    let mut arr_sec = 0;
+    if !is_sym(c, ']') {
+      parse_expr(c);
+      arr_sec = sec_to_container(arr_sec, cget(c, 134));
+      mem_set_i64(disps, cnt, push_tmp(c, 0));
+      cnt = cnt + 1;
+      while is_sym(c, ',') && cnt < 64 {
+        adv(c);
+        if !is_sym(c, ']') {
+          parse_expr(c);
+          arr_sec = sec_to_container(arr_sec, cget(c, 134));
+          mem_set_i64(disps, cnt, push_tmp(c, 0));
+          cnt = cnt + 1;
+        }
+      }
+    }
+    expect_sym(c, ']');
+    let mut alloc_n = cnt;
+    if alloc_n <= 0 { alloc_n = 1; }
+    e_mov_imm(c, 1, alloc_n * 8);
+    e_call(c, cget(c, 32)); // rt_alloc
+    let mut j = 0;
+    while j < cnt {
+      e_mov_rm_rbp(c, 2, mem_get_i64(disps, j));
+      e3(c, 0x48, 0x89, 0x90); e_u32(c, j * 8); // mov [rax + j*8], rdx
+      j = j + 1;
+    }
+    cset(c, 28, cget(c, 28) - cnt);
+    cset(c, 92, 0);
+    cset(c, 134, arr_sec);
+    return 0;
+  }
+  if is_sym(c, '|') || is_sym(c, '|' * 256 + '|') { // 인라인 람다 / 렉시컬 캡처 클로저
+    return emit_lambda_or_closure(c);
+  }
+  if is_sym(c, '(') {
+    adv(c);
+    parse_expr(c);
+    expect_sym(c, ')');
+    return 0;
+  }
+  if k == 2 {
+    let np = cur_p(c);
+    let nl = cur_l(c);
+    adv(c);
+    if is_sym(c, '(') {
+      adv(c);
+      let bid = match_builtin(cget(c, 0), np, nl);
+      if bid != 0 { return parse_primary_builtin(c, bid); }
       if eq_cstr(cget(c, 0), np, nl, "Ok") {
         parse_expr(c);
         expect_sym(c, ')');
@@ -4815,9 +4833,33 @@ fn is_mod_loaded(seen: i64, seen_cnt: i64, rel: i64, rlen: i64) -> i64 effects {
   return 0;
 }
 
+fn try_read_mod(cand: i64, tmp: i64, mod_path: i64) -> i64 effects { fs_read, mem } {
+  let nr = fs_read_bytes(cand, tmp, 8380000);
+  if nr > 0 { cstr_copy(mod_path, cand); }
+  return nr;
+}
+
+// 사용자 코드 내 위조 `// @sn_file ` 마커 무력화 (문자열·문자 리터럴은 보존)
+fn scrub_fake_sn_file(buf: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(buf, i);
+    if ch == '"' || ch == 39 {
+      let q = ch;
+      i = i + 1;
+      while i < n && mem_get_u8(buf, i) != q { if mem_get_u8(buf, i) == '\\' { i = i + 1; } i = i + 1; }
+    } else if ch == '/' && i + 12 <= n && eq_cstr(buf, i, 12, "// @sn_file ") {
+      mem_set_u8(buf, i + 3, '_');
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
 fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
   let s = cget(c, 0);
   let orig_entry_len = cget(c, 1);
+  scrub_fake_sn_file(s, orig_entry_len);
   if in_p != 0 && cget(c, 38) != 0 { cstr_copy(cget(c, 38), in_p); }
   let seen = mem_alloc(16384);
   let mut seen_cnt = 0;
@@ -4889,54 +4931,72 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
           let dbl = lookup_toml_dep(toml_buf, toml_len, s, s1_start, s1_len, dep_base);
           if dbl > 0 && dbl < 800 {
             let cand = mem_alloc(1024);
+            let mut cp = b_append_slice(cand, 0, dep_base, 0, dbl);
             if s2_len > 0 {
-              let mut cp = b_append_slice(cand, 0, dep_base, 0, dbl);
-              cp = b_ch(cand, cp, '/');
-              cp = b_append_slice(cand, cp, s, s2_start, s2_len);
-              cp = b_append_cstr(cand, cp, ".sn");
-              mem_set_u8(cand, cp, 0);
-              nread = fs_read_bytes(cand, tmp, 8380000);
-              if nread > 0 { cstr_copy(mod_path, cand); }
+              cp = b_ch(cand, cp, '/'); cp = b_append_slice(cand, cp, s, s2_start, s2_len);
+              cp = b_append_cstr(cand, cp, ".sn"); mem_set_u8(cand, cp, 0);
+              nread = try_read_mod(cand, tmp, mod_path);
             } else {
-              let mut cp1 = b_append_slice(cand, 0, dep_base, 0, dbl);
-              cp1 = b_append_cstr(cand, cp1, "/lib.sn");
-
-              mem_set_u8(cand, cp1, 0);
-              nread = fs_read_bytes(cand, tmp, 8380000);
-              if nread > 0 { cstr_copy(mod_path, cand); }
+              let cp1 = b_append_cstr(cand, cp, "/lib.sn"); mem_set_u8(cand, cp1, 0);
+              nread = try_read_mod(cand, tmp, mod_path);
               if nread <= 0 {
-                let mut cp2 = b_append_slice(cand, 0, dep_base, 0, dbl);
-                cp2 = b_append_cstr(cand, cp2, ".sn");
-                mem_set_u8(cand, cp2, 0);
-                nread = fs_read_bytes(cand, tmp, 8380000);
-                if nread > 0 { cstr_copy(mod_path, cand); }
+                let cp2 = b_append_cstr(cand, cp, ".sn"); mem_set_u8(cand, cp2, 0);
+                nread = try_read_mod(cand, tmp, mod_path);
               }
             }
+            mem_free(cand);
           }
+        }
+        // 0b) `.synapse_deps/<pkg>/` 자동 해석 (`snc pkg install` / `snc pkg sync` 연동)
+        if nread <= 0 && is_std == 0 && s1_len > 0 && is_safe_pkg_name(s + s1_start, s1_len) != 0 {
+          let cand_d = mem_alloc(1024);
+          let mut pd_try = 0;
+          while pd_try < 2 && nread <= 0 {
+            let mut bp_d = 0;
+            if pd_try == 0 {
+              if dir_len <= 0 || dir_len + s1_len + 48 >= 1000 { pd_try = pd_try + 1; continue; }
+              bp_d = b_append_slice(cand_d, 0, in_p, 0, dir_len);
+            }
+            bp_d = b_append_cstr(cand_d, bp_d, ".synapse_deps/");
+            bp_d = b_append_slice(cand_d, bp_d, s, s1_start, s1_len);
+            if s2_len > 0 {
+              let mut p0 = b_ch(cand_d, bp_d, '/'); p0 = b_append_slice(cand_d, p0, s, s2_start, s2_len);
+              p0 = b_append_cstr(cand_d, p0, ".sn"); mem_set_u8(cand_d, p0, 0);
+              nread = try_read_mod(cand_d, tmp, mod_path);
+            } else {
+              mem_set_u8(cand_d, b_append_cstr(cand_d, bp_d, "/lib.sn"), 0);
+              nread = try_read_mod(cand_d, tmp, mod_path);
+              if nread <= 0 {
+                let mut p2 = b_ch(cand_d, bp_d, '/'); p2 = b_append_slice(cand_d, p2, s, s1_start, s1_len);
+                mem_set_u8(cand_d, b_append_cstr(cand_d, p2, ".sn"), 0);
+                nread = try_read_mod(cand_d, tmp, mod_path);
+              }
+              if nread <= 0 {
+                mem_set_u8(cand_d, b_append_cstr(cand_d, bp_d, "/src/lib.sn"), 0);
+                nread = try_read_mod(cand_d, tmp, mod_path);
+              }
+            }
+            pd_try = pd_try + 1;
+          }
+          mem_free(cand_d);
         }
         if nread <= 0 && dir_len > 0 && dir_len + pp < 1000 {
           let alt = mem_alloc(1024);
-          let mut ap = 0;
-          ap = b_append_slice(alt, ap, in_p, 0, dir_len);
-          ap = b_append_slice(alt, ap, pt, 0, pp);
+          let ap = b_append_slice(alt, b_append_slice(alt, 0, in_p, 0, dir_len), pt, 0, pp);
           mem_set_u8(alt, ap, 0);
-          nread = fs_read_bytes(alt, tmp, 8380000);
-          if nread > 0 { cstr_copy(mod_path, alt); }
+          nread = try_read_mod(alt, tmp, mod_path);
+          mem_free(alt);
         }
-        if nread <= 0 {
-          nread = fs_read_bytes(pt, tmp, 8380000);
-          if nread > 0 { cstr_copy(mod_path, pt); }
-        }
+        if nread <= 0 { nread = try_read_mod(pt, tmp, mod_path); }
         if nread <= 0 && is_std != 0 && root_len > 0 && root_len + pp < 1000 {
           let alt2 = mem_alloc(1024);
-          let mut ap2 = 0;
-          ap2 = b_append_slice(alt2, ap2, root, 0, root_len);
-          ap2 = b_append_slice(alt2, ap2, pt, 0, pp);
+          let ap2 = b_append_slice(alt2, b_append_slice(alt2, 0, root, 0, root_len), pt, 0, pp);
           mem_set_u8(alt2, ap2, 0);
-          nread = fs_read_bytes(alt2, tmp, 8380000);
-          if nread > 0 { cstr_copy(mod_path, alt2); }
+          nread = try_read_mod(alt2, tmp, mod_path);
+          mem_free(alt2);
         }
         if nread > 0 {
+          scrub_fake_sn_file(tmp, nread);
           let base = seen_cnt * 128;
           let mut si = 0;
           while si < pp {
@@ -4974,6 +5034,11 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
   }
   tcb_hash_opaque_interface(s, orig_entry_len, raw_full_len, dsha);
   cfg_expand_source(c);
+  // --require-unsafe-blocks: mac_expand_source가 `unsafe { ... }`를 제거하기 직전 신뢰 @sn_file 경계 기준으로 감사
+  if cget(c, 183) == 2 && dx_check_require_unsafe_raw(cget(c, 0), cget(c, 1)) != 0 {
+    cset(c, 30, 86);
+    return 1;
+  }
   mac_expand_source(c);
   if island_expand_source(c) != 0 { return 1; }
   if ctfe_expand_source(c) != 0 { return 1; }
@@ -5021,6 +5086,9 @@ fn init_rt_labels(c: i64) -> i64 effects { mem } {
   cset(c, 213, new_lbl(c)); // rt_atomic_fence (ARMv8.0 DMB ISH)
   cset(c, cslot_rt_panic(), new_lbl(c)); // rt_panic (런타임 패닉 + FP 백트레이스)
   cset(c, cslot_rt_simd_i8_dot(), new_lbl(c)); // rt_simd_i8_dot (ARM64 signed i8*i8 dot)
+  cset(c, cslot_rt_u32_fill(), new_lbl(c)); // rt_u32_fill (ARM64)
+  cset(c, cslot_rt_u32_blend(), new_lbl(c)); // rt_u32_blend (ARM64)
+  cset(c, cslot_rt_biquad_dd128(), new_lbl(c)); // rt_biquad_dd128 (ARM64)
   return 0;
 }
 

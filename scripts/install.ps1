@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
   Synapse Lang (snc) Windows 1줄 공식 설치/제거 스크립트 (관리자 권한 불필요)
-  - 설치: irm https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/scripts/install.ps1 | iex
-  - 제거: $env:SYNAPSE_UNINSTALL='1'; irm https://raw.githubusercontent.com/synapse-sn/synapse-lang/main/scripts/install.ps1 | iex
+  - 설치: irm https://synapse.minseok.online/install.ps1 | iex
+  - 제거: $env:SYNAPSE_UNINSTALL='1'; irm https://synapse.minseok.online/install.ps1 | iex
   - 환경 변수:
       SYNAPSE_REPO          (기본: synapse-sn/synapse-lang)
       SYNAPSE_VERSION       (기본: latest, 예: v4.6.0)
@@ -180,6 +180,39 @@ function Verify-SynapseChecksum([string]$FilePath, [string]$AssetName, [string]$
   Write-Output "[synapse] SHA-256 무결성 검증 통과 ($AssetName): $actual"
 }
 
+function Install-SynapseStdlib([string]$Repo, [string]$Tag, [string]$InstallDir) {
+  $stdDir = Join-Path $InstallDir 'std'
+  New-Item -ItemType Directory -Force -Path $stdDir | Out-Null
+  $zipUrl = if ($Tag -and $Tag -ne 'latest') {
+    "https://github.com/$Repo/archive/refs/tags/$Tag.zip"
+  } else {
+    "https://github.com/$Repo/archive/refs/heads/main.zip"
+  }
+  $tmpZip = Join-Path $InstallDir 'synapse-std.tmp.zip'
+  try {
+    Invoke-WebRequest -Uri $zipUrl -OutFile $tmpZip -UseBasicParsing -TimeoutSec 60
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpZip)
+    $count = 0
+    try {
+      foreach ($entry in $zip.Entries) {
+        if ($entry.FullName -match '^[^/]+/std/([A-Za-z0-9_]+\.sn)$') {
+          $safeName = [System.IO.Path]::GetFileName($Matches[1])
+          $dst = Join-Path $stdDir $safeName
+          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dst, $true)
+          $count = $count + 1
+        }
+      }
+    } finally {
+      $zip.Dispose()
+    }
+    if ($count -eq 0) { throw '아카이브에서 std/*.sn 모듈을 찾지 못했습니다.' }
+    Write-Output "[synapse] 표준 라이브러리 설치 완료: $stdDir ($count개 .sn 모듈)"
+  } finally {
+    if (Test-Path $tmpZip) { Remove-Item -Path $tmpZip -Force -ErrorAction SilentlyContinue }
+  }
+}
+
 try {
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -236,6 +269,7 @@ try {
   }
 
   Move-Item -Path $tmpExe -Destination $targetExe -Force
+  Install-SynapseStdlib -Repo $repo -Tag $info.Tag -InstallDir $installDir
 
   if (-not $noModifyEnv) {
     Add-SynapseUserPath $binDir

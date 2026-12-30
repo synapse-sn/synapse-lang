@@ -1,0 +1,216 @@
+// Synapse Lang v6.3.1 ARM64 / macOS Apple Silicon 풀 런타임 & 셀프호스팅 회귀 테스트
+// 검증 범위:
+// 1) struct / trait / impl / const 선언 공존 (a64_compile_all_fns 선언 스킵 + 메서드 호출)
+// 2) 7-Size-Class 64KB 슬랩 할당기 재사용·0-초기화 + 대용량(>16KB) mmap/munmap
+// 3) cli_arg_copy(0 / OOB), sys_time_ms
+// 4) fs_mkdir / fs_write_bytes / fs_read_bytes / fs_rename / fs_remove (>4KB 다중 루프 I/O)
+// 5) proc_run (exit 0 / exit 7)
+// 6) fn_addr + dll_call4 간접 호출 (BLR X16)
+// 7) str_from_i64 / pack_u8_4 / pack_u32_2 / unpack_lo32 / unpack_hi32 / borrow / sanitize_i32
+// 8) simd_u32_fill / simd_u32_blend / simd_biquad_stereo_dd128
+
+const MAGIC_SEED: i64 = 1337;
+
+trait Adder {
+  fn add_seed(self, x: i64) -> i64;
+}
+
+struct Counter {
+  base: i64,
+  step: i64,
+}
+
+impl Counter {
+  fn add_seed(self, x: i64) -> i64 effects { pure } {
+    return self.base + self.step * x + MAGIC_SEED;
+  }
+}
+
+fn cb_add4(a: i64, b: i64, c: i64, d: i64) -> i64 effects { pure } {
+  return a * 1000 + b * 100 + c * 10 + d;
+}
+
+#[cfg(target_os = "windows")]
+fn test_proc_exit_codes() -> i64 effects { shell } {
+  let r0 = proc_run("cmd.exe /c exit 0");
+  assert(r0 == 0);
+  let r7 = proc_run("cmd.exe /c exit 7");
+  assert(r7 == 7);
+  return 1;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn test_proc_exit_codes() -> i64 effects { shell } {
+  let r0 = proc_run("exit 0");
+  assert(r0 == 0);
+  let r7 = proc_run("exit 7");
+  assert(r7 == 7);
+  return 1;
+}
+
+fn test_slab_and_large_mmap() -> i64 effects { mem } {
+  // 7개 사이즈 클래스(32..2048B) 반복 할당/해제 + 재사용 시 0-초기화 검증
+  let mut i = 0;
+  while i < 400 {
+    let p0 = mem_alloc(24);
+    let p1 = mem_alloc(60);
+    let p2 = mem_alloc(120);
+    let p3 = mem_alloc(240);
+    let p4 = mem_alloc(480);
+    let p5 = mem_alloc(960);
+    let p6 = mem_alloc(1900);
+    assert(p0 != 0 && p1 != 0 && p2 != 0 && p3 != 0 && p4 != 0 && p5 != 0 && p6 != 0);
+    assert(mem_get_i64(p0, 0) == 0);
+    assert(mem_get_i64(p3, 0) == 0);
+    assert(mem_get_i64(p6, 0) == 0);
+    mem_set_i64(p0, 0, 0x55AA1234 + i);
+    mem_set_i64(p3, 0, 0x77BB5678 + i);
+    mem_set_i64(p6, 0, 0x99CC9ABC + i);
+    mem_free(p0);
+    mem_free(p1);
+    mem_free(p2);
+    mem_free(p3);
+    mem_free(p4);
+    mem_free(p5);
+    mem_free(p6);
+    i = i + 1;
+  }
+  // 대용량(>16KB macOS 페이지 경계) mmap/munmap 스트레스
+  let mut k = 0;
+  while k < 16 {
+    let big = mem_alloc(40960);
+    assert(big != 0);
+    assert(mem_get_i64(big, 0) == 0);
+    assert(mem_get_i64(big, 5119) == 0);
+    mem_set_i64(big, 0, 42 + k);
+    mem_set_i64(big, 5119, 99 + k);
+    assert(mem_get_i64(big, 0) == 42 + k);
+    assert(mem_get_i64(big, 5119) == 99 + k);
+    mem_free(big);
+    k = k + 1;
+  }
+  return 1;
+}
+
+fn test_fs_roundtrip() -> i64 effects { fs_read, fs_write, mem } {
+  let d = "_sn_a64_rt_tmp";
+  let p1 = "_sn_a64_rt_tmp/a.bin";
+  let p2 = "_sn_a64_rt_tmp/b.bin";
+  fs_mkdir(d);
+  let wbuf = mem_alloc(8192);
+  let rbuf = mem_alloc(8192);
+  let mut i = 0;
+  while i < 6000 {
+    mem_set_u8(wbuf, i, bit_and(i * 17 + 31, 255));
+    i = i + 1;
+  }
+  let wn = fs_write_bytes(p1, wbuf, 6000);
+  assert(wn == 6000);
+  let rn_ok = fs_rename(p1, p2);
+  assert(rn_ok != 0);
+  let rn = fs_read_bytes(p2, rbuf, 8192);
+  assert(rn == 6000);
+  i = 0;
+  while i < 6000 {
+    assert(mem_get_u8(rbuf, i) == bit_and(i * 17 + 31, 255));
+    i = i + 1;
+  }
+  let rm_ok = fs_remove(p2);
+  assert(rm_ok >= 0);
+  let bad = fs_read_bytes(p2, rbuf, 64);
+  assert(bad < 0);
+  mem_free(wbuf);
+  mem_free(rbuf);
+  return 1;
+}
+
+fn test_helpers_and_simd() -> i64 effects { io, ffi, mem } {
+  // cli_arg_copy + sys_time_ms
+  let abuf = mem_alloc(256);
+  let al0 = cli_arg_copy(0, abuf, 255);
+  assert(al0 > 0);
+  mem_set_u8(abuf, 0, 0);
+  let al99 = cli_arg_copy(99, abuf, 255);
+  assert(al99 <= 0);
+  assert(mem_get_u8(abuf, 0) == 0);
+  mem_free(abuf);
+
+  let t0 = sys_time_ms();
+  assert(t0 > 0);
+
+  // fn_addr + dll_call4 간접 호출
+  let fp = fn_addr(cb_add4);
+  assert(fp != 0);
+  let cres = dll_call4(fp, 4, 2, 7, 9);
+  assert(cres == 4279);
+
+  // str_from_i64
+  let sneg = str_from_i64(-12345);
+  assert(mem_get_u8(sneg, 0) == '-');
+  assert(mem_get_u8(sneg, 1) == '1');
+  assert(mem_get_u8(sneg, 2) == '2');
+  assert(mem_get_u8(sneg, 3) == '3');
+  assert(mem_get_u8(sneg, 4) == '4');
+  assert(mem_get_u8(sneg, 5) == '5');
+  assert(mem_get_u8(sneg, 6) == 0);
+  mem_free(sneg);
+  let sz = str_from_i64(0);
+  assert(mem_get_u8(sz, 0) == '0' && mem_get_u8(sz, 1) == 0);
+  mem_free(sz);
+
+  // pack / unpack / borrow / sanitize_i32
+  let p4 = pack_u8_4(0x12, 0x34, 0x56, 0x78);
+  assert(p4 == 0x78563412);
+  let p2 = pack_u32_2(0x11223344, 0x55667788);
+  assert(unpack_lo32(p2) == 0x11223344);
+  assert(unpack_hi32(p2) == 0x55667788);
+  assert(sanitize_i32(500, 0, 100) == 100);
+  assert(sanitize_i32(-50, 0, 100) == 0);
+  let bx = 77;
+  assert(borrow(bx) == 77);
+
+  // simd_u32_fill & simd_u32_blend
+  let fb = mem_alloc(64);
+  simd_u32_fill(fb, 8, 0xFF102030);
+  let p0 = unpack_lo32(mem_get_i64(fb, 0));
+  let p1 = unpack_hi32(mem_get_i64(fb, 0));
+  assert(p0 == 0xFF102030 && p1 == 0xFF102030);
+  simd_u32_blend(fb, 4, 0x80F08040);
+  let b0 = unpack_lo32(mem_get_i64(fb, 0));
+  // alpha=0x80 -> a256=129, inv=127; R=(16*127+240*129)>>8 = 128, G=(32*127+128*129)>>8 = 80, B=(48*127+64*129)>>8 = 56
+  let br = bit_and(shr(b0, 16), 255);
+  let bg = bit_and(shr(b0, 8), 255);
+  let bb = bit_and(b0, 255);
+  assert(br >= 126 && br <= 130);
+  assert(bg >= 78 && bg <= 82);
+  assert(bb >= 54 && bb <= 58);
+  mem_free(fb);
+
+  // simd_biquad_stereo_dd128 (단위 임펄스: b0=0.5 -> [1.0, 2.0] => [0.5, 1.0])
+  let slot = mem_alloc(256);
+  let pcm = mem_alloc(32);
+  mem_set_f64(slot, 0, 0.5);
+  mem_set_f32(pcm, 0, f32_from_f64(1.0));
+  mem_set_f32(pcm, 1, f32_from_f64(2.0));
+  simd_biquad_stereo_dd128(slot, pcm, 1);
+  let yl = f32_to_f64(mem_get_f32(pcm, 0));
+  let yr = f32_to_f64(mem_get_f32(pcm, 1));
+  assert(f64_to_i64(f64_mul(yl, 1000.0)) == 500);
+  assert(f64_to_i64(f64_mul(yr, 1000.0)) == 1000);
+  mem_free(slot);
+  mem_free(pcm);
+
+  // struct + impl 메서드 검증
+  let ctr = Counter { base: 100, step: 7 };
+  assert(ctr.add_seed(3) == 1458);
+  return 1;
+}
+
+pub fn main() -> i32 effects { io, fs_read, fs_write, shell, ffi, mem } {
+  assert(test_slab_and_large_mmap() == 1);
+  assert(test_fs_roundtrip() == 1);
+  assert(test_proc_exit_codes() == 1);
+  assert(test_helpers_and_simd() == 1);
+  print_i64(631);
+  return 0;
+}

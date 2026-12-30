@@ -137,6 +137,10 @@ class SynapseLspClient {
     });
   }
 
+  public dispose(): void {
+    this.stop();
+  }
+
   public didClose(doc: any): void {
     this.sendNotification('textDocument/didClose', {
       textDocument: { uri: doc.uri.toString() }
@@ -380,7 +384,7 @@ export function activate(context: any): void {
     vscode.commands.registerCommand('synapse.runVm', () => runSncInTerminal(['run', '${file}', '--vm', '--sandbox', '--leak-fail'], 'VM Run')),
     vscode.commands.registerCommand('synapse.restartLsp', () => {
       const freshPath = resolveSncPath();
-      lspClient?.dispose();
+      lspClient?.stop();
       lspClient = new SynapseLspClient(freshPath, diagnostics, output);
       lspClient.start();
       vscode.window.showInformationMessage('Synapse LSP 3.0 서버를 재시작했습니다.');

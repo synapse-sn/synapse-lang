@@ -1,0 +1,74 @@
+// Tier 1 치명적 결함 12건 수정 회귀 테스트 (LTO impl 헬퍼 보존, 단일스레드 atomic, SMT 귀납 invariant, *p= 무효화 후 재대입, VM &local 합법 변이)
+
+fn lto_impl_helper_mul2(x: i64) -> i64 effects { pure } {
+  return x * 2;
+}
+
+struct CounterBox {
+  val: i64
+}
+
+impl CounterBox {
+  pub fn doubled(self) -> i64 effects { mem } {
+    return lto_impl_helper_mul2(self.val);
+  }
+}
+
+fn smt_inductive_sum(n: i64) -> i64
+  requires { n >= 0 && n <= 1000 }
+  ensures { result >= 0 }
+  effects { pure }
+{
+  let mut i = 0;
+  let mut acc = 0;
+  while i < n invariant { i >= 0 && i <= n && acc >= 0 } {
+    acc = acc + i;
+    i = i + 1;
+  }
+  return acc;
+}
+
+fn smt_deref_then_safe_div(p: i64) -> i64 effects { mem } {
+  let mut d = 4;
+  *p = 10;
+  d = 2;
+  return 20 / d;
+}
+
+fn vm_inc_by_ref(p: i64) -> i64 effects { mem } {
+  *p = *p + 1;
+  return 0;
+}
+
+pub fn main() -> i64 effects { mem } {
+  // 1) LTO impl-only helper retention
+  let b = CounterBox { val: 21 };
+  let b_res = b.doubled();
+  mem_free(b);
+  if b_res != 42 { return 1; }
+
+  // 2) Single-threaded atomic elision functional correctness
+  let ap = mem_alloc(8);
+  atomic_store(ap, 10);
+  let prev = atomic_add(ap, 32);
+  let cas_ok = atomic_cas(ap, 42, 99);
+  atomic_fence();
+  let final_v = atomic_load(ap);
+  mem_free(ap);
+  if prev != 10 || cas_ok != 1 || final_v != 99 { return 2; }
+
+  // 3) SMT inductive loop invariant + *p= invalidation & safe reassign
+  if smt_inductive_sum(10) != 45 { return 3; }
+  let dp = mem_alloc(8);
+  let dv = smt_deref_then_safe_div(dp);
+  let dv_written = mem_get_i64(dp, 0);
+  mem_free(dp);
+  if dv != 10 || dv_written != 10 { return 4; }
+
+  // 4) Legitimate &local pass-by-pointer to callee (allowed by VM stack slot bitmap)
+  let mut x = 41;
+  vm_inc_by_ref(&x);
+  if x != 42 { return 5; }
+
+  return 0;
+}
