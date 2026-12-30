@@ -1,6 +1,6 @@
-# Synapse Lang (`.sn` v6.4.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v7.0.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 6.4.0 (풀 프로덕션 0-Dep 크로스-OS 4대 아키텍처 네이티브 셀프호스팅 `snc` v6.4.0 — `~2.07 MB` · `1,095 fns | smt=0` · Windows x64 / Linux x64 / Linux ARM64 / **macOS Apple Silicon 실기 2-Stage 고정점** · Algebraic Effects v2 + `fiber_sched_run` · `const fn`/`const_table` CTFE · `quick-specialize` · 4-Wide AVX/2-Wide SSE2/ARM64 NEON SLP · WASM Import/Table/`call_indirect`/배열/메서드/SIMD128 · `mem_freeze_ro` · DWARF v5 SLEB128/MSF 7.00 PDB/DAP · `sn-sec` 18-Rule Mach-O/PE/ELF/SARIF · `OWN-ISLAND` 5계층 하이브리드 메모리)
+> **버전**: 7.0.0 (풀 프로덕션 0-Dep 크로스-OS 4대 아키텍처 네이티브 셀프호스팅 `snc` v7.0.0 — `2.08 MiB` (`2,179,072 B`) · `1,158 fns | smt=0` · Windows x64 / Linux x64 / Linux ARM64 / **macOS Apple Silicon 실기 2-Stage 고정점** · 다중 패스 제네릭 v2 · 명시적 수명 `'a` outlives 검사기(`E103`) · 0-Leak 정적 태그 `dyn Trait`(`E104`) · 68종 표준 라이브러리(`std/regex`·`time`·`fs_ext`·`sqlite` + WASAPI/CoreAudio/ALSA 오디오 스트림 + Wayland/X11/Cocoa/CoreText/FreeType/`rgba`/`hsla`/`<svg>`) · `.snmir` v2 SHA-256 이중 구현 검증(`snc` ↔ `sn-core` 352줄, 외부 크레이트 0개))
 > **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/RELRO-DYN/SO) · AArch64(Linux ELF64 `ET_DYN` PIE `arm64-linux` / macOS Apple Silicon 14-Cmd 16KB `__DATA`+`__bss` + 다중 페이지 SHA-256 CodeDirectory Mach-O `arm64-macos`) · WebAssembly 1.0 + Import/Table/Elem/`call_indirect` + SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
@@ -49,6 +49,7 @@
 - `E91` / `E92` / `E94`: 동결 아일랜드 변이(`mem_freeze_ro` 런타임 트랩 `115` 포함), `gc` 이펙트 누락, `@fbip` 동적 할당 위반 차단.
 - `E97` / `E98` / `E99`: 미처리 대수적 이펙트, `perform` 경계 차용, 선형 컨티뉴에이션 `k` 이중 `resume` 차단.
 - `E100` / `E101`: `const fn` 비순수 연산 및 CTFE 샌드박스 트랩/한도 초과 차단.
+- `E102` / `E103` / `E104`: 제네릭 `where` 트레이트 바운드 위반(`E102`), 명시적 수명 `'a` outlives/탈출 위반(`E103`), 트레이트 구현 시그니처(인자 수·매개변수/반환 타입) 불일치(`E104`).
 
 ---
 
@@ -116,7 +117,7 @@ b6:<len>:<entry_body_sha256>:<len>:<deps_opaque_interface_sha256>:<strict>:<forb
 
 ---
 
-## 8. CLI 레퍼런스 (`snc v6.4.0`)
+## 8. CLI 레퍼런스 (`snc v7.0.0`)
 
 ```bash
 snc build <in.sn> [--release|-O3|-O1|-O0] [--cpu avx2|sse2] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--trace <file.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]

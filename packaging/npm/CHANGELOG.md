@@ -2,6 +2,19 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [7.0.0] - 2026-12-30
+
+### Added
+- Bundled `snc v7.0.0` binaries (`2.08 MiB` / `2,179,072 B` 3-Stage Fixed Point, `1,158 fns | smt=0`) delivering the complete **Track C (C-1 / C-2 / C-3)** architecture upgrade:
+  - **Track C-1 Type System**: Multi-pass Generics v2 (nested generic structs, method generics, cross-module monomorphization, `where` trait bounds `E102`), explicit lifetime `'a` outlives checker (`E103`), and strict Trait contract validation with 0-leak static type-tag `dyn Trait` (`E104`).
+  - **Track C-2 Practical Ecosystem**: 4 new standard library modules (`std.regex`, `std.time`, `std.fs_ext`, `std.sqlite` — **68 modules total**), cross-platform real-time audio stream I/O (WASAPI / CoreAudio / ALSA + headless VM ring), and native macOS Cocoa+CoreText / Linux Wayland·X11+FreeType GUI with CSS `rgb()`/`rgba()`/`hsl()`/`hsla()`, `<svg>`, and wheel routing.
+  - **Track C-3 Dual-Implementation Verification**: Synchronized 0-external-crate Rust Reference Micro-TCB (`sn-core` 352 lines) to `.snmir` v2 (`snc verify --emit-snmir <out.snmir>`) with `scripts/dual_verify.py` (35 cases + 31 SHA-256 tamper-sealed `.snmir` round-trips + 4 pure stdlib modules, 0 divergences).
+
+## [6.4.0] - 2026-12-30
+
+### Added
+- Bundled `snc v6.4.0` binaries (`1.98 MiB` / `2,072,576 B` 3-Stage Fixed Point, `1,095 fns | smt=0`) with WASM Import/Host-Call/`call_indirect` + WASI Preview 2 WIT & JS/TS ESM bindgen, DWARF5 / PDB / live breakpoint `snc dap`, Apple Silicon Mach-O 14-Cmd + multi-page SHA-256 CodeDirectory, and full `sn-sec` binary audit coverage.
+
 ## [6.3.0] - 2026-12-30
 
 ### Added
