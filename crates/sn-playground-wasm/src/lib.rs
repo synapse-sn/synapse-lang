@@ -1078,4 +1078,141 @@ pub fn main() -> i64 effects { io, pure } {
         assert!(out_p.contains("\"ok\":true"), "parity failed: {out_p}");
         assert!(out_p.contains("\"stdout\":\"42\\n\""), "parity stdout: {out_p}");
     }
+
+    #[test]
+    fn test_v64_for_ctfe_freeze_ro_ref_and_algebraic_effects() {
+        let src = r#"
+effect Yield { fn emit(v: i64) -> i64; }
+effect State { fn get() -> i64; fn put(v: i64) -> i64; }
+
+const fn sq_lut_fn(i: i64) -> i64 effects { pure } {
+  return (i + 1) * (i + 1);
+}
+
+const SQ_LUT: [i64; 8] = const_table(8, sq_lut_fn);
+
+fn bump_ref(p: &mut i64, d: i64) -> i64 effects { mem } {
+  *p = *p + d;
+  return *p;
+}
+
+eff fn range_gen(n: i64) -> i64 effects { Yield } {
+  let mut sum = 0;
+  for i in 0..n {
+    let ack = perform Yield::emit(i);
+    sum = sum + ack;
+  }
+  return sum;
+}
+
+eff fn nested_gen(n: i64) -> i64 effects { Yield } {
+  let a = range_gen(n);
+  let b = perform Yield::emit(100);
+  return a + b;
+}
+
+eff fn state_acc(n: i64) -> i64 effects { State } {
+  for i in 1..=n {
+    let cur = perform State::get();
+    perform State::put(cur + i);
+  }
+  return perform State::get();
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) for .. & ..= + const_table
+  let mut s = 0;
+  for i in 0..4 {
+    s = s + SQ_LUT[i]; // 1 + 4 + 9 + 16 = 30
+  }
+  assert(s == 30);
+
+  // 2) &mut x / *p / *p = v
+  let mut x = 10;
+  let after = bump_ref(&mut x, 32);
+  assert(after == 42 && x == 42);
+
+  // 3) 1-shot Algebraic Effects (generator + nested + abort + state)
+  let mut total = 0;
+  let r1 = handle {
+    nested_gen(4)
+  } with {
+    Yield::emit(v, k) => {
+      total = total + v;
+      resume(k, v * 2);
+    }
+  };
+  // v = 0,1,2,3,100 -> total=106, r1 = (0+2+4+6) + 200 = 212
+  assert(total == 106 && r1 == 212);
+
+  let r_abort = handle {
+    range_gen(10)
+  } with {
+    Yield::emit(v, k) => {
+      if v == 2 { abort(777); }
+      else { resume(k, v); }
+    }
+  };
+  assert(r_abort == 777);
+
+  let mut st = 100;
+  let r_st = handle {
+    state_acc(5)
+  } with {
+    State::get(k) => { resume(k, st); }
+    State::put(nv, k) => { st = nv; resume(k, 0); }
+  };
+  assert(st == 115 && r_st == 115);
+
+  print_i64(s + x + r1 + r_abort + r_st); // 30+42+212+777+115 = 1176
+  return 0;
+}
+"#;
+        let out = execute_source(src, 0, 3, 200_000);
+        assert!(out.contains("\"ok\":true"), "v64 parity failed: {out}");
+        assert!(out.contains("\"stdout\":\"1176\\n\""), "v64 stdout: {out}");
+
+        // mem_freeze_ro 쓰기 트랩 (TRAP_RO_WRITE = 115) 검증
+        let ro_bad = r#"
+pub fn main() -> i64 effects { mem } {
+  let p = mem_alloc(16);
+  mem_set_i64(p, 0, 99);
+  mem_freeze_ro(p);
+  mem_set_i64(p, 0, 123);
+  return 0;
+}
+"#;
+        let out_ro = execute_source(ro_bad, 0, 3, 50_000);
+        assert!(out_ro.contains("\"ok\":false"), "ro write must trap: {out_ro}");
+        assert!(out_ro.contains("\"exitCode\":115") && out_ro.contains("E_VM_RO_WRITE"), "ro trap={out_ro}");
+    }
+
+    #[test]
+    fn test_v64_static_e48_move_and_e79_dangling_ref_blocked() {
+        let uam = r#"
+pub fn main() -> i64 effects { mem } {
+  let a = mem_alloc(8);
+  let b = move(a);
+  let c = mem_get_i64(a, 0);
+  mem_free(b);
+  return c;
+}
+"#;
+        let out_uam = execute_source(uam, 0, 1, 50_000);
+        assert!(out_uam.contains("\"ok\":false") && out_uam.contains("\"code\":\"E48\""), "uam={out_uam}");
+
+        let dang = r#"
+fn bad_ref() -> &i64 effects { pure } {
+  let x = 7;
+  let p = &x;
+  return p;
+}
+pub fn main() -> i64 effects { pure } {
+  let _ = bad_ref();
+  return 0;
+}
+"#;
+        let out_d = execute_source(dang, 0, 1, 50_000);
+        assert!(out_d.contains("\"ok\":false") && out_d.contains("\"code\":\"E79\""), "dang={out_d}");
+    }
 }

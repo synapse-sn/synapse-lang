@@ -108,7 +108,8 @@ jobs:
             'prove_total_bce_test.sn','model_checker_verify_test.sn','derive_http_api_test.sn',
             'sandbox_seed_trace_test.sn','snn_v3_convergence_test.sn','v6_1_slp_unroll_peel_test.sn',
             'v6_2_algebraic_effects_test.sn','v6_2_ctfe_qspec_test.sn','v6_2_wasm_simd_ctfe_test.sn',
-            'v6_2_security_hardening_test.sn','sn_sec_test.sn','v6_3_hardening_and_effects_test.sn','tier1_hardening_test.sn'
+            'v6_2_security_hardening_test.sn','sn_sec_test.sn','v6_3_hardening_and_effects_test.sn','tier1_hardening_test.sn',
+            'v6_4_a1_a2_hardening_test.sn','v6_4_b_stdlib_test.sn'
           )
           foreach ($t in $vmRun) {
             Write-Host "VM Integration Testing $t..."
@@ -297,6 +298,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed v62_simd.wasm cross-compile" }
           .\build\snc3.exe build tests\v6_2_ctfe_qspec_test.sn --target wasm --release -o build\v62_ctfe.wasm
           if ($LASTEXITCODE -ne 0) { throw "Failed v62_ctfe.wasm cross-compile" }
+          .\build\snc3.exe build tests\wasm_v64_full_test.sn --target wasm --emit-wit -o build\wasm_v64.wasm
+          if ($LASTEXITCODE -ne 0) { throw "Failed wasm_v64.wasm cross-compile" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cross-binaries
@@ -328,6 +331,7 @@ jobs:
             build/island.wasm
             build/v62_simd.wasm
             build/v62_ctfe.wasm
+            build/wasm_v64.wasm
 
   linux-x64-and-arm64-qemu:
     needs: windows-x64-selfhost-and-fuzz
@@ -391,6 +395,7 @@ jobs:
           rm -f /tmp/a64_s2_hello
           node -e "const fs=require('fs'),b=fs.readFileSync('cross/island.wasm'); if(!WebAssembly.validate(b)||b.length<=64) process.exit(1); console.log('WASM_VALIDATE_OK', b.length);"
           node -e "const fs=require('fs'); Promise.all(['cross/v62_simd.wasm','cross/v62_ctfe.wasm'].map(p=>WebAssembly.instantiate(fs.readFileSync(p),{}).then(({instance})=>{const r=Number(instance.exports.main()); if(r!==0) process.exit(1); console.log('WASM_RUN_OK',p,r);}))).catch(e=>{console.error(e);process.exit(1);});"
+          node -e "const fs=require('fs'),b=fs.readFileSync('cross/wasm_v64.wasm'); if(!WebAssembly.validate(b)) process.exit(1); let log=[]; WebAssembly.instantiate(b,{env:{host_mul_add:(a,b,c)=>a*b+c,host_log:(v)=>{log.push(v);return 0n;}}}).then(({instance})=>{const r=instance.exports.main(); if(r!==273n||log[0]!==273n) process.exit(2); console.log('WASM_V64_FULL_OK',Number(r));}).catch(e=>{console.error(e);process.exit(3);});"
           python3 scripts/ratchet_gate.py --snc cross/snc-linux-x86_64
 
   macos-arm64-verify:

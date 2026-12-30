@@ -23,6 +23,8 @@ struct VarInfo {
     closure: Option<Box<ClosureSig>>,
     fn_refs: HashSet<String>,
     struct_type: Option<String>,
+    moved: bool,
+    ref_local: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,7 @@ struct ExprInfo {
     closure: Option<Box<ClosureSig>>,
     fn_refs: HashSet<String>,
     struct_type: Option<String>,
+    ref_local: Option<String>,
 }
 
 impl ExprInfo {
@@ -40,6 +43,7 @@ impl ExprInfo {
             closure: None,
             fn_refs: HashSet::new(),
             struct_type: None,
+            ref_local: None,
         }
     }
 
@@ -49,6 +53,7 @@ impl ExprInfo {
             closure: None,
             fn_refs: HashSet::new(),
             struct_type: None,
+            ref_local: None,
         }
     }
 }
@@ -97,6 +102,12 @@ fn join_vars(base: &mut HashMap<String, VarInfo>, branch: &HashMap<String, VarIn
             }
             if cur.closure.is_none() {
                 cur.closure = bv.closure.clone();
+            }
+            if bv.moved {
+                cur.moved = true;
+            }
+            if cur.ref_local.is_none() && bv.ref_local.is_some() {
+                cur.ref_local = bv.ref_local.clone();
             }
         }
     }
@@ -397,7 +408,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
             let info = check_expr(
                 &c.value,
                 &const_ctx,
-                &const_vars,
+                &mut const_vars.clone(),
                 &mut const_frozen,
                 &mut const_locks,
                 &mut diags,
@@ -410,6 +421,8 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                     closure: info.closure,
                     fn_refs: info.fn_refs,
                     struct_type: info.struct_type,
+                    moved: false,
+                    ref_local: None,
                 },
             );
         }
@@ -449,6 +462,8 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                     closure: None,
                     fn_refs: HashSet::new(),
                     struct_type: st,
+                    moved: false,
+                    ref_local: None,
                 },
             );
         }
@@ -479,7 +494,8 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
         for req in &f.requires {
             let mut req_frozen = frozen_islands.clone();
             let mut req_locks = Vec::new();
-            let _ = check_expr(req, &ctx, &vars, &mut req_frozen, &mut req_locks, &mut diags);
+            let mut req_vars = vars.clone();
+            let _ = check_expr(req, &ctx, &mut req_vars, &mut req_frozen, &mut req_locks, &mut diags);
         }
         if !f.ensures.is_empty() {
             let mut ens_vars = vars.clone();
@@ -496,12 +512,14 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                     closure: None,
                     fn_refs: HashSet::new(),
                     struct_type: None,
+                    moved: false,
+                    ref_local: None,
                 },
             );
             for ens in &f.ensures {
                 let mut ens_frozen = frozen_islands.clone();
                 let mut ens_locks = Vec::new();
-                let _ = check_expr(ens, &ctx, &ens_vars, &mut ens_frozen, &mut ens_locks, &mut diags);
+                let _ = check_expr(ens, &ctx, &mut ens_vars, &mut ens_frozen, &mut ens_locks, &mut diags);
             }
         }
 
@@ -788,6 +806,8 @@ fn check_stmts(
                         closure: val_info.closure,
                         fn_refs: val_info.fn_refs,
                         struct_type,
+                        moved: false,
+                        ref_local: val_info.ref_local,
                     },
                 );
             }
@@ -820,6 +840,8 @@ fn check_stmts(
                     info.security = merge_security(info.security.clone(), val_info.security);
                     info.closure = val_info.closure;
                     info.fn_refs = val_info.fn_refs;
+                    info.moved = false;
+                    info.ref_local = val_info.ref_local;
                 }
             }
             Stmt::FieldAssign { obj, value, span, .. } => {
@@ -880,6 +902,45 @@ fn check_stmts(
                         info.fn_refs.insert(fr);
                     }
                 }
+            }
+            Stmt::DerefAssign { target, value, .. } => {
+                let _ = check_expr(target, ctx, vars, frozen_islands, held_locks, diags);
+                let _ = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
+            }
+            Stmt::For { var, start, end, body, span, .. } => {
+                let sinfo = check_expr(start, ctx, vars, frozen_islands, held_locks, diags);
+                let einfo = check_expr(end, ctx, vars, frozen_islands, held_locks, diags);
+                if sinfo.security == SecurityTag::Secret || einfo.security == SecurityTag::Secret {
+                    diags.push(Diagnostic {
+                        code: ERR_CONSTANT_TIME.to_string(),
+                        id: "SN-CT-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: "`Secret<T>` 기밀 값이 `for` 루프 경계에 유입되어 타이밍 누설 위험이 있습니다.".to_string(),
+                        fix: "고정 상수 루프 경계를 사용하고 내부에서 상수-시간 마스크를 적용하세요.".to_string(),
+                    });
+                }
+                let mut loop_vars = vars.clone();
+                loop_vars.insert(
+                    var.clone(),
+                    VarInfo {
+                        mutable: true,
+                        security: merge_security(sinfo.security, einfo.security),
+                        closure: None,
+                        fn_refs: HashSet::new(),
+                        struct_type: None,
+                        moved: false,
+                        ref_local: None,
+                    },
+                );
+                let mut loop_frozen = frozen_islands.clone();
+                let mut loop_locks = held_locks.clone();
+                if let Some(s) = check_stmts(body, ctx, &mut loop_vars, &mut loop_frozen, &mut loop_locks, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
+                join_vars(vars, &loop_vars);
+                frozen_islands.extend(loop_frozen);
+                *held_locks = join_locks(held_locks, &loop_locks);
             }
             Stmt::If { cond, then_body, else_body, span } => {
                 let cinfo = check_expr(cond, ctx, vars, frozen_islands, held_locks, diags);
@@ -1098,6 +1159,8 @@ fn check_stmts(
                                         closure: None,
                                         fn_refs: sinfo.fn_refs.clone(),
                                         struct_type: None,
+                                        moved: false,
+                                        ref_local: None,
                                     },
                                 );
                             }
@@ -1148,8 +1211,21 @@ fn check_stmts(
                     }
                 }
             }
-            Stmt::Return { value: Some(v), .. } => {
+            Stmt::Return { value: Some(v), span } => {
                 let info = check_expr(v, ctx, vars, frozen_islands, held_locks, diags);
+                if let Some(ref lname) = info.ref_local {
+                    diags.push(Diagnostic {
+                        code: ERR_DANGLING_REF.to_string(),
+                        id: "SN-LIFE-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: format!(
+                            "함수 지역 변수 `{}`에 대한 참조(`&{}`)는 함수 종료 후 댕글링 포인터가 되므로 반환할 수 없습니다.",
+                            lname, lname
+                        ),
+                        fix: "참조 대신 값을 직접 반환하거나 호출자가 소유한 버퍼/아일랜드에 저장하세요.".to_string(),
+                    });
+                }
                 combine_ret_sec(&mut ret_sec, info.security);
             }
             Stmt::Return { value: None, .. } => {
@@ -1173,7 +1249,7 @@ fn required_effect_for_builtin(name: &str) -> u32 {
         "print_i64" | "print_i32" | "print_f64" | "print_str" | "println" | "sys_write_buf" => {
             EFF_IO
         }
-        "mem_alloc" | "mem_free" | "mem_get_i64" | "mem_set_i64" | "mem_get_u8"
+        "mem_alloc" | "mem_free" | "mem_freeze_ro" | "mem_get_i64" | "mem_set_i64" | "mem_get_u8"
         | "mem_set_u8" | "mem_get_f64" | "mem_set_f64" | "island_new" | "island_alloc"
         | "island_freeze" | "freeze" | "island_drop" | "island_reset"
         | "island_share_clone" | "island_share_release" | "island_stats_bytes"
@@ -1249,6 +1325,8 @@ fn recheck_closure_call(
                 closure: ainfo.and_then(|a| a.closure.clone()),
                 fn_refs: ainfo.map(|a| a.fn_refs.clone()).unwrap_or_default(),
                 struct_type: ainfo.and_then(|a| a.struct_type.clone()),
+                moved: false,
+                ref_local: ainfo.and_then(|a| a.ref_local.clone()),
             },
         );
     }
@@ -1293,7 +1371,7 @@ fn recheck_closure_call(
 fn check_expr(
     expr: &Expr,
     ctx: &VerifyCtx<'_>,
-    vars: &HashMap<String, VarInfo>,
+    vars: &mut HashMap<String, VarInfo>,
     frozen_islands: &mut HashSet<String>,
     held_locks: &mut Vec<i64>,
     diags: &mut Vec<Diagnostic>,
@@ -1302,13 +1380,27 @@ fn check_expr(
         Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::Str { .. } => {
             ExprInfo::plain()
         }
-        Expr::Ident { name, .. } => {
+        Expr::Ident { name, span } => {
             if let Some(v) = vars.get(name) {
+                if v.moved {
+                    diags.push(Diagnostic {
+                        code: ERR_MOVED.to_string(),
+                        id: "SN-OWN-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: format!(
+                            "이미 소유권이 이동(move)되거나 해제(drop)된 변수 `{}`를 다시 사용할 수 없습니다.",
+                            name
+                        ),
+                        fix: "이동 전에 값을 사용하거나 불변 빌림(`&`)을 전달하세요.".to_string(),
+                    });
+                }
                 return ExprInfo {
                     security: v.security.clone(),
                     closure: v.closure.clone(),
                     fn_refs: v.fn_refs.clone(),
                     struct_type: v.struct_type.clone(),
+                    ref_local: v.ref_local.clone(),
                 };
             }
             let mut info = ExprInfo::plain();
@@ -1391,8 +1483,17 @@ fn check_expr(
             // 계층 락(E89) 검증은 최상위/표현식 내부를 가리지 않고 항상 수행한다.
             check_leveled_lock_direct(callee, args, *span, held_locks, diags);
 
+            // 0) 소유권 이동/해제 추적 (`move(x)` / `drop(x)`) -> 이후 사용 시 E48 차단
+            if matches!(callee.as_str(), "move" | "drop") {
+                if let Some(Expr::Ident { name, .. }) = args.first() {
+                    if let Some(vi) = vars.get_mut(name) {
+                        vi.moved = true;
+                    }
+                }
+            }
+
             // 로컬 클로저/함수참조 변수 호출 처리
-            if let Some(var_info) = vars.get(callee) {
+            if let Some(var_info) = vars.get(callee).cloned() {
                 if let Some(sig) = &var_info.closure {
                     let ret_sec = if ctx.recheck_depth < MAX_VERIFY_CLOSURE_RECHECK_DEPTH {
                         recheck_closure_call(sig, &arg_infos, *span, ctx, frozen_islands, held_locks, diags)
@@ -1585,6 +1686,7 @@ fn check_expr(
                 closure: None,
                 fn_refs: info.fn_refs,
                 struct_type: None,
+                ref_local: None,
             }
         }
         Expr::Index { obj, index, span } => {
@@ -1605,6 +1707,7 @@ fn check_expr(
                 closure: info.closure,
                 fn_refs: info.fn_refs,
                 struct_type: None,
+                ref_local: None,
             }
         }
         Expr::ArrayLit { items, .. } => {
@@ -1626,6 +1729,7 @@ fn check_expr(
                 closure: first_closure,
                 fn_refs,
                 struct_type: None,
+                ref_local: None,
             }
         }
         Expr::StructLit { name, fields, .. } => {
@@ -1643,6 +1747,7 @@ fn check_expr(
                 closure: None,
                 fn_refs,
                 struct_type: Some(name.clone()),
+                ref_local: None,
             }
         }
         Expr::EnumLit { args, .. } => {
@@ -1660,6 +1765,7 @@ fn check_expr(
                 closure: None,
                 fn_refs,
                 struct_type: None,
+                ref_local: None,
             }
         }
         Expr::IfExpr { cond, then_branch, else_branch, span } => {
@@ -1705,6 +1811,8 @@ fn check_expr(
                         closure: None,
                         fn_refs: HashSet::new(),
                         struct_type: None,
+                        moved: false,
+                        ref_local: None,
                     },
                 );
             }
@@ -1732,7 +1840,99 @@ fn check_expr(
                 })),
                 fn_refs: HashSet::new(),
                 struct_type: None,
+                ref_local: None,
             }
+        }
+        Expr::AddrOf { name, mutable, span } => {
+            let mut sec = SecurityTag::Plain;
+            let is_local = vars.contains_key(name);
+            if let Some(v) = vars.get(name) {
+                if v.moved {
+                    diags.push(Diagnostic {
+                        code: ERR_MOVED.to_string(),
+                        id: "SN-OWN-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: format!("이미 이동된 변수 `{}`의 참조를 빌릴 수 없습니다.", name),
+                        fix: "이동 전에 참조를 빌리세요.".to_string(),
+                    });
+                }
+                if *mutable && !v.mutable {
+                    diags.push(Diagnostic {
+                        code: ERR_MUT.to_string(),
+                        id: "SN-MUT-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: format!("불변 변수 `{}`에서 가변 참조 `&mut {}`를 생성할 수 없습니다.", name, name),
+                        fix: format!("`let mut {} = ...;`로 가변 선언하세요.", name),
+                    });
+                }
+                sec = v.security.clone();
+            }
+            let mut info = ExprInfo::with_sec(sec);
+            let is_param = ctx.func.params.iter().any(|p| &p.name == name);
+            if is_local && !is_param {
+                info.ref_local = Some(name.clone());
+            }
+            info
+        }
+        Expr::Deref { operand, .. } => {
+            let info = check_expr(operand, ctx, vars, frozen_islands, held_locks, diags);
+            ExprInfo::with_sec(info.security)
+        }
+        Expr::Perform { args, .. } => {
+            let mut agg = SecurityTag::Plain;
+            for a in args {
+                let ai = check_expr(a, ctx, vars, frozen_islands, held_locks, diags);
+                agg = merge_security(agg, ai.security);
+            }
+            ExprInfo::with_sec(agg)
+        }
+        Expr::Handle { body, arms, .. } => {
+            let mut hvars = vars.clone();
+            let mut hfrozen = frozen_islands.clone();
+            let mut hlocks = held_locks.clone();
+            let mut agg = check_stmts(body, ctx, &mut hvars, &mut hfrozen, &mut hlocks, diags, true)
+                .unwrap_or(SecurityTag::Plain);
+            join_vars(vars, &hvars);
+            frozen_islands.extend(hfrozen);
+            for arm in arms {
+                let mut avars = vars.clone();
+                for an in &arm.arg_names {
+                    avars.insert(
+                        an.clone(),
+                        VarInfo {
+                            mutable: false,
+                            security: SecurityTag::Plain,
+                            closure: None,
+                            fn_refs: HashSet::new(),
+                            struct_type: None,
+                            moved: false,
+                            ref_local: None,
+                        },
+                    );
+                }
+                avars.insert(
+                    arm.cont_name.clone(),
+                    VarInfo {
+                        mutable: false,
+                        security: SecurityTag::Plain,
+                        closure: None,
+                        fn_refs: HashSet::new(),
+                        struct_type: None,
+                        moved: false,
+                        ref_local: None,
+                    },
+                );
+                let mut afrozen = frozen_islands.clone();
+                let mut alocks = held_locks.clone();
+                if let Some(s) = check_stmts(&arm.body, ctx, &mut avars, &mut afrozen, &mut alocks, diags, true) {
+                    agg = merge_security(agg, s);
+                }
+                join_vars(vars, &avars);
+                frozen_islands.extend(afrozen);
+            }
+            ExprInfo::with_sec(agg)
         }
     }
 }

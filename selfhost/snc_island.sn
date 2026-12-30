@@ -463,7 +463,7 @@ fn isl_emit_gcreg_helper(ic: i64, sidx: i64) -> i64 effects { mem } {
   return 1;
 }
 
-fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 effects { mem } {
+fn isl_emit_unwind_from(ic: i64, stk_d: i64, min_d: i64, skip_idx: i64, op_in: i64) -> i64 effects { mem } {
   let s = mem_get_i64(ic, 0);
   let out = mem_get_i64(ic, 12);
   let stk_p = mem_get_i64(ic, 16);
@@ -472,7 +472,7 @@ fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 
   let stk_u = mem_get_i64(ic, 20);
   let mut op = op_in;
   let mut di = stk_d - 1;
-  while di >= 0 {
+  while di >= min_d {
     if di != skip_idx {
       let kd = mem_get_i64(stk_k, di);
       if kd == 0 {
@@ -508,6 +508,10 @@ fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 
     di = di - 1;
   }
   return op;
+}
+
+fn isl_emit_unwind_stack(ic: i64, stk_d: i64, skip_idx: i64, op_in: i64) -> i64 effects { mem } {
+  return isl_emit_unwind_from(ic, stk_d, 0, skip_idx, op_in);
 }
 
 // Phase B/C 공용: 블록 본문 내부 재귀 확장 (island + gc_pin + gcdom_pin_scope 통합 RAII 언와인드 + freeze() + gc_register_type)
@@ -617,6 +621,45 @@ fn isl_rewrite_range(ic: i64, start: i64, end: i64, stk_d: i64, op_in: i64) -> i
           i = semi + 1;
           continue;
         }
+      }
+    }
+
+    // 2b) 루프 진입 시 현재 스코프 깊이 기록 (내부 break/continue가 바깥 스코프를 조기 해제하지 않도록 분리)
+    if stk_d > 0 && ((ch == 'w' && tr_match_kw(s, end, i, "while") != 0) || (ch == 'f' && tr_match_kw(s, end, i, "for") != 0)) {
+      let mut lb = i + 3;
+      if ch == 'w' { lb = i + 5; }
+      while lb < end {
+        let sk_l = isl_skip_str_or_comment(s, end, lb);
+        if sk_l != lb { lb = sk_l; continue; }
+        if mem_get_u8(s, lb) == '{' { break; }
+        lb = lb + 1;
+      }
+      if lb < end && mem_get_u8(s, lb) == '{' {
+        let l_end = tr_skip_balanced(s, end, lb, '{', '}');
+        op = b_append_slice(out, op, s, i, lb - i + 1);
+        let old_lbase = mem_get_i64(ic, 22);
+        mem_set_i64(ic, 22, stk_d);
+        op = isl_rewrite_range(ic, lb + 1, l_end - 1, stk_d, op);
+        mem_set_i64(ic, 22, old_lbase);
+        op = b_ch(out, op, '}');
+        i = l_end;
+        continue;
+      }
+    }
+
+    // 2c) 루프 바깥에서 진입한 island/gc_pin/provide/scope 내부의 break/continue 조기 탈출 RAII 언와인드
+    if stk_d > mem_get_i64(ic, 22) && ((ch == 'b' && tr_match_kw(s, end, i, "break") != 0) || (ch == 'c' && tr_match_kw(s, end, i, "continue") != 0)) {
+      let is_brk = ch == 'b';
+      let mut kwl_b = 8;
+      if is_brk != 0 { kwl_b = 5; }
+      let jb = tr_skip_ws(s, end, i + kwl_b);
+      if jb < end && mem_get_u8(s, jb) == ';' {
+        op = b_append_cstr(out, op, "if 1 != 0 { ");
+        op = isl_emit_unwind_from(ic, stk_d, mem_get_i64(ic, 22), -1, op);
+        if is_brk != 0 { op = b_append_cstr(out, op, "break; }"); }
+        else { op = b_append_cstr(out, op, "continue; }"); }
+        i = jb + 1;
+        continue;
       }
     }
 

@@ -47,9 +47,9 @@ pub fn rng_range(r: i64, lo: i64, hi_excl: i64) -> i64 effects { mem } {
 
 // Fail-Closed OS CSPRNG 프로브 (성공=1 + out_box[0]에 64비트 엔트로피 기록, 실패=0)
 // - Windows: bcrypt.dll BCryptGenRandom (32비트 NTSTATUS 마스킹)
-// - Linux:   libc.so.6 getrandom(buf, 8, 0)
-// - macOS:   libSystem.B.dylib arc4random_buf(buf, 8)
-pub fn rng_csprng_try(out_box: i64) -> i64 effects { ffi, mem } {
+// - POSIX(Linux/macOS 정적 PIE 포함): /dev/urandom 0-FFI 직독 우선 -> libc/libSystem FFI 폴백
+#[cfg(target_os = "windows")]
+pub fn rng_csprng_try(out_box: i64) -> i64 effects { fs_read, ffi, mem } {
   if out_box == 0 { return 0; }
   let h_win = dll_open("bcrypt.dll");
   if h_win != 0 {
@@ -59,6 +59,13 @@ pub fn rng_csprng_try(out_box: i64) -> i64 effects { ffi, mem } {
       if bit_and(st, 0xFFFFFFFF) == 0 { return 1; }
     }
   }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn rng_csprng_try(out_box: i64) -> i64 effects { fs_read, ffi, mem } {
+  if out_box == 0 { return 0; }
+  if fs_read_bytes("/dev/urandom", out_box, 8) == 8 { return 1; }
   let h_lin = dll_open("libc.so.6");
   if h_lin != 0 {
     let fp2 = dll_sym(h_lin, "getrandom");
@@ -77,8 +84,13 @@ pub fn rng_csprng_try(out_box: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-// OS CSPRNG 64비트 엔트로피 (Windows BCrypt / Linux getrandom / macOS arc4random_buf; 샌드박스 비-FFI 환경 전용 폴백)
-pub fn rng_os_u64() -> i64 effects { io, ffi, mem } {
+// Fail-Closed 엄격 OS CSPRNG: OS 엔트로피 실패 시 비암호학적 PRNG로 절대 강등하지 않고 0 반환
+pub fn rng_os_u64_strict(out_box: i64) -> i64 effects { fs_read, ffi, mem } {
+  return rng_csprng_try(out_box);
+}
+
+// OS CSPRNG 64비트 엔트로피 (Windows BCrypt / POSIX /dev/urandom; 샌드박스 비-FS/FFI 환경 전용 폴백)
+pub fn rng_os_u64() -> i64 effects { io, fs_read, ffi, mem } {
   let box = mem_alloc(8);
   if box != 0 {
     let ok = rng_csprng_try(box);

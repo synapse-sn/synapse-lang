@@ -32,17 +32,22 @@ esac
 
 case "$OS" in
   linux)
-    if [ "$ARCH" != "x86_64" ]; then
-      echo "[synapse] 현재 공식 프리빌드 Linux 바이너리는 x86_64만 제공됩니다 (감지: linux-${ARCH})." >&2
+    case "$ARCH" in
+      x86_64|aarch64) ASSET="snc-linux-${ARCH}" ;;
+      *)
+        echo "[synapse] 지원하지 않는 Linux 아키텍처입니다: linux-${ARCH}" >&2
+        echo "[synapse] 안내: https://sn.minseok.online/install" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  darwin)
+    if [ "$ARCH" != "aarch64" ]; then
+      echo "[synapse] 현재 공식 프리빌드 macOS 바이너리는 Apple Silicon(arm64/aarch64)만 제공됩니다 (감지: darwin-${ARCH})." >&2
       echo "[synapse] 안내: https://sn.minseok.online/install" >&2
       exit 1
     fi
-    ASSET="snc-linux-${ARCH}"
-    ;;
-  darwin)
-    echo "[synapse] 현재 공식 프리빌드 바이너리는 Windows x86_64 및 Linux x86_64만 제공됩니다 (macOS는 소스 크로스 빌드 지원)." >&2
-    echo "[synapse] 안내: https://sn.minseok.online/install" >&2
-    exit 1
+    ASSET="snc-darwin-aarch64"
     ;;
   *)
     echo "[synapse] Windows에서는 PowerShell 1줄 설치를 사용하세요:" >&2

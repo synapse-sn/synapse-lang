@@ -408,9 +408,16 @@ fn expand_v55_sugar_inner(source: &str, depth: usize) -> Result<String, Diagnost
                             for _ in 0..nl_before {
                                 out.push('\n');
                             }
-                            out.push('(');
-                            out.push_str(inner);
-                            out.push(')');
+                            // 다중 문장 블록이면 `if true { ... } else { 0 }` 식 블록으로 안전하게 전개
+                            if inner.contains(';') {
+                                out.push_str("if true { ");
+                                out.push_str(inner);
+                                out.push_str(" } else { 0 }");
+                            } else {
+                                out.push('(');
+                                out.push_str(inner);
+                                out.push(')');
+                            }
                             i = bend;
                             continue;
                         }

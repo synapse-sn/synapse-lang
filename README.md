@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v6.3.0
+﻿# ⚡ Synapse Lang (`snc`) v6.4.0
 
 > **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v6.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.3.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v6.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.4.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -44,16 +44,18 @@ winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,176,512 B`, Windows AVX2/FMA3 3-Stage Fixed Point), `snc-sse2.exe` (`2,171,904 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,174,664 B`, Static PIE ELF64), or the pure `.sn` security scanner `sn-sec.exe` (`51,712 B`) / `sn-sec-linux-x86_64` (`49,875 B`) from [v6.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.3.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,072,576 B`, Windows AVX2/FMA3 3-Stage Fixed Point), `snc-sse2.exe` (`2,070,016 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,070,782 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,533,152 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,546,084 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`55,808 B`) / `sn-sec-linux-x86_64` (`54,058 B`) from [v6.4.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.4.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v6.3.0 --release 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v6.4.0 --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      B29458E921519379A552243097E0860AAD8468C08C4AEDB0DECFF45767B867C2
-# snc-sse2.exe (SSE2 0-VEX): 8A44804C6BA99A9A6259288CEF19D01686FF1222BF2731069557F63D62D4D4D8
-# snc-linux-x86_64 (ELF64): A050F26D4CAB94A5A67086D17CF105697F38FF1538E5612C6300DD1BB779D332
-# sn-sec.exe (Win64 0-dep): 304BAA4C0A3B08D5C546E4357814454A4E331653B83C5B11EE9637F5E2A1B9BC
-# sn-sec-linux-x86_64:      44FA4BD4B17DC9F352EB821EBBC008EA7C2C5FA0284F6B19A802B51BDE4AEB7B
+# snc.exe (AVX2/FMA3):        F28C1261E3367E57C1DAA012322F74E01A62A5596776F049B64F930F3EE7D639
+# snc-sse2.exe (SSE2 0-VEX):  FCD16F6C6B34361561021BA55855CF9E9D15C50F80524781BA2B8DEFEC397B34
+# snc-linux-x86_64 (ELF64):   50BE9B3F53260FDE1FF3AAF5D89917AA2D070EB9C94B981D0109CF8968BE376C
+# snc-linux-aarch64 (ARM64):  E16E7F3FA8E17A56FB93628BAD79474977CFFB7D8F30CDAA0E6117846F2275C9
+# snc-darwin-aarch64 (macOS): 5FC7D1C130269F9D4E8EA1444F68A4DB26C55D00C4AD2B6862EB4596F1DCB428
+# sn-sec.exe (Win64 0-dep):   6DB42B1ECE26CF0EFBD7CBB6431933C04D6D4D388ECDCBB5E4FFC0BFA1E3DA20
+# sn-sec-linux-x86_64:        32DC8FCF911FEE3D36334F142C38808BDBD73FB97E1F4F3C432C5D23B7FC5E0D
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
@@ -77,6 +79,11 @@ snc run src\main.sn --sandbox --leak-fail
 snc build src\main.sn --release --incremental --trace build_trace.json -o out\my_app.exe
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
+
+### ✨ What's New in `v6.4` (4-Platform Native Self-Hosting, Security & Language Completeness, WASM Imports/`call_indirect`, Playground Parity, DWARF/PDB/DAP)
+- **4-Target Native Self-Hosting (incl. Real Apple Silicon Fixed Point)**: `snc` now natively self-hosts across **Windows x86-64 (`snc.exe`)**, **Linux x86-64 (`snc-linux-x86_64`)**, **Linux ARM64 (`snc-linux-aarch64`)**, and **macOS Apple Silicon (`snc-darwin-aarch64`, 14-Cmd 16KB `__DATA`+`__bss` Mach-O with multi-page SHA-256 Ad-Hoc CodeDirectory, verified bit-identical Stage2==Stage3 on `macos-latest`)**.
+- **Track A Security & Silent-Bug Closure**: Unified `Secret<T>`/`Tainted<T>` argument & assignment fastpath checks (`E81`/`E82`), `&Secret<T>` tag preservation, `b6` incremental cache key inclusion of `--forbid-unsafe`/`--debug`, `island`/`provide`/`scope` RAII unwinding on `break`/`continue`, explicit lexer errors (`E11`/`E12`), `sn-sec` Mach-O W^X/PIE/`LC_CODE_SIGNATURE` & PE ASLR/DEP checks, Fail-Closed POSIX `/dev/urandom` CSPRNG (`rng_os_u64_strict`), top-level `type Alias = T;`, extended `?` (`return e?;`/`x = e?;`/`e?;` + `E74` on unsupported positions), `&arr[i]`/`&s.a.b` address-of, clean LSP JSON-RPC `stdout`, `elf64-dyn` `PT_GNU_RELRO`, and `elf64-so` `extern "C"` GOT/RELA patching.
+- **Track B WASM · Playground · Debug · `std/` Expansion**: WASM Import Section (`extern "wasm"`), `funcref` Table/Elem + `fn_addr`/`call_indirect`, array literals/indexing, `impl` methods, always-initialized heap metadata, and typed WIT/ESM bindgen (`--emit-wit`); Browser WASM Playground (`423.7 KiB <= 460 KiB`) parity with `for ..`/`..=`, `const fn`/`const_table`, `mem_freeze_ro` (trap 115), `&x`/`*p`, 1-shot Algebraic Effects, and static `E48`/`E79`; DWARF v5 SLEB128 line program + `.cv.json` + MSF 7.00 BlockMap `.pdb` + DAP `initialized`/`stopped` events, 64 breakpoints, `next` step-over, and live local `evaluate`; `std/effects` (`fiber_sched_step`/`fiber_sched_run`), `std/sync` (`mutex_lock_wait`/`sync_wait_on_addr`/`sync_yield`), and `std/net` (Linux `getaddrinfo` DNS + macOS `libSystem.B.dylib` BSD sockets).
 
 ### ✨ What's New in `v6.3` (Architecture & Security Hardening — Frozen Island RO-Guard, Unified VM Security, Container Info-Flow, Algebraic Effects v2 & ARM64 PIE)
 - **Frozen Island Read-Only Guard & Unified VM Security (`selfhost/snc_own.sn`, `snc_vm.sn`, `std/island.sn`)**: Statically blocks writes (`mem_set_*`, `atomic_*`, `*p=`) to pre-freeze island pointers & aliases (`E91`), while `mem_freeze_ro` transitions VM memory chunks to `READONLY_FROZEN` trapping mutations with `E_VM_READONLY_WRITE (115)` (zero-cost no-op in AOT/WASM/ARM64). Unified `vm_build_or_load_pol` runs strict SMT, `--forbid-unsafe`, `--require-unsafe-blocks`, and `Secret`/`Tainted` constant-time checks across both `--vm` and `--sandbox` with policy-salted `.snb` caches, plus an FFI return-pointer whitelist rejecting forged integer pointers (`E_VM_OOB 109`).
@@ -193,8 +200,8 @@ snc build app.sn --target arm64-linux -o app_arm64
 # macOS Apple Silicon ARM64 Mach-O 64 (LC_UUID + LC_BUILD_VERSION + Ad-Hoc SHA-256 CodeDirectory)
 snc build app.sn --target arm64-macos -o app_macos
 
-# WebAssembly 1.0 + SIMD128 (.wasm) + optional WIT/JS glue (--wit)
-snc build mod.sn --target wasm --wit -o mod.wasm
+# WebAssembly 1.0 + SIMD128 (.wasm) + optional WIT/JS glue (--emit-wit)
+snc build mod.sn --target wasm --emit-wit -o mod.wasm
 
 # Portable Bytecode (.snb) for instant VM execution
 snc build app.sn --target bytecode -o app.snb

@@ -42,10 +42,10 @@ pub fn main() -> i64 effects { io, mem } {
   sec_fc_free(fc1);
   if r001 == 0 || r002 == 0 || r003 == 0 || r004 == 0 || r005 == 0 || r006 == 0 { print_i64(7002); return 2; }
 
-  // 3) SN-SEC-101 ~ SN-SEC-104 시크릿/SQLi/실행/Svelte XSS 탐지 확인
+  // 3) SN-SEC-101 ~ SN-SEC-104 시크릿/SQLi/실행/Svelte XSS 탐지 확인 (따옴표 시작 PEM 포함)
   let fc2 = sec_fc_new();
   let p2 = "web/App.svelte";
-  let bad_web = "const k = \"ghp_1234567890abcdef123456\";\nconst q = \"SELECT * FROM users WHERE id = \" + uid;\neval(user_code);\n{@html rawHtml}\n";
+  let bad_web = "const k = \"ghp_1234567890abcdef123456\";\n\"-----BEGIN PRIVATE KEY-----\";\nconst q = \"SELECT * FROM users WHERE id = \" + uid;\neval(user_code);\n{@html rawHtml}\n";
   sec_scan_web_ci_rules(fc2, p2, sec_cstr_len(p2), FK_WEB, bad_web, sec_cstr_len(bad_web));
   let r101 = has_rule(fc2, 101);
   let r102 = has_rule(fc2, 102);
@@ -53,6 +53,14 @@ pub fn main() -> i64 effects { io, mem } {
   let r104 = has_rule(fc2, 104);
   sec_fc_free(fc2);
   if r101 == 0 || r102 == 0 || r103 == 0 || r104 == 0 { print_i64(7003); return 3; }
+
+  // 3b) 따옴표로 시작하는 PEM 단독 탐지 확인 (SN-SEC-101 회귀 방지)
+  let fc2b = sec_fc_new();
+  let pem_only = "\"-----BEGIN RSA PRIVATE KEY-----\"\n";
+  sec_scan_web_ci_rules(fc2b, p2, sec_cstr_len(p2), FK_WEB, pem_only, sec_cstr_len(pem_only));
+  let r101_pem = has_rule(fc2b, 101);
+  sec_fc_free(fc2b);
+  if r101_pem == 0 { print_i64(7013); return 13; }
 
   // 4) SN-SEC-201 ~ SN-SEC-203 GitHub Actions YAML 공급망 탐지 확인
   let fc3 = sec_fc_new();
@@ -110,6 +118,27 @@ pub fn main() -> i64 effects { io, mem } {
   let r305 = has_rule(fc4, 305);
   sec_fc_free(fc4);
   if r301 == 0 || r302 == 0 || r303 == 0 || r304 == 0 || r305 == 0 { print_i64(7005); return 5; }
+
+  // 5e) Mach-O ARM64 W^X(301) + 비-PIE(305) + LC_CODE_SIGNATURE 누락(302) 탐지 확인
+  let fc5 = sec_fc_new();
+  let mo = mem_alloc(128);
+  zi = 0; while zi < 128 { mem_set_u8(mo, zi, 0); zi = zi + 1; }
+  mem_set_u8(mo, 0, 0xCF); mem_set_u8(mo, 1, 0xFA); mem_set_u8(mo, 2, 0xED); mem_set_u8(mo, 3, 0xFE); // MH_MAGIC_64
+  mem_set_u8(mo, 4, 0x0C); mem_set_u8(mo, 7, 0x01); // CPU_TYPE_ARM64
+  mem_set_u8(mo, 12, 2); // MH_EXECUTE
+  mem_set_u8(mo, 16, 1); // ncmds=1
+  mem_set_u8(mo, 20, 72); // sizeofcmds=72
+  // flags=0 (no MH_PIE -> 305)
+  mem_set_u8(mo, 32, 0x19); mem_set_u8(mo, 36, 72); // LC_SEGMENT_64
+  mem_set_u8(mo, 32 + 56, 7); mem_set_u8(mo, 32 + 60, 7); // maxprot/initprot = RWX -> 301
+  let pmo = "out/bad_arm64.macho";
+  sec_scan_binary(fc5, pmo, sec_cstr_len(pmo), mo, 128);
+  mem_free(mo);
+  let mo301 = has_rule(fc5, 301);
+  let mo302 = has_rule(fc5, 302);
+  let mo305 = has_rule(fc5, 305);
+  sec_fc_free(fc5);
+  if mo301 == 0 || mo302 == 0 || mo305 == 0 { print_i64(7015); return 15; }
 
   // 6) 공식 .sn* 확장자 분류 검증
   if sec_classify_path("a.sn", 4) != FK_SN

@@ -53,7 +53,17 @@ fn sec_audit_pe(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects 
     }
     si = si + 1;
   }
-  // 2) Authenticode 인증서 테이블(DataDirectory[4]) 경계 검증
+  // 2) PE DllCharacteristics (ASLR 0x0040 / DEP NX_COMPAT 0x0100) 검증
+  if opt_sz >= 72 && opt_off + 72 <= n {
+    let dll_ch = sec_u16_le(buf, opt_off + 70);
+    if bit_and(dll_ch, 0x0040) == 0 {
+      sec_add_finding(fc, 305, SEC_SEV_WARN, path, plen, 1, "PE 바이너리에 ASLR(IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE)이 비활성화되어 있습니다.");
+    }
+    if bit_and(dll_ch, 0x0100) == 0 {
+      sec_add_finding(fc, 305, SEC_SEV_WARN, path, plen, 1, "PE 바이너리에 DEP/NX(IMAGE_DLLCHARACTERISTICS_NX_COMPAT)가 비활성화되어 있습니다.");
+    }
+  }
+  // 3) Authenticode 인증서 테이블(DataDirectory[4]) 경계 검증
   if opt_sz >= 152 {
     let magic = sec_u16_le(buf, opt_off);
     let mut num_rva_off = 0;
@@ -224,6 +234,58 @@ fn sec_audit_sn_binary(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 e
   return 0;
 }
 
+fn sec_audit_macho(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
+  if n < 32 {
+    sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "Mach-O 64 바이너리가 최소 헤더 크기(32B)보다 작아 손상되었습니다.");
+    return 1;
+  }
+  let cputype = sec_u32_le(buf, 4);
+  let filetype = sec_u32_le(buf, 12);
+  let ncmds = sec_u32_le(buf, 16);
+  let sizeofcmds = sec_u32_le(buf, 20);
+  let mflags = sec_u32_le(buf, 24);
+  if ncmds > 512 || sizeofcmds > n - 32 {
+    sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "Mach-O 로드 커맨드 테이블이 파일 경계를 초과합니다.");
+    return 1;
+  }
+  if filetype == 2 && bit_and(mflags, 0x00200000) == 0 {
+    sec_add_finding(fc, 305, SEC_SEV_WARN, path, plen, 1, "Mach-O 실행 파일에 MH_PIE(ASLR) 플래그가 누락되었습니다.");
+  }
+  let mut has_codesig = 0;
+  let mut off = 32;
+  let lim = 32 + sizeofcmds;
+  let mut ci = 0;
+  while ci < ncmds && off + 8 <= lim {
+    let cmd = sec_u32_le(buf, off);
+    let csz = sec_u32_le(buf, off + 4);
+    if csz < 8 || csz > lim - off {
+      sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "Mach-O 로드 커맨드 크기가 손상되었습니다.");
+      break;
+    }
+    if cmd == 0x19 && csz >= 72 {
+      // LC_SEGMENT_64: VM_PROT_WRITE(2) | VM_PROT_EXECUTE(4) = 6 동시 허용 차단 (W^X)
+      let maxp = sec_u32_le(buf, off + 56);
+      let initp = sec_u32_le(buf, off + 60);
+      if bit_and(initp, 6) == 6 || bit_and(maxp, 6) == 6 {
+        sec_add_finding(fc, 301, SEC_SEV_ERR, path, plen, 1, "Mach-O LC_SEGMENT_64에 쓰기+실행(W+X) 동시 권한이 존재합니다(W^X 위반).");
+      }
+    } else if cmd == 0x1D && csz >= 16 {
+      has_codesig = 1;
+      let doff = sec_u32_le(buf, off + 8);
+      let dsz = sec_u32_le(buf, off + 12);
+      if dsz < 20 || doff > n || dsz > n - doff {
+        sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "Mach-O LC_CODE_SIGNATURE 영역이 파일 경계를 초과합니다.");
+      }
+    }
+    off = off + csz;
+    ci = ci + 1;
+  }
+  if cputype == 0x0100000C && filetype == 2 && has_codesig == 0 {
+    sec_add_finding(fc, 302, SEC_SEV_ERR, path, plen, 1, "Apple Silicon ARM64 Mach-O 실행 파일에 필수 LC_CODE_SIGNATURE가 누락되었습니다.");
+  }
+  return 0;
+}
+
 pub fn sec_scan_binary(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 effects { mem } {
   mem_set_i64(fc, 15, mem_get_i64(fc, 15) + 1);
   if n >= 4 && mem_get_u8(buf, 0) == 'M' && mem_get_u8(buf, 1) == 'Z' {
@@ -231,6 +293,9 @@ pub fn sec_scan_binary(fc: i64, path: i64, plen: i64, buf: i64, n: i64) -> i64 e
   }
   if n >= 4 && mem_get_u8(buf, 0) == 0x7F && mem_get_u8(buf, 1) == 'E' && mem_get_u8(buf, 2) == 'L' && mem_get_u8(buf, 3) == 'F' {
     return sec_audit_elf64(fc, path, plen, buf, n);
+  }
+  if n >= 4 && mem_get_u8(buf, 0) == 0xCF && mem_get_u8(buf, 1) == 0xFA && mem_get_u8(buf, 2) == 0xED && mem_get_u8(buf, 3) == 0xFE {
+    return sec_audit_macho(fc, path, plen, buf, n);
   }
   if n >= 4 && mem_get_u8(buf, 0) == 0 && mem_get_u8(buf, 1) == 'a' && mem_get_u8(buf, 2) == 's' && mem_get_u8(buf, 3) == 'm' {
     return sec_audit_wasm(fc, path, plen, buf, n);

@@ -24,6 +24,8 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
+    In,
     Loop,
     Match,
     Break,
@@ -32,6 +34,11 @@ pub enum TokenKind {
     Defer,
     Region,
     Unsafe,
+    Effect,
+    Eff,
+    Perform,
+    Handle,
+    With,
     Requires,
     Ensures,
     Invariant,
@@ -55,6 +62,8 @@ pub enum TokenKind {
     ColonColon,
     Semi,
     Dot,
+    DotDot,
+    DotDotEq,
     Arrow,
     FatArrow,
     At,
@@ -284,6 +293,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
                 "loop" => TokenKind::Loop,
                 "match" => TokenKind::Match,
                 "break" => TokenKind::Break,
@@ -292,6 +303,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "defer" => TokenKind::Defer,
                 "region" => TokenKind::Region,
                 "unsafe" => TokenKind::Unsafe,
+                "effect" => TokenKind::Effect,
+                "eff" => TokenKind::Eff,
+                "perform" => TokenKind::Perform,
+                "handle" => TokenKind::Handle,
+                "with" => TokenKind::With,
                 "requires" => TokenKind::Requires,
                 "ensures" => TokenKind::Ensures,
                 "invariant" => TokenKind::Invariant,
@@ -308,9 +324,16 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Two-char & single-char operators
+        // Three-char, two-char & single-char operators
         let next = if i + 1 < n { bytes[i + 1] } else { 0 };
+        if b == b'.' && next == b'.' && i + 2 < n && bytes[i + 2] == b'=' {
+            tokens.push(Token { kind: TokenKind::DotDotEq, span });
+            i += 3;
+            col += 3;
+            continue;
+        }
         let two = match (b, next) {
+            (b'.', b'.') => Some(TokenKind::DotDot),
             (b':', b':') => Some(TokenKind::ColonColon),
             (b'-', b'>') => Some(TokenKind::Arrow),
             (b'=', b'>') => Some(TokenKind::FatArrow),

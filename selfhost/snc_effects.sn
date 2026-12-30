@@ -951,8 +951,9 @@ pub fn effects_expand_source(c: i64) -> i64 effects { mem } {
 
       op = b_append_cstr(out, op, "fn __eff_clone(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } let __sl = mem_get_i64(__f, 14); if __sl < 31 || __sl > 512 { return 0; } let __nf = mem_alloc(__sl * 8); let mut __i = 0; while __i < __sl { mem_set_i64(__nf, __i, mem_get_i64(__f, __i)); __i = __i + 1; } let __ch = mem_get_i64(__f, 13); if __ch != 0 { mem_set_i64(__nf, 13, __eff_clone(__ch)); } return __nf; }\n");
       let efnc = mem_get_i64(ec, 16);
+      let mut all_sm = 0;
       if efnc > 0 {
-        let mut all_sm = 0; let mut fi = 0;
+        let mut fi = 0;
         while fi < efnc { all_sm = bit_or(all_sm, mem_get_i64(mem_get_i64(ec, 15), fi)); fi = fi + 1; }
         op = b_append_cstr(out, op, "pub fn eff_step(__f: i64, __rv: i64) -> i64 ");
         op = eff_emit_eff(out, op, all_sm); op = b_append_cstr(out, op, " { if __f == 0 { return 0; } let __id = mem_get_i64(__f, 3); ");
@@ -962,8 +963,18 @@ pub fn effects_expand_source(c: i64) -> i64 effects { mem } {
           op = b_append_slice(out, op, s, mem_get_i64(mem_get_i64(ec, 12), fi), mem_get_i64(mem_get_i64(ec, 13), fi));
           op = b_append_cstr(out, op, "(__f, __rv); } "); fi = fi + 1;
         }
-        op = b_append_cstr(out, op, "return 0; }\npub fn eff_free(__f: i64) -> i64 effects { mem } { return __eff_free(__f); }\npub fn eff_clone(__f: i64) -> i64 effects { mem } { return __eff_clone(__f); }\npub fn eff_result(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } return mem_get_i64(__f, 1); }\npub fn eff_tag(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } return mem_get_i64(__f, 4); }\npub fn eff_arg(__f: i64, __i: i64) -> i64 effects { mem } { if __f == 0 || __i < 0 || __i >= 8 { return 0; } return mem_get_i64(__f, 5 + __i); }\n");
+        op = b_append_cstr(out, op, "return 0; }\n");
+      } else {
+        op = b_append_cstr(out, op, "pub fn eff_step(__f: i64, __rv: i64) -> i64 effects { mem } { return 0; }\n");
       }
+      op = b_append_cstr(out, op, "pub fn eff_free(__f: i64) -> i64 effects { mem } { return __eff_free(__f); }\npub fn eff_clone(__f: i64) -> i64 effects { mem } { return __eff_clone(__f); }\npub fn eff_result(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } return mem_get_i64(__f, 1); }\npub fn eff_tag(__f: i64) -> i64 effects { mem } { if __f == 0 { return 0; } return mem_get_i64(__f, 4); }\npub fn eff_arg(__f: i64, __i: i64) -> i64 effects { mem } { if __f == 0 || __i < 0 || __i >= 8 { return 0; } return mem_get_i64(__f, 5 + __i); }\n");
+      // v6.4.0 협력적 파이버 스케줄러 실행 드라이버 (all_sm 이펙트 자동 정합 + 0-leak)
+      op = b_append_cstr(out, op, "pub fn fiber_sched_step(__sc: i64, __idx: i64, __rv: i64) -> i64 ");
+      op = eff_emit_eff(out, op, all_sm);
+      op = b_append_cstr(out, op, " { if __sc == 0 || __idx < 0 || __idx >= 64 { return 0; } let __fr = mem_get_i64(__sc, 4 + __idx); if __fr == 0 { return 0; } let __st = eff_step(__fr, __rv); if __st == 0 { mem_set_i64(__sc, 2, mem_get_i64(__sc, 2) + eff_result(__fr)); __eff_free(__fr); mem_set_i64(__sc, 4 + __idx, 0); return 0; } mem_set_i64(__sc, 1, mem_get_i64(__sc, 1) + 1); return 1; }\n");
+      op = b_append_cstr(out, op, "pub fn fiber_sched_run(__sc: i64, __max_t: i64) -> i64 ");
+      op = eff_emit_eff(out, op, all_sm);
+      op = b_append_cstr(out, op, " { if __sc == 0 { return 0; } let mut __lim = __max_t; if __lim <= 0 { __lim = 65536; } let mut __tick = 0; let mut __alive = 1; while __alive != 0 && __tick < __lim { __alive = 0; let __n = mem_get_i64(__sc, 0); let mut __i = 0; while __i < __n && __i < 64 { if mem_get_i64(__sc, 4 + __i) != 0 { let __st = fiber_sched_step(__sc, __i, __tick); if __st != 0 { __alive = 1; __tick = __tick + 1; } } __i = __i + 1; } } return mem_get_i64(__sc, 2); }\n");
       if mhl > 0 { op = b_append_slice(out, op, mhb, 0, mhl); }
       let mut ci = 0; while ci < op { mem_set_u8(s, ci, mem_get_u8(out, ci)); ci = ci + 1; }
       mem_set_u8(s, op, 0); cset(c, 1, op);

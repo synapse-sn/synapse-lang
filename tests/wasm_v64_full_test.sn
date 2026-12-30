@@ -1,0 +1,80 @@
+// Synapse Lang v6.4.0 Phase 4 (B-1) WASM 확장 통합 테스트
+// 검증 항목:
+// 1. WASM Import 섹션 (ID 2): extern "wasm" from "env" 호스트 함수 호출
+// 2. WASM Table(ID 4) + Elem(ID 9) + fn_addr + dll_call1/2 -> call_indirect(0x11)
+// 3. 배열 리터럴 [e0, e1, ...], arr[i] 읽기, arr[i] = v 쓰기(쓰기 가드 포함)
+// 4. impl 정적 메서드 (Pair::make) 및 인스턴스 메서드 (p.weighted_sum)
+// 5. WIT f64 타입 시그니처 (--emit-wit)
+
+extern "wasm" from "env" {
+  fn host_mul_add(a: i64, b: i64, c: i64) -> i64;
+  fn host_log(v: i64) -> i64;
+}
+
+struct Pair {
+  a: i64,
+  b: i64,
+}
+
+impl Pair {
+  fn make(x: i64, y: i64) -> Pair effects { mem } {
+    return Pair { a: x, b: y };
+  }
+
+  fn weighted_sum(self: Pair, k: i64) -> i64 effects { mem } {
+    return self.a * k + self.b;
+  }
+}
+
+fn cb_double(x: i64) -> i64 effects { pure } {
+  return x * 2;
+}
+
+fn cb_add_pair(x: i64, y: i64) -> i64 effects { pure } {
+  return x + y * 3;
+}
+
+fn apply_dyn1(fp: i64, v: i64) -> i64 effects { ffi } {
+  return dll_call1(fp, v);
+}
+
+fn apply_dyn2(fp: i64, a: i64, b: i64) -> i64 effects { ffi } {
+  return dll_call2(fp, a, b);
+}
+
+pub fn scale_f64(x: f64, k: f64) -> f64 effects { pure } {
+  return f64_mul(x, k);
+}
+
+pub fn run_all() -> i64 effects { mem, ffi } {
+  // 1) Import 호출: host_mul_add(6, 7, 10) = 52
+  let h = host_mul_add(6, 7, 10);
+  if h != 52 { return 101; }
+
+  // 2) fn_addr + call_indirect (동적 분기하여 상수 전문화 회피!)
+  let mut fp1 = fn_addr(cb_double);
+  if h == 0 { fp1 = fn_addr(cb_add_pair); }
+  let r1 = apply_dyn1(fp1, 21); // 42
+  let r2 = apply_dyn2(fn_addr(cb_add_pair), 10, 5); // 25
+  if r1 != 42 || r2 != 25 { return 102; }
+
+  // 3) 배열 리터럴 + 인덱싱 읽기/쓰기
+  let arr = [10, 20, 30, 40];
+  arr[2] = arr[1] + 15; // 35
+  let asum = arr[0] + arr[1] + arr[2] + arr[3]; // 10+20+35+40 = 105
+  mem_free(arr);
+  if asum != 105 { return 103; }
+
+  // 4) impl 정적 메서드 + 인스턴스 메서드
+  let p = Pair::make(4, 9);
+  let ws = p.weighted_sum(10); // 49
+  mem_free(p);
+  if ws != 49 { return 104; }
+
+  host_log(h + r1 + r2 + asum + ws); // 52 + 42 + 25 + 105 + 49 = 273
+  return 273;
+}
+
+pub fn main() -> i64 effects { mem, ffi } {
+  return run_all();
+}

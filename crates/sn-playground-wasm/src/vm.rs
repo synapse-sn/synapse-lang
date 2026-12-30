@@ -28,6 +28,7 @@ pub enum Value {
         fields: Vec<Value>,
     },
     Array(Vec<Value>),
+    Ref(usize),
 }
 
 impl Value {
@@ -82,6 +83,7 @@ impl Value {
             (Value::Array(a), Value::Array(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_value(y))
             }
+            (Value::Ref(a), Value::Ref(b)) => a == b,
             _ => self.as_i64() == other.as_i64(),
         }
     }
@@ -106,7 +108,7 @@ impl Value {
             return cap;
         }
         match self {
-            Value::Int(_) | Value::Float(_) | Value::Bool(_) => 0,
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Ref(_) => 0,
             Value::Str(s) => VALUE_SLOT_BYTES.saturating_add(s.len()).min(cap),
             Value::FnRef(name) => VALUE_SLOT_BYTES.saturating_add(name.len()).min(cap),
             Value::Array(items) => {
@@ -204,6 +206,13 @@ fn stmt_tree_bytes(stmts: &[Stmt], cap: usize, depth: usize) -> usize {
                 .len()
                 .saturating_add(expr_tree_bytes(index, cap - total, depth + 1))
                 .saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::DerefAssign { target, value, .. } => expr_tree_bytes(target, cap - total, depth + 1)
+                .saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::For { var, start, end, body, .. } => var
+                .len()
+                .saturating_add(expr_tree_bytes(start, cap - total, depth + 1))
+                .saturating_add(expr_tree_bytes(end, cap - total, depth + 1))
+                .saturating_add(stmt_tree_bytes(body, cap - total, depth + 1)),
             Stmt::If { cond, then_body, else_body, .. } => expr_tree_bytes(cond, cap - total, depth + 1)
                 .saturating_add(stmt_tree_bytes(then_body, cap - total, depth + 1))
                 .saturating_add(stmt_tree_bytes(else_body, cap - total, depth + 1)),
@@ -312,12 +321,36 @@ fn expr_tree_bytes(expr: &Expr, cap: usize, depth: usize) -> usize {
             .len()
             .saturating_mul(MAP_ENTRY_BYTES)
             .saturating_add(stmt_tree_bytes(body, rem, depth + 1)),
+        Expr::AddrOf { name, .. } => name.len(),
+        Expr::Deref { operand, .. } => expr_tree_bytes(operand, rem, depth + 1),
+        Expr::Perform { effect, op, args, .. } => {
+            let mut c = effect.len().saturating_add(op.len());
+            for a in args {
+                c = c.saturating_add(expr_tree_bytes(a, rem.saturating_sub(c), depth + 1));
+                if c >= rem {
+                    break;
+                }
+            }
+            c
+        }
+        Expr::Handle { body, arms, .. } => {
+            let mut c = stmt_tree_bytes(body, rem, depth + 1);
+            for arm in arms {
+                c = c.saturating_add(stmt_tree_bytes(&arm.body, rem.saturating_sub(c), depth + 1));
+                if c >= rem {
+                    break;
+                }
+            }
+            c
+        }
     };
     base.saturating_add(extra).min(cap)
 }
 
 struct EnvFrame {
     vars: HashMap<String, Value>,
+    ref_cells: HashMap<String, usize>,
+    owned_cells: Vec<usize>,
     bytes: usize,
 }
 
@@ -325,9 +358,17 @@ impl EnvFrame {
     fn empty() -> Self {
         Self {
             vars: HashMap::new(),
+            ref_cells: HashMap::new(),
+            owned_cells: Vec::new(),
             bytes: 0,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct EffectHandlerFrame {
+    arms: Vec<HandleArm>,
+    outer_refs: HashMap<String, usize>,
 }
 
 fn map_env_bytes(map: &HashMap<String, Value>) -> usize {
@@ -350,6 +391,7 @@ struct HeapBlock {
     base: i64,
     data: Vec<u8>,
     freed: bool,
+    readonly: bool,
     alloc_line: usize,
     free_line: usize,
     island_id: Option<i64>,
@@ -442,6 +484,11 @@ pub struct SandboxVm<'a> {
     stdout: String,
     v55: V55State,
     smt_witness: Option<SmtWitness>,
+    ref_cells: Vec<Value>,
+    invalid_cells: HashSet<usize>,
+    effect_handlers: Vec<EffectHandlerFrame>,
+    resume_slots: Vec<Option<Value>>,
+    abort_value: Option<Value>,
 }
 
 impl<'a> SandboxVm<'a> {
@@ -471,14 +518,19 @@ impl<'a> SandboxVm<'a> {
             stdout: String::new(),
             v55: V55State::new(),
             smt_witness: None,
+            ref_cells: Vec::new(),
+            invalid_cells: HashSet::new(),
+            effect_handlers: Vec::new(),
+            resume_slots: Vec::new(),
+            abort_value: None,
         }
     }
 
     pub fn run(mut self, prog: &'a Program, leak_fail: bool) -> VmOutcome {
         // 최상위 상수 평가 및 예산 회계 반영
-        let empty_env = EnvFrame::empty();
+        let mut empty_env = EnvFrame::empty();
         for c in &prog.consts {
-            match self.eval_expr(&c.value, &empty_env) {
+            match self.eval_expr(&c.value, &mut empty_env) {
                 Ok(v) => {
                     let b = MAP_ENTRY_BYTES
                         .saturating_add(c.name.len())
@@ -511,7 +563,7 @@ impl<'a> SandboxVm<'a> {
                     let live_plain: Vec<(usize, usize)> = self
                         .heap
                         .iter()
-                        .filter(|b| !b.freed && b.island_id.is_none())
+                        .filter(|b| !b.freed && !b.readonly && b.island_id.is_none())
                         .map(|b| (b.alloc_line, b.data.len()))
                         .collect();
                     if let Some(&(first_line, first_len)) = live_plain.first() {
@@ -597,6 +649,34 @@ impl<'a> SandboxVm<'a> {
         self.live_bytes = self.live_bytes.saturating_sub(bytes);
     }
 
+    fn promote_var_cell(&mut self, env: &mut EnvFrame, name: &str, line: usize) -> Result<usize, VmTrap> {
+        if let Some(&cid) = env.ref_cells.get(name) {
+            return Ok(cid);
+        }
+        let val = env
+            .vars
+            .get(name)
+            .cloned()
+            .or_else(|| self.consts.get(name).cloned())
+            .ok_or_else(|| VmTrap {
+                exit_code: 1,
+                code: "E_VM_UNKNOWN_VAR",
+                line,
+                message: format!("참조를 생성할 변수 `{}`를 찾을 수 없습니다.", name),
+            })?;
+        let cid = self.ref_cells.len();
+        self.ref_cells.push(val);
+        env.ref_cells.insert(name.to_string(), cid);
+        env.owned_cells.push(cid);
+        Ok(cid)
+    }
+
+    fn invalidate_env_cells(&mut self, env: &EnvFrame) {
+        for &cid in &env.owned_cells {
+            self.invalid_cells.insert(cid);
+        }
+    }
+
     fn env_set(
         &mut self,
         env: &mut EnvFrame,
@@ -604,6 +684,11 @@ impl<'a> SandboxVm<'a> {
         val: Value,
         line: usize,
     ) -> Result<(), VmTrap> {
+        if let Some(&cid) = env.ref_cells.get(&name) {
+            if let Some(cell) = self.ref_cells.get_mut(cid) {
+                *cell = val.clone();
+            }
+        }
         let new_val_b = val.heap_bytes();
         if new_val_b > HEAP_BUDGET {
             return Err(self.oom_trap(line));
@@ -683,6 +768,7 @@ impl<'a> SandboxVm<'a> {
             base,
             data: vec![0u8; alloc_sz],
             freed: false,
+            readonly: false,
             alloc_line: line,
             free_line: 0,
             island_id,
@@ -803,6 +889,14 @@ impl<'a> SandboxVm<'a> {
             });
         }
         if writable {
+            if block.readonly {
+                return Err(VmTrap {
+                    exit_code: TRAP_RO_WRITE,
+                    code: "E_VM_RO_WRITE",
+                    line,
+                    message: "`mem_freeze_ro` 또는 `const_table`로 동결된 읽기 전용 메모리 영역에 쓸 수 없습니다.".to_string(),
+                });
+            }
             if let Some(isl_id) = block.island_id {
                 if let Some(isl) = self.islands.get(&isl_id) {
                     if isl.frozen {
@@ -916,6 +1010,14 @@ impl<'a> SandboxVm<'a> {
                 ),
             });
         }
+        if block.readonly {
+            return Err(VmTrap {
+                exit_code: TRAP_RO_WRITE,
+                code: "E_VM_RO_WRITE",
+                line,
+                message: "읽기 전용(`mem_freeze_ro`/`const_table`) 메모리 블록은 `mem_free`로 해제할 수 없습니다.".to_string(),
+            });
+        }
         let freed_len = block.data.len();
         block.data = Vec::new();
         block.freed = true;
@@ -964,7 +1066,7 @@ impl<'a> SandboxVm<'a> {
     fn eval_args(
         &mut self,
         args: &[Expr],
-        env: &EnvFrame,
+        env: &mut EnvFrame,
         line: usize,
     ) -> Result<TailCallArgs, VmTrap> {
         let mut evaluated = Vec::with_capacity(args.len());
@@ -1034,6 +1136,8 @@ impl<'a> SandboxVm<'a> {
             }
             let mut env = EnvFrame {
                 vars: self.consts.clone(),
+                ref_cells: HashMap::new(),
+                owned_cells: Vec::new(),
                 bytes: self.consts_bytes,
             };
 
@@ -1063,10 +1167,10 @@ impl<'a> SandboxVm<'a> {
             // Runtime `requires` contract check
             let mut req_err: Option<VmTrap> = None;
             for req in &func.requires {
-                match self.eval_expr(req, &env) {
+                match self.eval_expr(req, &mut env) {
                     Ok(v) if v.as_bool() => {}
                     Ok(_) => {
-                        self.record_witness("requires", req, &env);
+                        self.record_witness("requires", req, &mut env);
                         req_err = Some(VmTrap {
                             exit_code: TRAP_CONTRACT,
                             code: "E_VM_CONTRACT_REQ",
@@ -1082,6 +1186,7 @@ impl<'a> SandboxVm<'a> {
                 }
             }
             if let Some(t) = req_err {
+                self.invalidate_env_cells(&env);
                 self.release_mem(env.bytes);
                 break Err(t);
             }
@@ -1108,6 +1213,7 @@ impl<'a> SandboxVm<'a> {
                     if let Some((_, _, tb)) = tail_next {
                         self.release_mem(tb);
                     }
+                    self.invalidate_env_cells(&env);
                     self.release_mem(env.bytes);
                     break Err(t);
                 }
@@ -1116,11 +1222,13 @@ impl<'a> SandboxVm<'a> {
                 if let Some((_, _, tb)) = tail_next {
                     self.release_mem(tb);
                 }
+                self.invalidate_env_cells(&env);
                 self.release_mem(env.bytes);
                 break Err(t);
             }
 
             if let Some((next_args, next_arg_bytes, next_total_bytes)) = tail_next {
+                self.invalidate_env_cells(&env);
                 self.release_mem(env.bytes);
                 args = next_args;
                 arg_bytes = next_arg_bytes;
@@ -1131,15 +1239,16 @@ impl<'a> SandboxVm<'a> {
             // Runtime `ensures` contract check (`result` bound to return value)
             if !func.ensures.is_empty() {
                 if let Err(t) = self.env_set(&mut env, "result".to_string(), ret_val.clone(), func.span.line) {
+                    self.invalidate_env_cells(&env);
                     self.release_mem(env.bytes);
                     break Err(t);
                 }
                 let mut ens_err: Option<VmTrap> = None;
                 for ens in &func.ensures {
-                    match self.eval_expr(ens, &env) {
+                    match self.eval_expr(ens, &mut env) {
                         Ok(v) if v.as_bool() => {}
                         Ok(_) => {
-                            self.record_witness("ensures", ens, &env);
+                            self.record_witness("ensures", ens, &mut env);
                             ens_err = Some(VmTrap {
                                 exit_code: TRAP_CONTRACT,
                                 code: "E_VM_CONTRACT_ENS",
@@ -1155,11 +1264,13 @@ impl<'a> SandboxVm<'a> {
                     }
                 }
                 if let Some(t) = ens_err {
+                    self.invalidate_env_cells(&env);
                     self.release_mem(env.bytes);
                     break Err(t);
                 }
             }
 
+            self.invalidate_env_cells(&env);
             self.release_mem(env.bytes);
             break Ok(ret_val);
         };
@@ -1305,6 +1416,72 @@ impl<'a> SandboxVm<'a> {
                     if let Some(Value::Array(arr)) = env.vars.get_mut(obj) {
                         arr[u] = val;
                     }
+                } else if let Some(&Value::Int(ptr)) = env.vars.get(obj) {
+                    let byte_off = self.checked_scaled_offset(idx, 8, span.line)?;
+                    let (slot, off) = self.resolve_slot(ptr, byte_off, 8, true, span.line)?;
+                    self.heap[slot].data[off..off + 8].copy_from_slice(&val.as_i64().to_le_bytes());
+                }
+                Ok(Flow::None)
+            }
+            Stmt::DerefAssign { target, value, span } => {
+                self.tick(span.line)?;
+                let tv = self.eval_expr(target, env)?;
+                let val = self.eval_expr(value, env)?;
+                match tv {
+                    Value::Ref(cid) => {
+                        if self.invalid_cells.contains(&cid) {
+                            return Err(VmTrap {
+                                exit_code: TRAP_UAF,
+                                code: "E_VM_UAF",
+                                line: span.line,
+                                message: "이미 종료된 스택 프레임의 참조에 쓸 수 없습니다 (Dangling Ref).".to_string(),
+                            });
+                        }
+                        if let Some(cell) = self.ref_cells.get_mut(cid) {
+                            *cell = val;
+                        }
+                    }
+                    Value::Int(ptr) => {
+                        let (slot, off) = self.resolve_slot(ptr, 0, 8, true, span.line)?;
+                        self.heap[slot].data[off..off + 8].copy_from_slice(&val.as_i64().to_le_bytes());
+                    }
+                    _ => {
+                        return Err(VmTrap {
+                            exit_code: TRAP_OOB,
+                            code: "E_VM_OOB",
+                            line: span.line,
+                            message: "유효하지 않은 역참조 쓰기 대상입니다.".to_string(),
+                        });
+                    }
+                }
+                Ok(Flow::None)
+            }
+            Stmt::For { var, start, end, inclusive, body, span } => {
+                let sv = self.eval_expr(start, env)?.as_i64();
+                let ev = self.eval_expr(end, env)?.as_i64();
+                let mut cur = sv;
+                loop {
+                    self.tick(span.line)?;
+                    let cond = if *inclusive { cur <= ev } else { cur < ev };
+                    if !cond {
+                        break;
+                    }
+                    self.env_set(env, var.clone(), Value::Int(cur), span.line)?;
+                    let mut blk_defers = Vec::new();
+                    let mut blk_owned = Vec::new();
+                    let res = self.exec_block(body, env, &mut blk_defers, &mut blk_owned);
+                    let cln = self.run_scope_cleanup(env, blk_defers, blk_owned);
+                    let flow = res?;
+                    cln?;
+                    match flow {
+                        Flow::None | Flow::Continue => {}
+                        Flow::Break => break,
+                        Flow::Return(v) => return Ok(Flow::Return(v)),
+                    }
+                    if cur == i64::MAX {
+                        break;
+                    }
+                    cur += 1;
                 }
                 Ok(Flow::None)
             }
@@ -1462,7 +1639,7 @@ impl<'a> SandboxVm<'a> {
         }
     }
 
-    fn eval_expr(&mut self, expr: &Expr, env: &EnvFrame) -> Result<Value, VmTrap> {
+    fn eval_expr(&mut self, expr: &Expr, env: &mut EnvFrame) -> Result<Value, VmTrap> {
         match expr {
             Expr::Int { value, .. } => Ok(Value::Int(*value)),
             Expr::Float { value, .. } => Ok(Value::Float(*value)),
@@ -1472,6 +1649,11 @@ impl<'a> SandboxVm<'a> {
                 Ok(Value::Str(value.clone()))
             }
             Expr::Ident { name, span } => {
+                if let Some(&cid) = env.ref_cells.get(name) {
+                    if let Some(v) = self.ref_cells.get(cid) {
+                        return Ok(v.clone());
+                    }
+                }
                 if let Some(v) = env.vars.get(name) {
                     let b = v.heap_bytes();
                     if b > 0 {
@@ -1591,13 +1773,19 @@ impl<'a> SandboxVm<'a> {
             }
             Expr::Call { callee, args, span } => {
                 // Closure variable invocation
-                if let Some(Value::Closure { params, body, captures }) = env.vars.get(callee) {
+                let closure_opt = env.vars.get(callee).and_then(|v| match v {
+                    Value::Closure { params, body, captures } => {
+                        Some((params.clone(), body.clone(), captures.clone()))
+                    }
+                    _ => None,
+                });
+                if let Some((params, body, captures)) = closure_opt {
                     let (evaluated, per_arg_bytes, total_arg_bytes) =
                         self.eval_args(args, env, span.line)?;
                     return self.call_closure(
-                        params,
-                        body,
-                        captures,
+                        &params,
+                        &body,
+                        &captures,
                         evaluated,
                         per_arg_bytes,
                         total_arg_bytes,
@@ -1787,6 +1975,13 @@ impl<'a> SandboxVm<'a> {
                         })?;
                         Ok(items.swap_remove(u))
                     }
+                    Value::Int(ptr) => {
+                        let byte_off = self.checked_scaled_offset(idx, 8, span.line)?;
+                        let (slot, off) = self.resolve_slot(ptr, byte_off, 8, false, span.line)?;
+                        let mut buf = [0u8; 8];
+                        buf.copy_from_slice(&self.heap[slot].data[off..off + 8]);
+                        Ok(Value::Int(i64::from_le_bytes(buf)))
+                    }
                     _ => Ok(Value::Int(0)),
                 }
             }
@@ -1902,6 +2097,110 @@ impl<'a> SandboxVm<'a> {
                     captures: env.vars.clone(),
                 })
             }
+            Expr::AddrOf { name, span, .. } => {
+                let cid = self.promote_var_cell(env, name, span.line)?;
+                Ok(Value::Ref(cid))
+            }
+            Expr::Deref { operand, span } => {
+                let v = self.eval_expr(operand, env)?;
+                match v {
+                    Value::Ref(cid) => {
+                        if self.invalid_cells.contains(&cid) {
+                            return Err(VmTrap {
+                                exit_code: TRAP_UAF,
+                                code: "E_VM_UAF",
+                                line: span.line,
+                                message: "이미 종료된 스택 프레임의 댕글링 참조를 역참조했습니다.".to_string(),
+                            });
+                        }
+                        Ok(self.ref_cells.get(cid).cloned().unwrap_or(Value::Int(0)))
+                    }
+                    Value::Int(ptr) => {
+                        let (slot, off) = self.resolve_slot(ptr, 0, 8, false, span.line)?;
+                        let mut buf = [0u8; 8];
+                        buf.copy_from_slice(&self.heap[slot].data[off..off + 8]);
+                        Ok(Value::Int(i64::from_le_bytes(buf)))
+                    }
+                    _ => Err(VmTrap {
+                        exit_code: TRAP_OOB,
+                        code: "E_VM_OOB",
+                        line: span.line,
+                        message: "유효하지 않은 포인터 역참조입니다.".to_string(),
+                    }),
+                }
+            }
+            Expr::Perform { effect, op, args, span } => {
+                let (eval_args, _, total_b) = self.eval_args(args, env, span.line)?;
+                self.release_mem(total_b);
+                let mut found: Option<(HandleArm, HashMap<String, usize>)> = None;
+                for frame in self.effect_handlers.iter().rev() {
+                    if let Some(arm) = frame.arms.iter().find(|a| a.effect == *effect && a.op == *op) {
+                        found = Some((arm.clone(), frame.outer_refs.clone()));
+                        break;
+                    }
+                }
+                let Some((arm, outer_refs)) = found else {
+                    return Err(VmTrap {
+                        exit_code: 1,
+                        code: "E_VM_UNHANDLED_EFFECT",
+                        line: span.line,
+                        message: format!("처리되지 않은 대수적 이펙트 `{}::{}`입니다.", effect, op),
+                    });
+                };
+                let mut arm_env = EnvFrame {
+                    vars: self.consts.clone(),
+                    ref_cells: outer_refs,
+                    owned_cells: Vec::new(),
+                    bytes: self.consts_bytes,
+                };
+                self.reserve_mem(self.consts_bytes, span.line)?;
+                for (i, an) in arm.arg_names.iter().enumerate() {
+                    let av = eval_args.get(i).cloned().unwrap_or(Value::Int(0));
+                    let _ = self.env_set(&mut arm_env, an.clone(), av, span.line);
+                }
+                let _ = self.env_set(&mut arm_env, arm.cont_name.clone(), Value::Int(1), span.line);
+                self.resume_slots.push(None);
+                let mut arm_defers = Vec::new();
+                let mut arm_owned = Vec::new();
+                let arm_res = self.exec_block(&arm.body, &mut arm_env, &mut arm_defers, &mut arm_owned);
+                let _ = self.run_scope_cleanup(&mut arm_env, arm_defers, arm_owned);
+                self.invalidate_env_cells(&arm_env);
+                self.release_mem(arm_env.bytes);
+                let resumed = self.resume_slots.pop().flatten();
+                match arm_res {
+                    Err(t) => Err(t),
+                    Ok(Flow::Return(v)) => {
+                        self.abort_value = Some(v);
+                        Err(VmTrap {
+                            exit_code: TRAP_EFFECT_ABORT_INTERNAL,
+                            code: "E_VM_EFF_ABORT",
+                            line: span.line,
+                            message: String::new(),
+                        })
+                    }
+                    Ok(_) => Ok(resumed.unwrap_or(Value::Int(0))),
+                }
+            }
+            Expr::Handle { body, arms, span } => {
+                // 바깥 프레임 변수를 공유 ref_cells로 승격하여 핸들러 arm 내부 변이가 바깥에 반영되게 함
+                let names: Vec<String> = env.vars.keys().cloned().collect();
+                for vn in names {
+                    let _ = self.promote_var_cell(env, &vn, span.line)?;
+                }
+                self.effect_handlers.push(EffectHandlerFrame {
+                    arms: arms.clone(),
+                    outer_refs: env.ref_cells.clone(),
+                });
+                let res = self.eval_block_as_expr(body, env, span.line);
+                self.effect_handlers.pop();
+                match res {
+                    Ok(v) => Ok(v),
+                    Err(t) if t.exit_code == TRAP_EFFECT_ABORT_INTERNAL => {
+                        Ok(self.abort_value.take().unwrap_or(Value::Int(0)))
+                    }
+                    Err(t) => Err(t),
+                }
+            }
         }
     }
 
@@ -1914,6 +2213,8 @@ impl<'a> SandboxVm<'a> {
         self.reserve_mem(env.bytes, line)?;
         let mut local_env = EnvFrame {
             vars: env.vars.clone(),
+            ref_cells: env.ref_cells.clone(),
+            owned_cells: Vec::new(),
             bytes: env.bytes,
         };
         let mut defers = Vec::new();
@@ -1923,7 +2224,7 @@ impl<'a> SandboxVm<'a> {
         for (idx, s) in stmts.iter().enumerate() {
             if idx + 1 == stmts.len() {
                 if let Stmt::ExprStmt { expr, span } = s {
-                    result = self.tick(span.line).and_then(|_| self.eval_expr(expr, &local_env));
+                    result = self.tick(span.line).and_then(|_| self.eval_expr(expr, &mut local_env));
                     break;
                 }
             }
@@ -1980,6 +2281,8 @@ impl<'a> SandboxVm<'a> {
         self.call_depth += 1;
         let mut env = EnvFrame {
             vars: captures.clone(),
+            ref_cells: HashMap::new(),
+            owned_cells: Vec::new(),
             bytes: captures_bytes,
         };
 
@@ -2013,7 +2316,7 @@ impl<'a> SandboxVm<'a> {
         for (idx, s) in body.iter().enumerate() {
             if idx + 1 == body.len() {
                 if let Stmt::ExprStmt { expr, span } = s {
-                    result = self.tick(span.line).and_then(|_| self.eval_expr(expr, &env));
+                    result = self.tick(span.line).and_then(|_| self.eval_expr(expr, &mut env));
                     break;
                 }
             }
@@ -2140,6 +2443,86 @@ impl<'a> SandboxVm<'a> {
             "mem_free" => {
                 self.heap_free_ptr(a0, line)?;
                 Ok(Value::Int(0))
+            }
+            "mem_freeze_ro" => {
+                let (slot, _) = self.resolve_slot(a0, 0, 1, false, line)?;
+                self.heap[slot].readonly = true;
+                Ok(Value::Int(0))
+            }
+            "const_table" => {
+                let cnt = usize::try_from(a0).unwrap_or(0).min(16_384);
+                let sz = cnt.saturating_mul(8).max(MIN_HEAP_BLOCK_BYTES);
+                let ptr = self.heap_alloc(sz, line, None)?;
+                let (slot, _) = self.resolve_slot(ptr, 0, sz, true, line)?;
+                let target = args.get(1).cloned().unwrap_or(Value::Int(0));
+                for idx in 0..cnt {
+                    let v = match &target {
+                        Value::FnRef(fname) => self.call_function(
+                            fname,
+                            vec![Value::Int(idx as i64)],
+                            vec![0],
+                            0,
+                            line,
+                        )?,
+                        Value::Closure { params, body, captures } => self.call_closure(
+                            params,
+                            body,
+                            captures,
+                            vec![Value::Int(idx as i64)],
+                            vec![0],
+                            0,
+                            line,
+                        )?,
+                        _ => Value::Int(0),
+                    };
+                    let bits = match v {
+                        Value::Float(f) => f.to_bits() as i64,
+                        other => other.as_i64(),
+                    };
+                    let off = idx * 8;
+                    self.heap[slot].data[off..off + 8].copy_from_slice(&bits.to_le_bytes());
+                }
+                self.heap[slot].readonly = true;
+                Ok(Value::Int(ptr))
+            }
+            "resume" => {
+                let val = args.get(1).cloned().unwrap_or(Value::Int(0));
+                if let Some(slot) = self.resume_slots.last_mut() {
+                    *slot = Some(val);
+                }
+                Ok(Value::Int(0))
+            }
+            "abort" => {
+                let val = args.first().cloned().unwrap_or(Value::Int(0));
+                self.abort_value = Some(val);
+                Err(VmTrap {
+                    exit_code: TRAP_EFFECT_ABORT_INTERNAL,
+                    code: "E_VM_EFF_ABORT",
+                    line,
+                    message: String::new(),
+                })
+            }
+            "move" => Ok(args.into_iter().next().unwrap_or(Value::Int(0))),
+            "drop" => {
+                if a0 >= HEAP_BASE_ADDR {
+                    self.heap_free_ptr(a0, line)?;
+                }
+                Ok(Value::Int(0))
+            }
+            "svc_fs_read" if args.len() >= 4 => {
+                let dst_ptr = a2;
+                let cap = usize::try_from(args.get(3).map(Value::as_i64).unwrap_or(0)).unwrap_or(0);
+                let s_val = match self.v55.try_call("svc_fs_read", &args[..2], line, &mut self.live_bytes) {
+                    Some(Ok(Value::Str(s))) => s,
+                    Some(Err(t)) => return Err(t),
+                    _ => String::new(),
+                };
+                let n = s_val.len().min(cap);
+                if n > 0 {
+                    let (slot, off) = self.resolve_slot(dst_ptr, 0, n, true, line)?;
+                    self.heap[slot].data[off..off + n].copy_from_slice(&s_val.as_bytes()[..n]);
+                }
+                Ok(Value::Int(n as i64))
             }
             "mem_set_i64" => {
                 let byte_off = self.checked_scaled_offset(a1, 8, line)?;
@@ -2482,7 +2865,7 @@ impl<'a> SandboxVm<'a> {
         }
     }
 
-    fn record_witness(&mut self, kind: &'static str, expr: &Expr, env: &EnvFrame) {
+    fn record_witness(&mut self, kind: &'static str, expr: &Expr, env: &mut EnvFrame) {
         let (counterexample, bound) = match expr {
             Expr::Binary { left, right, .. } => {
                 let lv = self.eval_expr(left, env).map(|v| v.as_i64()).unwrap_or(0);

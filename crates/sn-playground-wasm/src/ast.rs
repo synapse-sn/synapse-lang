@@ -71,6 +71,36 @@ pub enum Expr {
         body: Vec<Stmt>,
         span: Span,
     },
+    AddrOf {
+        name: String,
+        mutable: bool,
+        span: Span,
+    },
+    Deref {
+        operand: Box<Expr>,
+        span: Span,
+    },
+    Perform {
+        effect: String,
+        op: String,
+        args: Vec<Expr>,
+        span: Span,
+    },
+    Handle {
+        body: Vec<Stmt>,
+        arms: Vec<HandleArm>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HandleArm {
+    pub effect: String,
+    pub op: String,
+    pub arg_names: Vec<String>,
+    pub cont_name: String,
+    pub body: Vec<Stmt>,
+    pub span: Span,
 }
 
 impl Expr {
@@ -91,7 +121,11 @@ impl Expr {
             | Expr::StructLit { span, .. }
             | Expr::EnumLit { span, .. }
             | Expr::IfExpr { span, .. }
-            | Expr::Closure { span, .. } => *span,
+            | Expr::Closure { span, .. }
+            | Expr::AddrOf { span, .. }
+            | Expr::Deref { span, .. }
+            | Expr::Perform { span, .. }
+            | Expr::Handle { span, .. } => *span,
         }
     }
 }
@@ -139,6 +173,19 @@ pub enum Stmt {
         obj: String,
         index: Expr,
         value: Expr,
+        span: Span,
+    },
+    DerefAssign {
+        target: Expr,
+        value: Expr,
+        span: Span,
+    },
+    For {
+        var: String,
+        start: Expr,
+        end: Expr,
+        inclusive: bool,
+        body: Vec<Stmt>,
         span: Span,
     },
     If {

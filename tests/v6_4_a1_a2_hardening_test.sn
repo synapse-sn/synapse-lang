@@ -1,0 +1,165 @@
+// Synapse Lang v6.4.0 Track A (A-1 + A-2) 통합 회귀 테스트
+// 검증 항목:
+// 1. type Alias 치환 (파라미터, 반환형, &Alias, &mut Alias)
+// 2. `?` 전파 확장 (return f()?; / x = f()?; / 단독 f()?;)
+// 3. &arr[i] 및 &s.a.b 중첩 주소 계산 + 역참조 쓰기/읽기
+// 4. while/for 내부 island { break; / continue; } RAII 자동 해제 (0-leak)
+// 5. std.rand Fail-Closed OS CSPRNG (rng_os_u64_strict)
+use std.result;
+use std.rand;
+use std.island;
+
+type Score = i64;
+type Rate = f64;
+
+struct Inner {
+  tag: i64,
+  val: i64,
+}
+
+struct Outer {
+  id: i64,
+  inner: Inner,
+}
+
+fn add_scores(a: Score, b: Score) -> Score effects { pure } {
+  return a + b;
+}
+
+fn scale_rate(r: Rate, factor: Rate) -> Rate effects { pure } {
+  return r * factor;
+}
+
+fn bump_score(p: &mut Score, delta: Score) -> Score effects { mem } {
+  let cur = *p;
+  *p = cur + delta;
+  return *p;
+}
+
+fn read_score(p: &Score) -> Score effects { mem } {
+  return *p;
+}
+
+fn checked_nz(x: i64) -> i64 effects { mem } {
+  if x == 0 { return res_err(-42); }
+  return res_ok(x * 10);
+}
+
+fn try_assign_and_stmt(a: i64, b: i64) -> i64 effects { mem } {
+  let mut acc = 1;
+  acc = checked_nz(a)?;
+  checked_nz(b)?;
+  return res_ok(acc + b);
+}
+
+fn try_return_val(a: i64) -> i64 effects { mem } {
+  return checked_nz(a)?;
+}
+
+pub fn test_type_alias() -> i64 effects { mem } {
+  let mut s: Score = add_scores(17, 25);
+  if s != 42 { return 1; }
+  let r: Rate = scale_rate(1.5, 4.0);
+  if f64_to_i64(r * 10.0) != 60 { return 2; }
+  let after = bump_score(&mut s, 8);
+  let peek = read_score(&s);
+  if after != 50 || peek != 50 { return 3; }
+  return 0;
+}
+
+pub fn test_try_extended_positions() -> i64 effects { mem } {
+  let r1 = try_assign_and_stmt(3, 7);
+  let ok1 = res_is_ok(r1) != 0 && res_unwrap(r1) == 37;
+  res_free(r1);
+  if ok1 == 0 { return 1; }
+
+  let r2 = try_assign_and_stmt(3, 0);
+  let err2 = res_is_err(r2) != 0 && res_unwrap_err(r2) == -42;
+  res_free(r2);
+  if err2 == 0 { return 2; }
+
+  let r3 = try_assign_and_stmt(0, 5);
+  let err3 = res_is_err(r3) != 0 && res_unwrap_err(r3) == -42;
+  res_free(r3);
+  if err3 == 0 { return 3; }
+
+  let v_ok = try_return_val(6);
+  if v_ok != 60 { return 4; }
+
+  let r_ret_err = try_return_val(0);
+  let err4 = res_is_err(r_ret_err) != 0 && res_unwrap_err(r_ret_err) == -42;
+  res_free(r_ret_err);
+  if err4 == 0 { return 5; }
+  return 0;
+}
+
+pub fn test_addr_of_index_and_nested_field() -> i64 effects { mem } {
+  let arr = [10, 20, 30, 40];
+  let p = &mut arr[2];
+  if *p != 30 { return 1; }
+  *p = 333;
+  if arr[2] != 333 || arr[0] != 10 || arr[3] != 40 { return 2; }
+
+  let inn = Inner { tag: 9, val: 123 };
+  let out = Outer { id: 7, inner: inn };
+  let pf = &mut out.inner.val;
+  if *pf != 123 { return 3; }
+  *pf = 987;
+  if out.inner.val != 987 || out.inner.tag != 9 || out.id != 7 { return 4; }
+  mem_free(arr);
+  mem_free(inn);
+  mem_free(out);
+  return 0;
+}
+
+pub fn test_island_loop_break_continue_no_leak() -> i64 effects { mem } {
+  let mut i = 0;
+  let mut sum = 0;
+  while i < 6 {
+    island a {
+      let b = island_alloc(a, 32);
+      mem_set_i64(b, 0, i * 10);
+      if i == 1 {
+        i = i + 1;
+        continue;
+      }
+      sum = sum + mem_get_i64(b, 0);
+      if i == 4 {
+        break;
+      }
+    }
+    i = i + 1;
+  }
+  // i=0(0), i=1(skip), i=2(20), i=3(30), i=4(40 -> break) => sum=90
+  if sum != 90 { return 1; }
+  return 0;
+}
+
+pub fn test_csprng_strict() -> i64 effects { fs_read, ffi, mem } {
+  let b1 = mem_alloc(8);
+  let b2 = mem_alloc(8);
+  let ok1 = rng_os_u64_strict(b1);
+  let ok2 = rng_os_u64_strict(b2);
+  let v1 = mem_get_i64(b1, 0);
+  let v2 = mem_get_i64(b2, 0);
+  mem_free(b1);
+  mem_free(b2);
+  if ok1 != 1 || ok2 != 1 { return 1; }
+  if v1 == v2 && v1 == 0 { return 2; }
+  return 0;
+}
+
+fn main() -> i64 effects { io, fs_read, ffi, mem } {
+  let e1 = test_type_alias();
+  if e1 != 0 { print_i64(100 + e1); return 1; }
+  let e2 = test_try_extended_positions();
+  if e2 != 0 { print_i64(200 + e2); return 2; }
+  let e3 = test_addr_of_index_and_nested_field();
+  if e3 != 0 { print_i64(300 + e3); return 3; }
+  let e4 = test_island_loop_break_continue_no_leak();
+  if e4 != 0 { print_i64(400 + e4); return 4; }
+  let e5 = test_csprng_strict();
+  if e5 != 0 { print_i64(500 + e5); return 5; }
+  print_i64(6400);
+  return 0;
+}

@@ -1,7 +1,7 @@
-# Synapse Lang (`.sn` v5.5.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v6.4.0) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 5.5.0 (풀 프로덕션 0-Dep 크로스-OS 4-Way 고정점 셀프호스팅 `snc` v5.5.0 — `2.01 MB` · `941 fns | smt=0` · AOT+VM 완전 일치 · `OWN-ISLAND` 5계층 하이브리드 메모리 · RAII `provide`/`scope` · `race`/`timeout` · CEGAR 축소 PBT(`prop_*`) · `smtWitness` 구체 반례 JSON · `#[derive(Json, Cli, SqlRow)]` 4종 필드 · `std.algebra` 8종 · SNN v5.0/MDW v2/STDP 스트림 · Zero-WebView UI · RFC 8032 Ed25519 · 62개 표준 모듈)
-> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/SO) · AArch64(Linux ELF64 `arm64-linux` / macOS Apple Silicon 7-Cmd Mach-O `arm64-macos`) · WebAssembly SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
+> **버전**: 6.4.0 (풀 프로덕션 0-Dep 크로스-OS 4대 아키텍처 네이티브 셀프호스팅 `snc` v6.4.0 — `~2.07 MB` · `1,095 fns | smt=0` · Windows x64 / Linux x64 / Linux ARM64 / **macOS Apple Silicon 실기 2-Stage 고정점** · Algebraic Effects v2 + `fiber_sched_run` · `const fn`/`const_table` CTFE · `quick-specialize` · 4-Wide AVX/2-Wide SSE2/ARM64 NEON SLP · WASM Import/Table/`call_indirect`/배열/메서드/SIMD128 · `mem_freeze_ro` · DWARF v5 SLEB128/MSF 7.00 PDB/DAP · `sn-sec` 18-Rule Mach-O/PE/ELF/SARIF · `OWN-ISLAND` 5계층 하이브리드 메모리)
+> **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/RELRO-DYN/SO) · AArch64(Linux ELF64 `ET_DYN` PIE `arm64-linux` / macOS Apple Silicon 14-Cmd 16KB `__DATA`+`__bss` + 다중 페이지 SHA-256 CodeDirectory Mach-O `arm64-macos`) · WebAssembly 1.0 + Import/Table/Elem/`call_indirect` + SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
 
@@ -17,8 +17,9 @@
 | **표준 라이브러리 (`std/`)** | `std/handle.sn`, `std/ring.sn`, `std/sync.sn`, `std/env.sn`, `std/thread.sn`, `std/net.sn`, `std/async_rt.sn` | `#[cfg]` 통합 크로스플랫폼 `std/sync`·`env`·`thread`·`net`·`async_rt`(취소 안전 재귀 `fut_free`), 64-bit `GenHandle` & No-OOM `SlotPool`, 128B `CachePadded` Lock-Free MPMC `BoundedRing` & 비재귀 배압, IEEE 754-2008 정밀 `f64_min/max_precise`, 64-bit SplitMix64 인터리브드 `Map`, `try_get`/`try_pop` |
 | **Opaque 듀얼해시 캐시** | `snc_tcb_kernel.sn` + `snc_self.sn` | 엔트리 `body_sha256` + 의존 모듈 공개 `interface_sha256`(함수 본문 불투명) + 타깃 키(`b3:`) 증분 캐시 |
 | **세대-태그 안전 VM** | `selfhost/snc_vm.sn` | `.snb` v4(1024 로컬 슬롯, `ADD_LOC_IMM`/`ADD_LOC_LOC`/`BLT_LOC_LOC_JZ`/`BLE_LOC_LOC_JZ` 슈퍼인스트럭션), UAF/Double-Free/OOB/OOM/Leak 실시간 탐지, AI 샌드박스(`--sandbox`, `--max-steps`), REPL, NDJSON `vm-rpc` |
-| **WebAssembly 백엔드** | `selfhost/snc_wasm.sn` | 동적 `memory.grow` 선형 메모리, `let own`/`region`/`defer`, `f64_fma`, 단락 평가 `&&`/`||` |
-| **LSP 2.0 & 디버그 심볼** | `selfhost/snc_lsp.sn`, `snc_debug.sn` | 다중 문서 URI(문서당 1MB), `hover`/`definition`/`completion`/`documentSymbol`, `.sndbg.json` RVA 심볼라이저(`snc trace`) |
+| **WebAssembly 백엔드** | `selfhost/snc_wasm.sn` | Import 섹션(ID 2, `extern "wasm"`), `funcref` Table(ID 4)/Elem(ID 9) + `fn_addr`/`call_indirect(0x11)`, 배열 리터럴/인덱싱(`arr[i]`/`arr[i]=v`), `impl` 메서드 호출, Data 섹션(ID 11) 힙 메타 상시 초기화 & 쓰기 보호 가드, SIMD128 `f64x2`/`f32x4`, WASI Preview 2 WIT(`f64`/`f32`/`s64`) & ESM 바인드젠(`--emit-wit`) |
+| **대수적 이펙트 · CTFE · Quick-Specialize** | `snc_effects.sn`, `snc_ctfe.sn`, `std/effects.sn` | `effect`/`eff fn`/`perform`/`handle ... with ...`/`resume`/`resume_clone`/`abort`(16파라미터·8인자·`f64`/`Secret`/`Tainted` 보존, `E97`–`E99`) + 자동 이펙트 정합 파이버 스케줄러(`fiber_sched_step`/`fiber_sched_run`), 내장 VM 샌드박스 기반 `const fn`/`const_table` CTFE(`E100`–`E101`), 고차 `fn_addr` 상수 전문화(`quick-specialize`) |
+| **LSP 3.0 · DWARF v5 / PDB MSF 7.0 · DAP · `sn-sec`** | `snc_lsp.sn`, `snc_dwarf_pdb.sn`, `snc_debug.sn`, `snc_dap.sn`, `tools/sn_sec/` | 무오염 JSON-RPC 2.0 LSP 3.0(소유권 진단 포함), DWARF v5 SLEB128 라인 프로그램(`.dwarf`) + CodeView 매니페스트(`.cv.json`) + MSF 7.00 BlockMap 간접참조 `.pdb`, DAP 다중 64 브레이크포인트/`initialized`·`stopped` 이벤트/`next` step-over/라이브 로컬 `evaluate`, 0-Dep `sn-sec` 보안 스캐너(Mach-O W^X·PIE·CodeSig, PE ASLR/DEP, ELF, SARIF 2.1.0) |
 | **레퍼런스 TCB (`crates/`)** | `crates/sn-core`, `sn-mir`, `sn-verify` | 순수 Rust `std` 독립 검증 레퍼런스 커널 (`verdict.assumptions.json` 규격 호환) |
 
 ---
@@ -34,12 +35,20 @@
   - `Secret<T>`: 기밀 값. 출력/로그 싱크 유출 시 컴파일 차단 (`E82`, `SN-SECRET-001`).
   - `Trusted<T>`: 검증·정제 완료 값.
 
-### 2.2 정적 건전성 규칙
+### 2.2 정적 건전성 규칙 및 에러 코드 (`E11`–`E101`)
+- `E11` / `E12`: 미종료 블록 주석(`/*`) 및 미종료 문자열 리터럴(`"`) 렉서 오류 차단.
 - `E45` (`SN-MUT-001`): 불변 `let` 바인딩 및 파라미터 대입 차단.
-- `E47` (`SN-EFF-001`): 미선언 효과(`io`, `fs_read`, `fs_write`, `shell`, `ffi`, `mem`) 호출 차단.
+- `E47` (`SN-EFF-001`): 미선언 효과(`io`, `fs_read`, `fs_write`, `shell`, `ffi`, `mem`, `gc`) 호출 차단.
+- `E48` / `E79` (`SN-OWN-001` / `SN-LIFE-001`): 이동 후 사용(Use-After-Move) 및 지역 변수 댕글링 참조 반환 차단.
 - `E49` (`SN-TYPE-001`): `f64`/`f32`/`struct`/`enum` 정적 타입 불일치 차단.
+- `E74` (`SN-TRY-001`): 미지원 표현식 위치의 후위 `?` 연산자 차단 (`let v = e?;`, `v = e?;`, `return e?;`, 단독 `e?;` 지원).
+- `E75` / `E76` / `E77`: `#[never_panics]`, `#[total]`, `prove { ... }` 정적 검증 실패 차단.
+- `E81` / `E82` (`SN-SEC-001` / `SN-SEC-002`): `Tainted<T>`·`Secret<T>` 및 컨테이너/참조/대입 패스트패스 경유 오염·기밀 유출 차단.
 - `E83` (`SN-MATCH-001`): `enum` `match` 배리언트 누락 차단 (`_` 와일드카드 또는 전수 분기 필수).
-- `E87` (`SN-ASYNC-001`): `async fn` 내부에서 `&x`/`&mut x` 참조를 `.await` 경계 너머 유지하는 비안전 차용 차단.
+- `E86` / `E87` / `E88` / `E89`: `--forbid-unsafe`, `.await` 경계 참조 차용, `Secret` 상수-시간 위반(분기/나눗셈/인덱스), 계층 락 데드락 역전 차단.
+- `E91` / `E92` / `E94`: 동결 아일랜드 변이(`mem_freeze_ro` 런타임 트랩 `115` 포함), `gc` 이펙트 누락, `@fbip` 동적 할당 위반 차단.
+- `E97` / `E98` / `E99`: 미처리 대수적 이펙트, `perform` 경계 차용, 선형 컨티뉴에이션 `k` 이중 `resume` 차단.
+- `E100` / `E101`: `const fn` 비순수 연산 및 CTFE 샌드박스 트랩/한도 초과 차단.
 
 ---
 
@@ -88,14 +97,14 @@ snc verify <file.sn> --strict --emit-verdict verdict.assumptions.json
 
 ---
 
-## 6. 선언 단위 Opaque 듀얼해시 증분 캐시
+## 6. 선언 단위 Opaque 듀얼해시 증분 캐시 (`b6`)
 
-`snc check`는 `.sn_self_check.cache`에 다음 키를 저장한다:
+`snc check` 및 `snc build --incremental`은 `.snc_cache/`에 길이-프레이밍 `b6` 키를 저장한다:
 ```
-v2:<entry_body_sha256>:<deps_opaque_interface_sha256>:<strict>:<entry_path>
+b6:<len>:<entry_body_sha256>:<len>:<deps_opaque_interface_sha256>:<strict>:<forbid_unsafe>:<debug>:<target>:<entry_path>
 ```
-- 의존 모듈의 **비공개 함수 본문(`{ ... }`)·주석·공백만 변경**되면 `deps_opaque_interface_sha256`이 불변이므로 호출자는 즉시 캐시 히트(`[snc check][cache] HIT`)한다.
-- 의존 모듈의 `pub fn` 시그니처, `requires`/`ensures`/`effects`, `struct`/`enum`/`trait`/`extern`/`policy`/`wire` 선언이 변경되면 즉시 무효화되어 재검사한다.
+- 의존 모듈의 **비공개 함수 본문(`{ ... }`)·주석·공백만 변경**되면 `deps_opaque_interface_sha256`이 불변이므로 호출자는 즉시 캐시 히트(`[snc check][cache:b6] HIT`)한다.
+- 의존 모듈의 `pub fn` 시그니처, `requires`/`ensures`/`effects`, `struct`/`enum`/`trait`/`impl`/`extern`/`policy`/`wire` 선언 또는 `--forbid-unsafe`/`--debug` 플래그가 변경되면 즉시 무효화되어 재검사·재컴파일한다.
 
 ---
 
@@ -107,7 +116,7 @@ v2:<entry_body_sha256>:<deps_opaque_interface_sha256>:<strict>:<entry_path>
 
 ---
 
-## 8. CLI 레퍼런스 (`snc v5.5.0`)
+## 8. CLI 레퍼런스 (`snc v6.4.0`)
 
 ```bash
 snc build <in.sn> [--release|-O3|-O1|-O0] [--cpu avx2|sse2] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--trace <file.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]

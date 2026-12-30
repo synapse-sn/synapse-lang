@@ -160,7 +160,26 @@ impl Parser {
 
             let is_pub = self.eat(&TokenKind::Pub);
 
+            if self.eat(&TokenKind::Effect) {
+                let _ = self.expect_ident()?;
+                self.expect(&TokenKind::LBrace, "{")?;
+                let mut depth = 1i32;
+                while depth > 0 && !self.check(&TokenKind::Eof) {
+                    if self.eat(&TokenKind::LBrace) { depth += 1; }
+                    else if self.eat(&TokenKind::RBrace) { depth -= 1; }
+                    else { self.advance(); }
+                }
+                continue;
+            }
+
             if self.eat(&TokenKind::Const) {
+                if self.eat(&TokenKind::Fn) {
+                    let mut f = self.parse_fn(is_pub)?;
+                    f.is_never_panics = is_never_panics;
+                    f.is_total = is_total;
+                    prog.functions.push(f);
+                    continue;
+                }
                 let (name, span) = self.expect_ident()?;
                 if self.eat(&TokenKind::Colon) {
                     let _ = self.parse_type()?;
@@ -169,6 +188,15 @@ impl Parser {
                 let value = self.parse_expr()?;
                 self.expect(&TokenKind::Semi, ";")?;
                 prog.consts.push(ConstDecl { name, value, span });
+                continue;
+            }
+
+            if self.eat(&TokenKind::Eff) {
+                self.expect(&TokenKind::Fn, "fn")?;
+                let mut f = self.parse_fn(is_pub)?;
+                f.is_never_panics = is_never_panics;
+                f.is_total = is_total;
+                prog.functions.push(f);
                 continue;
             }
 
@@ -300,6 +328,32 @@ impl Parser {
     }
 
     fn parse_type_inner(&mut self) -> Result<TypeRef, Diagnostic> {
+        if self.eat(&TokenKind::Amp) {
+            let is_mut = self.eat(&TokenKind::Mut);
+            let inner = self.parse_type()?;
+            let prefix = if is_mut { "&mut " } else { "&" };
+            return Ok(TypeRef {
+                name: format!("{}{}", prefix, inner.name),
+                security: inner.security,
+            });
+        }
+        if self.eat(&TokenKind::LBracket) {
+            let elem = self.parse_type()?;
+            let mut size_str = String::new();
+            if self.eat(&TokenKind::Semi) {
+                if let TokenKind::Int(n) = self.peek().kind {
+                    size_str = format!("; {}", n);
+                    self.advance();
+                } else {
+                    let _ = self.parse_expr()?;
+                }
+            }
+            self.expect(&TokenKind::RBracket, "]")?;
+            return Ok(TypeRef {
+                name: format!("[{}{}]", elem.name, size_str),
+                security: elem.security,
+            });
+        }
         let (base, _) = self.expect_ident()?;
         let mut security = SecurityTag::Plain;
         let mut name = base.clone();
@@ -460,6 +514,21 @@ impl Parser {
             return self.parse_if_stmt(span);
         }
 
+        if self.eat(&TokenKind::For) {
+            let (var, _) = self.expect_ident()?;
+            self.expect(&TokenKind::In, "in")?;
+            let start = self.parse_expr()?;
+            let inclusive = if self.eat(&TokenKind::DotDotEq) {
+                true
+            } else {
+                self.expect(&TokenKind::DotDot, "..")?;
+                false
+            };
+            let end = self.parse_expr()?;
+            let body = self.parse_block()?;
+            return Ok(Stmt::For { var, start, end, inclusive, body, span });
+        }
+
         if self.eat(&TokenKind::While) {
             let cond = self.parse_expr()?;
             let mut invariant = None;
@@ -553,6 +622,20 @@ impl Parser {
             let value = self.parse_expr()?;
             self.expect(&TokenKind::Semi, ";")?;
             return Ok(Stmt::Return { value: Some(value), span });
+        }
+
+        // Deref assignment: `*expr = value;`
+        if self.check(&TokenKind::Star) {
+            let save = self.pos;
+            self.advance();
+            if let Ok(target) = self.parse_unary() {
+                if self.eat(&TokenKind::Eq) {
+                    let value = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi, ";")?;
+                    return Ok(Stmt::DerefAssign { target, value, span });
+                }
+            }
+            self.pos = save;
         }
 
         // Assignment lookahead: `ident = expr;`, `ident.field = expr;`, `ident[idx] = expr;`
@@ -983,6 +1066,18 @@ impl Parser {
             let operand = res?;
             return Ok(Expr::Unary { op: UnaryOp::Not, operand: Box::new(operand), span });
         }
+        if self.eat(&TokenKind::Amp) {
+            let mutable = self.eat(&TokenKind::Mut);
+            let (name, _) = self.expect_ident()?;
+            return Ok(Expr::AddrOf { name, mutable, span });
+        }
+        if self.eat(&TokenKind::Star) {
+            self.enter_depth(span)?;
+            let res = self.parse_unary();
+            self.leave_depth();
+            let operand = res?;
+            return Ok(Expr::Deref { operand: Box::new(operand), span });
+        }
         self.parse_postfix()
     }
 
@@ -1086,6 +1181,57 @@ impl Parser {
             TokenKind::If => {
                 self.advance();
                 self.parse_if_expr(t.span)
+            }
+            TokenKind::Perform => {
+                self.advance();
+                let (effect, _) = self.expect_ident()?;
+                self.expect(&TokenKind::ColonColon, "::")?;
+                let (op, _) = self.expect_ident()?;
+                self.expect(&TokenKind::LParen, "(")?;
+                let args = self.parse_arg_list()?;
+                Ok(Expr::Perform { effect, op, args, span: t.span })
+            }
+            TokenKind::Handle => {
+                self.advance();
+                let body = self.parse_block()?;
+                self.expect(&TokenKind::With, "with")?;
+                self.expect(&TokenKind::LBrace, "{")?;
+                let mut arms = Vec::new();
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    let arm_span = self.peek().span;
+                    let (effect, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::ColonColon, "::")?;
+                    let (op, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::LParen, "(")?;
+                    let mut all_params = Vec::new();
+                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                        let (pn, _) = self.expect_ident()?;
+                        all_params.push(pn);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, ")")?;
+                    let cont_name = all_params.pop().unwrap_or_else(|| "k".to_string());
+                    self.expect(&TokenKind::FatArrow, "=>")?;
+                    let arm_body = if self.check(&TokenKind::LBrace) {
+                        self.parse_block()?
+                    } else {
+                        let e = self.parse_expr()?;
+                        vec![Stmt::ExprStmt { expr: e, span: arm_span }]
+                    };
+                    self.eat(&TokenKind::Comma);
+                    arms.push(HandleArm {
+                        effect,
+                        op,
+                        arg_names: all_params,
+                        cont_name,
+                        body: arm_body,
+                        span: arm_span,
+                    });
+                }
+                self.expect(&TokenKind::RBrace, "}")?;
+                Ok(Expr::Handle { body, arms, span: t.span })
             }
             TokenKind::Pipe | TokenKind::PipePipe => {
                 let mut params = Vec::new();

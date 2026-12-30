@@ -18,6 +18,8 @@ extern "C" from "libc.so.6" {
   fn net_lc_send(fd: i64, buf: i64, len: i64, flags: i64) -> i64 as "send";
   fn net_lc_recv(fd: i64, buf: i64, len: i64, flags: i64) -> i64 as "recv";
   fn net_lc_close(fd: i64) -> i64 as "close";
+  fn net_lc_getaddrinfo(node: i64, service: i64, hints: i64, res: i64) -> i64 as "getaddrinfo";
+  fn net_lc_freeaddrinfo(res: i64) -> i64 as "freeaddrinfo";
 }
 
 pub fn net_sext_i32(v: i64) -> i64 effects { pure } {
@@ -388,24 +390,195 @@ pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } { return -1; }
+pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } {
+  if host_cstr == 0 || out_4bytes == 0 { return -1; }
+  // Linux x86-64 struct addrinfo (48B): ai_family(off 4)=AF_INET(2), ai_socktype(off 8)=SOCK_STREAM(1), ai_addr(off 24 = idx 3)
+  let hints = mem_alloc(64);
+  let res_box = mem_alloc(16);
+  if hints == 0 || res_box == 0 {
+    if hints != 0 { mem_free(hints); }
+    if res_box != 0 { mem_free(res_box); }
+    return -1;
+  }
+  mem_set_u8(hints, 4, 2);
+  mem_set_u8(hints, 8, 1);
+  let rc = net_sext_i32(net_lc_getaddrinfo(host_cstr, 0, hints, res_box));
+  mem_free(hints);
+  if rc != 0 { mem_free(res_box); return -2; }
+  let ai = mem_get_i64(res_box, 0);
+  mem_free(res_box);
+  if ai == 0 { return -3; }
+  let sa = mem_get_i64(ai, 3);
+  if sa == 0 { net_lc_freeaddrinfo(ai); return -4; }
+  mem_set_u8(out_4bytes, 0, mem_get_u8(sa, 4));
+  mem_set_u8(out_4bytes, 1, mem_get_u8(sa, 5));
+  mem_set_u8(out_4bytes, 2, mem_get_u8(sa, 6));
+  mem_set_u8(out_4bytes, 3, mem_get_u8(sa, 7));
+  net_lc_freeaddrinfo(ai);
+  return 0;
+}
 
-// ===================== 정적 ELF64 / WASM / macOS 안전 폴백 =====================
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+// ===================== macOS BSD 소켓 (libSystem.B.dylib 런타임 로드 + sin_len=16) =====================
+#[cfg(target_os = "macos")]
+fn net_mac_lib() -> i64 effects { ffi, mem } {
+  return dll_open("/usr/lib/libSystem.B.dylib");
+}
+
+#[cfg(target_os = "macos")]
+fn net_mac_make_addr(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { mem } {
+  let addr = mem_alloc(16);
+  if addr == 0 { return 0; }
+  mem_set_u8(addr, 0, 16); // BSD sin_len = 16
+  mem_set_u8(addr, 1, 2);  // AF_INET = 2
+  mem_set_u8(addr, 2, shr(port, 8));
+  mem_set_u8(addr, 3, bit_and(port, 255));
+  mem_set_u8(addr, 4, a); mem_set_u8(addr, 5, b); mem_set_u8(addr, 6, c); mem_set_u8(addr, 7, d);
+  return addr;
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_init() -> i64 effects { ffi, mem } {
+  if net_mac_lib() != 0 { return 0; }
+  return -1;
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_cleanup() -> i64 effects { ffi, mem } { return 0; }
+
+#[cfg(target_os = "macos")]
+pub fn net_close(sock: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp = dll_sym(h, "close");
+  if fp == 0 { return -1; }
+  return net_sext_i32(dll_call1(fp, sock));
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp_s = dll_sym(h, "socket");
+  let fp_c = dll_sym(h, "connect");
+  if fp_s == 0 || fp_c == 0 { return -1; }
+  let fd = net_sext_i32(dll_call3(fp_s, 2, 1, 6));
+  if fd < 0 { return -1; }
+  let addr = net_mac_make_addr(a, b, c, d, port);
+  if addr == 0 { net_close(fd); return -1; }
+  let rc = net_sext_i32(dll_call3(fp_c, fd, addr, 16));
+  mem_free(addr);
+  if rc != 0 { net_close(fd); return -1; }
+  return fd;
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 || buf == 0 || len <= 0 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp = dll_sym(h, "send");
+  if fp == 0 { return -1; }
+  return dll_call4(fp, sock, buf, len, 0);
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if sock < 0 || buf == 0 || max_len <= 0 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp = dll_sym(h, "recv");
+  if fp == 0 { return -1; }
+  return dll_call4(fp, sock, buf, max_len, 0);
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } {
+  if port < 1 || port > 65535 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp_s = dll_sym(h, "socket");
+  let fp_so = dll_sym(h, "setsockopt");
+  let fp_b = dll_sym(h, "bind");
+  let fp_l = dll_sym(h, "listen");
+  if fp_s == 0 || fp_b == 0 || fp_l == 0 { return -1; }
+  let fd = net_sext_i32(dll_call3(fp_s, 2, 1, 6));
+  if fd < 0 { return -1; }
+  if fp_so != 0 {
+    let opt = mem_alloc(8);
+    if opt != 0 { mem_set_u8(opt, 0, 1); dll_call5(fp_so, fd, 0xFFFF, 4, opt, 4); mem_free(opt); }
+  }
+  let addr = net_mac_make_addr(a, b, c, d, port);
+  if addr == 0 { net_close(fd); return -1; }
+  let brc = net_sext_i32(dll_call3(fp_b, fd, addr, 16));
+  mem_free(addr);
+  if brc != 0 { net_close(fd); return -1; }
+  let mut bl = backlog; if bl <= 0 { bl = 16; }
+  if net_sext_i32(dll_call2(fp_l, fd, bl)) != 0 { net_close(fd); return -1; }
+  return fd;
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } {
+  if listen_sock < 0 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp = dll_sym(h, "accept");
+  if fp == 0 { return -1; }
+  return net_sext_i32(dll_call3(fp, listen_sock, 0, 0));
+}
+
+#[cfg(target_os = "macos")]
+pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } {
+  if host_cstr == 0 || out_4bytes == 0 { return -1; }
+  let h = net_mac_lib();
+  if h == 0 { return -1; }
+  let fp_g = dll_sym(h, "getaddrinfo");
+  let fp_f = dll_sym(h, "freeaddrinfo");
+  if fp_g == 0 || fp_f == 0 { return -1; }
+  let hints = mem_alloc(64);
+  let res_box = mem_alloc(16);
+  if hints == 0 || res_box == 0 {
+    if hints != 0 { mem_free(hints); }
+    if res_box != 0 { mem_free(res_box); }
+    return -1;
+  }
+  mem_set_u8(hints, 4, 2);
+  mem_set_u8(hints, 8, 1);
+  let rc = net_sext_i32(dll_call4(fp_g, host_cstr, 0, hints, res_box));
+  mem_free(hints);
+  if rc != 0 { mem_free(res_box); return -2; }
+  let ai = mem_get_i64(res_box, 0);
+  mem_free(res_box);
+  if ai == 0 { return -3; }
+  // macOS struct addrinfo (48B): ai_addr at offset 32 (idx 4)
+  let sa = mem_get_i64(ai, 4);
+  if sa == 0 { dll_call1(fp_f, ai); return -4; }
+  mem_set_u8(out_4bytes, 0, mem_get_u8(sa, 4));
+  mem_set_u8(out_4bytes, 1, mem_get_u8(sa, 5));
+  mem_set_u8(out_4bytes, 2, mem_get_u8(sa, 6));
+  mem_set_u8(out_4bytes, 3, mem_get_u8(sa, 7));
+  dll_call1(fp_f, ai);
+  return 0;
+}
+
+// ===================== 정적 ELF64 / WASM 안전 폴백 =====================
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_init() -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_cleanup() -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_send(sock: i64, buf: i64, len: i64) -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_recv(sock: i64, buf: i64, max_len: i64) -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_close(sock: i64) -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_tcp_listen_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64) -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_tcp_accept(listen_sock: i64) -> i64 effects { ffi, mem } { return -1; }
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn net_dns_resolve_ipv4(host_cstr: i64, out_4bytes: i64) -> i64 effects { ffi, mem } { return -1; }

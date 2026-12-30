@@ -1033,7 +1033,10 @@ fn emit_string_pool(c: i64) -> i64 effects { mem } {
 }
 
 fn is_safe_ext_dll_slice(c: i64, s: i64, p: i64, l: i64) -> i64 effects { mem } {
-  if l < 5 || l > 128 { return 0; }
+  let om_e = cget(c, 56);
+  let mut min_l = 5;
+  if om_e == 4 { min_l = 1; }
+  if l < min_l || l > 128 { return 0; }
   let mut i = 0;
   while i < l {
     let ch = ch_at(s, p + i);
@@ -1041,8 +1044,9 @@ fn is_safe_ext_dll_slice(c: i64, s: i64, p: i64, l: i64) -> i64 effects { mem } 
     if i + 1 < l && ch == '.' && ch_at(s, p + i + 1) == '.' { return 0; }
     i = i + 1;
   }
-  if cget(c, 56) == 3 {
-    // Linux .so / .so.<ver> 허용
+  if om_e == 4 { return 1; } // WASM 호스트/WASI Import 모듈명 허용 (예: "env", "wasi_snapshot_preview1")
+  if om_e == 3 || om_e == 6 {
+    // Linux .so / .so.<ver> 허용 (elf64-dyn / elf64-so)
     let mut j = 0;
     while j + 2 < l {
       if ch_at(s, p + j) == '.' && ch_at(s, p + j + 1) == 's' && ch_at(s, p + j + 2) == 'o' {
@@ -1432,6 +1436,18 @@ fn emit_region_alloc_inline(c: i64) -> i64 effects { mem } {
 
 // ===================== 표현식 & 문장 재귀 하강 코드젠 =====================
 
+fn check_arg_sec_tag(c: i64, asec: i64, esec: i64, is_san_fn: i64) -> i64 effects { mem } {
+  if (asec == 1 || asec == 4) && esec != 1 && esec != 4 && is_san_fn == 0 {
+    fail_err(c, 81);
+    return 1;
+  }
+  if (asec == 2 || asec == 5) && esec != 2 && esec != 5 {
+    fail_err(c, 82);
+    return 1;
+  }
+  return 0;
+}
+
 fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) -> i64 effects { mem } {
   require_eff_mask(c, mem_get_i64(cget(c, 60), fidx));
   if cget(c, 30) != 0 { return 0; }
@@ -1468,7 +1484,7 @@ fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) 
       }
       let e_psec0 = mem_get_i64(cget(c, 131), fidx * 16);
       if types_compat(e_pty0, cget(c, 92)) == 0 { fail_err(c, 49); return 0; }
-      if cget(c, 134) == 1 && e_psec0 != 1 && is_san_fn == 0 { fail_err(c, 81); return 0; }
+      if check_arg_sec_tag(c, cget(c, 134), e_psec0, is_san_fn) != 0 { return 0; }
       expect_sym(c, ')');
       e_mov_rr(c, 1, 0);
       e_call(c, target);
@@ -1486,8 +1502,8 @@ fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) 
       if argc < 8 && bit_and(gmask, shl(1, argc)) != 0 {
         if inst_ty >= 0 { e_pty = inst_ty; } else { inst_ty = cget(c, 92); }
       }
-      if types_compat(e_pty, cget(c, 92)) == 0 { fail_err(c, 49); return 0; }
-      if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 16 + argc) != 1 && is_san_fn == 0 { fail_err(c, 81); return 0; }
+      if types_compat(e_pty, cget(c, 92)) == 0 { mem_free(disps); fail_err(c, 49); return 0; }
+      if check_arg_sec_tag(c, cget(c, 134), mem_get_i64(cget(c, 131), fidx * 16 + argc), is_san_fn) != 0 { mem_free(disps); return 0; }
     }
     mem_set_i64(disps, argc, push_tmp(c, 0));
     argc = argc + 1;
@@ -1500,8 +1516,8 @@ fn emit_user_fn_call_gen(c: i64, np: i64, nl: i64, fidx: i64, explicit_ty: i64) 
         if argc < 8 && bit_and(gmask, shl(1, argc)) != 0 {
           if inst_ty >= 0 { e_pty = inst_ty; } else { inst_ty = cget(c, 92); }
         }
-        if types_compat(e_pty, cget(c, 92)) == 0 { fail_err(c, 49); return 0; }
-        if cget(c, 134) == 1 && mem_get_i64(cget(c, 131), fidx * 16 + argc) != 1 && is_san_fn == 0 { fail_err(c, 81); return 0; }
+        if types_compat(e_pty, cget(c, 92)) == 0 { mem_free(disps); fail_err(c, 49); return 0; }
+        if check_arg_sec_tag(c, cget(c, 134), mem_get_i64(cget(c, 131), fidx * 16 + argc), is_san_fn) != 0 { mem_free(disps); return 0; }
       }
       mem_set_i64(disps, argc, push_tmp(c, 0));
       argc = argc + 1;
@@ -1983,7 +1999,7 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
         }
         expect_sym(c, ')');
         cset(c, 134, 0);
-        if cget(c, 56) == 3 {
+        if cget(c, 56) == 2 || cget(c, 56) == 3 || cget(c, 56) == 6 {
           let mut j = 0;
           while j < n_args {
             let dp = mem_get_i64(disps, j);
@@ -2012,6 +2028,7 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
             j = j + 1;
           }
         }
+        mem_free(disps);
         e_mov_rm_rbp(c, 10, d_fn);
         cset(c, 28, cget(c, 28) - (1 + n_args));
         return e_call_r(c, 10);
@@ -2039,9 +2056,13 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
           e_movq_xmm_arg(c, j);
           j = j + 1;
         }
+        mem_free(disps);
+        let om_f = cget(c, 56);
+        if om_f == 2 || om_f == 3 || om_f == 6 { e_mov_ri32(c, 0, n_args); }
         e_mov_rm_rbp(c, 10, d_fn);
         cset(c, 28, cget(c, 28) - (1 + n_args));
         e_call_r(c, 10);
+        cset(c, 92, 1);
         return e_movq_rax_xmm0(c);
       }
       if bid == 53 { // fn_addr(callback_fn) -> RIP-relative PIC 함수 포인터
@@ -2195,27 +2216,21 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
         } else {
           if eargc != earity { fail_err(c, 44); return 0; }
         }
-        if cget(c, 56) == 3 {
-          // Linux System V AMD64 ABI (정수: rdi,rsi,rdx,rcx,r8,r9 / 실수: xmm0..3)
+        if cget(c, 56) == 3 || cget(c, 56) == 6 {
+          // Linux System V AMD64 ABI (정수: rdi,rsi,rdx,rcx,r8,r9 / 실수: xmm0..7)
           let mut g_i = 0;
           let mut x_i = 0;
           let mut ej = 0;
           while ej < eargc {
             let dp = mem_get_i64(edisps, ej);
-            let is_f64a = (ej < 4 && bit_and(f64m, shl(1, ej)) != 0) || (is_var != 0 && mem_get_i64(etys, ej) == 1);
-            let is_f32a = (ej < 4 && bit_and(f64m, shl(1, 4 + ej)) != 0);
-            if (is_f64a || is_f32a) && x_i < 4 {
+            let mut is_f64a = (ej < 4 && bit_and(f64m, shl(1, ej)) != 0) || (ej >= 4 && ej < 8 && bit_and(f64m, shl(1, 4 + ej)) != 0) || (is_var != 0 && mem_get_i64(etys, ej) == 1);
+            let is_f32a = (ej < 4 && bit_and(f64m, shl(1, 4 + ej)) != 0) || (ej >= 4 && ej < 8 && bit_and(f64m, shl(1, 8 + ej)) != 0);
+            if (is_f64a || is_f32a) && x_i < 8 {
               e_mov_rm_rbp(c, 0, dp);
               if is_f64a {
-                if x_i == 0 { e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0); }
-                else if x_i == 1 { e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC8); }
-                else if x_i == 2 { e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD0); }
-                else { e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xD8); }
+                e4(c, 0x66, 0x48, 0x0F, 0x6E); e1(c, 0xC0 + x_i * 8);
               } else {
-                if x_i == 0 { e4(c, 0x66, 0x0F, 0x6E, 0xC0); }
-                else if x_i == 1 { e4(c, 0x66, 0x0F, 0x6E, 0xC8); }
-                else if x_i == 2 { e4(c, 0x66, 0x0F, 0x6E, 0xD0); }
-                else { e4(c, 0x66, 0x0F, 0x6E, 0xD8); }
+                e4(c, 0x66, 0x0F, 0x6E, 0xC0 + x_i * 8);
               }
               x_i = x_i + 1;
             } else {
@@ -2434,7 +2449,7 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
     e_test_rr(c, 0, 0);
     return e_setcc_rax(c, 0x4);
   }
-  // & [mut] s.field (필드 슬롯 주소) 또는 & [mut] x (스칼라 로컬 스택 슬롯 주소)
+  // & [mut] s.field[.sub] / & [mut] arr[idx] / & [mut] x (스택 슬롯 주소)
   if is_sym(c, '&') {
     adv(c);
     if is_kw(c, "mut") { adv(c); }
@@ -2442,18 +2457,43 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
     if cur_k(c) == 2 && tk_kind(c, ti_b + 1) == 4 && tk_val(c, ti_b + 1) == '.' && tk_kind(c, ti_b + 2) == 2 {
       let lidx = find_loc_idx(c, cur_p(c), cur_l(c));
       if lidx >= 0 {
-        let bty = mem_get_i64(cget(c, 90), lidx);
-        let sid = bty - 100;
-        if sid >= 0 && sid < cget(c, 97) {
-          adv(c); adv(c);
-          let fidx = find_struct_field(c, sid, cur_p(c), cur_l(c));
-          if fidx < 0 { fail_err(c, 41); return 0; }
+        let mut cur_sid = mem_get_i64(cget(c, 90), lidx) - 100;
+        if cur_sid >= 0 && cur_sid < cget(c, 97) {
           adv(c);
           load_loc(c, 0, lidx);
-          if fidx > 0 { e_add_ri32(c, 0, fidx * 8); }
+          while is_sym(c, '.') {
+            adv(c);
+            let fidx = find_struct_field(c, cur_sid, cur_p(c), cur_l(c));
+            if fidx < 0 { fail_err(c, 41); return 0; }
+            let fty = struct_field_ty(c, cur_sid, fidx);
+            adv(c);
+            if is_sym(c, '.') && fty >= 100 && fty < 200 {
+              if fidx == 0 { e3(c, 0x48, 0x8B, 0x00); }
+              else { e4(c, 0x48, 0x8B, 0x80, bit_and(fidx * 8, 255)); e1(c, bit_and(shr(fidx * 8, 8), 255)); e1(c, 0); e1(c, 0); }
+              cur_sid = fty - 100;
+            } else {
+              if fidx > 0 { e_add_ri32(c, 0, fidx * 8); }
+            }
+          }
           cset(c, 92, 0);
           return 0;
         }
+      }
+    }
+    if cur_k(c) == 2 && tk_kind(c, ti_b + 1) == 4 && tk_val(c, ti_b + 1) == '[' {
+      let lidx_ar = find_loc_idx(c, cur_p(c), cur_l(c));
+      if lidx_ar >= 0 {
+        adv(c); adv(c); // ident '['
+        parse_expr(c);
+        expect_sym(c, ']');
+        let d_ai = push_tmp(c, 0);
+        load_loc(c, 0, lidx_ar);
+        e_mov_rm_rbp(c, 1, d_ai);
+        e4(c, 0x48, 0x8D, 0x04, 0xC8); // lea rax, [rax + rcx*8]
+        cset(c, 28, cget(c, 28) - 1);
+        cset(c, 92, 0);
+        cset(c, 134, mem_get_i64(cget(c, 133), lidx_ar));
+        return 0;
       }
     }
     if cur_k(c) == 2 {
@@ -2494,7 +2534,7 @@ fn parse_unary(c: i64) -> i64 effects { mem } {
     return load_loc(c, 0, mlidx);
   }
   parse_postfix(c);
-  if is_sym(c, '?') { adv(c); }
+  if is_sym(c, '?') { fail_err(c, 74); return 0; }
   return 0;
 }
 
@@ -3689,6 +3729,8 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
       let aop = tk_val(c, ti + 3);
       cset(c, 7, ti + 4);
       parse_expr(c);
+      let msec_fp2 = merge_sec(mem_get_i64(cget(c, 133), lidx), cget(c, 134));
+      mem_set_i64(cget(c, 133), lidx, msec_fp2);
       expect_sym(c, ';');
       if aop == '+' { return e_add_rr(c, lreg, 0); }
       return e_sub_rr(c, lreg, 0);
@@ -3701,6 +3743,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
        && (tk_val(c, ti + 3) == '+' || tk_val(c, ti + 3) == '-')
        && can_direct_accum_chain(c, ti + 4, np, nl) != 0
     {
+      let mut chain_sec = mem_get_i64(cget(c, 133), lidx);
       cset(c, 7, ti + 3);
       while is_sym(c, '+') || is_sym(c, '-') {
         let aop = cur_v(c);
@@ -3713,6 +3756,8 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
           if !is_post {
             let rr = loc_reg_at(c, cur_p(c), cur_l(c));
             if rr >= 0 {
+              let rlidx = find_loc_idx(c, cur_p(c), cur_l(c));
+              if rlidx >= 0 { chain_sec = merge_sec(chain_sec, mem_get_i64(cget(c, 133), rlidx)); }
               adv(c);
               if aop == '+' { e_add_rr(c, lreg, rr); } else { e_sub_rr(c, lreg, rr); }
               ddone = 1;
@@ -3732,9 +3777,11 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
         }
         if ddone == 0 {
           parse_mul(c);
+          chain_sec = merge_sec(chain_sec, cget(c, 134));
           if aop == '+' { e_add_rr(c, lreg, 0); } else { e_sub_rr(c, lreg, 0); }
         }
       }
+      mem_set_i64(cget(c, 133), lidx, chain_sec);
       expect_sym(c, ';');
       return 0;
     }
@@ -3924,10 +3971,12 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
             } else {
               adv(c);
               if is_sym(c, ':') { adv(c); }
-              if is_kw(c, "f64") && earity < 4 {
-                ef64 = bit_or(ef64, shl(1, earity));
-              } else if is_kw(c, "f32") && earity < 4 {
-                ef64 = bit_or(ef64, shl(1, 4 + earity));
+              if is_kw(c, "f64") && earity < 8 {
+                if earity < 4 { ef64 = bit_or(ef64, shl(1, earity)); }
+                else { ef64 = bit_or(ef64, shl(1, 4 + earity)); }
+              } else if is_kw(c, "f32") && earity < 8 {
+                if earity < 4 { ef64 = bit_or(ef64, shl(1, 4 + earity)); }
+                else { ef64 = bit_or(ef64, shl(1, 8 + earity)); }
               }
               skip_type(c);
               earity = earity + 1;
@@ -4499,6 +4548,8 @@ fn say_ok_file(tag_kind: i64, out_p: i64, sz: i64, ms: i64) -> i64 effects { io,
 
 fn err_code_desc(code: i64) -> i64 effects { mem } {
   if code == 10 { return "token buffer overflow"; }
+  if code == 11 { return "unterminated block comment /*"; }
+  if code == 12 { return "unterminated string literal"; }
   if code == 20 { return "unexpected token (syntax error)"; }
   if code == 30 { return "symbol table capacity exceeded"; }
   if code == 31 { return "local variable limit exceeded"; }
@@ -4513,6 +4564,7 @@ fn err_code_desc(code: i64) -> i64 effects { mem } {
   if code == 48 { return "SN-OWN-001: use after move or drop"; }
   if code == 49 { return "SN-TYPE-001: static type mismatch"; }
   if code == 50 { return "unresolved codegen label"; }
+  if code == 74 { return "SN-TRY-001: unsupported '?' propagation position"; }
   if code == 66 { return "invalid extern library declaration"; }
   if code == 67 { return "extern function limit or arity (>12) exceeded"; }
   if code == 71 { return "SN-DIV0-001: static division by zero"; }
@@ -4702,7 +4754,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(256);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.3.0 (self-hosting, 0-dep, AlgEffectsV2+ARM64PIE+CTFE+QSpec+SLP4+TV+OWN-ISLAND)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.4.0 (self-hosting, 0-dep, AlgEffectsV2+ARM64PIE+WasmImp+CTFE+QSpec+SLP4+TV+OWN-ISLAND)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4710,7 +4762,7 @@ fn say_cli_version() -> i64 effects { io, mem } {
 
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
-  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.3.0 (self-hosting, 0-dep, AlgEffectsV2+ARM64PIE+CTFE+QSpec+SLP4+TV+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
+  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v6.4.0 (self-hosting, 0-dep, AlgEffectsV2+ARM64PIE+WasmImp+CTFE+QSpec+SLP4+TV+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--json] [--emit-verdict <p>] Micro-TCB SMT verification & AI diagnostics\n");
   p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/ctfe/effects/async/gen/qspec expanded source\n  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n  evolve | snn                            Time-series regression engine / Q16.16 SNN\n  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n  -h, --help | -V, --version              Show help or compiler version\n");
   say_buf(b, p);
   mem_free(b);

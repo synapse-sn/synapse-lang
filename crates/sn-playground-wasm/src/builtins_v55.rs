@@ -210,6 +210,10 @@ impl V55State {
                     .and_then(|fs| fs.get(s1))
                     .cloned()
                     .unwrap_or_default();
+                if args.len() >= 4 {
+                    // 네이티브 4인자 시그니처 `svc_fs_read(env, path, dst, cap)` 호환 (실제 버퍼 복사는 vm.rs에서 수행)
+                    return None;
+                }
                 Ok(Value::Str(val))
             }
 
@@ -251,7 +255,16 @@ impl V55State {
                 let v = lo as i128 + (r as u128 % span) as i128;
                 Ok(Value::Int(v as i64))
             }
-            "prop_cegar_hint" => Ok(Value::Str(format!("boundary(pass={}, fail={})", a0, a1))),
+            "prop_cegar_hint" => {
+                if args.len() >= 4 {
+                    // 네이티브 시그니처 `prop_cegar_hint(near_pass, min_fail, out_buf, cap)` 호환
+                    let np = a0;
+                    let mf = a1;
+                    Ok(Value::Str(format!("boundary(pass={}, fail={})", np, mf)))
+                } else {
+                    Ok(Value::Str(format!("boundary(pass={}, fail={})", a0, a1)))
+                }
+            }
 
             // ── std.async_rt: 구조적 스코프 & 결정론 틱 ──
             "fut_scope_new" => {
