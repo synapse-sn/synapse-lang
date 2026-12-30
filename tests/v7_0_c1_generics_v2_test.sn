@@ -1,0 +1,158 @@
+// Synapse Lang v7.0 Track C-1 Phase 1 종합 검증:
+// 1) 최대 8개 타입 파라미터 제네릭 struct/fn (`Quad<A, B, C, D>`, `pick_8th<A,B,C,D,E,F,G,H>`)
+// 2) 중첩 제네릭 타입 인자 (`Pair<Boxed<i64>, Boxed<f64>>`) 및 전이적 다중 패스 작업큐 단형화
+// 3) 제네릭 `enum Maybe<T>` / `Either<L, R>` + 패턴 매칭 (`match`)
+// 4) 제네릭 `impl<T> Boxed<T>` 및 `impl<A, B> Pair<A, B>` 메서드 자동 인스턴스화
+// 5) 터보피시 생략 호출부 인자 타입 추론 (`id(42)`, `id(3.5)`, `unbox(b)`, `mix_add(a, b)`, 제네릭 재귀)
+// 6) 다중 타입 파라미터 트레이트 바운드 (`<T: Measurable, U: Scalable>`) + `where` 절
+
+struct Boxed<T> {
+  val: T,
+}
+
+impl<T> Boxed<T> {
+  pub fn get(self: Boxed<T>) -> T effects { mem } {
+    return self.val;
+  }
+}
+
+struct Quad<A, B, C, D> {
+  a: A,
+  b: B,
+  c: C,
+  d: D,
+}
+
+enum Maybe<T> {
+  None,
+  Some(T),
+}
+
+enum Either<L, R> {
+  Left(L),
+  Right(R),
+}
+
+trait Measurable {
+  fn measure(self: i64) -> i64;
+}
+
+trait Scalable {
+  fn scale(self: i64, k: i64) -> i64;
+}
+
+struct Meter {
+  n: i64,
+}
+
+impl Measurable for Meter {
+  fn measure(self: Meter) -> i64 effects { mem } {
+    return self.n * 10;
+  }
+}
+
+impl Scalable for Meter {
+  fn scale(self: Meter, k: i64) -> i64 effects { mem } {
+    return self.n * k;
+  }
+}
+
+// 1) 8개 타입 파라미터 제네릭 함수
+fn pick_first_last<A, B, C, D, E, F, G, H>(a: A, b: B, c: C, d: D, e: E, f: F, g: G, h: H) -> A effects { pure } {
+  return a;
+}
+
+// 2) 전이적 다중 패스: outer<T> -> mid<T> -> Boxed<T> & leaf<T>
+fn leaf_id<T>(x: T) -> T effects { pure } {
+  return x;
+}
+
+fn mid_wrap<T>(x: T) -> Boxed<T> effects { mem } {
+  let y = leaf_id(x);
+  return Boxed<T> { val: y };
+}
+
+fn outer_unbox<T>(x: T) -> T effects { mem } {
+  let b = mid_wrap(x);
+  return b.get();
+}
+
+// 3) 래퍼 타입 `Boxed<T>` 인자에서 내부 타입 `T` 역추론
+fn unbox_infer<T>(b: Boxed<T>) -> T effects { mem } {
+  return b.get();
+}
+
+// 4) 제네릭 자기 재귀 (작업큐 중복 방지 검증)
+fn gen_tri<T>(n: T) -> T effects { pure } {
+  if n <= 0 { return 0; }
+  return n + gen_tri(n - 1);
+}
+
+// 5) 다중 파라미터 Trait Bound + where 절 (터보피시 생략 추론 포함)
+fn combine_traits<T: Measurable, U>(a: T, b: U, k: i64) -> i64 where U: Scalable effects { mem } {
+  return a.measure() + b.scale(k);
+}
+
+// 6) 제네릭 enum 헬퍼
+fn maybe_unwrap_or<T>(m: Maybe<T>, def: T) -> T effects { mem } {
+  let mut out = def;
+  match m {
+    Maybe::<T>::None => { out = def; },
+    Maybe::<T>::Some(v) => { out = v; },
+  }
+  return out;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) 4-파라미터 Quad + 8-파라미터 제네릭 함수 (터보피시 생략 타입 추론!)
+  let q = Quad<i64, f64, i64, f64> { a: 7, b: 1.5, c: 13, d: 2.5 };
+  let qsum = q.a + q.c + f64_to_i64((q.b + q.d) * 10.0); // 7 + 13 + 40 = 60
+  if qsum != 60 { print_i64(1); return 1; }
+
+  let p8 = pick_first_last(99, 1.0, 2, 3.0, 4, 5.0, 6, 7.0);
+  if p8 != 99 { print_i64(2); return 2; }
+
+  // 2) 중첩 제네릭 타입 인자 `Quad<Boxed<i64>, Boxed<f64>, i64, i64>`
+  let bi = Boxed<i64> { val: 42 };
+  let bf = Boxed<f64> { val: 3.25 };
+  let nq = Quad<Boxed<i64>, Boxed<f64>, i64, i64> { a: bi, b: bf, c: 10, d: 20 };
+  if nq.a.get() != 42 || f64_to_i64(nq.b.get() * 100.0) != 325 { print_i64(3); return 3; }
+
+  // 3) 전이적 3단계 작업큐 단형화 + 터보피시 생략 추론 (i64 / f64 양쪽)
+  let ti = outer_unbox(123);
+  let tf = outer_unbox(4.5);
+  if ti != 123 || f64_to_i64(tf * 10.0) != 45 { print_i64(4); return 4; }
+
+  // 4) 래퍼 타입 `Boxed<T>` 역추론 + 연쇄 추론 (`let v = leaf_id(2.5); leaf_id(v)`)
+  let ui = unbox_infer(bi);
+  let uf = unbox_infer(bf);
+  let ch1 = leaf_id(2.5);
+  let ch2 = leaf_id(ch1);
+  if ui != 42 || f64_to_i64((uf + ch2) * 100.0) != 575 { print_i64(5); return 5; }
+
+  // 5) 제네릭 자기 재귀
+  if gen_tri(10) != 55 { print_i64(6); return 6; }
+
+  // 6) 제네릭 enum `Maybe<i64>`, `Maybe<f64>`, `Either<i64, f64>` + 전이적 enum 언랩
+  let m1 = Maybe::<i64>::Some(77);
+  let m2 = Maybe::<i64>::None;
+  let m3 = Maybe::<f64>::Some(6.25);
+  if maybe_unwrap_or(m1, 0) != 77 || maybe_unwrap_or(m2, 88) != 88 { print_i64(7); return 7; }
+  if f64_to_i64(maybe_unwrap_or(m3, 1.0) * 100.0) != 625 { print_i64(8); return 8; }
+
+  let e1 = Either::<i64, f64>::Right(9.5);
+  let mut er = 0;
+  match e1 {
+    Either::<i64, f64>::Left(lv) => { er = lv; },
+    Either::<i64, f64>::Right(rv) => { er = f64_to_i64(rv * 10.0); },
+  }
+  if er != 95 { print_i64(9); return 9; }
+
+  // 7) 다중 파라미터 Trait Bound + where 절 (터보피시 생략)
+  let mt1 = Meter { n: 4 };
+  let mt2 = Meter { n: 5 };
+  if combine_traits(mt1, mt2, 3) != 55 { print_i64(10); return 10; }
+
+  print_i64(7001);
+  return 0;
+}

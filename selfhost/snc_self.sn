@@ -160,6 +160,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 107, mem_alloc(8192));   // 107: ev_name_p (1024 * 8)
   mem_set_i64(c, 108, mem_alloc(8192));   // 108: ev_name_l
   mem_set_i64(c, 109, mem_alloc(8192));   // 109: ev_arity
+  mem_set_i64(c, cslot_enum_pty(), mem_alloc(32768)); // 233: ev_pty (1024 * 4 payload types)
   mem_set_i64(c, 110, 0);                 // 110: ev_cnt
   mem_set_i64(c, 111, mem_alloc(4096));   // 111: im_type_p (512 * 8)
   mem_set_i64(c, 112, mem_alloc(4096));   // 112: im_type_l
@@ -253,6 +254,7 @@ fn ctx_new() -> i64 effects { mem } {
   mem_set_i64(c, 216, 0);                 // 216: vm_mode (0=AOT, 1=Bytecode VM)
   mem_set_i64(c, cslot_deps_iface_sha(), 0);
   mem_set_i64(c, cslot_err_eff_missing(), 0);
+  mem_set_i64(c, cslot_lt_tbl(), 0);
   return c;
 }
 
@@ -275,6 +277,7 @@ pub fn ctx_free(c: i64) -> i64 effects { mem } {
   mem_free(mem_get_i64(c, 98)); mem_free(mem_get_i64(c, 99)); mem_free(mem_get_i64(c, 100));
   mem_free(mem_get_i64(c, 102)); mem_free(mem_get_i64(c, 103)); mem_free(mem_get_i64(c, 104)); mem_free(mem_get_i64(c, 105));
   mem_free(mem_get_i64(c, 107)); mem_free(mem_get_i64(c, 108)); mem_free(mem_get_i64(c, 109));
+  if mem_get_i64(c, cslot_enum_pty()) != 0 { mem_free(mem_get_i64(c, cslot_enum_pty())); }
   mem_free(mem_get_i64(c, 111)); mem_free(mem_get_i64(c, 112)); mem_free(mem_get_i64(c, 113)); mem_free(mem_get_i64(c, 114)); mem_free(mem_get_i64(c, 115));
   mem_free(mem_get_i64(c, 117)); mem_free(mem_get_i64(c, 118)); mem_free(mem_get_i64(c, 119)); mem_free(mem_get_i64(c, 121));
   mem_free(mem_get_i64(c, 122)); mem_free(mem_get_i64(c, 123)); mem_free(mem_get_i64(c, 124));
@@ -294,6 +297,7 @@ pub fn ctx_free(c: i64) -> i64 effects { mem } {
   if mem_get_i64(c, cslot_smt_proved_map()) != 0 { mem_free(mem_get_i64(c, cslot_smt_proved_map())); }
   if mem_get_i64(c, cslot_smt_facts_buf()) != 0 { mem_free(mem_get_i64(c, cslot_smt_facts_buf())); }
   if mem_get_i64(c, cslot_deps_iface_sha()) != 0 { mem_free(mem_get_i64(c, cslot_deps_iface_sha())); }
+  if mem_get_i64(c, cslot_lt_tbl()) != 0 { lt_free(mem_get_i64(c, cslot_lt_tbl())); }
   mem_free(c);
   return 0;
 }
@@ -301,6 +305,10 @@ pub fn ctx_free(c: i64) -> i64 effects { mem } {
 // O(1) 컴파일러 컨텍스트 재사용 초기화 (LSP/DAP/REPL/vm-rpc 장기 상주 시 35MB/요청 누수 제거)
 pub fn ctx_reset(c: i64) -> i64 effects { mem } {
   if c == 0 { return 0; }
+  if mem_get_i64(c, cslot_lt_tbl()) != 0 {
+    lt_free(mem_get_i64(c, cslot_lt_tbl()));
+    cset(c, cslot_lt_tbl(), 0);
+  }
   cset(c, 1, 0); cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0);
   cset(c, 11, 0); cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0);
   cset(c, 27, 0); cset(c, 28, 0); cset(c, 29, 0); cset(c, 30, 0);
@@ -4593,6 +4601,9 @@ fn err_code_desc(code: i64) -> i64 effects { mem } {
   if code == 99 { return "SN-EFF-004: linear continuation k resumed multiple times (use resume_clone for multi-shot)"; }
   if code == 100 { return "SN-CTFE-001: impure effect disallowed inside const fn evaluation"; }
   if code == 101 { return "SN-CTFE-002: const fn evaluation trapped or exceeded step/memory limit"; }
+  if code == 102 { return "SN-GEN-001: generic monomorphization recursion depth or capacity limit exceeded"; }
+  if code == 103 { return "SN-GEN-002: cannot infer generic type parameter or conflicting inferred argument types"; }
+  if code == 104 { return "SN-TRAIT-002: trait impl method signature or effect mismatch"; }
   return "compilation error";
 }
 

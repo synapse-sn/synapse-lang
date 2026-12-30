@@ -70,6 +70,14 @@ pub fn enum_variant_arity(c: i64, eid: i64, vidx: i64) -> i64 effects { mem } {
   return mem_get_i64(cget(c, 109), vs + vidx);
 }
 
+pub fn enum_variant_pty(c: i64, eid: i64, vidx: i64, pidx: i64) -> i64 effects { mem } {
+  if eid < 0 || vidx < 0 || pidx < 0 || pidx >= 4 { return 0; }
+  let vs = mem_get_i64(cget(c, 104), eid);
+  let pbuf = cget(c, cslot_enum_pty());
+  if pbuf == 0 { return 0; }
+  return mem_get_i64(pbuf, (vs + vidx) * 4 + pidx);
+}
+
 // 하나라도 페이로드가 있는 배리언트가 있으면 해당 enum 전체를 박스([tag, p0, ...])로 통일
 pub fn enum_is_boxed(c: i64, eid: i64) -> i64 effects { mem } {
   let vs = mem_get_i64(cget(c, 104), eid);
@@ -321,17 +329,21 @@ pub fn scan_enum_decl(c: i64) -> i64 effects { mem } {
       let vp = cur_p(c);
       let vl = cur_l(c);
       adv(c);
+      let vi = vstart + vcnt;
       let mut varity = 0;
       if is_sym(c, '(') {
         adv(c);
+        let pbuf = cget(c, cslot_enum_pty());
         while !is_sym(c, ')') && cur_k(c) != 5 {
-          skip_type(c);
+          let pty = parse_type_code(c);
+          if vi < 1020 && varity < 4 && pbuf != 0 {
+            mem_set_i64(pbuf, vi * 4 + varity, pty);
+          }
           varity = varity + 1;
           if is_sym(c, ',') { adv(c); }
         }
         expect_sym(c, ')');
       }
-      let vi = vstart + vcnt;
       if vi < 1020 {
         mem_set_i64(cget(c, 107), vi, vp);
         mem_set_i64(cget(c, 108), vi, vl);
@@ -435,14 +447,25 @@ pub fn scan_trait_decl(c: i64) -> i64 effects { mem } {
       let mp = cur_p(c);
       let ml = cur_l(c);
       adv(c);
-      let mi = mstart + mcnt;
-      if mi < 510 {
-        mem_set_i64(cget(c, 148), mi, mp);
-        mem_set_i64(cget(c, 149), mi, ml);
-        mcnt = mcnt + 1;
+      while !is_sym(c, ';') && !is_sym(c, '{') && cur_k(c) != 5 {
+        if is_kw(c, "effects") || is_kw_requires(c) || is_kw(c, "ensures") {
+          adv(c);
+          if is_sym(c, '{') { skip_braces(c); }
+        } else {
+          adv(c);
+        }
       }
-      while !is_sym(c, ';') && !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
-      if is_sym(c, '{') { skip_braces(c); } else if is_sym(c, ';') { adv(c); }
+      if is_sym(c, '{') {
+        skip_braces(c);
+      } else {
+        let mi = mstart + mcnt;
+        if mi < 510 {
+          mem_set_i64(cget(c, 148), mi, mp);
+          mem_set_i64(cget(c, 149), mi, ml);
+          mcnt = mcnt + 1;
+        }
+        if is_sym(c, ';') { adv(c); }
+      }
     } else {
       adv(c);
     }
@@ -1170,7 +1193,7 @@ pub fn parse_match_stmt(c: i64) -> i64 effects { mem } {
         while !is_sym(c, ')') && cur_k(c) != 5 {
           let bp = cur_p(c); let bl = cur_l(c); adv(c);
           let lidx = add_loc_idx(c, bp, bl, 0);
-          mem_set_i64(cget(c, 90), lidx, 0);
+          mem_set_i64(cget(c, 90), lidx, enum_variant_pty(c, eid, vidx, bi));
           mem_set_i64(cget(c, 121), lidx, 0);
           e_mov_rm_rbp(c, 0, d_scr);
           e3(c, 0x48, 0x8B, 0x80); e_u32(c, (bi + 1) * 8); // mov rax, [rax + (bi+1)*8]

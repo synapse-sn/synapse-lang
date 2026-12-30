@@ -1,0 +1,87 @@
+// Synapse Lang v7.0 Track C-1 Phase 3 검증:
+// 트레이트 시그니처/이펙트 검증 + 0-Leak 정적 태그 dyn Trait (8인자·f64 혼합·RAII let own·1000회 루프 0-누수)
+
+trait Mixer8 {
+  type Out;
+  fn mix(self: i64, a1: i64, a2: f64, a3: i64, a4: f64, a5: i64, a6: f64, a7: i64) -> f64 effects { mem };
+  fn kind_id(self: i64) -> i64 effects { mem };
+  fn default_tag(self: i64) -> i64 effects { pure } {
+    return 7;
+  }
+}
+
+struct LinearMix {
+  bias: f64,
+  id: i64,
+}
+
+struct WeightedMix {
+  gain: f64,
+  id: i64,
+}
+
+impl Mixer8 for LinearMix {
+  type Out = f64;
+  fn mix(self: LinearMix, a1: i64, a2: f64, a3: i64, a4: f64, a5: i64, a6: f64, a7: i64) -> Self::Out effects { mem } {
+    let si = f64_from_i64(a1 + a3 + a5 + a7);
+    return self.bias + si + a2 + a4 + a6;
+  }
+  fn kind_id(self: LinearMix) -> i64 effects { mem } {
+    return self.id;
+  }
+}
+
+impl Mixer8 for WeightedMix {
+  type Out = f64;
+  // pure 구현은 effects { mem } 트레이트 계약을 안전하게 만족(부분집합)
+  fn mix(self: WeightedMix, a1: i64, a2: f64, a3: i64, a4: f64, a5: i64, a6: f64, a7: i64) -> Self::Out effects { mem } {
+    let si = f64_from_i64(a1 + a3 + a5 + a7);
+    return self.gain * (si + a2 + a4 + a6);
+  }
+  fn kind_id(self: WeightedMix) -> i64 effects { pure } {
+    return 200;
+  }
+}
+
+// 1) 다형성 함수 파라미터 `dyn Mixer8` (ffi 이펙트 불필요!)
+fn eval_mixer(m: dyn Mixer8, extra: f64) -> f64 effects { mem } {
+  return m.mix(1, 2.5, 3, 4.0, 5, 1.5, 7) + extra;
+}
+
+// 2) RAII `let own s: dyn Mixer8` 자동 해제 검증 (명시적 dyn_free 없이도 --vm --leak-fail 0B 누수)
+fn run_owned_dyn(bias: f64) -> i64 effects { mem } {
+  let own lm = LinearMix { bias: bias, id: 101 };
+  let own s: dyn Mixer8 = dyn_box::<Mixer8, LinearMix>(lm);
+  let v = eval_mixer(s, 0.5);
+  let k = s.kind_id();
+  return f64_to_i64(v * 10.0) + k;
+}
+
+pub fn main() -> i64 effects { mem } {
+  // 테스트 1: 8인자 + f64 혼합 dyn Trait + RAII let own
+  // si = 1+3+5+7 = 16, a2+a4+a6 = 8.0 -> mix = 1.5 + 24.0 = 25.5 -> +0.5 = 26.0 -> *10 = 260 -> +101 = 361
+  let r1 = run_owned_dyn(1.5);
+  if r1 != 361 { return 1; }
+
+  // 테스트 2: 런타임 다형성 전환 (LinearMix -> WeightedMix)
+  let own wm = WeightedMix { gain: 2.0, id: 200 };
+  let own s2: dyn Mixer8 = dyn_box::<Mixer8, WeightedMix>(wm);
+  // mix = 2.0 * 24.0 = 48.0 -> +2.0 = 50.0 -> *10 = 500
+  let v2 = f64_to_i64(eval_mixer(s2, 2.0) * 10.0);
+  if v2 != 500 { return 2; }
+  if s2.kind_id() != 200 { return 3; }
+
+  // 테스트 3: 1000회 반복 생성·호출·해제 (정적 vtable 0B 할당 + dyn_free 0-누수 스트레스)
+  let own lm_loop = LinearMix { bias: 0.0, id: 1 };
+  let mut acc = 0;
+  let mut i = 0;
+  while i < 1000 {
+    let d: dyn Mixer8 = dyn_box::<Mixer8, LinearMix>(lm_loop);
+    acc = acc + d.kind_id();
+    dyn_free(d);
+    i = i + 1;
+  }
+  if acc != 1000 { return 4; }
+
+  return 7003;
+}

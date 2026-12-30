@@ -1,0 +1,56 @@
+// Synapse Lang v7.0 Track C-1 Phase 2 종합 검증:
+// 1) 명시적 수명 `'a` 함수 반환 (`pick<'a>`)
+// 2) 인라인 및 `where` outlives 제약 (`<'a, 'b: 'a>`, `where 'c: 'b, 'b: 'a` 전이 폐포)
+// 3) 제네릭 + 수명 동시 사용 (`pick_gen<'a, T>`)
+// 4) 수명 구조체 `struct View<'a> { data: &'a i64 }` 정상 스코프 내 참조 및 값 추출
+// 5) 함수 간(Inter-procedural) 참조 전달(`pass_through<'a>`)
+
+struct View<'a> {
+  data: &'a i64,
+}
+
+fn pick_max<'a>(x: &'a i64, y: &'a i64) -> &'a i64 effects { mem } {
+  if *x >= *y { return x; }
+  return y;
+}
+
+fn widen_inline<'a, 'b: 'a>(x: &'b i64) -> &'a i64 effects { mem } {
+  return x;
+}
+
+fn widen_transitive<'a, 'b, 'c>(x: &'c i64) -> &'a i64 where 'c: 'b, 'b: 'a effects { mem } {
+  return x;
+}
+
+fn pass_through<'a>(x: &'a i64) -> &'a i64 effects { mem } {
+  return pick_max(x, x);
+}
+
+fn make_view<'a>(p: &'a i64) -> View<'a> effects { mem } {
+  return View { data: p };
+}
+
+fn pick_first_gen<'a, T>(x: &'a T, y: &'a T) -> &'a T effects { mem } {
+  return x;
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  let outer = 40;
+  let mut ans = 0;
+  if 1 != 0 {
+    let inner = 75;
+    let r = pick_max(&outer, &inner);
+    ans = *r;
+  }
+  let r2 = widen_inline(&outer);
+  let r3 = widen_transitive(&outer);
+  let r4 = pass_through(&outer);
+  let v = make_view(&outer);
+  let r5 = pick_first_gen(&outer, &outer);
+
+  // 75 + 40 + 40 + 40 + 40 + 40 = 275
+  let sum = ans + *r2 + *r3 + *r4 + *v.data + *r5;
+  if sum != 275 { print_i64(sum); return 1; }
+  print_i64(7002);
+  return 0;
+}

@@ -25,7 +25,7 @@
 // 31: cur_fn_eff_mask     32: cur_fn_p           33: cur_fn_l
 
 pub fn oc_new(c: i64, strict: i64, json_out: i64) -> i64 effects { mem } {
-  let oc = mem_alloc(320);
+  let oc = mem_alloc(384);
   mem_set_i64(oc, 0, c);
   mem_set_i64(oc, 1, strict);
   mem_set_i64(oc, 2, json_out);
@@ -56,6 +56,9 @@ pub fn oc_new(c: i64, strict: i64, json_out: i64) -> i64 effects { mem } {
   mem_set_i64(oc, 34, 0); // 단조 라인 커서: 마지막 스캔 바이트 오프셋
   mem_set_i64(oc, 35, 1); // 단조 라인 커서: 마지막 줄 번호
   mem_set_i64(oc, 36, mem_alloc(4096)); // v_owner_isl (512*8: -1 또는 소속 island 변수 인덱스)
+  mem_set_i64(oc, 37, -1); // cur_lt_fi (-1 또는 lt_tbl 함수 인덱스)
+  mem_set_i64(oc, 38, mem_alloc(4096)); // v_lt_id (512*8: -1 또는 수명 ID 0..7, -2=복수/충돌)
+  mem_set_i64(oc, 39, cget(c, cslot_lt_tbl()));
   return oc;
 }
 
@@ -143,8 +146,133 @@ pub fn oc_add_var(oc: i64, np: i64, nl: i64, kind: i64, orig_line: i64, reg_dept
   mem_set_i64(mem_get_i64(oc, 24), n, 0);
   mem_set_i64(mem_get_i64(oc, 25), n, 0);
   mem_set_i64(mem_get_i64(oc, 36), n, -1);
+  mem_set_i64(mem_get_i64(oc, 38), n, -1);
   mem_set_i64(oc, 11, n + 1);
   return n;
+}
+
+// 명시적 수명 outlives 판정: 현재 함수에서 `src_lt: ret_lt` 성립 여부
+pub fn oc_lt_outlives(oc: i64, src_lt: i64, ret_lt: i64) -> i64 effects { mem } {
+  let lt = mem_get_i64(oc, 39);
+  let fi = mem_get_i64(oc, 37);
+  if lt == 0 || fi < 0 || src_lt < 0 || ret_lt < 0 { return 1; }
+  if src_lt == ret_lt { return 1; }
+  let om = mem_get_i64(mem_get_i64(lt, 6), fi * 8 + src_lt);
+  return bit_and(om, shl(1, ret_lt)) != 0;
+}
+
+// 함수 호출 `ident(arg0, ...)`의 반환 참조 수명(로컬 최단 스코프 깊이 + 파라미터 수명 ID) 추적
+pub fn oc_eval_lt_call(oc: i64, callee_fi: i64, lp_ti: i64, stop_ti: i64, out_box: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(oc, 0);
+  let s = cget(c, 0);
+  let lt = mem_get_i64(oc, 39);
+  let rlt = mem_get_i64(mem_get_i64(lt, 5), callee_fi);
+  if rlt < 0 { return 0; }
+  let pcnt = mem_get_i64(mem_get_i64(lt, 3), callee_fi);
+  let plt_a = mem_get_i64(lt, 4);
+  let om_a = mem_get_i64(lt, 6);
+  let mut max_sc = -1;
+  let mut prop_lt = -1;
+  let mut ti = lp_ti + 1;
+  let mut pd = 1;
+  let mut ai = 0;
+  let mut arg_s = ti;
+  while ti < stop_ti && pd > 0 {
+    let mut is_sep = 0;
+    if tk_kind(c, ti) == 4 {
+      let v = tk_val(c, ti);
+      if v == '(' { pd = pd + 1; }
+      else if v == ')' { pd = pd - 1; if pd == 0 { is_sep = 1; } }
+      else if v == ',' && pd == 1 { is_sep = 1; }
+    }
+    if is_sep != 0 {
+      if ai < pcnt {
+        let plt = mem_get_i64(plt_a, callee_fi * 8 + ai);
+        if plt >= 0 && bit_and(mem_get_i64(om_a, callee_fi * 8 + plt), shl(1, rlt)) != 0 {
+          let mut k = arg_s;
+          while k < ti && tk_kind(c, k) == 4 && (tk_val(c, k) == '&' || tk_val(c, k) == '(') { k = k + 1; }
+          if k < ti && tk_kind(c, k) == 2 && eq_cstr(s, tk_pos(c, k), tk_len(c, k), "mut") { k = k + 1; }
+          if k < ti && tk_kind(c, k) == 2 {
+            let avid = oc_find_var(oc, tk_pos(c, k), tk_len(c, k));
+            if avid >= 0 {
+              let mut asc = mem_get_i64(mem_get_i64(oc, 14), avid);
+              let abof = mem_get_i64(mem_get_i64(oc, 20), avid);
+              if abof >= 0 {
+                let bsc = mem_get_i64(mem_get_i64(oc, 14), abof);
+                if bsc > asc { asc = bsc; }
+              }
+              let ard = mem_get_i64(mem_get_i64(oc, 19), avid);
+              if ard > asc { asc = ard; }
+              if asc >= 1 && asc > max_sc { max_sc = asc; }
+              let alt = mem_get_i64(mem_get_i64(oc, 38), avid);
+              if alt >= 0 {
+                if prop_lt < 0 { prop_lt = alt; }
+                else if prop_lt != alt && oc_lt_outlives(oc, alt, prop_lt) == 0 {
+                  if oc_lt_outlives(oc, prop_lt, alt) != 0 { prop_lt = alt; } else { prop_lt = -2; }
+                }
+              }
+            }
+          }
+        }
+      }
+      ai = ai + 1;
+      arg_s = ti + 1;
+    }
+    ti = ti + 1;
+  }
+  if out_box != 0 {
+    if max_sc >= 1 && max_sc > mem_get_i64(out_box, 0) {
+      mem_set_i64(out_box, 0, max_sc);
+      mem_set_i64(out_box, 1, 8);
+    }
+    if prop_lt != -1 { mem_set_i64(out_box, 3, prop_lt); }
+  }
+  return 0;
+}
+
+// 수명 구조체 리터럴 `View { data: &x }`의 참조 필드 수명 전파
+pub fn oc_eval_lt_struct(oc: i64, lb_ti: i64, stop_ti: i64, out_box: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(oc, 0);
+  let s = cget(c, 0);
+  let rb = oc_find_rbrace(c, lb_ti, stop_ti);
+  let mut max_sc = -1;
+  let mut prop_lt = -1;
+  let mut k = lb_ti + 1;
+  while k < rb {
+    if tk_kind(c, k) == 4 && tk_val(c, k) == '&' {
+      let mut t = k + 1;
+      if t < rb && tk_kind(c, t) == 2 && eq_cstr(s, tk_pos(c, t), tk_len(c, t), "mut") { t = t + 1; }
+      if t < rb && tk_kind(c, t) == 2 {
+        let vid = oc_find_var(oc, tk_pos(c, t), tk_len(c, t));
+        if vid >= 0 {
+          let sc = mem_get_i64(mem_get_i64(oc, 14), vid);
+          if sc >= 1 && sc > max_sc { max_sc = sc; }
+        }
+      }
+    } else if tk_kind(c, k) == 2 && !(k + 1 < rb && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == ':') {
+      let vid = oc_find_var(oc, tk_pos(c, k), tk_len(c, k));
+      if vid >= 0 {
+        let bof = mem_get_i64(mem_get_i64(oc, 20), vid);
+        if bof >= 0 {
+          let sc = mem_get_i64(mem_get_i64(oc, 14), bof);
+          if sc >= 1 && sc > max_sc { max_sc = sc; }
+        }
+        let vrd = mem_get_i64(mem_get_i64(oc, 19), vid);
+        if vrd >= 1 && vrd > max_sc { max_sc = vrd; }
+        let vlt = mem_get_i64(mem_get_i64(oc, 38), vid);
+        if vlt >= 0 && prop_lt < 0 { prop_lt = vlt; }
+      }
+    }
+    k = k + 1;
+  }
+  if out_box != 0 {
+    if max_sc >= 1 && max_sc > mem_get_i64(out_box, 0) {
+      mem_set_i64(out_box, 0, max_sc);
+      mem_set_i64(out_box, 1, 8);
+    }
+    if prop_lt >= 0 { mem_set_i64(out_box, 3, prop_lt); }
+  }
+  return 0;
 }
 
 pub fn oc_set_err(oc: i64, code: i64, vp: i64, vl: i64, fp: i64, fl: i64, oline: i64, eline: i64, cline: i64) -> i64 effects { mem } {
@@ -740,11 +868,48 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
         continue;
       }
 
-      // 6) 함수 호출 식별자 자체(ident(...)): 동일 호출 내 차용 충돌 검사 후 변수 조회 제외
+      // 6) 함수 호출 식별자 자체(ident(...)): 차용 충돌 검사 + 명시적 수명 반환 추적
       if i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '(' {
         if oc_check_call_borrows(oc, i + 1, stop_ti) != 0 { return 1; }
+        let lt_c = mem_get_i64(oc, 39);
+        if lt_c != 0 && out_reg_depth_ptr != 0 {
+          let cfi = lt_find_fn(lt_c, s, tp, tl);
+          if cfi >= 0 {
+            let tmp_lb = mem_alloc(32);
+            mem_set_i64(tmp_lb, 0, -1); mem_set_i64(tmp_lb, 1, 0);
+            mem_set_i64(tmp_lb, 2, -1); mem_set_i64(tmp_lb, 3, -1);
+            oc_eval_lt_call(oc, cfi, i + 1, stop_ti, tmp_lb);
+            let lrd = mem_get_i64(tmp_lb, 0);
+            let llt = mem_get_i64(tmp_lb, 3);
+            mem_free(tmp_lb);
+            if lrd > max_rd {
+              max_rd = lrd;
+              mem_set_i64(out_reg_depth_ptr, 1, 8);
+            }
+            if llt != -1 { mem_set_i64(out_reg_depth_ptr, 3, llt); }
+          }
+        }
         i = i + 1;
         continue;
+      }
+
+      // 6b) 수명 구조체 리터럴 `View { data: ... }` 참조 필드 수명 전파
+      if i + 1 < stop_ti && tk_kind(c, i + 1) == 4 && tk_val(c, i + 1) == '{' {
+        let lt_s = mem_get_i64(oc, 39);
+        if lt_s != 0 && out_reg_depth_ptr != 0 && lt_is_struct(lt_s, s, tp, tl) != 0 {
+          let tmp_sb = mem_alloc(32);
+          mem_set_i64(tmp_sb, 0, -1); mem_set_i64(tmp_sb, 1, 0);
+          mem_set_i64(tmp_sb, 2, -1); mem_set_i64(tmp_sb, 3, -1);
+          oc_eval_lt_struct(oc, i + 1, stop_ti, tmp_sb);
+          let srd = mem_get_i64(tmp_sb, 0);
+          let slt = mem_get_i64(tmp_sb, 3);
+          mem_free(tmp_sb);
+          if srd > max_rd {
+            max_rd = srd;
+            mem_set_i64(out_reg_depth_ptr, 1, 8);
+          }
+          if slt >= 0 { mem_set_i64(out_reg_depth_ptr, 3, slt); }
+        }
       }
 
       // 7) r.alloc(...) 또는 일반 변수 -> 리전/섬 깊이 및 gc_raw_ptr 전파 (단, *ptr 역참조 값 읽기는 탈출 아님)
@@ -756,10 +921,15 @@ pub fn oc_scan_expr_range(oc: i64, start_ti: i64, stop_ti: i64, out_reg_depth_pt
           let vk = mem_get_i64(mem_get_i64(oc, 15), vid);
           let vrd = mem_get_i64(mem_get_i64(oc, 19), vid);
           let voisl = mem_get_i64(mem_get_i64(oc, 36), vid);
+          let vlt = mem_get_i64(mem_get_i64(oc, 38), vid);
           if voisl >= 0 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 2, voisl); }
+          if vlt >= 0 && out_reg_depth_ptr != 0 && mem_get_i64(out_reg_depth_ptr, 3) == -1 {
+            mem_set_i64(out_reg_depth_ptr, 3, vlt);
+          }
           if vrd > max_rd {
             max_rd = vrd;
             if vk == 5 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 5); }
+            else if vk == 8 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 8); }
           }
           if vk == 7 && out_reg_depth_ptr != 0 { mem_set_i64(out_reg_depth_ptr, 1, 7); }
         }
@@ -907,8 +1077,9 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
   let saved_vcnt = mem_get_i64(oc, 11);
   let cur_sd = mem_get_i64(oc, 27) + 1;
   mem_set_i64(oc, 27, cur_sd);
-  let rd_box = mem_alloc(24);
+  let rd_box = mem_alloc(32);
   mem_set_i64(rd_box, 2, -1);
+  mem_set_i64(rd_box, 3, -1);
   let def_s = mem_alloc(128);
   let def_e = mem_alloc(128);
   let mut def_cnt = 0;
@@ -995,6 +1166,7 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
             mem_set_i64(rd_box, 0, -1);
             mem_set_i64(rd_box, 1, 0);
             mem_set_i64(rd_box, 2, -1);
+            mem_set_i64(rd_box, 3, -1);
             oc_scan_expr_range(oc, rhs_ti, semi, rd_box);
             // 암묵적 소유권 이전: `let [own] y = x;` 에서 x가 owned(1) 또는 로컬 island_hdr(4)이면 x를 MOVED로 전환, frozen_island(6)는 그대로 전파!
             if rhs_ti + 1 == semi && tk_kind(c, rhs_ti) == 2 && mem_get_i64(oc, 3) == 0 {
@@ -1034,13 +1206,16 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
               oc_set_err(oc, 93, vnp, vnl, 0, 0, decl_line, decl_line, decl_line);
               break;
             }
+            if mem_get_i64(rd_box, 3) != -1 {
+              mem_set_i64(mem_get_i64(oc, 38), dst_vid, mem_get_i64(rd_box, 3));
+            }
             if ktag == 4 {
               mem_set_i64(mem_get_i64(oc, 15), dst_vid, 4);
             } else if ktag == 7 {
               mem_set_i64(mem_get_i64(oc, 15), dst_vid, 7);
             } else if rrd >= 0 {
               let mut dk = 3;
-              if ktag == 5 { dk = 5; }
+              if ktag == 5 { dk = 5; } else if ktag == 8 { dk = 8; }
               mem_set_i64(mem_get_i64(oc, 15), dst_vid, dk);
               mem_set_i64(mem_get_i64(oc, 19), dst_vid, rrd);
             }
@@ -1056,11 +1231,26 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
       let semi = oc_find_semi(c, i + 1, close_ti);
       mem_set_i64(rd_box, 0, -1);
       mem_set_i64(rd_box, 1, 0);
+      mem_set_i64(rd_box, 3, -1);
       oc_scan_expr_range(oc, i + 1, semi, rd_box);
       let ktag_r = mem_get_i64(rd_box, 1);
+      let rlt_val = mem_get_i64(rd_box, 3);
       let mut esc_ret = mem_get_i64(rd_box, 0) >= 0;
       let mut esc_code = 77;
       if esc_ret != 0 && ktag_r == 5 { esc_code = 90; }
+      if esc_ret != 0 && ktag_r == 8 { esc_code = 79; }
+      // 명시적 수명 `'a: 'b` 반환 검증: 현재 함수 반환 수명 `fn_rlt`를 반환 표현식 수명이 만족하지 못하면 E79 차단!
+      let lt_r = mem_get_i64(oc, 39);
+      let cur_lfi = mem_get_i64(oc, 37);
+      if lt_r != 0 && cur_lfi >= 0 && esc_ret == 0 {
+        let req_rlt = mem_get_i64(mem_get_i64(lt_r, 5), cur_lfi);
+        if req_rlt >= 0 {
+          if rlt_val == -2 || (rlt_val >= 0 && oc_lt_outlives(oc, rlt_val, req_rlt) == 0) {
+            esc_ret = 1;
+            esc_code = 79;
+          }
+        }
+      }
       // gc_raw_ptr(7) 함수 외부 반환 차단 (단, std/island.sn 내부 원시 조회 함수 gcdom_get_ptr/cslab_get_ptr 제외)
       if ktag_r == 7 && mem_get_i64(oc, 3) == 0 {
         let fnp_c = mem_get_i64(oc, 32);
@@ -1266,8 +1456,12 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
         mem_set_i64(rd_box, 0, -1);
         mem_set_i64(rd_box, 1, 0);
         mem_set_i64(rd_box, 2, -1);
+        mem_set_i64(rd_box, 3, -1);
         oc_scan_expr_range(oc, i + 2, semi, rd_box);
-        if dvid >= 0 { mem_set_i64(mem_get_i64(oc, 36), dvid, mem_get_i64(rd_box, 2)); }
+        if dvid >= 0 {
+          mem_set_i64(mem_get_i64(oc, 36), dvid, mem_get_i64(rd_box, 2));
+          if mem_get_i64(rd_box, 3) != -1 { mem_set_i64(mem_get_i64(oc, 38), dvid, mem_get_i64(rd_box, 3)); }
+        }
         let rrd = mem_get_i64(rd_box, 0);
         let ktag_a = mem_get_i64(rd_box, 1);
         if dvid >= 0 && ktag_a == 7 && mem_get_i64(mem_get_i64(oc, 15), dvid) == 1 {
@@ -1284,12 +1478,13 @@ pub fn oc_check_block(oc: i64, open_ti: i64, close_ti: i64) -> i64 effects { mem
             let vnl = mem_get_i64(mem_get_i64(oc, 13), dvid);
             let ol = mem_get_i64(mem_get_i64(oc, 17), dvid);
             let mut ec_a = 77;
-            if ktag_a == 5 { ec_a = 90; }
+            if ktag_a == 5 { ec_a = 90; } else if ktag_a == 8 { ec_a = 79; }
             oc_set_err(oc, ec_a, vnp, vnl, 0, 0, ol, oc_tok_line(oc, i), oc_tok_line(oc, i));
             break;
           }
           mem_set_i64(mem_get_i64(oc, 19), dvid, rrd);
           if ktag_a == 5 { mem_set_i64(mem_get_i64(oc, 15), dvid, 5); }
+          else if ktag_a == 8 { mem_set_i64(mem_get_i64(oc, 15), dvid, 8); }
         }
       }
       // 재대입으로 소유권 재초기화 허용 (dvid가 MOVED/DROPPED였더라도 새 값 받으면 ALIVE)
@@ -1347,10 +1542,21 @@ pub fn own_check_tokens(c: i64, strict: i64, json_out: i64) -> i64 effects { io,
         mem_set_i64(oc, 32, 0);
         mem_set_i64(oc, 33, 0);
       }
+      let lt_f = mem_get_i64(oc, 39);
+      let mut cur_lfi_f = -1;
+      if lt_f != 0 && mem_get_i64(oc, 33) > 0 {
+        cur_lfi_f = lt_find_fn(lt_f, s, mem_get_i64(oc, 32), mem_get_i64(oc, 33));
+      }
+      mem_set_i64(oc, 37, cur_lfi_f);
       let mut pi = j + 1;
+      let mut pidx_f = 0;
       while pi < tcnt && !(tk_kind(c, pi) == 4 && tk_val(c, pi) == ')') {
         if tk_kind(c, pi) == 2 && pi + 1 < tcnt && tk_kind(c, pi + 1) == 4 && tk_val(c, pi + 1) == ':' {
-          oc_add_var(oc, tk_pos(c, pi), tk_len(c, pi), 0, oc_tok_line(oc, pi), -1);
+          let pvid = oc_add_var(oc, tk_pos(c, pi), tk_len(c, pi), 0, oc_tok_line(oc, pi), -1);
+          if cur_lfi_f >= 0 && pidx_f < 8 {
+            mem_set_i64(mem_get_i64(oc, 38), pvid, mem_get_i64(mem_get_i64(lt_f, 4), cur_lfi_f * 8 + pidx_f));
+          }
+          pidx_f = pidx_f + 1;
           pi = pi + 2;
           while pi < tcnt && !(tk_kind(c, pi) == 4 && (tk_val(c, pi) == ',' || tk_val(c, pi) == ')')) {
             pi = pi + 1;
@@ -1437,6 +1643,7 @@ pub fn own_check_tokens(c: i64, strict: i64, json_out: i64) -> i64 effects { io,
     fi = fi + 1;
   }
   mem_free(mem_get_i64(oc, 36));
+  mem_free(mem_get_i64(oc, 38));
   mem_free(oc);
   return err;
 }
