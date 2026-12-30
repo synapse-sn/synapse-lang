@@ -1,0 +1,96 @@
+// Synapse Lang v7.0 Track C-2 Phase 6 검증:
+// CSS rgba()/hsla() 파서 + 인라인 <svg> 벡터(<rect>/<circle>/<line>/<path> 베지어) + 마우스 휠 라우팅 + 4-플랫폼 크로스 빌드
+
+use std.ui_math;
+use std.ui_theme;
+use std.ui_scene;
+use std.ui_text;
+use std.ui_input;
+use std.ui_render_sw;
+use std.ui_window;
+use std.ui_css;
+use std.ui_dom;
+
+fn cstr_len_u(p: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while mem_get_u8(p, i) != 0 { i = i + 1; }
+  return i;
+}
+
+fn test_css_rgba_hsla(theme: i64) -> i64 effects { mem } {
+  let s1 = "rgba(255, 90, 0, 0.5)";
+  let c1 = ui_css_parse_color(theme, s1, 0, cstr_len_u(s1));
+  if ui_color_r(c1) != 255 || ui_color_g(c1) != 90 || ui_color_b(c1) != 0 || ui_color_a(c1) != 128 { return 1; }
+
+  let s2 = "rgb(10, 20, 30)";
+  let c2 = ui_css_parse_color(theme, s2, 0, cstr_len_u(s2));
+  if ui_color_r(c2) != 10 || ui_color_g(c2) != 20 || ui_color_b(c2) != 30 || ui_color_a(c2) != 255 { return 2; }
+
+  // hsl(120, 100%, 50%) = 순수 녹색 (0, 255, 0, 255)
+  let s3 = "hsl(120, 100%, 50%)";
+  let c3 = ui_css_parse_color(theme, s3, 0, cstr_len_u(s3));
+  if ui_color_r(c3) != 0 || ui_color_g(c3) != 255 || ui_color_b(c3) != 0 || ui_color_a(c3) != 255 { return 3; }
+
+  // hsla(240, 100%, 50%, 50%) = 반투명 파랑 (0, 0, 255, 128)
+  let s4 = "hsla(240, 100%, 50%, 50%)";
+  let c4 = ui_css_parse_color(theme, s4, 0, cstr_len_u(s4));
+  if ui_color_r(c4) != 0 || ui_color_g(c4) != 0 || ui_color_b(c4) != 255 || ui_color_a(c4) != 128 { return 4; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { fs_read, ffi, mem } {
+  let theme = ui_theme_dark();
+  let r_css = test_css_rgba_hsla(theme);
+  if r_css != 0 { ui_theme_free(theme); return r_css; }
+
+  let win = ui_window_new_headless(320, 240);
+  let fa = ui_font_atlas_new(0);
+  let sc = ui_scene_new(1024);
+  let dom = ui_dom_new(theme, fa);
+  if win == 0 || fa == 0 || sc == 0 || dom == 0 { return 10; }
+
+  let html = "<div id=\"scrollbox\" class=\"flex flex-col p-2\" style=\"width: 320px; height: 240px; overflow: hidden; background-color: rgba(24, 24, 27, 0.95);\"><svg id=\"hero\" viewBox=\"0 0 100 100\" style=\"width: 120px; height: 120px;\"><rect x=\"5\" y=\"5\" width=\"90\" height=\"90\" rx=\"8\" fill=\"rgba(59, 130, 246, 0.4)\" stroke=\"#ffffff\" stroke-width=\"2\" /><circle cx=\"50\" cy=\"50\" r=\"24\" fill=\"hsla(24, 100%, 50%, 0.85)\" stroke=\"#ffffff\" stroke-width=\"2\" /><line x1=\"10\" y1=\"90\" x2=\"90\" y2=\"10\" stroke=\"#22c55e\" stroke-width=\"2\" /><path d=\"M 15 80 Q 50 15 85 80 Z\" stroke=\"#facc15\" stroke-width=\"2\" /></svg></div>";
+  let css = "#scrollbox { border-width: 1px; border-color: rgba(255, 255, 255, 0.2); }";
+
+  ui_dom_mount_hybrid(dom, 0, 0, html, css);
+  ui_dom_layout(dom, 320, 240);
+  ui_dom_paint(dom, sc);
+
+  let cmd_cnt = ui_scene_count(sc);
+  let fb = ui_window_fb(win);
+  ui_render_sw(fb, sc, fa);
+  let h1 = ui_fb_hash_fnv64(fb);
+
+  // 결정적 렌더링 2회 일치 검증 (골든 스냅샷 불변성)
+  ui_dom_paint(dom, sc);
+  ui_render_sw(fb, sc, fa);
+  let h2 = ui_fb_hash_fnv64(fb);
+
+  // 마우스 휠 스크롤 라우팅 검증 (delta=-120 -> scroll_y=+40, delta=+120 -> scroll_y=0)
+  ui_window_inject_wheel(win, 50, 50, -120);
+  let ev = mem_alloc(64);
+  let evq = ui_window_evq(win);
+  let mut got_scroll = 0;
+  if ui_evq_pop(evq, ev) != 0 {
+    ui_dom_handle_event(dom, ev);
+    got_scroll = ui_dom_get_scroll_y(dom, 1);
+  }
+  ui_window_inject_wheel(win, 50, 50, 120);
+  let mut got_scroll_back = -1;
+  if ui_evq_pop(evq, ev) != 0 {
+    ui_dom_handle_event(dom, ev);
+    got_scroll_back = ui_dom_get_scroll_y(dom, 1);
+  }
+  mem_free(ev);
+
+  ui_dom_free(dom);
+  ui_scene_free(sc);
+  ui_font_atlas_free(fa);
+  ui_window_destroy(win);
+  ui_theme_free(theme);
+
+  if cmd_cnt < 12 { return 21; }
+  if h1 == 0 || h1 != h2 { return 22; }
+  if got_scroll != 40 || got_scroll_back != 0 { return 23; }
+  return 7006;
+}

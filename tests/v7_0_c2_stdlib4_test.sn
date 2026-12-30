@@ -1,0 +1,208 @@
+// Synapse Lang v7.0 Track C-2 Phase 4 통합 검증:
+// std.regex (Thompson NFA O(nm) ReDoS-proof) + std.time (ISO-8601/Hinnant) + std.fs_ext + std.sqlite & #[derive(SqlRow)]
+
+use std.regex;
+use std.time;
+use std.fs_ext;
+use std.sqlite;
+
+fn cstr_eq_local(a: i64, b: i64) -> i64 effects { mem } {
+  if a == 0 || b == 0 { return 0; }
+  let mut i = 0;
+  while 1 != 0 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+#[derive(SqlRow)]
+struct MetricRow {
+  id: i64,
+  score: f64,
+  tag: str,
+}
+
+fn test_regex_all() -> i64 effects { mem } {
+  // 1) 기본 매치, 문자 클래스, 이스케이프, 선택(|)
+  if regex_match_quick("^hello [a-z]+ [0-9]+$", "hello world 700") == 0 { return 1; }
+  if regex_match_quick("^hello [a-z]+ [0-9]+$", "hello WORLD 700") != 0 { return 2; }
+  if regex_match_quick("(cat|dog|fox)\\d+", "my fox42 runs") == 0 { return 3; }
+  if regex_match_quick("[^0-9]+", "12345") != 0 { return 4; }
+
+  // 2) 캡처 그룹 추출
+  let re_dt = regex_compile("([0-9]+)-([0-9]+)-([0-9]+)");
+  if re_dt == 0 { return 5; }
+  let caps = mem_alloc(128);
+  let gc = regex_captures(re_dt, "date=2026-12-30!", caps, 16);
+  // group 0: [5, 15), group 1: [5, 9), group 2: [10, 12), group 3: [13, 15)
+  let ok_cap = gc >= 4 && mem_get_i64(caps, 0) == 5 && mem_get_i64(caps, 1) == 15
+    && mem_get_i64(caps, 2) == 5 && mem_get_i64(caps, 3) == 9
+    && mem_get_i64(caps, 4) == 10 && mem_get_i64(caps, 5) == 12
+    && mem_get_i64(caps, 6) == 13 && mem_get_i64(caps, 7) == 15;
+  mem_free(caps);
+  regex_free(re_dt);
+  if !ok_cap { return 6; }
+
+  // 3) regex_replace_all
+  let re_num = regex_compile("\\d+");
+  if re_num == 0 { return 7; }
+  let out = mem_alloc(128);
+  let n = regex_replace_all(re_num, "v7.0 build 2026", "#", out, 128);
+  let ok_rep = n == 12 && cstr_eq_local(out, "v#.# build #") != 0;
+  mem_free(out);
+  regex_free(re_num);
+  if !ok_rep { return 8; }
+
+  // 4) ReDoS 내성 스트레스: `(a+)+$` vs 64개 'a' + 'b' (역추적 엔진은 2^64 지수 폭발, Thompson NFA는 선형 즉시 종료)
+  let re_redos = regex_compile("^(a+)+$");
+  if re_redos == 0 { return 9; }
+  let m_bad = regex_is_match(re_redos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab");
+  let m_ok = regex_is_match(re_redos, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  regex_free(re_redos);
+  if m_bad != 0 || m_ok == 0 { return 10; }
+  return 0;
+}
+
+fn test_time_all() -> i64 effects { io, ffi, mem } {
+  // 1) 단조 시계 & UTC Epoch
+  let t1 = time_now_ns();
+  let t2 = time_now_ns();
+  if t2 < t1 { return 21; }
+  let now_s = time_unix_secs();
+  if now_s < 1000000 { return 22; }
+
+  // 2) Hinnant 그레고리력 검증 (Epoch 0, 윤년 2000-02-29, 2026-12-30)
+  if time_days_from_civil(1970, 1, 1) != 0 { return 23; }
+  let leap_d = time_days_from_civil(2000, 2, 29);
+  let ymd = mem_alloc(24);
+  time_civil_from_days(leap_d, ymd);
+  let ok_leap = mem_get_i64(ymd, 0) == 2000 && mem_get_i64(ymd, 1) == 2 && mem_get_i64(ymd, 2) == 29;
+  mem_free(ymd);
+  if !ok_leap { return 24; }
+
+  // 3) ISO-8601 포맷 + Z / +09:00 KST 파싱 라운드트립
+  let sec_utc = time_to_unix_secs(2026, 12, 30, 8, 45, 12);
+  let iso = mem_alloc(32);
+  let ilen = time_format_iso8601(sec_utc, iso, 32);
+  let ok_fmt = ilen == 20 && cstr_eq_local(iso, "2026-12-30T08:45:12Z") != 0;
+  let parsed = mem_alloc(8);
+  let p1 = time_parse_iso8601(iso, parsed);
+  let v1 = mem_get_i64(parsed, 0);
+  let p2 = time_parse_iso8601("2026-12-30T17:45:12+09:00", parsed);
+  let v2 = mem_get_i64(parsed, 0);
+  let p_bad = time_parse_iso8601("2026-99-30T00:00:00Z", parsed);
+  mem_free(iso);
+  mem_free(parsed);
+  if !ok_fmt || p1 == 0 || v1 != sec_utc || p2 == 0 || v2 != sec_utc || p_bad != 0 { return 25; }
+  return 0;
+}
+
+fn test_fs_ext_all() -> i64 effects { fs_read, fs_write, ffi, mem } {
+  // 1) fs_safe_join 경로 순회 / 예약명 차단
+  let jbuf = mem_alloc(256);
+  let r_bad1 = fs_safe_join("build/tmp_v70_fs", "../evil.txt", jbuf, 256);
+  let r_bad2 = fs_safe_join("build/tmp_v70_fs", "/abs/path", jbuf, 256);
+  let r_bad3 = fs_safe_join("build/tmp_v70_fs", "CON.txt", jbuf, 256);
+  let r_ok = fs_safe_join("build/tmp_v70_fs", "a/b/hello.txt", jbuf, 256);
+  let ok_join = r_bad1 < 0 && r_bad2 < 0 && r_bad3 < 0 && r_ok > 0 && cstr_eq_local(jbuf, "build/tmp_v70_fs/a/b/hello.txt") != 0;
+  mem_free(jbuf);
+  if !ok_join { return 31; }
+
+  // 2) mkdir_all -> write -> stat -> copy -> list_dir -> remove_all
+  fs_remove_all("build/tmp_v70_fs");
+  fs_mkdir_all("build/tmp_v70_fs/a/b");
+  if fs_is_dir("build/tmp_v70_fs/a/b") == 0 { return 32; }
+  let payload = "Synapse v7.0 FS!";
+  if fs_write_bytes("build/tmp_v70_fs/a/b/one.txt", payload, 16) < 0 { return 33; }
+  let st = mem_alloc(24);
+  let sr = fs_stat("build/tmp_v70_fs/a/b/one.txt", st);
+  let sz = mem_get_i64(st, 0);
+  let isd = mem_get_i64(st, 1);
+  mem_free(st);
+  if sr != 0 || sz != 16 || isd != 0 { return 34; }
+
+  let cp_n = fs_copy_file("build/tmp_v70_fs/a/b/one.txt", "build/tmp_v70_fs/a/b/two.txt");
+  if cp_n != 16 { return 35; }
+
+  let lbuf = mem_alloc(1024);
+  let cnt = fs_list_dir("build/tmp_v70_fs/a/b", lbuf, 1024);
+  mem_free(lbuf);
+  if cnt != 2 { return 36; }
+
+  if fs_remove_all("build/tmp_v70_fs") != 0 { return 37; }
+  if fs_exists("build/tmp_v70_fs") != 0 { return 38; }
+  return 0;
+}
+
+fn test_sqlite_all() -> i64 effects { ffi, mem } {
+  if sqlite_available() == 0 { return 0; } // OS에 libsqlite3 미설치 환경에서는 안전 건너뜀
+  let db = sqlite_open(":memory:");
+  if db == 0 { return 41; }
+  if sqlite_exec(db, "CREATE TABLE metrics (id INTEGER, score REAL, tag TEXT);") != SQLITE_OK {
+    sqlite_close(db); return 42;
+  }
+
+  // 트랜잭션 커밋 + #[derive(SqlRow)] 바인딩/조회
+  sqlite_tx_begin(db);
+  let ins = sqlite_prepare(db, "INSERT INTO metrics (id, score, tag) VALUES (?1, ?2, ?3);");
+  if ins == 0 { sqlite_close(db); return 43; }
+
+  let ctypes = mem_alloc(24);
+  mem_set_i64(ctypes, 0, SQLITE_COL_INT);
+  mem_set_i64(ctypes, 1, SQLITE_COL_FLOAT);
+  mem_set_i64(ctypes, 2, SQLITE_COL_TEXT);
+
+  let row_in = mem_alloc(24);
+  let rec = MetricRow { id: 42, score: 98.75, tag: "synapse" };
+  MetricRow_to_row(rec, row_in);
+  mem_free(rec);
+  sqlite_stmt_bind_row(ins, ctypes, 3, row_in);
+  let s_ins = sqlite_step(ins);
+  sqlite_finalize(ins);
+  sqlite_tx_commit(db);
+  mem_free(row_in);
+  if s_ins != SQLITE_DONE { mem_free(ctypes); sqlite_close(db); return 44; }
+
+  // 롤백 검증 (삽입 취소 -> 행 수 1 유지)
+  sqlite_tx_begin(db);
+  sqlite_exec(db, "INSERT INTO metrics (id, score, tag) VALUES (99, 1.0, 'rollback');");
+  sqlite_tx_rollback(db);
+
+  // SELECT + MetricRow_from_row 실복원 검증
+  let sel = sqlite_prepare(db, "SELECT id, score, tag FROM metrics;");
+  if sel == 0 { mem_free(ctypes); sqlite_close(db); return 45; }
+  let row_out = mem_alloc(24);
+  let mut got_cnt = 0;
+  let mut ok_row = 0;
+  while sqlite_step(sel) == SQLITE_ROW {
+    sqlite_stmt_read_row(sel, ctypes, 3, row_out);
+    let r2 = MetricRow_from_row(row_out);
+    if r2.id == 42 && f64_to_i64(r2.score * 100.0 + 0.5) == 9875 && cstr_eq_local(r2.tag, "synapse") != 0 {
+      ok_row = 1;
+    }
+    mem_free(r2);
+    got_cnt = got_cnt + 1;
+  }
+  sqlite_finalize(sel);
+  mem_free(row_out);
+  mem_free(ctypes);
+  sqlite_close(db);
+  if got_cnt != 1 || ok_row == 0 { return 46; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, ffi, mem } {
+  let r1 = test_regex_all();
+  if r1 != 0 { return r1; }
+  let r2 = test_time_all();
+  if r2 != 0 { return r2; }
+  let r3 = test_fs_ext_all();
+  if r3 != 0 { return r3; }
+  let r4 = test_sqlite_all();
+  if r4 != 0 { return r4; }
+  return 7004;
+}

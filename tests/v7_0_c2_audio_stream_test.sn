@@ -1,0 +1,70 @@
+// Synapse Lang v7.0 Track C-2 Phase 5 검증:
+// 크로스플랫폼 실시간 오디오 스트림 I/O (48kHz / 2ch / 128-프레임 무할당 링버퍼 + Biquad DSP + WASAPI/CoreAudio/ALSA 프로브)
+
+use std.audio;
+
+fn test_headless_dsp_roundtrip() -> i64 effects { ffi, mem } {
+  let st = audio_stream_new_headless(48000, 2, 128);
+  if st == 0 { return 1; }
+  if audio_stream_backend(st) != AUDIO_BACKEND_HEADLESS { audio_stream_close(st); return 2; }
+  audio_stream_start(st);
+
+  // 128 프레임 x 2채널 = 256 f32 샘플 (1024B) 생성 + Biquad 통과 필터(gain 0.5)
+  let in_buf = mem_alloc(1024);
+  let out_buf = mem_alloc(1024);
+  let bq = biquad_new(0.5, 0.0, 0.0, 0.0, 0.0);
+  let mut i = 0;
+  while i < 256 {
+    let v = f64_from_i64((i % 16) - 8) * 0.1;
+    mem_set_f32(in_buf, i, f32_from_f64(v));
+    i = i + 1;
+  }
+  biquad_process_f32(bq, in_buf, 256);
+
+  // 4회 연속 128-프레임 쓰기·읽기 라운드트립 (0-할당, 0-드롭, 비트 일치 검증)
+  let mut blk = 0;
+  let mut err = 0;
+  while blk < 4 && err == 0 {
+    let wn = audio_stream_write_f32(st, in_buf, 128);
+    if wn != 128 || audio_stream_queued_frames(st) != 128 { err = 3; break; }
+    let rn = audio_stream_read_f32(st, out_buf, 128);
+    if rn != 128 || audio_stream_queued_frames(st) != 0 { err = 4; break; }
+    let mut k = 0;
+    while k < 256 {
+      if mem_get_f32(in_buf, k) != mem_get_f32(out_buf, k) { err = 5; break; }
+      k = k + 1;
+    }
+    blk = blk + 1;
+  }
+  let tot_w = audio_stream_frames_written(st);
+  let tot_d = audio_stream_frames_dropped(st);
+  audio_stream_stop(st);
+  audio_stream_close(st);
+  biquad_free(bq);
+  mem_free(in_buf);
+  mem_free(out_buf);
+  if err != 0 { return err; }
+  if tot_w != 512 || tot_d != 0 { return 6; }
+  return 0;
+}
+
+fn test_native_probe_lifecycle() -> i64 effects { ffi, mem } {
+  // 실기기(WASAPI/CoreAudio/ALSA) 또는 헤드리스 환경 모두 안전 오픈/종료 검증
+  let st = audio_stream_new(48000, 2, 128);
+  if st == 0 { return 11; }
+  let bk = audio_stream_backend(st);
+  let ok_bk = bk >= 0 && bk <= 3;
+  audio_stream_start(st);
+  audio_stream_stop(st);
+  audio_stream_close(st);
+  if !ok_bk { return 12; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { ffi, mem } {
+  let r1 = test_headless_dsp_roundtrip();
+  if r1 != 0 { return r1; }
+  let r2 = test_native_probe_lifecycle();
+  if r2 != 0 { return r2; }
+  return 7005;
+}

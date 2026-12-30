@@ -298,9 +298,108 @@ fn os_window_create_native(win: i64, title_utf8: i64, w: i64, h: i64) -> i64 eff
   return 1;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn ui_posix_dlopen(name: i64, flags: i32) -> i64 as "dlopen";
+  fn ui_posix_usleep(usec: i32) -> i32 as "usleep";
+  fn ui_posix_getenv(name: i64) -> i64 as "getenv";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_window_create_native(win: i64, title_utf8: i64, w: i64, h: i64) -> i64 effects { ffi, mem } {
+  let fb = ui_fb_new(w, h);
+  if fb == 0 { return 0; }
+  mem_set_i64(win, 0, 0);
+  mem_set_i64(win, 1, w);
+  mem_set_i64(win, 2, h);
+  mem_set_i64(win, 3, 100);
+  mem_set_i64(win, 5, fb);
+
+  // 1) Wayland 런타임 동적 탐지 (`WAYLAND_DISPLAY` + `libwayland-client.so.0`)
+  let wl_env = ui_posix_getenv("WAYLAND_DISPLAY");
+  if wl_env != 0 && mem_get_u8(wl_env, 0) != 0 {
+    let hwl = ui_posix_dlopen("libwayland-client.so.0", 1);
+    if hwl != 0 {
+      let f_wconn = dll_sym(hwl, "wl_display_connect");
+      let f_wdisc = dll_sym(hwl, "wl_display_disconnect");
+      if f_wconn != 0 && f_wdisc != 0 {
+        let wdpy = dll_call1(f_wconn, 0);
+        if wdpy != 0 {
+          mem_set_i64(win, 0, 5); // Wayland backend
+          mem_set_i64(win, 8, wdpy);
+          mem_set_i64(win, 9, hwl);
+          return 1;
+        }
+      }
+    }
+  }
+
+  // 2) X11 (`libX11.so.6`) 네이티브 창 생성 + 이벤트 마스크 등록
+  let hx = ui_posix_dlopen("libX11.so.6", 1);
+  if hx == 0 { return 1; } // 헤드리스 안전 폴백
+  let f_open = dll_sym(hx, "XOpenDisplay");
+  let f_scr = dll_sym(hx, "XDefaultScreen");
+  let f_root = dll_sym(hx, "XRootWindow");
+  let f_cwin = dll_sym(hx, "XCreateSimpleWindow");
+  let f_name = dll_sym(hx, "XStoreName");
+  let f_sel = dll_sym(hx, "XSelectInput");
+  let f_map = dll_sym(hx, "XMapWindow");
+  let f_fl = dll_sym(hx, "XFlush");
+  if f_open == 0 || f_scr == 0 || f_root == 0 || f_cwin == 0 || f_map == 0 { return 1; }
+  let dpy = dll_call1(f_open, 0);
+  if dpy == 0 { return 1; } // DISPLAY 없음(헤드리스 CI) -> 안전 폴백
+  let scr = bit_and(dll_call1(f_scr, dpy), 0xFFFFFFFF);
+  let root = dll_call2(f_root, dpy, scr);
+  let xwin = dll_call9(f_cwin, dpy, root, 0, 0, w, h, 0, 0, 0);
+  if xwin == 0 {
+    let f_cl = dll_sym(hx, "XCloseDisplay");
+    if f_cl != 0 { dll_call1(f_cl, dpy); }
+    return 1;
+  }
+  if f_name != 0 && title_utf8 != 0 { dll_call3(f_name, dpy, xwin, title_utf8); }
+  // ExposureMask | KeyPress | KeyRelease | ButtonPress | ButtonRelease | PointerMotion | StructureNotify
+  if f_sel != 0 { dll_call3(f_sel, dpy, xwin, 0x0002804F); }
+  dll_call2(f_map, dpy, xwin);
+  if f_fl != 0 { dll_call1(f_fl, dpy); }
+  mem_set_i64(win, 0, 2); // X11 backend
+  mem_set_i64(win, 7, xwin);
+  mem_set_i64(win, 8, dpy);
+  mem_set_i64(win, 9, hx);
+  return 1;
+}
+
+#[cfg(target_os = "macos")]
+fn os_window_create_native(win: i64, title_utf8: i64, w: i64, h: i64) -> i64 effects { ffi, mem } {
+  let fb = ui_fb_new(w, h);
+  if fb == 0 { return 0; }
+  mem_set_i64(win, 0, 0);
+  mem_set_i64(win, 1, w);
+  mem_set_i64(win, 2, h);
+  mem_set_i64(win, 3, 100);
+  mem_set_i64(win, 5, fb);
+
+  // macOS Cocoa / AppKit 런타임 동적 바인딩 (libobjc.A.dylib + AppKit.framework)
+  let hobjc = dll_open("/usr/lib/libobjc.A.dylib");
+  let happ = dll_open("/System/Library/Frameworks/AppKit.framework/AppKit");
+  if hobjc == 0 || happ == 0 { return 1; }
+  let f_cls = dll_sym(hobjc, "objc_getClass");
+  let f_sel = dll_sym(hobjc, "sel_registerName");
+  let f_msg = dll_sym(hobjc, "objc_msgSend");
+  if f_cls == 0 || f_sel == 0 || f_msg == 0 { return 1; }
+  let cls_app = dll_call1(f_cls, "NSApplication");
+  let sel_shared = dll_call1(f_sel, "sharedApplication");
+  if cls_app == 0 || sel_shared == 0 { return 1; }
+  let nsapp = dll_call2(f_msg, cls_app, sel_shared);
+  if nsapp == 0 { return 1; }
+  // Headless CI 환경에서도 크래시 없이 Cocoa 객체 핸들 보관 (backend=4)
+  mem_set_i64(win, 0, 4); // macOS Cocoa backend
+  mem_set_i64(win, 8, nsapp);
+  mem_set_i64(win, 9, hobjc);
+  return 1;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_window_create_native(win: i64, title_utf8: i64, w: i64, h: i64) -> i64 effects { mem } {
-  // 비Windows 환경(WASM/Headless/Linux 폴백): 오프스크린 프레임버퍼 안전 생성
   let fb = ui_fb_new(w, h);
   if fb == 0 { return 0; }
   mem_set_i64(win, 0, 0);
@@ -326,7 +425,74 @@ fn os_window_poll(win: i64) -> i64 effects { ffi, mem } {
   return pumped;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_window_poll(win: i64) -> i64 effects { ffi, mem } {
+  let bk = mem_get_i64(win, 0);
+  if bk == 5 {
+    let hwl = mem_get_i64(win, 9);
+    let wdpy = mem_get_i64(win, 8);
+    let f_disp = dll_sym(hwl, "wl_display_dispatch_pending");
+    if f_disp != 0 && wdpy != 0 { dll_call1(f_disp, wdpy); }
+    return 0;
+  }
+  if bk != 2 { return 0; }
+  let dpy = mem_get_i64(win, 8);
+  let hx = mem_get_i64(win, 9);
+  if dpy == 0 || hx == 0 { return 0; }
+  let f_pend = dll_sym(hx, "XPending");
+  let f_next = dll_sym(hx, "XNextEvent");
+  if f_pend == 0 || f_next == 0 { return 0; }
+  let xev = mem_alloc(256);
+  if xev == 0 { return 0; }
+  let evq = mem_get_i64(win, 6);
+  let mut pumped = 0;
+  while bit_and(dll_call1(f_pend, dpy), 0xFFFFFFFF) > 0 && pumped < 64 {
+    dll_call2(f_next, dpy, xev);
+    let etype = ffi_get_i32(xev, 0);
+    if etype == 6 { // MotionNotify (x at +64, y at +68 on x86_64/arm64 LP64)
+      let mx = ffi_get_i32(xev, 64); let my = ffi_get_i32(xev, 68);
+      mem_set_i64(win, 12, mx); mem_set_i64(win, 13, my);
+      ui_evq_push(evq, ui_ev_mouse_move(), mx, my, 0, 0, 0);
+    } else if etype == 4 { // ButtonPress (button at +84: 1=L, 3=R, 4=WheelUp, 5=WheelDown)
+      let mx = ffi_get_i32(xev, 64); let my = ffi_get_i32(xev, 68);
+      let btn = ffi_get_u32(xev, 84);
+      if btn == 4 { ui_evq_push(evq, ui_ev_mouse_wheel(), mx, my, 120, 0, 0); }
+      else if btn == 5 { ui_evq_push(evq, ui_ev_mouse_wheel(), mx, my, -120, 0, 0); }
+      else {
+        let mut ub = ui_btn_left();
+        if btn == 3 { ub = ui_btn_right(); }
+        ui_evq_push(evq, ui_ev_mouse_down(), mx, my, ub, 0, 0);
+      }
+    } else if etype == 5 { // ButtonRelease
+      let mx = ffi_get_i32(xev, 64); let my = ffi_get_i32(xev, 68);
+      let btn = ffi_get_u32(xev, 84);
+      if btn == 1 || btn == 3 {
+        let mut ub = ui_btn_left();
+        if btn == 3 { ub = ui_btn_right(); }
+        ui_evq_push(evq, ui_ev_mouse_up(), mx, my, ub, 0, 0);
+      }
+    } else if etype == 2 { // KeyPress
+      let kc = ffi_get_u32(xev, 84);
+      ui_evq_push(evq, ui_ev_key_down(), kc, 0, 0, 0, 0);
+    } else if etype == 3 { // KeyRelease
+      let kc = ffi_get_u32(xev, 84);
+      ui_evq_push(evq, ui_ev_key_up(), kc, 0, 0, 0, 0);
+    } else if etype == 17 { // DestroyNotify
+      mem_set_i64(win, 4, 1);
+      ui_evq_push(evq, ui_ev_close(), 0, 0, 0, 0, 0);
+    }
+    pumped = pumped + 1;
+  }
+  mem_free(xev);
+  return pumped;
+}
+
+#[cfg(target_os = "macos")]
+fn os_window_poll(win: i64) -> i64 effects { ffi, mem } {
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_window_poll(win: i64) -> i64 effects { pure } { return 0; }
 
 #[cfg(target_os = "windows")]
@@ -340,7 +506,42 @@ fn os_window_present(win: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_window_present(win: i64) -> i64 effects { ffi, mem } {
+  if mem_get_i64(win, 0) != 2 { return 0; }
+  let dpy = mem_get_i64(win, 8);
+  let xwin = mem_get_i64(win, 7);
+  let hx = mem_get_i64(win, 9);
+  let fb = mem_get_i64(win, 5);
+  if dpy == 0 || xwin == 0 || hx == 0 || fb == 0 { return 0; }
+  let f_scr = dll_sym(hx, "XDefaultScreen");
+  let f_vis = dll_sym(hx, "XDefaultVisual");
+  let f_gc = dll_sym(hx, "XDefaultGC");
+  let f_cimg = dll_sym(hx, "XCreateImage");
+  let f_put = dll_sym(hx, "XPutImage");
+  let f_fl = dll_sym(hx, "XFlush");
+  if f_scr == 0 || f_vis == 0 || f_gc == 0 || f_cimg == 0 || f_put == 0 { return 0; }
+  let scr = bit_and(dll_call1(f_scr, dpy), 0xFFFFFFFF);
+  let vis = dll_call2(f_vis, dpy, scr);
+  let gc = dll_call2(f_gc, dpy, scr);
+  let w = mem_get_i64(win, 1);
+  let h = mem_get_i64(win, 2);
+  let px = ui_fb_pixels(fb);
+  // ZPixmap = 2, depth = 24, bitmap_pad = 32, bytes_per_line = w * 4
+  let ximg = dll_call10(f_cimg, dpy, vis, 24, 2, 0, px, w, h, 32, w * 4);
+  if ximg != 0 {
+    dll_call10(f_put, dpy, xwin, gc, ximg, 0, 0, 0, 0, w, h);
+    // px 소유권은 fb가 가지므로 XImage data 포인터만 0으로 해제 후 XDestroyImage 대신 구조체 free 회피
+    mem_set_i64(ximg, 2, 0);
+  }
+  if f_fl != 0 { dll_call1(f_fl, dpy); }
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+fn os_window_present(win: i64) -> i64 effects { ffi, mem } { return 0; }
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_window_present(win: i64) -> i64 effects { pure } { return 0; }
 
 #[cfg(target_os = "windows")]
@@ -357,7 +558,30 @@ fn os_window_destroy_native(win: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_window_destroy_native(win: i64) -> i64 effects { ffi, mem } {
+  let bk = mem_get_i64(win, 0);
+  let dpy = mem_get_i64(win, 8);
+  let hlib = mem_get_i64(win, 9);
+  if bk == 5 && dpy != 0 && hlib != 0 {
+    let f_disc = dll_sym(hlib, "wl_display_disconnect");
+    if f_disc != 0 { dll_call1(f_disc, dpy); }
+    return 0;
+  }
+  if bk == 2 && dpy != 0 && hlib != 0 {
+    let xwin = mem_get_i64(win, 7);
+    let f_dw = dll_sym(hlib, "XDestroyWindow");
+    let f_cl = dll_sym(hlib, "XCloseDisplay");
+    if xwin != 0 && f_dw != 0 { dll_call2(f_dw, dpy, xwin); }
+    if f_cl != 0 { dll_call1(f_cl, dpy); }
+  }
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+fn os_window_destroy_native(win: i64) -> i64 effects { ffi, mem } { return 0; }
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_window_destroy_native(win: i64) -> i64 effects { pure } { return 0; }
 
 #[cfg(target_os = "windows")]
@@ -366,7 +590,22 @@ pub fn ui_sleep_ms(ms: i64) -> i64 effects { ffi } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn ui_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  if ms > 0 { ui_posix_usleep(ms * 1000); }
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+pub fn ui_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  if ms > 0 {
+    let fp = dll_sym(dll_open("/usr/lib/libSystem.B.dylib"), "usleep");
+    if fp != 0 { dll_call1(fp, ms * 1000); }
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 pub fn ui_sleep_ms(ms: i64) -> i64 effects { pure } { return 0; }
 
 // ===================== 공개 윈도우 API (LSP: 모든 백엔드 동일 규약) =====================
@@ -461,4 +700,8 @@ pub fn ui_window_inject_key(win: i64, vk: i64, mods: i64) -> i64 effects { mem }
 }
 pub fn ui_window_inject_text_cp(win: i64, cp: i64) -> i64 effects { mem } {
   return ui_evq_push(mem_get_i64(win, 6), ui_ev_text_input(), cp, 0, 0, 0, 0);
+}
+pub fn ui_window_inject_wheel(win: i64, x: i64, y: i64, delta: i64) -> i64 effects { mem } {
+  mem_set_i64(win, 12, x); mem_set_i64(win, 13, y);
+  return ui_evq_push(mem_get_i64(win, 6), ui_ev_mouse_wheel(), x, y, delta, 0, 0);
 }

@@ -247,6 +247,10 @@ pub fn ui_dom_is_focus(dom: i64, node_idx: i64) -> i64 effects { mem } {
 }
 pub fn ui_dom_get_node_state(dom: i64, node_idx: i64) -> i64 effects { mem } { return mem_get_i64(mem_get_i64(dom, 12), node_idx); }
 pub fn ui_dom_set_node_state(dom: i64, node_idx: i64, ptr: i64) -> i64 effects { mem } { mem_set_i64(mem_get_i64(dom, 12), node_idx, ptr); return 0; }
+pub fn ui_dom_get_scroll_y(dom: i64, node_idx: i64) -> i64 effects { mem } {
+  if dom == 0 || node_idx < 0 || node_idx >= 2048 { return 0; }
+  return mem_get_i64(mem_get_i64(dom, 25), node_idx);
+}
 
 // ===================== 범용 Custom Tag Plugin ABI (OCP 핵심 확장점) =====================
 
@@ -787,6 +791,203 @@ pub fn ui_dom_layout(dom: i64, view_w: i64, view_h: i64) -> i64 effects { ffi, m
   return ui_layout_compute(tr, r0, view_w, view_h);
 }
 
+// ===================== 인라인 <svg> 벡터 프리미티브 (<rect>, <circle>, <line>, <path>) =====================
+
+fn svg_read_num_milli(buf: i64, lim: i64, pos_box: i64) -> i64 effects { mem } {
+  let mut p = mem_get_i64(pos_box, 0);
+  while p < lim {
+    let ch = mem_get_u8(buf, p);
+    if ch == ' ' || ch == ',' || ch == 9 || ch == 10 || ch == 13 { p = p + 1; } else { break; }
+  }
+  let mut neg = 0;
+  if p < lim && mem_get_u8(buf, p) == '-' { neg = 1; p = p + 1; }
+  else if p < lim && mem_get_u8(buf, p) == '+' { p = p + 1; }
+  let mut iv = 0;
+  while p < lim && mem_get_u8(buf, p) >= '0' && mem_get_u8(buf, p) <= '9' {
+    iv = iv * 10 + (mem_get_u8(buf, p) - '0');
+    p = p + 1;
+  }
+  let mut fv = 0;
+  if p < lim && mem_get_u8(buf, p) == '.' {
+    p = p + 1;
+    let mut dc = 0;
+    while p < lim && mem_get_u8(buf, p) >= '0' && mem_get_u8(buf, p) <= '9' {
+      if dc < 3 { fv = fv * 10 + (mem_get_u8(buf, p) - '0'); dc = dc + 1; }
+      p = p + 1;
+    }
+    while dc < 3 { fv = fv * 10; dc = dc + 1; }
+  }
+  mem_set_i64(pos_box, 0, p);
+  let v = iv * 1000 + fv;
+  if neg != 0 { return 0 - v; }
+  return v;
+}
+
+fn svg_map_x(ox: i64, sx_milli: i64, vbx: i64, x_milli: i64) -> i64 effects { pure } {
+  return ox + ((x_milli - vbx) * sx_milli) / 1000000;
+}
+
+fn svg_map_y(oy: i64, sy_milli: i64, vby: i64, y_milli: i64) -> i64 effects { pure } {
+  return oy + ((y_milli - vby) * sy_milli) / 1000000;
+}
+
+fn svg_paint_path_d(
+  scene: i64, src: i64, dp: i64, dl: i64,
+  ox: i64, oy: i64, sx: i64, sy: i64, vbx: i64, vby: i64,
+  stroke_w: i64, stroke_col: i64
+) -> i64 effects { mem } {
+  let pbox = mem_alloc(8);
+  mem_set_i64(pbox, 0, dp);
+  let lim = dp + dl;
+  let mut cx = 0; let mut cy = 0;
+  let mut start_x = 0; let mut start_y = 0;
+  let mut cmd = 0;
+  while mem_get_i64(pbox, 0) < lim {
+    let mut p = mem_get_i64(pbox, 0);
+    while p < lim && (mem_get_u8(src, p) == ' ' || mem_get_u8(src, p) == ',' || mem_get_u8(src, p) == 9 || mem_get_u8(src, p) == 10 || mem_get_u8(src, p) == 13) { p = p + 1; }
+    if p >= lim { break; }
+    let ch = mem_get_u8(src, p);
+    if (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') {
+      cmd = ch;
+      mem_set_i64(pbox, 0, p + 1);
+    } else {
+      mem_set_i64(pbox, 0, p);
+    }
+    if cmd == 'Z' || cmd == 'z' {
+      ui_draw_line(scene, svg_map_x(ox, sx, vbx, cx), svg_map_y(oy, sy, vby, cy), svg_map_x(ox, sx, vbx, start_x), svg_map_y(oy, sy, vby, start_y), stroke_w, stroke_col);
+      cx = start_x; cy = start_y; cmd = 0;
+    } else if cmd == 'M' || cmd == 'm' {
+      let nx = svg_read_num_milli(src, lim, pbox);
+      let ny = svg_read_num_milli(src, lim, pbox);
+      if cmd == 'm' { cx = cx + nx; cy = cy + ny; cmd = 'l'; }
+      else { cx = nx; cy = ny; cmd = 'L'; }
+      start_x = cx; start_y = cy;
+    } else if cmd == 'L' || cmd == 'l' {
+      let nx0 = svg_read_num_milli(src, lim, pbox);
+      let ny0 = svg_read_num_milli(src, lim, pbox);
+      let mut nx = nx0; let mut ny = ny0;
+      if cmd == 'l' { nx = cx + nx0; ny = cy + ny0; }
+      ui_draw_line(scene, svg_map_x(ox, sx, vbx, cx), svg_map_y(oy, sy, vby, cy), svg_map_x(ox, sx, vbx, nx), svg_map_y(oy, sy, vby, ny), stroke_w, stroke_col);
+      cx = nx; cy = ny;
+    } else if cmd == 'H' || cmd == 'h' {
+      let nx0 = svg_read_num_milli(src, lim, pbox);
+      let mut nx = nx0;
+      if cmd == 'h' { nx = cx + nx0; }
+      ui_draw_line(scene, svg_map_x(ox, sx, vbx, cx), svg_map_y(oy, sy, vby, cy), svg_map_x(ox, sx, vbx, nx), svg_map_y(oy, sy, vby, cy), stroke_w, stroke_col);
+      cx = nx;
+    } else if cmd == 'V' || cmd == 'v' {
+      let ny0 = svg_read_num_milli(src, lim, pbox);
+      let mut ny = ny0;
+      if cmd == 'v' { ny = cy + ny0; }
+      ui_draw_line(scene, svg_map_x(ox, sx, vbx, cx), svg_map_y(oy, sy, vby, cy), svg_map_x(ox, sx, vbx, cx), svg_map_y(oy, sy, vby, ny), stroke_w, stroke_col);
+      cy = ny;
+    } else if cmd == 'Q' || cmd == 'q' {
+      let qx0 = svg_read_num_milli(src, lim, pbox); let qy0 = svg_read_num_milli(src, lim, pbox);
+      let ex0 = svg_read_num_milli(src, lim, pbox); let ey0 = svg_read_num_milli(src, lim, pbox);
+      let mut qx = qx0; let mut qy = qy0; let mut ex = ex0; let mut ey = ey0;
+      if cmd == 'q' { qx = cx + qx0; qy = cy + qy0; ex = cx + ex0; ey = cy + ey0; }
+      let mut px = cx; let mut py = cy;
+      let mut step = 1;
+      while step <= 8 {
+        let t = step * 125; // 0..1000
+        let u = 1000 - t;
+        let bx = (u * u * (cx / 1000) + 2 * u * t * (qx / 1000) + t * t * (ex / 1000)) / 1000;
+        let by = (u * u * (cy / 1000) + 2 * u * t * (qy / 1000) + t * t * (ey / 1000)) / 1000;
+        ui_draw_line(scene, svg_map_x(ox, sx, vbx, px), svg_map_y(oy, sy, vby, py), svg_map_x(ox, sx, vbx, bx), svg_map_y(oy, sy, vby, by), stroke_w, stroke_col);
+        px = bx; py = by;
+        step = step + 1;
+      }
+      cx = ex; cy = ey;
+    } else {
+      mem_set_i64(pbox, 0, mem_get_i64(pbox, 0) + 1);
+    }
+  }
+  mem_free(pbox);
+  return 0;
+}
+
+fn dom_paint_svg(dom: i64, idx: i64, scene: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> i64 effects { mem } {
+  let doc = mem_get_i64(dom, 2);
+  let theme = mem_get_i64(dom, 0);
+  let src = ui_html_src(doc);
+  let pl = mem_alloc(16);
+  let mut vbx = 0; let mut vby = 0;
+  let mut vbw = ui_max_i64(rw, 1) * 1000;
+  let mut vbh = ui_max_i64(rh, 1) * 1000;
+  if ui_html_get_attr(doc, idx, "viewBox", pl) != 0 {
+    let pb = mem_alloc(8);
+    let p0 = mem_get_i64(pl, 0);
+    let lim = p0 + mem_get_i64(pl, 1);
+    mem_set_i64(pb, 0, p0);
+    vbx = svg_read_num_milli(src, lim, pb);
+    vby = svg_read_num_milli(src, lim, pb);
+    let w0 = svg_read_num_milli(src, lim, pb);
+    let h0 = svg_read_num_milli(src, lim, pb);
+    if w0 > 0 { vbw = w0; }
+    if h0 > 0 { vbh = h0; }
+    mem_free(pb);
+  }
+  let sx = (ui_max_i64(rw, 1) * 1000000) / ui_max_i64(vbw / 1000, 1);
+  let sy = (ui_max_i64(rh, 1) * 1000000) / ui_max_i64(vbh / 1000, 1);
+  let h_rect = ui_hash_cstr("rect");
+  let h_circ = ui_hash_cstr("circle");
+  let h_line = ui_hash_cstr("line");
+  let h_path = ui_hash_cstr("path");
+
+  ui_draw_push_clip(scene, rx, ry, rw, rh);
+  let mut ch = mem_get_i64(ui_html_node_ptr(doc, idx), 5);
+  while ch >= 0 {
+    let cnd = ui_html_node_ptr(doc, ch);
+    let cth = mem_get_i64(cnd, 3);
+    let mut fill_col = 0;
+    if ui_html_get_attr(doc, ch, "fill", pl) != 0 {
+      let fc = ui_css_parse_color(theme, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+      if fc >= 0 { fill_col = fc; }
+    }
+    let mut stroke_col = 0;
+    if ui_html_get_attr(doc, ch, "stroke", pl) != 0 {
+      let sc = ui_css_parse_color(theme, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1));
+      if sc >= 0 { stroke_col = sc; }
+    }
+    let sw_milli = ui_html_get_attr_milli(doc, ch, "stroke-width", 1000);
+    let sw_x100 = ui_max_i64(sw_milli / 10, 100);
+    if cth == h_rect {
+      let x = svg_map_x(rx, sx, vbx, ui_html_get_attr_milli(doc, ch, "x", 0));
+      let y = svg_map_y(ry, sy, vby, ui_html_get_attr_milli(doc, ch, "y", 0));
+      let w = (ui_html_get_attr_milli(doc, ch, "width", 0) * sx) / 1000000;
+      let h = (ui_html_get_attr_milli(doc, ch, "height", 0) * sy) / 1000000;
+      let rad = (ui_html_get_attr_milli(doc, ch, "rx", 0) * sx) / 1000000;
+      let mut bw = 0;
+      if ui_color_a(stroke_col) > 0 { bw = ui_max_i64(sw_milli / 1000, 1); }
+      ui_draw_rect(scene, x, y, w, h, fill_col, rad, bw, stroke_col);
+    } else if cth == h_circ {
+      let cx = svg_map_x(rx, sx, vbx, ui_html_get_attr_milli(doc, ch, "cx", 0));
+      let cy = svg_map_y(ry, sy, vby, ui_html_get_attr_milli(doc, ch, "cy", 0));
+      let rr = (ui_html_get_attr_milli(doc, ch, "r", 0) * sx) / 10000; // r_x100
+      let mut sw_c = 0;
+      if ui_color_a(stroke_col) > 0 { sw_c = sw_x100; }
+      ui_draw_circle(scene, cx, cy, rr, fill_col, sw_c, stroke_col);
+    } else if cth == h_line {
+      let x1 = svg_map_x(rx, sx, vbx, ui_html_get_attr_milli(doc, ch, "x1", 0));
+      let y1 = svg_map_y(ry, sy, vby, ui_html_get_attr_milli(doc, ch, "y1", 0));
+      let x2 = svg_map_x(rx, sx, vbx, ui_html_get_attr_milli(doc, ch, "x2", 0));
+      let y2 = svg_map_y(ry, sy, vby, ui_html_get_attr_milli(doc, ch, "y2", 0));
+      if ui_color_a(stroke_col) == 0 { stroke_col = ui_theme_get(theme, ui_tok_text_primary()); }
+      ui_draw_line(scene, x1, y1, x2, y2, sw_x100, stroke_col);
+    } else if cth == h_path {
+      if ui_html_get_attr(doc, ch, "d", pl) != 0 {
+        if ui_color_a(stroke_col) == 0 { stroke_col = fill_col; }
+        if ui_color_a(stroke_col) == 0 { stroke_col = ui_theme_get(theme, ui_tok_accent()); }
+        svg_paint_path_d(scene, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), rx, ry, sx, sy, vbx, vby, sw_x100, stroke_col);
+      }
+    }
+    ch = mem_get_i64(cnd, 7);
+  }
+  ui_draw_pop_clip(scene);
+  mem_free(pl);
+  return 0;
+}
+
 fn dom_paint_node(dom: i64, idx: i64, scene: i64) -> i64 effects { ffi, mem } {
   let doc = mem_get_i64(dom, 2);
   let tr = mem_get_i64(dom, 4);
@@ -837,6 +1038,13 @@ fn dom_paint_node(dom: i64, idx: i64, scene: i64) -> i64 effects { ffi, mem } {
   if reg != 0 {
     let pfn = mem_get_i64(reg, 2);
     if pfn != 0 { dll_call4(pfn, dom, idx, scene, rect); }
+    mem_free(rect);
+    return 0;
+  }
+
+  // 내장 <svg> 벡터 렌더링 (<rect>, <circle>, <line>, <path> + viewBox)
+  if th == ui_hash_cstr("svg") {
+    dom_paint_svg(dom, idx, scene, rx, ry, rw, rh);
     mem_free(rect);
     return 0;
   }
@@ -1030,6 +1238,38 @@ pub fn ui_dom_handle_event(dom: i64, ev: i64) -> i64 effects { ffi, mem } {
             ui_dom_set_state_milli_slice(dom, src, mem_get_i64(pl, 0), mem_get_i64(pl, 1), nxt);
           }
         }
+      }
+    }
+  } else if kind == ui_ev_mouse_wheel() {
+    let c = mem_get_i64(ev, 3); // delta (+120 위로, -120 아래로)
+    let hit = dom_hit_test(dom, 0, a, b);
+    let mut handled = 0;
+    if hit >= 0 {
+      let nd_w = ui_html_node_ptr(doc, hit);
+      let reg_w = dom_find_tag_reg(dom, mem_get_i64(nd_w, 3));
+      if reg_w != 0 {
+        let efn = mem_get_i64(reg_w, 3);
+        if efn != 0 {
+          ui_layout_get_rect(tr, mem_get_i64(lh, hit), rect);
+          if dll_call4(efn, dom, hit, ev, rect) != 0 { handled = 1; dirty = 1; }
+        }
+      }
+    }
+    if handled == 0 {
+      let styles = mem_get_i64(dom, 6);
+      let scr = mem_get_i64(dom, 25);
+      let mut cur = hit;
+      let mut tgt = 0;
+      while cur >= 0 {
+        if mem_get_i64(styles + cur * 384, 23) != 0 { tgt = cur; break; }
+        cur = mem_get_i64(ui_html_node_ptr(doc, cur), 4);
+      }
+      if tgt >= 0 && tgt < 2048 {
+        let mut sy_new = mem_get_i64(scr, tgt) - c / 3;
+        if sy_new < 0 { sy_new = 0; }
+        if sy_new > 100000 { sy_new = 100000; }
+        mem_set_i64(scr, tgt, sy_new);
+        dirty = 1;
       }
     }
   } else if kind == ui_ev_mouse_up() {

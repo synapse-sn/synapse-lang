@@ -1,0 +1,303 @@
+// Synapse Lang v7.0 표준 라이브러리 — 시간·단조 시계·그레고리력·ISO-8601 (std/time.sn)
+// Win32 KERNEL32.dll / Linux libc.so.6 / macOS libSystem.B.dylib / VM·WASM 안전 폴백
+
+#[cfg(target_os = "windows")]
+extern "C" from "KERNEL32.dll" {
+  fn time_win_qpc(out_cnt: i64) -> i32 as "QueryPerformanceCounter";
+  fn time_win_qpf(out_freq: i64) -> i32 as "QueryPerformanceFrequency";
+  fn time_win_filetime(out_ft: i64) -> i64 as "GetSystemTimeAsFileTime";
+  fn time_win_sleep(ms: i32) -> i64 as "Sleep";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn time_posix_clock_gettime(clk_id: i32, ts_out: i64) -> i32 as "clock_gettime";
+  fn time_posix_usleep(usec: i32) -> i32 as "usleep";
+}
+
+#[cfg(target_os = "macos")]
+fn time_mac_sys() -> i64 effects { ffi } {
+  return dll_open("/usr/lib/libSystem.B.dylib");
+}
+
+// 1) 단조 시계 (나노초)
+#[cfg(target_os = "windows")]
+pub fn time_now_ns() -> i64 effects { io, ffi, mem } {
+  let buf = mem_alloc(16);
+  if buf == 0 { return sys_time_ms() * 1000000; }
+  mem_set_i64(buf, 0, 0); mem_set_i64(buf, 1, 0);
+  time_win_qpc(buf);
+  time_win_qpf(buf + 8);
+  let cnt = mem_get_i64(buf, 0);
+  let freq = mem_get_i64(buf, 1);
+  mem_free(buf);
+  if freq <= 0 { return sys_time_ms() * 1000000; }
+  let secs = cnt / freq;
+  let rem = cnt - secs * freq;
+  return secs * 1000000000 + (rem * 1000000000) / freq;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn time_now_ns() -> i64 effects { io, ffi, mem } {
+  let ts = mem_alloc(16);
+  if ts == 0 { return sys_time_ms() * 1000000; }
+  mem_set_i64(ts, 0, 0); mem_set_i64(ts, 1, 0);
+  let rc = time_posix_clock_gettime(1, ts); // CLOCK_MONOTONIC = 1
+  let s = mem_get_i64(ts, 0);
+  let ns = mem_get_i64(ts, 1);
+  mem_free(ts);
+  if rc != 0 { return sys_time_ms() * 1000000; }
+  return s * 1000000000 + ns;
+}
+
+#[cfg(target_os = "macos")]
+pub fn time_now_ns() -> i64 effects { io, ffi, mem } {
+  let h = time_mac_sys();
+  let fp = dll_sym(h, "clock_gettime");
+  if fp == 0 { return sys_time_ms() * 1000000; }
+  let ts = mem_alloc(16);
+  if ts == 0 { return sys_time_ms() * 1000000; }
+  mem_set_i64(ts, 0, 0); mem_set_i64(ts, 1, 0);
+  let rc = bit_and(dll_call2(fp, 6, ts), 0xFFFFFFFF); // CLOCK_MONOTONIC = 6
+  let s = mem_get_i64(ts, 0);
+  let ns = mem_get_i64(ts, 1);
+  mem_free(ts);
+  if rc != 0 { return sys_time_ms() * 1000000; }
+  return s * 1000000000 + ns;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+pub fn time_now_ns() -> i64 effects { io, ffi, mem } {
+  return sys_time_ms() * 1000000;
+}
+
+// 2) UTC Unix Epoch (밀리초 / 초)
+#[cfg(target_os = "windows")]
+pub fn time_unix_ms() -> i64 effects { io, ffi, mem } {
+  let ft = mem_alloc(8);
+  if ft == 0 { return sys_time_ms(); }
+  mem_set_i64(ft, 0, 0);
+  time_win_filetime(ft);
+  let raw = mem_get_i64(ft, 0);
+  mem_free(ft);
+  // Windows FILETIME(1601-01-01 100ns) -> Unix Epoch(1970-01-01 ms)
+  return (raw - 116444736000000000) / 10000;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn time_unix_ms() -> i64 effects { io, ffi, mem } {
+  let ts = mem_alloc(16);
+  if ts == 0 { return sys_time_ms(); }
+  mem_set_i64(ts, 0, 0); mem_set_i64(ts, 1, 0);
+  let rc = time_posix_clock_gettime(0, ts); // CLOCK_REALTIME = 0
+  let s = mem_get_i64(ts, 0);
+  let ns = mem_get_i64(ts, 1);
+  mem_free(ts);
+  if rc != 0 { return sys_time_ms(); }
+  return s * 1000 + ns / 1000000;
+}
+
+#[cfg(target_os = "macos")]
+pub fn time_unix_ms() -> i64 effects { io, ffi, mem } {
+  let h = time_mac_sys();
+  let fp = dll_sym(h, "clock_gettime");
+  if fp == 0 { return sys_time_ms(); }
+  let ts = mem_alloc(16);
+  if ts == 0 { return sys_time_ms(); }
+  mem_set_i64(ts, 0, 0); mem_set_i64(ts, 1, 0);
+  let rc = bit_and(dll_call2(fp, 0, ts), 0xFFFFFFFF); // CLOCK_REALTIME = 0
+  let s = mem_get_i64(ts, 0);
+  let ns = mem_get_i64(ts, 1);
+  mem_free(ts);
+  if rc != 0 { return sys_time_ms(); }
+  return s * 1000 + ns / 1000000;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+pub fn time_unix_ms() -> i64 effects { io, ffi, mem } {
+  return sys_time_ms();
+}
+
+pub fn time_unix_secs() -> i64 effects { io, ffi, mem } {
+  return time_unix_ms() / 1000;
+}
+
+// 3) 밀리초 대기
+#[cfg(target_os = "windows")]
+pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  if ms <= 0 { return 0; }
+  time_win_sleep(ms);
+  return 0;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  if ms <= 0 { return 0; }
+  let mut rem = ms;
+  while rem > 0 {
+    let mut chunk = rem;
+    if chunk > 500 { chunk = 500; }
+    time_posix_usleep(chunk * 1000);
+    rem = rem - chunk;
+  }
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  if ms <= 0 { return 0; }
+  let fp = dll_sym(time_mac_sys(), "usleep");
+  if fp == 0 { return 0; }
+  let mut rem = ms;
+  while rem > 0 {
+    let mut chunk = rem;
+    if chunk > 500 { chunk = 500; }
+    dll_call1(fp, chunk * 1000);
+    rem = rem - chunk;
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
+  return 0;
+}
+
+// 4) Howard Hinnant 무분기 그레고리력 변환 (1970-01-01 == 0)
+pub fn time_days_from_civil(year_in: i64, month: i64, day: i64) -> i64 effects { pure } {
+  let mut y = year_in;
+  if month <= 2 { y = y - 1; }
+  let mut era = y / 400;
+  if y < 0 && y - era * 400 != 0 { era = era - 1; }
+  let yoe = y - era * 400;
+  let mut m_adj = month - 3;
+  if month <= 2 { m_adj = month + 9; }
+  let doy = (153 * m_adj + 2) / 5 + day - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + doe - 719468;
+}
+
+pub fn time_civil_from_days(z_in: i64, out_ymd: i64) -> i64 effects { mem } {
+  if out_ymd == 0 { return -1; }
+  let z = z_in + 719468;
+  let mut era = z / 146097;
+  if z < 0 && z - era * 146097 != 0 { era = era - 1; }
+  let doe = z - era * 146097;
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  let mut y = yoe + era * 400;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let d = doy - (153 * mp + 2) / 5 + 1;
+  let mut m = mp + 3;
+  if mp >= 10 { m = mp - 9; }
+  if m <= 2 { y = y + 1; }
+  mem_set_i64(out_ymd, 0, y);
+  mem_set_i64(out_ymd, 1, m);
+  mem_set_i64(out_ymd, 2, d);
+  return 0;
+}
+
+// out_dt[0..5] = [year, month, day, hour, min, sec]
+pub fn time_from_unix_secs(unix_secs: i64, out_dt: i64) -> i64 effects { mem } {
+  if out_dt == 0 { return -1; }
+  let mut days = unix_secs / 86400;
+  let mut rem = unix_secs - days * 86400;
+  if rem < 0 { rem = rem + 86400; days = days - 1; }
+  time_civil_from_days(days, out_dt);
+  let hh = rem / 3600;
+  let r2 = rem - hh * 3600;
+  let mm = r2 / 60;
+  let ss = r2 - mm * 60;
+  mem_set_i64(out_dt, 3, hh);
+  mem_set_i64(out_dt, 4, mm);
+  mem_set_i64(out_dt, 5, ss);
+  return 0;
+}
+
+pub fn time_to_unix_secs(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i64 effects { pure } {
+  return time_days_from_civil(year, month, day) * 86400 + hour * 3600 + min * 60 + sec;
+}
+
+fn time_put2(buf: i64, pos: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(buf, pos, '0' + (v / 10) % 10);
+  mem_set_u8(buf, pos + 1, '0' + v % 10);
+  return pos + 2;
+}
+
+// "YYYY-MM-DDTHH:MM:SSZ" (길이 20 + NUL)
+pub fn time_format_iso8601(unix_secs: i64, out_buf: i64, max_len: i64) -> i64 effects { mem } {
+  if out_buf == 0 || max_len < 21 { return -1; }
+  let dt = mem_alloc(48);
+  if dt == 0 { return -1; }
+  time_from_unix_secs(unix_secs, dt);
+  let y = mem_get_i64(dt, 0);
+  let m = mem_get_i64(dt, 1);
+  let d = mem_get_i64(dt, 2);
+  let hh = mem_get_i64(dt, 3);
+  let mm = mem_get_i64(dt, 4);
+  let ss = mem_get_i64(dt, 5);
+  mem_free(dt);
+  if y < 0 || y > 9999 { return -1; }
+  mem_set_u8(out_buf, 0, '0' + (y / 1000) % 10);
+  mem_set_u8(out_buf, 1, '0' + (y / 100) % 10);
+  mem_set_u8(out_buf, 2, '0' + (y / 10) % 10);
+  mem_set_u8(out_buf, 3, '0' + y % 10);
+  mem_set_u8(out_buf, 4, '-');
+  time_put2(out_buf, 5, m);
+  mem_set_u8(out_buf, 7, '-');
+  time_put2(out_buf, 8, d);
+  mem_set_u8(out_buf, 10, 'T');
+  time_put2(out_buf, 11, hh);
+  mem_set_u8(out_buf, 13, ':');
+  time_put2(out_buf, 14, mm);
+  mem_set_u8(out_buf, 16, ':');
+  time_put2(out_buf, 17, ss);
+  mem_set_u8(out_buf, 19, 'Z');
+  mem_set_u8(out_buf, 20, 0);
+  return 20;
+}
+
+fn time_parse_dig(s: i64, pos: i64, cnt: i64) -> i64 effects { mem } {
+  let mut v = 0;
+  let mut i = 0;
+  while i < cnt {
+    let ch = mem_get_u8(s, pos + i);
+    if ch < '0' || ch > '9' { return -1; }
+    v = v * 10 + (ch - '0');
+    i = i + 1;
+  }
+  return v;
+}
+
+// "YYYY-MM-DDTHH:MM:SSZ" 또는 "YYYY-MM-DDTHH:MM:SS+HH:MM" 파싱 (성공=1, 실패=0)
+pub fn time_parse_iso8601(s: i64, out_secs: i64) -> i64 effects { mem } {
+  if s == 0 || out_secs == 0 { return 0; }
+  let mut n = 0;
+  while mem_get_u8(s, n) != 0 && n < 64 { n = n + 1; }
+  if n < 20 { return 0; }
+  if mem_get_u8(s, 4) != '-' || mem_get_u8(s, 7) != '-' || (mem_get_u8(s, 10) != 'T' && mem_get_u8(s, 10) != ' ')
+    || mem_get_u8(s, 13) != ':' || mem_get_u8(s, 16) != ':'
+  { return 0; }
+  let y = time_parse_dig(s, 0, 4);
+  let m = time_parse_dig(s, 5, 2);
+  let d = time_parse_dig(s, 8, 2);
+  let hh = time_parse_dig(s, 11, 2);
+  let mm = time_parse_dig(s, 14, 2);
+  let ss = time_parse_dig(s, 17, 2);
+  if y < 0 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return 0; }
+  let mut tz_off = 0;
+  let tz_ch = mem_get_u8(s, 19);
+  if tz_ch == 'Z' || tz_ch == 'z' {
+    tz_off = 0;
+  } else if (tz_ch == '+' || tz_ch == '-') && n >= 25 && mem_get_u8(s, 22) == ':' {
+    let oh = time_parse_dig(s, 20, 2);
+    let om = time_parse_dig(s, 23, 2);
+    if oh < 0 || oh > 23 || om < 0 || om > 59 { return 0; }
+    tz_off = (oh * 3600 + om * 60);
+    if tz_ch == '-' { tz_off = 0 - tz_off; }
+  } else {
+    return 0;
+  }
+  mem_set_i64(out_secs, 0, time_to_unix_secs(y, m, d, hh, mm, ss) - tz_off);
+  return 1;
+}

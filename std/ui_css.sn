@@ -96,7 +96,91 @@ fn parse_int_slice(buf: i64, pos: i64, len: i64, out_ok: i64) -> i64 effects { m
   return v;
 }
 
-// CSS 색상 값 해석: #hex / var(--tok) / transparent / rgb(...) / 시맨틱 토큰명 / white/10 알파 단축
+// 소수/퍼센트 알파(0.0..1.0 또는 0..100%) -> 0..255 정수 변환
+fn parse_css_alpha_255(buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  let mut p = pos;
+  let mut l = len;
+  while l > 0 && is_ws(mem_get_u8(buf, p)) != 0 { p = p + 1; l = l - 1; }
+  while l > 0 && is_ws(mem_get_u8(buf, p + l - 1)) != 0 { l = l - 1; }
+  if l <= 0 { return 255; }
+  if mem_get_u8(buf, p + l - 1) == '%' {
+    let pct = parse_int_slice(buf, p, l - 1, 0);
+    return ui_clamp_i64((pct * 255 + 50) / 100, 0, 255);
+  }
+  let mut dot = -1;
+  let mut i = 0;
+  while i < l {
+    if mem_get_u8(buf, p + i) == '.' { dot = i; break; }
+    i = i + 1;
+  }
+  if dot < 0 {
+    let iv = parse_int_slice(buf, p, l, 0);
+    if iv <= 0 { return 0; }
+    if iv == 1 { return 255; }
+    return ui_clamp_i64(iv, 0, 255);
+  }
+  let ip = parse_int_slice(buf, p, dot, 0);
+  let mut fp = 0;
+  let mut scale = 1000;
+  let mut k = dot + 1;
+  let mut dcnt = 0;
+  while k < l && dcnt < 3 {
+    let ch = mem_get_u8(buf, p + k);
+    if ch >= '0' && ch <= '9' {
+      fp = fp * 10 + (ch - '0');
+      dcnt = dcnt + 1;
+    } else { break; }
+    k = k + 1;
+  }
+  while dcnt < 3 { fp = fp * 10; dcnt = dcnt + 1; }
+  let milli = ui_clamp_i64(ip * scale + fp, 0, 1000);
+  return ui_clamp_i64((milli * 255 + 500) / 1000, 0, 255);
+}
+
+// 콤마/공백 구분 인자 3~4개 파싱 (rgb/rgba/hsl/hsla 공용)
+fn parse_css_func_args(buf: i64, p0: i64, e0: i64, out_p: i64, out_l: i64) -> i64 effects { mem } {
+  let mut cnt = 0;
+  let mut i = p0;
+  while i < e0 && cnt < 4 {
+    while i < e0 && (is_ws(mem_get_u8(buf, i)) != 0 || mem_get_u8(buf, i) == ',' || mem_get_u8(buf, i) == '/') { i = i + 1; }
+    if i >= e0 { break; }
+    let s = i;
+    while i < e0 && mem_get_u8(buf, i) != ',' && mem_get_u8(buf, i) != '/' && is_ws(mem_get_u8(buf, i)) == 0 { i = i + 1; }
+    mem_set_i64(out_p, cnt, s);
+    mem_set_i64(out_l, cnt, i - s);
+    cnt = cnt + 1;
+  }
+  return cnt;
+}
+
+// HSL(h: 0..360, s: 0..100, l: 0..100) + a(0..255) -> ARGB 색상
+fn ui_hsl_to_rgba(h_in: i64, s_pct: i64, l_pct: i64, a: i64) -> i64 effects { pure } {
+  let mut h = h_in % 360;
+  if h < 0 { h = h + 360; }
+  let s = ui_clamp_i64(s_pct, 0, 100) * 10; // 0..1000
+  let l = ui_clamp_i64(l_pct, 0, 100) * 10; // 0..1000
+  let mut d_l = 2 * l - 1000;
+  if d_l < 0 { d_l = 0 - d_l; }
+  let c = ((1000 - d_l) * s) / 1000; // chroma 0..1000
+  let h_mod = (h % 120) * 1000 / 60; // 0..2000
+  let mut h_diff = h_mod - 1000;
+  if h_diff < 0 { h_diff = 0 - h_diff; }
+  let x = (c * (1000 - h_diff)) / 1000;
+  let m = l - c / 2;
+  let mut r1 = 0; let mut g1 = 0; let mut b1 = 0;
+  if h < 60 { r1 = c; g1 = x; b1 = 0; }
+  else if h < 120 { r1 = x; g1 = c; b1 = 0; }
+  else if h < 180 { r1 = 0; g1 = c; b1 = x; }
+  else if h < 240 { r1 = 0; g1 = x; b1 = c; }
+  else if h < 300 { r1 = x; g1 = 0; b1 = c; }
+  else { r1 = c; g1 = 0; b1 = x; }
+  let rr = ui_clamp_i64(((r1 + m) * 255 + 500) / 1000, 0, 255);
+  let gg = ui_clamp_i64(((g1 + m) * 255 + 500) / 1000, 0, 255);
+  let bb = ui_clamp_i64(((b1 + m) * 255 + 500) / 1000, 0, 255);
+  return ui_color_with_alpha(ui_rgb(rr, gg, bb), a);
+}
+
+// CSS 색상 값 해석: #hex / var(--tok) / rgb() / rgba() / hsl() / hsla() / transparent / 시맨틱 토큰명 / white/10
 pub fn ui_css_parse_color(theme: i64, buf: i64, pos: i64, len: i64) -> i64 effects { mem } {
   if buf == 0 || len <= 0 { return -1; }
   // 1) #RGB / #RRGGBB / #RRGGBBAA
@@ -119,6 +203,32 @@ pub fn ui_css_parse_color(theme: i64, buf: i64, pos: i64, len: i64) -> i64 effec
   // 3) [arbitrary] 브래킷 벗기기
   if len >= 3 && mem_get_u8(buf, pos) == '[' && mem_get_u8(buf, pos + len - 1) == ']' {
     return ui_css_parse_color(theme, buf, pos + 1, len - 2);
+  }
+  // 3b) rgb(...) / rgba(...) / hsl(...) / hsla(...) 함수형 색상
+  let is_rgba = sl_starts_cstr(buf, pos, len, "rgba(") != 0;
+  let is_rgb = !is_rgba && sl_starts_cstr(buf, pos, len, "rgb(") != 0;
+  let is_hsla = sl_starts_cstr(buf, pos, len, "hsla(") != 0;
+  let is_hsl = !is_hsla && sl_starts_cstr(buf, pos, len, "hsl(") != 0;
+  if (is_rgb || is_rgba || is_hsl || is_hsla) && mem_get_u8(buf, pos + len - 1) == ')' {
+    let mut hdr = 4;
+    if is_rgba || is_hsla { hdr = 5; }
+    let ap = mem_alloc(32); let al = mem_alloc(32);
+    let ac = parse_css_func_args(buf, pos + hdr, pos + len - 1, ap, al);
+    let mut col = -1;
+    if ac >= 3 {
+      let v0 = parse_int_slice(buf, mem_get_i64(ap, 0), mem_get_i64(al, 0), 0);
+      let v1 = parse_int_slice(buf, mem_get_i64(ap, 1), mem_get_i64(al, 1), 0);
+      let v2 = parse_int_slice(buf, mem_get_i64(ap, 2), mem_get_i64(al, 2), 0);
+      let mut a255 = 255;
+      if ac >= 4 { a255 = parse_css_alpha_255(buf, mem_get_i64(ap, 3), mem_get_i64(al, 3)); }
+      if is_rgb || is_rgba {
+        col = ui_color_with_alpha(ui_rgb(ui_clamp_i64(v0, 0, 255), ui_clamp_i64(v1, 0, 255), ui_clamp_i64(v2, 0, 255)), a255);
+      } else {
+        col = ui_hsl_to_rgba(v0, v1, v2, a255);
+      }
+    }
+    mem_free(ap); mem_free(al);
+    return col;
   }
   // 4) 슬래시 투명도 (예: white/10, black/80, white/90)
   let mut slash = -1;

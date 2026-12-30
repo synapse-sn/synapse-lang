@@ -1,0 +1,357 @@
+// Synapse Lang v7.0 표준 라이브러리 — 동적 SQLite3 드라이버 + SqlRow 연동 + Tainted SQLi 차단 (std/sqlite.sn)
+// 컴파일/링크 의존성 0: 런타임에 winsqlite3.dll / sqlite3.dll / libsqlite3.so.0 / libsqlite3.dylib 지연 로드
+// 보안 불변량: sqlite_exec / sqlite_prepare는 비오염 `str`만 허용 (Tainted<str> 직접 주입 시 E81 정적 차단)
+
+#[cfg(target_os = "windows")]
+extern "C" from "KERNEL32.dll" {
+  fn sql_win_load_ex(name: i64, hfile: i64, flags: i32) -> i64 as "LoadLibraryExA";
+  fn sql_win_get_mod(name: i64) -> i64 as "GetModuleHandleA";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn sql_posix_dlopen(name: i64, flags: i32) -> i64 as "dlopen";
+}
+
+#[cfg(target_os = "macos")]
+fn sql_load_lib() -> i64 effects { ffi, mem } {
+  return dll_open("/usr/lib/libsqlite3.dylib");
+}
+
+// SQLite3 상수
+pub const SQLITE_OK: i64 = 0;
+pub const SQLITE_ROW: i64 = 100;
+pub const SQLITE_DONE: i64 = 101;
+pub const SQLITE_COL_INT: i64 = 0;
+pub const SQLITE_COL_FLOAT: i64 = 1;
+pub const SQLITE_COL_TEXT: i64 = 2;
+
+// OS별 안전 동적 로드 (Windows: LOAD_LIBRARY_SEARCH_SYSTEM32=0x0800 -> DEFAULT_DIRS=0x1000)
+#[cfg(target_os = "windows")]
+fn sql_load_lib() -> i64 effects { ffi, mem } {
+  let mut h = sql_win_get_mod("winsqlite3.dll");
+  if h == 0 { h = sql_win_load_ex("winsqlite3.dll", 0, 0x0800); }
+  if h == 0 { h = sql_win_load_ex("sqlite3.dll", 0, 0x1000); }
+  return h;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn sql_load_lib() -> i64 effects { ffi, mem } {
+  let mut h = sql_posix_dlopen("libsqlite3.so.0", 1);
+  if h == 0 { h = sql_posix_dlopen("libsqlite3.so", 1); }
+  return h;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+fn sql_load_lib() -> i64 effects { ffi, mem } {
+  return 0;
+}
+
+pub fn sqlite_available() -> i64 effects { ffi, mem } {
+  let h = sql_load_lib();
+  if h == 0 { return 0; }
+  if dll_sym(h, "sqlite3_open") == 0 { return 0; }
+  return 1;
+}
+
+// db 핸들 레이아웃 (144B = 18 i64 슬롯):
+// [0]=raw_db [1]=lib [2]=open [3]=close [4]=exec [5]=prepare_v2 [6]=step [7]=reset [8]=finalize
+// [9]=bind_int64 [10]=bind_text [11]=bind_null [12]=col_int64 [13]=col_text [14]=col_bytes
+// [15]=col_count [16]=changes [17]=last_rowid
+pub fn sqlite_open(path: str) -> i64 effects { ffi, mem } {
+  let h = sql_load_lib();
+  if h == 0 { return 0; }
+  let f_open = dll_sym(h, "sqlite3_open");
+  let f_close = dll_sym(h, "sqlite3_close");
+  let f_exec = dll_sym(h, "sqlite3_exec");
+  let f_prep = dll_sym(h, "sqlite3_prepare_v2");
+  let f_step = dll_sym(h, "sqlite3_step");
+  let f_reset = dll_sym(h, "sqlite3_reset");
+  let f_fin = dll_sym(h, "sqlite3_finalize");
+  if f_open == 0 || f_close == 0 || f_exec == 0 || f_prep == 0 || f_step == 0 || f_fin == 0 { return 0; }
+
+  let db_out = mem_alloc(16);
+  if db_out == 0 { return 0; }
+  mem_set_i64(db_out, 0, 0);
+  let rc = bit_and(dll_call2(f_open, path, db_out), 0xFFFFFFFF);
+  let raw_db = mem_get_i64(db_out, 0);
+  mem_free(db_out);
+  if rc != 0 || raw_db == 0 {
+    if raw_db != 0 { dll_call1(f_close, raw_db); }
+    return 0;
+  }
+  let db = mem_alloc(144);
+  if db == 0 { dll_call1(f_close, raw_db); return 0; }
+  mem_set_i64(db, 0, raw_db);
+  mem_set_i64(db, 1, h);
+  mem_set_i64(db, 2, f_open);
+  mem_set_i64(db, 3, f_close);
+  mem_set_i64(db, 4, f_exec);
+  mem_set_i64(db, 5, f_prep);
+  mem_set_i64(db, 6, f_step);
+  mem_set_i64(db, 7, f_reset);
+  mem_set_i64(db, 8, f_fin);
+  mem_set_i64(db, 9, dll_sym(h, "sqlite3_bind_int64"));
+  mem_set_i64(db, 10, dll_sym(h, "sqlite3_bind_text"));
+  mem_set_i64(db, 11, dll_sym(h, "sqlite3_bind_null"));
+  mem_set_i64(db, 12, dll_sym(h, "sqlite3_column_int64"));
+  mem_set_i64(db, 13, dll_sym(h, "sqlite3_column_text"));
+  mem_set_i64(db, 14, dll_sym(h, "sqlite3_column_bytes"));
+  mem_set_i64(db, 15, dll_sym(h, "sqlite3_column_count"));
+  mem_set_i64(db, 16, dll_sym(h, "sqlite3_changes"));
+  mem_set_i64(db, 17, dll_sym(h, "sqlite3_last_insert_rowid"));
+  return db;
+}
+
+pub fn sqlite_close(db: i64) -> i64 effects { ffi, mem } {
+  if db == 0 { return 0; }
+  let raw = mem_get_i64(db, 0);
+  let f_close = mem_get_i64(db, 3);
+  let mut rc = 0;
+  if raw != 0 && f_close != 0 { rc = bit_and(dll_call1(f_close, raw), 0xFFFFFFFF); }
+  mem_free(db);
+  return rc;
+}
+
+// 비오염 SQL 명령 실행 (Tainted<str> 전달 시 컴파일 타임 E81 차단)
+pub fn sqlite_exec(db: i64, sql: str) -> i64 effects { ffi, mem } {
+  if db == 0 { return -1; }
+  let raw = mem_get_i64(db, 0);
+  let f_exec = mem_get_i64(db, 4);
+  return bit_and(dll_call5(f_exec, raw, sql, 0, 0, 0), 0xFFFFFFFF);
+}
+
+pub fn sqlite_tx_begin(db: i64) -> i64 effects { ffi, mem } {
+  return sqlite_exec(db, "BEGIN TRANSACTION;");
+}
+
+pub fn sqlite_tx_commit(db: i64) -> i64 effects { ffi, mem } {
+  return sqlite_exec(db, "COMMIT;");
+}
+
+pub fn sqlite_tx_rollback(db: i64) -> i64 effects { ffi, mem } {
+  return sqlite_exec(db, "ROLLBACK;");
+}
+
+pub fn sqlite_changes(db: i64) -> i64 effects { ffi, mem } {
+  if db == 0 { return 0; }
+  let fp = mem_get_i64(db, 16);
+  if fp == 0 { return 0; }
+  return bit_and(dll_call1(fp, mem_get_i64(db, 0)), 0xFFFFFFFF);
+}
+
+pub fn sqlite_last_insert_rowid(db: i64) -> i64 effects { ffi, mem } {
+  if db == 0 { return 0; }
+  let fp = mem_get_i64(db, 17);
+  if fp == 0 { return 0; }
+  return dll_call1(fp, mem_get_i64(db, 0));
+}
+
+// Prepared Statement 생성: st = [db, raw_stmt] (Tainted<str> 직접 주입 시 E81 차단)
+pub fn sqlite_prepare(db: i64, sql: str) -> i64 effects { ffi, mem } {
+  if db == 0 { return 0; }
+  let raw = mem_get_i64(db, 0);
+  let f_prep = mem_get_i64(db, 5);
+  let out_st = mem_alloc(16);
+  if out_st == 0 { return 0; }
+  mem_set_i64(out_st, 0, 0);
+  let rc = bit_and(dll_call5(f_prep, raw, sql, -1, out_st, 0), 0xFFFFFFFF);
+  let raw_st = mem_get_i64(out_st, 0);
+  mem_free(out_st);
+  if rc != 0 || raw_st == 0 { return 0; }
+  let st = mem_alloc(16);
+  if st == 0 { dll_call1(mem_get_i64(db, 8), raw_st); return 0; }
+  mem_set_i64(st, 0, db);
+  mem_set_i64(st, 1, raw_st);
+  return st;
+}
+
+pub fn sqlite_bind_i64(st: i64, idx: i64, val: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return -1; }
+  let db = mem_get_i64(st, 0);
+  let raw_st = mem_get_i64(st, 1);
+  let fp = mem_get_i64(db, 9);
+  if fp == 0 { return -1; }
+  return bit_and(dll_call3(fp, raw_st, idx, val), 0xFFFFFFFF);
+}
+
+pub fn sqlite_bind_null(st: i64, idx: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return -1; }
+  let db = mem_get_i64(st, 0);
+  let raw_st = mem_get_i64(st, 1);
+  let fp = mem_get_i64(db, 11);
+  if fp == 0 { return -1; }
+  return bit_and(dll_call2(fp, raw_st, idx), 0xFFFFFFFF);
+}
+
+// 안전한 텍스트 파라미터 바인딩 (SQLITE_TRANSIENT = -1, SQLi 원천 격리)
+pub fn sqlite_bind_text(st: i64, idx: i64, txt: i64, nbytes: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return -1; }
+  let db = mem_get_i64(st, 0);
+  let raw_st = mem_get_i64(st, 1);
+  let fp = mem_get_i64(db, 10);
+  if fp == 0 { return -1; }
+  return bit_and(dll_call5(fp, raw_st, idx, txt, nbytes, -1), 0xFFFFFFFF);
+}
+
+// 크로스플랫폼 ABI 안전 f64 바인딩 (소수점 9자리 정밀 텍스트 직렬화 -> SQLite REAL 컬럼 자동 변환)
+fn sql_fmt_f64(v_in: f64, buf: i64) -> i64 effects { mem } {
+  let mut p = 0;
+  let mut v = v_in;
+  if v < 0.0 {
+    mem_set_u8(buf, p, '-'); p = p + 1;
+    v = 0.0 - v;
+  }
+  let ip = f64_to_i64(v);
+  let frac = f64_to_i64((v - f64_from_i64(ip)) * 1000000000.0 + 0.5);
+  let mut ip2 = ip;
+  let mut fr2 = frac;
+  if fr2 >= 1000000000 { ip2 = ip2 + 1; fr2 = fr2 - 1000000000; }
+  if fr2 < 0 { fr2 = 0; }
+  // 정수부 기록
+  let tmp = mem_alloc(32);
+  let mut td = 0;
+  let mut x = ip2;
+  if x == 0 { mem_set_u8(tmp, 0, '0'); td = 1; }
+  else {
+    while x > 0 && td < 24 { mem_set_u8(tmp, td, '0' + x % 10); x = x / 10; td = td + 1; }
+  }
+  let mut k = td - 1;
+  while k >= 0 { mem_set_u8(buf, p, mem_get_u8(tmp, k)); p = p + 1; k = k - 1; }
+  mem_free(tmp);
+  mem_set_u8(buf, p, '.'); p = p + 1;
+  let mut div = 100000000;
+  while div >= 1 {
+    mem_set_u8(buf, p, '0' + (fr2 / div) % 10);
+    p = p + 1;
+    div = div / 10;
+  }
+  mem_set_u8(buf, p, 0);
+  return p;
+}
+
+fn sql_parse_f64(s: i64) -> f64 effects { mem } {
+  if s == 0 { return 0.0; }
+  let mut i = 0;
+  let mut neg = 0;
+  if mem_get_u8(s, i) == '-' { neg = 1; i = i + 1; }
+  else if mem_get_u8(s, i) == '+' { i = i + 1; }
+  let mut res: f64 = 0.0;
+  while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+    res = res * 10.0 + f64_from_i64(mem_get_u8(s, i) - '0');
+    i = i + 1;
+  }
+  if mem_get_u8(s, i) == '.' {
+    i = i + 1;
+    let mut scale: f64 = 0.1;
+    while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+      res = res + f64_from_i64(mem_get_u8(s, i) - '0') * scale;
+      scale = scale * 0.1;
+      i = i + 1;
+    }
+  }
+  if neg != 0 { return 0.0 - res; }
+  return res;
+}
+
+pub fn sqlite_bind_f64(st: i64, idx: i64, val: f64) -> i64 effects { ffi, mem } {
+  let buf = mem_alloc(64);
+  if buf == 0 { return -1; }
+  let n = sql_fmt_f64(val, buf);
+  let rc = sqlite_bind_text(st, idx, buf, n);
+  mem_free(buf);
+  return rc;
+}
+
+pub fn sqlite_step(st: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return -1; }
+  let db = mem_get_i64(st, 0);
+  let raw_st = mem_get_i64(st, 1);
+  return bit_and(dll_call1(mem_get_i64(db, 6), raw_st), 0xFFFFFFFF);
+}
+
+pub fn sqlite_reset(st: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return -1; }
+  let db = mem_get_i64(st, 0);
+  let raw_st = mem_get_i64(st, 1);
+  let fp = mem_get_i64(db, 7);
+  if fp == 0 { return -1; }
+  return bit_and(dll_call1(fp, raw_st), 0xFFFFFFFF);
+}
+
+pub fn sqlite_finalize(st: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return 0; }
+  let db = mem_get_i64(st, 0);
+  let raw_st = mem_get_i64(st, 1);
+  let mut rc = 0;
+  if db != 0 && raw_st != 0 { rc = bit_and(dll_call1(mem_get_i64(db, 8), raw_st), 0xFFFFFFFF); }
+  mem_free(st);
+  return rc;
+}
+
+pub fn sqlite_column_count(st: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return 0; }
+  let db = mem_get_i64(st, 0);
+  let fp = mem_get_i64(db, 15);
+  if fp == 0 { return 0; }
+  return bit_and(dll_call1(fp, mem_get_i64(st, 1)), 0xFFFFFFFF);
+}
+
+pub fn sqlite_column_i64(st: i64, col: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return 0; }
+  let db = mem_get_i64(st, 0);
+  let fp = mem_get_i64(db, 12);
+  if fp == 0 { return 0; }
+  return dll_call2(fp, mem_get_i64(st, 1), col);
+}
+
+pub fn sqlite_column_text(st: i64, col: i64) -> i64 effects { ffi, mem } {
+  if st == 0 { return 0; }
+  let db = mem_get_i64(st, 0);
+  let fp = mem_get_i64(db, 13);
+  if fp == 0 { return 0; }
+  return dll_call2(fp, mem_get_i64(st, 1), col);
+}
+
+pub fn sqlite_column_f64(st: i64, col: i64) -> f64 effects { ffi, mem } {
+  let tp = sqlite_column_text(st, col);
+  return sql_parse_f64(tp);
+}
+
+// #[derive(SqlRow)] 실연동 헬퍼:
+// col_types[i]: 0=SQLITE_COL_INT, 1=SQLITE_COL_FLOAT, 2=SQLITE_COL_TEXT
+pub fn sqlite_stmt_bind_row(st: i64, col_types: i64, ncols: i64, row_buf: i64) -> i64 effects { ffi, mem } {
+  if st == 0 || col_types == 0 || row_buf == 0 { return -1; }
+  let mut i = 0;
+  while i < ncols {
+    let ct = mem_get_i64(col_types, i);
+    let mut rc = 0;
+    if ct == 1 {
+      rc = sqlite_bind_f64(st, i + 1, mem_get_f64(row_buf, i));
+    } else if ct == 2 {
+      rc = sqlite_bind_text(st, i + 1, mem_get_i64(row_buf, i), -1);
+    } else {
+      rc = sqlite_bind_i64(st, i + 1, mem_get_i64(row_buf, i));
+    }
+    if rc != 0 { return rc; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn sqlite_stmt_read_row(st: i64, col_types: i64, ncols: i64, row_buf: i64) -> i64 effects { ffi, mem } {
+  if st == 0 || col_types == 0 || row_buf == 0 { return -1; }
+  let mut i = 0;
+  while i < ncols {
+    let ct = mem_get_i64(col_types, i);
+    if ct == 1 {
+      mem_set_f64(row_buf, i, sqlite_column_f64(st, i));
+    } else if ct == 2 {
+      mem_set_i64(row_buf, i, sqlite_column_text(st, i));
+    } else {
+      mem_set_i64(row_buf, i, sqlite_column_i64(st, i));
+    }
+    i = i + 1;
+  }
+  return ncols;
+}

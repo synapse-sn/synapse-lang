@@ -1,0 +1,393 @@
+// Synapse Lang v7.0 표준 라이브러리 — 확장 파일시스템 & 경로 순회 방어 (std/fs_ext.sn)
+// fs_stat, fs_exists, fs_is_dir, fs_mkdir_all, fs_list_dir, fs_copy_file, fs_remove_all, fs_safe_join
+
+use std.path;
+
+#[cfg(target_os = "windows")]
+extern "C" from "KERNEL32.dll" {
+  fn fse_win_get_attr_ex(path: i64, level: i32, info_out: i64) -> i32 as "GetFileAttributesExA";
+  fn fse_win_find_first(pat: i64, data_out: i64) -> i64 as "FindFirstFileA";
+  fn fse_win_find_next(h: i64, data_out: i64) -> i32 as "FindNextFileA";
+  fn fse_win_find_close(h: i64) -> i32 as "FindClose";
+  fn fse_win_rmdir(path: i64) -> i32 as "RemoveDirectoryA";
+  fn fse_win_delfile(path: i64) -> i32 as "DeleteFileA";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn fse_posix_opendir(path: i64) -> i64 as "opendir";
+  fn fse_posix_readdir(dir: i64) -> i64 as "readdir";
+  fn fse_posix_closedir(dir: i64) -> i32 as "closedir";
+  fn fse_posix_rmdir(path: i64) -> i32 as "rmdir";
+  fn fse_posix_fopen(path: i64, mode: i64) -> i64 as "fopen";
+  fn fse_posix_fseek(fp: i64, off: i64, whence: i32) -> i32 as "fseek";
+  fn fse_posix_ftell(fp: i64) -> i64 as "ftell";
+  fn fse_posix_fclose(fp: i64) -> i32 as "fclose";
+}
+
+#[cfg(target_os = "macos")]
+fn fse_mac_sys() -> i64 effects { ffi } {
+  return dll_open("/usr/lib/libSystem.B.dylib");
+}
+
+fn fse_rd_u32(p: i64, off: i64) -> i64 effects { mem } {
+  let b0 = mem_get_u8(p, off);
+  let b1 = mem_get_u8(p, off + 1);
+  let b2 = mem_get_u8(p, off + 2);
+  let b3 = mem_get_u8(p, off + 3);
+  return bit_or(bit_or(b0, shl(b1, 8)), bit_or(shl(b2, 16), shl(b3, 24)));
+}
+
+// 1) 경로 순회(`..`, 절대경로, 드라이브, Windows 예약명) 원천 차단 결합
+pub fn fs_safe_join(base_dir: i64, rel_path: i64, out_buf: i64, max_len: i64) -> i64 effects { mem } {
+  if base_dir == 0 || rel_path == 0 || out_buf == 0 || max_len < 2 { return -1; }
+  if path_is_safe_rel(rel_path) == 0 { return -1; }
+  return path_join(base_dir, rel_path, out_buf, max_len);
+}
+
+// 2) fs_stat(path, out_info): out_info[0]=size, out_info[1]=is_dir, out_info[2]=mtime_unix_secs (0=성공, -1=미존재)
+#[cfg(target_os = "windows")]
+pub fn fs_stat(path: i64, out_info: i64) -> i64 effects { ffi, mem } {
+  if path == 0 || out_info == 0 { return -1; }
+  let attr = mem_alloc(48);
+  if attr == 0 { return -1; }
+  let ok = fse_win_get_attr_ex(path, 0, attr);
+  let mut ret = -1;
+  if ok != 0 {
+    let flags = fse_rd_u32(attr, 0);
+    let mut is_dir = 0;
+    if bit_and(flags, 16) != 0 { is_dir = 1; }
+    let wt_lo = fse_rd_u32(attr, 20);
+    let wt_hi = fse_rd_u32(attr, 24);
+    let ft = bit_or(wt_lo, shl(wt_hi, 32));
+    let mtime = (ft - 116444736000000000) / 10000000;
+    let sz_hi = fse_rd_u32(attr, 28);
+    let sz_lo = fse_rd_u32(attr, 32);
+    let sz = bit_or(sz_lo, shl(sz_hi, 32));
+    mem_set_i64(out_info, 0, sz);
+    mem_set_i64(out_info, 1, is_dir);
+    mem_set_i64(out_info, 2, mtime);
+    ret = 0;
+  }
+  mem_free(attr);
+  return ret;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn fs_stat(path: i64, out_info: i64) -> i64 effects { ffi, mem } {
+  if path == 0 || out_info == 0 { return -1; }
+  let d = fse_posix_opendir(path);
+  if d != 0 {
+    fse_posix_closedir(d);
+    mem_set_i64(out_info, 0, 0);
+    mem_set_i64(out_info, 1, 1);
+    mem_set_i64(out_info, 2, 0);
+    return 0;
+  }
+  let fp = fse_posix_fopen(path, "rb");
+  if fp == 0 { return -1; }
+  fse_posix_fseek(fp, 0, 2);
+  let sz = fse_posix_ftell(fp);
+  fse_posix_fclose(fp);
+  mem_set_i64(out_info, 0, sz);
+  mem_set_i64(out_info, 1, 0);
+  mem_set_i64(out_info, 2, 0);
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+pub fn fs_stat(path: i64, out_info: i64) -> i64 effects { ffi, mem } {
+  if path == 0 || out_info == 0 { return -1; }
+  let h = fse_mac_sys();
+  let f_od = dll_sym(h, "opendir");
+  let f_cd = dll_sym(h, "closedir");
+  if f_od != 0 && f_cd != 0 {
+    let d = dll_call1(f_od, path);
+    if d != 0 {
+      dll_call1(f_cd, d);
+      mem_set_i64(out_info, 0, 0);
+      mem_set_i64(out_info, 1, 1);
+      mem_set_i64(out_info, 2, 0);
+      return 0;
+    }
+  }
+  let f_op = dll_sym(h, "fopen");
+  let f_sk = dll_sym(h, "fseek");
+  let f_tl = dll_sym(h, "ftell");
+  let f_cl = dll_sym(h, "fclose");
+  if f_op == 0 || f_sk == 0 || f_tl == 0 || f_cl == 0 { return -1; }
+  let fp = dll_call2(f_op, path, "rb");
+  if fp == 0 { return -1; }
+  dll_call3(f_sk, fp, 0, 2);
+  let sz = dll_call1(f_tl, fp);
+  dll_call1(f_cl, fp);
+  mem_set_i64(out_info, 0, sz);
+  mem_set_i64(out_info, 1, 0);
+  mem_set_i64(out_info, 2, 0);
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+pub fn fs_stat(path: i64, out_info: i64) -> i64 effects { ffi, mem } {
+  return -1;
+}
+
+pub fn fs_exists(path: i64) -> i64 effects { ffi, mem } {
+  let st = mem_alloc(24);
+  if st == 0 { return 0; }
+  let rc = fs_stat(path, st);
+  mem_free(st);
+  if rc == 0 { return 1; }
+  return 0;
+}
+
+pub fn fs_is_dir(path: i64) -> i64 effects { ffi, mem } {
+  let st = mem_alloc(24);
+  if st == 0 { return 0; }
+  let rc = fs_stat(path, st);
+  let mut r = 0;
+  if rc == 0 && mem_get_i64(st, 1) != 0 { r = 1; }
+  mem_free(st);
+  return r;
+}
+
+// 3) 재귀 디렉터리 생성 (`a/b/c`)
+pub fn fs_mkdir_all(path: i64) -> i64 effects { fs_write, mem } {
+  if path == 0 { return -1; }
+  let n = path_cstr_len(path);
+  if n <= 0 || n >= 2040 { return -1; }
+  let tmp = mem_alloc(2048);
+  if tmp == 0 { return -1; }
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(path, i);
+    mem_set_u8(tmp, i, ch);
+    if path_is_sep(ch) != 0 && i > 0 && !(i == 2 && mem_get_u8(path, 1) == ':') {
+      mem_set_u8(tmp, i, 0);
+      fs_mkdir(tmp);
+      mem_set_u8(tmp, i, ch);
+    }
+    i = i + 1;
+  }
+  mem_set_u8(tmp, n, 0);
+  fs_mkdir(tmp);
+  mem_free(tmp);
+  return 0;
+}
+
+fn fse_is_dot_entry(name_p: i64) -> i64 effects { mem } {
+  let c0 = mem_get_u8(name_p, 0);
+  if c0 == '.' && mem_get_u8(name_p, 1) == 0 { return 1; }
+  if c0 == '.' && mem_get_u8(name_p, 1) == '.' && mem_get_u8(name_p, 2) == 0 { return 1; }
+  return 0;
+}
+
+// 4) 디렉터리 목록 조회 (`\n` 구분 문자열 기록, 반환: 항목 수 또는 -1)
+#[cfg(target_os = "windows")]
+pub fn fs_list_dir(path: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if path == 0 || out_buf == 0 || max_len < 2 { return -1; }
+  let pat = mem_alloc(2048);
+  let fdata = mem_alloc(512);
+  if pat == 0 || fdata == 0 {
+    if pat != 0 { mem_free(pat); }
+    if fdata != 0 { mem_free(fdata); }
+    return -1;
+  }
+  let mut ret = -1;
+  let pl = path_join(path, "*", pat, 2040);
+  if pl > 0 {
+    let h = fse_win_find_first(pat, fdata);
+    if h != 0 && h != -1 {
+      let mut cnt = 0;
+      let mut op = 0;
+      let mut more = 1;
+      while more != 0 {
+        let name_p = fdata + 44; // WIN32_FIND_DATAA.cFileName offset = 44
+        if fse_is_dot_entry(name_p) == 0 {
+          let nl = path_cstr_len(name_p);
+          if op + nl + 2 < max_len {
+            if cnt > 0 { mem_set_u8(out_buf, op, '\n'); op = op + 1; }
+            let mut k = 0;
+            while k < nl { mem_set_u8(out_buf, op + k, mem_get_u8(name_p, k)); k = k + 1; }
+            op = op + nl;
+            cnt = cnt + 1;
+          }
+        }
+        if fse_win_find_next(h, fdata) == 0 { more = 0; }
+      }
+      fse_win_find_close(h);
+      mem_set_u8(out_buf, op, 0);
+      ret = cnt;
+    }
+  }
+  mem_free(pat);
+  mem_free(fdata);
+  return ret;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn fs_list_dir(path: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if path == 0 || out_buf == 0 || max_len < 2 { return -1; }
+  let d = fse_posix_opendir(path);
+  if d == 0 { return -1; }
+  let mut cnt = 0;
+  let mut op = 0;
+  while 1 != 0 {
+    let ent = fse_posix_readdir(d);
+    if ent == 0 { break; }
+    let name_p = ent + 19; // Linux struct dirent.d_name offset = 19 (x86_64 & aarch64)
+    if fse_is_dot_entry(name_p) == 0 {
+      let nl = path_cstr_len(name_p);
+      if op + nl + 2 < max_len {
+        if cnt > 0 { mem_set_u8(out_buf, op, '\n'); op = op + 1; }
+        let mut k = 0;
+        while k < nl { mem_set_u8(out_buf, op + k, mem_get_u8(name_p, k)); k = k + 1; }
+        op = op + nl;
+        cnt = cnt + 1;
+      }
+    }
+  }
+  fse_posix_closedir(d);
+  mem_set_u8(out_buf, op, 0);
+  return cnt;
+}
+
+#[cfg(target_os = "macos")]
+pub fn fs_list_dir(path: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  if path == 0 || out_buf == 0 || max_len < 2 { return -1; }
+  let h = fse_mac_sys();
+  let f_od = dll_sym(h, "opendir");
+  let f_rd = dll_sym(h, "readdir");
+  let f_cd = dll_sym(h, "closedir");
+  if f_od == 0 || f_rd == 0 || f_cd == 0 { return -1; }
+  let d = dll_call1(f_od, path);
+  if d == 0 { return -1; }
+  let mut cnt = 0;
+  let mut op = 0;
+  while 1 != 0 {
+    let ent = dll_call1(f_rd, d);
+    if ent == 0 { break; }
+    let name_p = ent + 21; // macOS arm64 struct dirent.d_name offset = 21
+    if fse_is_dot_entry(name_p) == 0 {
+      let nl = path_cstr_len(name_p);
+      if op + nl + 2 < max_len {
+        if cnt > 0 { mem_set_u8(out_buf, op, '\n'); op = op + 1; }
+        let mut k = 0;
+        while k < nl { mem_set_u8(out_buf, op + k, mem_get_u8(name_p, k)); k = k + 1; }
+        op = op + nl;
+        cnt = cnt + 1;
+      }
+    }
+  }
+  dll_call1(f_cd, d);
+  mem_set_u8(out_buf, op, 0);
+  return cnt;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+pub fn fs_list_dir(path: i64, out_buf: i64, max_len: i64) -> i64 effects { ffi, mem } {
+  return -1;
+}
+
+// 5) 파일 복사 (최대 16MB 안전 버퍼, 반환: 복사 바이트 수 또는 -1)
+pub fn fs_copy_file(src_path: i64, dst_path: i64) -> i64 effects { fs_read, fs_write, ffi, mem } {
+  if src_path == 0 || dst_path == 0 { return -1; }
+  let st = mem_alloc(24);
+  if st == 0 { return -1; }
+  let rc = fs_stat(src_path, st);
+  let sz = mem_get_i64(st, 0);
+  let is_d = mem_get_i64(st, 1);
+  mem_free(st);
+  if rc != 0 || is_d != 0 || sz < 0 || sz > 16777216 { return -1; }
+  let mut cap = sz + 16;
+  if cap < 64 { cap = 64; }
+  let buf = mem_alloc(cap);
+  if buf == 0 { return -1; }
+  let mut ret = -1;
+  if sz == 0 {
+    if fs_write_bytes(dst_path, buf, 0) >= 0 { ret = 0; }
+  } else {
+    let rd = fs_read_bytes(src_path, buf, cap);
+    if rd >= 0 {
+      if fs_write_bytes(dst_path, buf, rd) >= 0 { ret = rd; }
+    }
+  }
+  mem_free(buf);
+  return ret;
+}
+
+#[cfg(target_os = "windows")]
+fn fse_rmdir_one(path: i64) -> i64 effects { ffi, fs_write } {
+  if fse_win_rmdir(path) != 0 { return 0; }
+  return -1;
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn fse_rmdir_one(path: i64) -> i64 effects { ffi, fs_write } {
+  return fse_posix_rmdir(path);
+}
+
+#[cfg(target_os = "macos")]
+fn fse_rmdir_one(path: i64) -> i64 effects { ffi, fs_write } {
+  let fp = dll_sym(fse_mac_sys(), "rmdir");
+  if fp == 0 { return -1; }
+  return bit_and(dll_call1(fp, path), 0xFFFFFFFF);
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+fn fse_rmdir_one(path: i64) -> i64 effects { ffi, fs_write } {
+  return fs_remove(path);
+}
+
+#[cfg(target_os = "windows")]
+fn fse_rmfile_one(path: i64) -> i64 effects { ffi, fs_write } {
+  if fse_win_delfile(path) != 0 { return 0; }
+  return -1;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn fse_rmfile_one(path: i64) -> i64 effects { ffi, fs_write } {
+  if fs_remove(path) >= 0 { return 0; }
+  return -1;
+}
+
+// 6) 재귀 삭제 (심볼릭 링크 순환 방어: 최대 깊이 32)
+fn fse_remove_rec(path: i64, depth: i64) -> i64 effects { fs_write, ffi, mem } {
+  if path == 0 || depth > 32 { return -1; }
+  if fs_is_dir(path) == 0 {
+    return fse_rmfile_one(path);
+  }
+  let list_buf = mem_alloc(32768);
+  let child_buf = mem_alloc(2048);
+  let name_buf = mem_alloc(512);
+  let mut ret = -1;
+  if list_buf != 0 && child_buf != 0 && name_buf != 0 {
+    let cnt = fs_list_dir(path, list_buf, 32760);
+    if cnt >= 0 {
+      let mut p = 0;
+      let mut err = 0;
+      while mem_get_u8(list_buf, p) != 0 && err == 0 {
+        let mut nl = 0;
+        while mem_get_u8(list_buf, p + nl) != 0 && mem_get_u8(list_buf, p + nl) != '\n' && nl < 500 {
+          mem_set_u8(name_buf, nl, mem_get_u8(list_buf, p + nl));
+          nl = nl + 1;
+        }
+        mem_set_u8(name_buf, nl, 0);
+        if nl > 0 && path_join(path, name_buf, child_buf, 2040) > 0 {
+          if fse_remove_rec(child_buf, depth + 1) != 0 { err = 1; }
+        }
+        p = p + nl;
+        if mem_get_u8(list_buf, p) == '\n' { p = p + 1; }
+      }
+      if err == 0 { ret = fse_rmdir_one(path); }
+    }
+  }
+  if list_buf != 0 { mem_free(list_buf); }
+  if child_buf != 0 { mem_free(child_buf); }
+  if name_buf != 0 { mem_free(name_buf); }
+  return ret;
+}
+
+pub fn fs_remove_all(path: i64) -> i64 effects { fs_write, ffi, mem } {
+  return fse_remove_rec(path, 0);
+}

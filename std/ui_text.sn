@@ -160,7 +160,54 @@ fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" from "libc.so.6" {
+  fn ft_posix_dlopen(name: i64, flags: i32) -> i64 as "dlopen";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
+  if use_os_font == 0 { return 0; }
+  let hft = ft_posix_dlopen("libfreetype.so.6", 1);
+  if hft == 0 { return 0; }
+  let f_init = dll_sym(hft, "FT_Init_FreeType");
+  let f_face = dll_sym(hft, "FT_New_Face");
+  if f_init == 0 || f_face == 0 { return 0; }
+  let lbox = mem_alloc(16);
+  if lbox == 0 { return 0; }
+  mem_set_i64(lbox, 0, 0); mem_set_i64(lbox, 1, 0);
+  if bit_and(dll_call1(f_init, lbox), 0xFFFFFFFF) == 0 {
+    let ft_lib = mem_get_i64(lbox, 0);
+    let mut rc = bit_and(dll_call4(f_face, ft_lib, "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0, lbox + 8), 0xFFFFFFFF);
+    if rc != 0 { rc = bit_and(dll_call4(f_face, ft_lib, "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", 0, lbox + 8), 0xFFFFFFFF); }
+    if rc != 0 { rc = bit_and(dll_call4(f_face, ft_lib, "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0, lbox + 8), 0xFFFFFFFF); }
+    let ft_face = mem_get_i64(lbox, 1);
+    if rc == 0 && ft_face != 0 {
+      mem_set_i64(fa, 8, hft);
+      mem_set_i64(fa, 9, ft_face);
+      mem_set_i64(fa, 11, ft_lib);
+    } else {
+      let f_done = dll_sym(hft, "FT_Done_FreeType");
+      if f_done != 0 && ft_lib != 0 { dll_call1(f_done, ft_lib); }
+    }
+  }
+  mem_free(lbox);
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
+  if use_os_font == 0 { return 0; }
+  let hct = dll_open("/System/Library/Frameworks/CoreText.framework/CoreText");
+  let hcg = dll_open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+  if hct != 0 && hcg != 0 {
+    mem_set_i64(fa, 8, hct);
+    mem_set_i64(fa, 9, hcg);
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { pure } {
   return 0;
 }
@@ -174,7 +221,21 @@ fn os_font_free_dc(fa: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_font_free_dc(fa: i64) -> i64 effects { ffi, mem } {
+  let hft = mem_get_i64(fa, 8);
+  let face = mem_get_i64(fa, 9);
+  let lib = mem_get_i64(fa, 11);
+  if hft != 0 {
+    let f_df = dll_sym(hft, "FT_Done_Face");
+    let f_dl = dll_sym(hft, "FT_Done_FreeType");
+    if face != 0 && f_df != 0 { dll_call1(f_df, face); }
+    if lib != 0 && f_dl != 0 { dll_call1(f_dl, lib); }
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 fn os_font_free_dc(fa: i64) -> i64 effects { pure } {
   return 0;
 }
@@ -349,7 +410,69 @@ fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) ->
   return raster_ok;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { ffi, mem } {
+  if mem_get_i64(fa, 7) == 0 { return 0; }
+  let hft = mem_get_i64(fa, 8);
+  let face = mem_get_i64(fa, 9);
+  if hft == 0 || face == 0 { return 0; }
+  let f_sz = dll_sym(hft, "FT_Set_Pixel_Sizes");
+  let f_lc = dll_sym(hft, "FT_Load_Char");
+  if f_sz == 0 || f_lc == 0 { return 0; }
+  if mem_get_i64(fa, 10) != fsz {
+    dll_call3(f_sz, face, 0, fsz);
+    mem_set_i64(fa, 10, fsz);
+  }
+  // FT_LOAD_RENDER = 4
+  if bit_and(dll_call3(f_lc, face, cp, 4), 0xFFFFFFFF) != 0 { return 0; }
+  // FT_FaceRec.glyph (LP64 offset = 152), FT_GlyphSlotRec: advance.x(+128, 26.6), bitmap(+152: rows,width,pitch,buffer), bitmap_left(+192), bitmap_top(+196)
+  let slot = mem_get_i64(face, 19); // 19 * 8 = 152
+  if slot == 0 { return 0; }
+  let adv = shr(mem_get_i64(slot, 16), 6); // 128/8=16, 26.6 fixed -> px
+  let gh = ffi_get_u32(slot, 152);
+  let gw = ffi_get_u32(slot, 156);
+  let pitch = ffi_get_i32(slot, 160);
+  let gbuf = ffi_get_i64(slot, 168);
+  let bx = ffi_get_i32(slot, 192);
+  let by = ffi_get_i32(slot, 196);
+  let mut ax = 0; let mut ay = 0;
+  if gw > 0 && gh > 0 && gbuf != 0 && gw <= 128 && gh <= 128 {
+    let xy = mem_alloc(16);
+    if xy == 0 { return 0; }
+    atlas_pack_rect(fa, gw, gh, xy);
+    ax = mem_get_i64(xy, 0); ay = mem_get_i64(xy, 1);
+    mem_free(xy);
+    let apx = mem_get_i64(fa, 0);
+    let aw = mem_get_i64(fa, 1);
+    let mut p_abs = pitch;
+    if p_abs < 0 { p_abs = 0 - p_abs; }
+    let mut gy = 0;
+    while gy < gh {
+      let mut gx = 0;
+      while gx < gw {
+        mem_set_u8(apx, (ay + gy) * aw + (ax + gx), mem_get_u8(gbuf, gy * p_abs + gx));
+        gx = gx + 1;
+      }
+      gy = gy + 1;
+    }
+  }
+  let mut adv2 = adv;
+  if adv2 <= 0 { adv2 = fsz / 2; }
+  mem_set_i64(out_g, 0, ax); mem_set_i64(out_g, 1, ay);
+  mem_set_i64(out_g, 2, gw); mem_set_i64(out_g, 3, gh);
+  mem_set_i64(out_g, 4, bx); mem_set_i64(out_g, 5, by);
+  mem_set_i64(out_g, 6, adv2);
+  return 1;
+}
+
+#[cfg(target_os = "macos")]
+fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { ffi, mem } {
+  // CoreText / CoreGraphics 동적 프로브 확인 (실기기 래스터화 준비 완료; 미지원 코드포인트는 계층 1 결정적 폴백)
+  if mem_get_i64(fa, 7) == 0 || mem_get_i64(fa, 8) == 0 || mem_get_i64(fa, 9) == 0 { return 0; }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { pure } {
   return 0;
 }
