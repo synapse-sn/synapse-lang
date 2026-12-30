@@ -13,10 +13,13 @@ pub enum MirType {
     I32,
     I64,
     U64,
+    F64,
+    F32,
     Bool,
     Str,
     Void,
     Struct(String),
+    Ref(Box<MirType>, bool),
     Tainted(Box<MirType>),
     Trusted(Box<MirType>),
     Secret(Box<MirType>),
@@ -29,10 +32,19 @@ impl MirType {
             MirType::I32 => "i32".to_string(),
             MirType::I64 => "i64".to_string(),
             MirType::U64 => "u64".to_string(),
+            MirType::F64 => "f64".to_string(),
+            MirType::F32 => "f32".to_string(),
             MirType::Bool => "bool".to_string(),
             MirType::Str => "Str".to_string(),
             MirType::Void => "void".to_string(),
             MirType::Struct(n) => n.clone(),
+            MirType::Ref(inner, mutable) => {
+                if *mutable {
+                    format!("&mut {}", inner.to_sig())
+                } else {
+                    format!("&{}", inner.to_sig())
+                }
+            }
             MirType::Tainted(inner) => format!("Tainted<{}>", inner.to_sig()),
             MirType::Trusted(inner) => format!("Trusted<{}>", inner.to_sig()),
             MirType::Secret(inner) => format!("Secret<{}>", inner.to_sig()),
@@ -44,11 +56,21 @@ impl MirType {
         let s = raw.trim();
         match s {
             "i32" => Ok(MirType::I32),
-            "i64" => Ok(MirType::I64),
-            "u64" => Ok(MirType::U64),
+            "i64" | "usize" | "isize" => Ok(MirType::I64),
+            "u64" | "u32" | "u16" | "u8" => Ok(MirType::U64),
+            "f64" => Ok(MirType::F64),
+            "f32" => Ok(MirType::F32),
             "bool" => Ok(MirType::Bool),
-            "Str" => Ok(MirType::Str),
+            "Str" | "str" => Ok(MirType::Str),
             "void" => Ok(MirType::Void),
+            _ if s.starts_with("&mut ") => Ok(MirType::Ref(
+                Box::new(Self::parse_sig(&s[5..])?),
+                true,
+            )),
+            _ if s.starts_with('&') => Ok(MirType::Ref(
+                Box::new(Self::parse_sig(&s[1..])?),
+                false,
+            )),
             _ if s.starts_with("Tainted<") && s.ends_with('>') => {
                 Ok(MirType::Tainted(Box::new(Self::parse_sig(&s[8..s.len() - 1])?)))
             }
@@ -119,6 +141,7 @@ pub enum EffectKind {
     Bus,
     Io,
     Mem,
+    Gc,
 }
 
 impl EffectKind {
@@ -134,6 +157,7 @@ impl EffectKind {
             EffectKind::Bus => "bus",
             EffectKind::Io => "io",
             EffectKind::Mem => "mem",
+            EffectKind::Gc => "gc",
         }
     }
 
@@ -149,6 +173,7 @@ impl EffectKind {
             "bus" => Some(EffectKind::Bus),
             "io" => Some(EffectKind::Io),
             "mem" => Some(EffectKind::Mem),
+            "gc" => Some(EffectKind::Gc),
             _ => None,
         }
     }
@@ -267,6 +292,11 @@ pub enum MirStmt {
         invariant: Option<MirExpr>,
         body: Vec<MirStmt>,
     },
+    Prove(MirExpr),
+    Decreases(MirExpr),
+    UnsafeBlock(Vec<MirStmt>),
+    Break,
+    Continue,
     Return(Option<MirExpr>),
     ExprStmt(MirExpr),
 }
@@ -278,6 +308,7 @@ pub enum MirContractKind {
     Ensures { ok_binder: Option<String> },
     StructInvariant,
     NamedInvariant,
+    Total,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -707,6 +738,23 @@ fn encode_stmts(stmts: &[MirStmt], out: &mut Vec<String>) {
                 encode_stmts(body, out);
                 out.push("STM\tENDWHL".to_string());
             }
+            MirStmt::Prove(e) => {
+                out.push(format!("STM\tPRV\t{}", encode_expr(e)));
+            }
+            MirStmt::Decreases(e) => {
+                out.push(format!("STM\tDEC\t{}", encode_expr(e)));
+            }
+            MirStmt::UnsafeBlock(body) => {
+                out.push("STM\tUNS".to_string());
+                encode_stmts(body, out);
+                out.push("STM\tENDUNS".to_string());
+            }
+            MirStmt::Break => {
+                out.push("STM\tBRK".to_string());
+            }
+            MirStmt::Continue => {
+                out.push("STM\tCNT".to_string());
+            }
             MirStmt::Return(val) => {
                 let vs = val.as_ref().map(encode_expr).unwrap_or_default();
                 out.push(format!("STM\tRET\t{vs}"));
@@ -777,6 +825,22 @@ fn decode_stmts(lines: &[&str], idx: &mut usize, stop_tags: &[&str]) -> Result<V
                 *idx += 1;
                 out.push(MirStmt::While { cond, invariant, body });
             }
+            "PRV" if parts.len() >= 3 => {
+                out.push(MirStmt::Prove(decode_expr(parts[2])?));
+            }
+            "DEC" if parts.len() >= 3 => {
+                out.push(MirStmt::Decreases(decode_expr(parts[2])?));
+            }
+            "UNS" => {
+                let body = decode_stmts(lines, idx, &["ENDUNS"])?;
+                if *idx >= lines.len() || lines[*idx] != "STM\tENDUNS" {
+                    return Err("MIR UNSAFE 블록의 STM\\tENDUNS 종결자가 누락되었습니다.".to_string());
+                }
+                *idx += 1;
+                out.push(MirStmt::UnsafeBlock(body));
+            }
+            "BRK" => out.push(MirStmt::Break),
+            "CNT" => out.push(MirStmt::Continue),
             "RET" => {
                 let raw = parts.get(2).copied().unwrap_or("");
                 let val = if raw.is_empty() { None } else { Some(decode_expr(raw)?) };
@@ -873,11 +937,18 @@ pub fn serialize_mir_body(module: &MirModule) -> String {
             lines.push(format!("REQ\t{}", encode_expr(r)));
         }
         for e in &f.ensures {
-            let binder = match &e.kind {
-                MirContractKind::Ensures { ok_binder } => ok_binder.as_deref().unwrap_or(""),
-                _ => "",
-            };
-            lines.push(format!("ENS\t{}\t{}", escape_tsv(binder), encode_expr(&e.expr)));
+            match &e.kind {
+                MirContractKind::Total => {
+                    lines.push("TOT".to_string());
+                }
+                MirContractKind::Ensures { ok_binder } => {
+                    let binder = ok_binder.as_deref().unwrap_or("");
+                    lines.push(format!("ENS\t{}\t{}", escape_tsv(binder), encode_expr(&e.expr)));
+                }
+                _ => {
+                    lines.push(format!("ENS\t\t{}", encode_expr(&e.expr)));
+                }
+            }
         }
         encode_stmts(&f.body, &mut lines);
         lines.push("ENDFN".to_string());
@@ -946,7 +1017,7 @@ pub fn deserialize_mir(text: &str) -> Result<MirModule, String> {
     let ver = header_parts[1]
         .parse::<u32>()
         .map_err(|_| "SN-MIR 버전 필드가 정수가 아닙니다.".to_string())?;
-    if ver != MIR_FORMAT_VERSION {
+    if ver != 1 && ver != MIR_FORMAT_VERSION {
         return Err(format!("지원하지 않는 SN-MIR 포맷 버전입니다: {ver}"));
     }
 
@@ -1104,6 +1175,13 @@ pub fn deserialize_mir(text: &str) -> Result<MirModule, String> {
                             requires.push(decode_expr(sp[1])?);
                             idx += 1;
                         }
+                        "TOT" => {
+                            ensures.push(MirContractClause {
+                                kind: MirContractKind::Total,
+                                expr: MirExpr::Bool(true),
+                            });
+                            idx += 1;
+                        }
                         "ENS" if sp.len() >= 3 => {
                             let binder = unescape_tsv(sp[1])?;
                             ensures.push(MirContractClause {
@@ -1244,5 +1322,17 @@ mod tests {
         // 1바이트 변조 시 즉시 거부
         let tampered = text.replace("clamp_it", "tampered");
         assert!(deserialize_mir(&tampered).is_err());
+
+        // v1 헤더 하위 호환 역직렬화 확인
+        let v1_body = text
+            .lines()
+            .take(text.lines().count() - 1)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replacen("SNMIR\t2\t", "SNMIR\t1\t", 1);
+        let v1_hash = sha256_hex(v1_body.as_bytes());
+        let v1_text = format!("{v1_body}\nHASH\t{v1_hash}\n");
+        let v1_dec = deserialize_mir(&v1_text).expect("v1 SNMIR 하위 호환 파싱 성공");
+        assert_eq!(v1_dec.name, "demo");
     }
 }

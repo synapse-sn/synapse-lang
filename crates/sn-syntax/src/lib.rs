@@ -99,4 +99,42 @@ pub fn classify(c: i64) -> i64 effects { pure } {
         assert_eq!(prog.functions.len(), 1);
         assert_eq!(prog.functions[0].name, "classify");
     }
+
+    #[test]
+    fn parse_v7_total_prove_decreases_for_unsafe_lifetimes_and_floats() {
+        let src = r#"
+const LIMIT: i64 = 100;
+type Score = i64;
+enum Mode { Fast, Exact(i64) }
+trait Metric { fn eval(x: i64) -> i64 effects { pure }; }
+
+#[total]
+pub fn sum_to<'a>(n: i64, r: &'a i64) -> i64
+  requires { n >= 0 }
+  ensures { result >= 0 }
+  effects { pure }
+{
+  let mut acc: i64 = 0;
+  let pi = 3.14;
+  let mut i: i64 = 0;
+  while i < n decreases { n - i } {
+    prove { i >= 0 };
+    acc = acc + i;
+    i = i + 1;
+  }
+  for k in 0..=3 {
+    acc = acc + k;
+  }
+  unsafe {
+    acc = acc + *r;
+  }
+  return acc;
+}
+"#;
+        let prog = parse_source(src).expect("v7.0 문법 파싱 성공");
+        assert_eq!(prog.functions.len(), 1);
+        assert!(prog.functions[0].is_total);
+        assert_eq!(prog.functions[0].params.len(), 2);
+        assert!(matches!(prog.functions[0].params[1].ty, TypeExpr::Ref { mutable: false, .. }));
+    }
 }

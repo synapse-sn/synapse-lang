@@ -89,6 +89,10 @@ fn collect_var_freq_stmts(stmts: &[MirStmt], weight: u64, freq: &mut HashMap<Str
                 collect_var_freq_expr(cond, lw, freq);
                 collect_var_freq_stmts(body, lw, freq);
             }
+            MirStmt::UnsafeBlock(body) => {
+                collect_var_freq_stmts(body, weight, freq);
+            }
+            MirStmt::Prove(_) | MirStmt::Decreases(_) | MirStmt::Break | MirStmt::Continue => {}
         }
     }
 }
@@ -189,6 +193,10 @@ fn collect_locals_and_stats(
                 scan_expr_stats(cond, 0, max_temp, max_call_args);
                 collect_locals_and_stats(body, locals, max_temp, max_call_args);
             }
+            MirStmt::UnsafeBlock(body) => {
+                collect_locals_and_stats(body, locals, max_temp, max_call_args);
+            }
+            MirStmt::Prove(_) | MirStmt::Decreases(_) | MirStmt::Break | MirStmt::Continue => {}
         }
     }
 }
@@ -258,7 +266,9 @@ fn stmt_mutates_var(stmts: &[MirStmt], var: &str) -> bool {
                     return true;
                 }
             }
-            MirStmt::While { body, .. } if stmt_mutates_var(body, var) => {
+            MirStmt::While { body, .. } | MirStmt::UnsafeBlock(body)
+                if stmt_mutates_var(body, var) =>
+            {
                 return true;
             }
             _ => {}
@@ -308,7 +318,12 @@ fn stmt_find_div_var(stmts: &[MirStmt], idx_var: &str, non_zero: &HashSet<String
                 .or_else(|| stmt_find_div_var(else_body, idx_var, non_zero)),
             MirStmt::While { cond, body, .. } => expr_find_div_var(cond, idx_var, non_zero)
                 .or_else(|| stmt_find_div_var(body, idx_var, non_zero)),
-            MirStmt::Return(None) => None,
+            MirStmt::UnsafeBlock(body) => stmt_find_div_var(body, idx_var, non_zero),
+            MirStmt::Return(None)
+            | MirStmt::Prove(_)
+            | MirStmt::Decreases(_)
+            | MirStmt::Break
+            | MirStmt::Continue => None,
         };
         if found.is_some() {
             return found;
@@ -393,6 +408,8 @@ fn stmts_have_any_call(stmts: &[MirStmt]) -> bool {
         MirStmt::While { cond, body, .. } => {
             expr_has_any_call(cond) || stmts_have_any_call(body)
         }
+        MirStmt::UnsafeBlock(body) => stmts_have_any_call(body),
+        MirStmt::Prove(_) | MirStmt::Decreases(_) | MirStmt::Break | MirStmt::Continue => false,
     })
 }
 
@@ -555,6 +572,10 @@ fn stmts_need_rbp(
             cond_needs_rbp(cond, var_locs, 0, has_spare, false)
                 || stmts_need_rbp(body, fn_name, param_len, var_locs, has_spare)
         }
+        MirStmt::UnsafeBlock(body) => {
+            stmts_need_rbp(body, fn_name, param_len, var_locs, has_spare)
+        }
+        MirStmt::Prove(_) | MirStmt::Decreases(_) | MirStmt::Break | MirStmt::Continue => false,
     })
 }
 
@@ -576,6 +597,7 @@ struct FnGen<'a> {
     temp_base_idx: usize,
     temp_depth: usize,
     epilogue: Label,
+    loop_labels: Vec<(Label, Label)>,
 }
 
 impl<'a> FnGen<'a> {
@@ -992,14 +1014,34 @@ impl<'a> FnGen<'a> {
                 }
                 if !versioned {
                     let loop_lbl = self.buf.new_label();
+                    let cont_lbl = self.buf.new_label();
                     let exit_lbl = self.buf.new_label();
                     self.emit_cond_jump(cond, false, exit_lbl)?;
                     self.buf.bind_label(loop_lbl);
+                    self.loop_labels.push((cont_lbl, exit_lbl));
                     for s in body {
                         self.emit_stmt(s)?;
                     }
+                    self.loop_labels.pop();
+                    self.buf.bind_label(cont_lbl);
                     self.emit_cond_jump(cond, true, loop_lbl)?;
                     self.buf.bind_label(exit_lbl);
+                }
+            }
+            MirStmt::Prove(_) | MirStmt::Decreases(_) => {}
+            MirStmt::UnsafeBlock(body) => {
+                for s in body {
+                    self.emit_stmt(s)?;
+                }
+            }
+            MirStmt::Break => {
+                if let Some(&(_, exit_lbl)) = self.loop_labels.last() {
+                    self.buf.jmp_label(exit_lbl);
+                }
+            }
+            MirStmt::Continue => {
+                if let Some(&(cont_lbl, _)) = self.loop_labels.last() {
+                    self.buf.jmp_label(cont_lbl);
                 }
             }
         }
@@ -2538,6 +2580,7 @@ pub fn compile_module(module: &MirModule, kind: OutputKind) -> Result<CompiledCo
                 temp_base_idx,
                 temp_depth: 0,
                 epilogue,
+                loop_labels: Vec::new(),
             };
             for st in &f.body {
                 gen.emit_stmt(st)?;

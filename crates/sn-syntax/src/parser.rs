@@ -121,6 +121,46 @@ impl Parser {
         self.depth = self.depth.saturating_sub(1);
     }
 
+    fn skip_balanced(&mut self, open: &str, close: &str) -> Result<(), ParseError> {
+        let mut depth = 0usize;
+        if self.check(open) {
+            self.advance();
+            depth = 1;
+        }
+        while depth > 0 && self.peek().kind != TokenKind::Eof {
+            if self.check(open) {
+                depth += 1;
+            } else if self.check(close) {
+                depth -= 1;
+            }
+            self.advance();
+        }
+        Ok(())
+    }
+
+    fn skip_generics(&mut self) -> Result<(), ParseError> {
+        if self.check("<") {
+            self.skip_balanced("<", ">")?;
+        }
+        Ok(())
+    }
+
+    fn skip_where_clause(&mut self) -> Result<(), ParseError> {
+        if self.check("where") {
+            self.advance();
+            while self.peek().kind != TokenKind::Eof
+                && !self.check("{")
+                && !self.check(";")
+                && !self.check("requires")
+                && !self.check("ensures")
+                && !self.check("effects")
+            {
+                self.advance();
+            }
+        }
+        Ok(())
+    }
+
     fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut prog = Program {
             uses: Vec::new(),
@@ -132,6 +172,27 @@ impl Parser {
         };
 
         while self.peek().kind != TokenKind::Eof {
+            let mut is_total = false;
+            let mut never_panics = false;
+            while self.check("#") && self.peek_at(1).value == "[" {
+                self.advance(); // '#'
+                self.advance(); // '['
+                if self.check("total") {
+                    is_total = true;
+                } else if self.check("never_panics") {
+                    never_panics = true;
+                }
+                let mut d = 1usize;
+                while d > 0 && self.peek().kind != TokenKind::Eof {
+                    if self.check("[") {
+                        d += 1;
+                    } else if self.check("]") {
+                        d -= 1;
+                    }
+                    self.advance();
+                }
+            }
+
             let is_pub = if self.check("pub") {
                 self.advance();
                 true
@@ -145,11 +206,128 @@ impl Parser {
                 prog.policies.push(self.parse_policy()?);
             } else if self.check("struct") {
                 prog.structs.push(self.parse_struct(is_pub)?);
+            } else if self.check("const") && self.peek_at(1).value == "fn" {
+                self.advance(); // const
+                let mut f = self.parse_fn(is_pub, false)?;
+                f.is_total = is_total;
+                f.never_panics = never_panics;
+                prog.functions.push(f);
+            } else if self.check("eff") && self.peek_at(1).value == "fn" {
+                self.advance(); // eff
+                let mut f = self.parse_fn(is_pub, false)?;
+                f.is_total = is_total;
+                f.never_panics = never_panics;
+                prog.functions.push(f);
+            } else if self.check("const") || self.check("type") {
+                // 최상위 `const NAME[: T] = expr;` / `type Alias = Target;`
+                while self.peek().kind != TokenKind::Eof && !self.check(";") {
+                    if self.check("{") {
+                        self.skip_balanced("{", "}")?;
+                    } else {
+                        self.advance();
+                    }
+                }
+                if self.check(";") {
+                    self.advance();
+                }
+            } else if self.check("enum") || self.check("trait") || self.check("effect") {
+                while self.peek().kind != TokenKind::Eof && !self.check("{") {
+                    self.advance();
+                }
+                self.skip_balanced("{", "}")?;
+            } else if self.check("impl") {
+                self.advance();
+                self.skip_generics()?;
+                while self.peek().kind != TokenKind::Eof && !self.check("{") {
+                    self.advance();
+                }
+                if self.check("{") {
+                    self.advance();
+                    while !self.check("}") && self.peek().kind != TokenKind::Eof {
+                        let mpub = if self.check("pub") { self.advance(); true } else { false };
+                        if self.check("fn") {
+                            let f = self.parse_fn(mpub, false)?;
+                            prog.functions.push(f);
+                        } else if self.check("{") {
+                            self.skip_balanced("{", "}")?;
+                        } else {
+                            self.advance();
+                        }
+                    }
+                    self.expect("}")?;
+                }
+            } else if self.check("extern") {
+                let ext_span = self.advance().span;
+                if self.peek().kind == TokenKind::Str {
+                    self.advance(); // "C"
+                }
+                let mut lib_name = "extern_c".to_string();
+                if self.check("from") {
+                    self.advance();
+                    if self.peek().kind == TokenKind::Str {
+                        lib_name = self.advance().value;
+                    }
+                }
+                if self.check("{") {
+                    self.advance();
+                    while !self.check("}") && self.peek().kind != TokenKind::Eof {
+                        let fpub = if self.check("pub") { self.advance(); true } else { false };
+                        if self.check("fn") {
+                            self.advance();
+                            let fname = self.expect_ident("extern 함수 이름")?.value;
+                            self.expect("(")?;
+                            let mut params = Vec::new();
+                            while !self.check(")") && self.peek().kind != TokenKind::Eof {
+                                let p_tok = self.expect_ident("매개변수")?;
+                                self.expect(":")?;
+                                let ty = self.parse_type()?;
+                                params.push(Param { name: p_tok.value, ty, span: p_tok.span });
+                                if self.check(",") { self.advance(); } else { break; }
+                            }
+                            self.expect(")")?;
+                            let ret_type = if self.check("->") {
+                                self.advance();
+                                self.parse_type()?
+                            } else {
+                                TypeExpr::Named("i64".to_string())
+                            };
+                            if self.check("as") {
+                                self.advance();
+                                if self.peek().kind == TokenKind::Str { self.advance(); }
+                            }
+                            if self.check(";") { self.advance(); }
+                            prog.functions.push(FnDecl {
+                                name: fname,
+                                is_pub: fpub,
+                                is_native: true,
+                                is_total: false,
+                                never_panics: false,
+                                params,
+                                ret_type,
+                                transport: Transport::Ffi(lib_name.clone()),
+                                effects: Some(vec!["ffi".to_string()]),
+                                requires: Vec::new(),
+                                ensures: Vec::new(),
+                                body: Vec::new(),
+                                span: ext_span,
+                            });
+                        } else {
+                            self.advance();
+                        }
+                    }
+                    self.expect("}")?;
+                }
             } else if self.check("native") {
                 self.advance();
-                prog.functions.push(self.parse_fn(is_pub, true)?);
+                let mut f = self.parse_fn(is_pub, true)?;
+                f.is_total = is_total;
+                f.never_panics = never_panics;
+                prog.functions.push(f);
             } else if self.check("fn") {
-                prog.functions.push(self.parse_fn(is_pub, false)?);
+                let mut f = self.parse_fn(is_pub, false)?;
+                f.is_total = is_total;
+                f.never_panics = never_panics;
+                prog.functions.push(f);
             } else if self.check("invariant") {
                 prog.invariants.push(self.parse_invariant()?);
             } else if self.check("wire") {
@@ -191,12 +369,48 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
-        let name = self.expect_ident("타입")?.value;
+        if self.check("&") {
+            self.advance();
+            if self.peek().kind == TokenKind::Lifetime {
+                self.advance();
+            }
+            let mutable = if self.check("mut") {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            let inner = self.parse_type()?;
+            return Ok(TypeExpr::Ref {
+                mutable,
+                inner: Box::new(inner),
+            });
+        }
+        if self.check("dyn") {
+            self.advance();
+            let tr = self.expect_ident("dyn 트레이트")?.value;
+            return Ok(TypeExpr::Named(format!("dyn_{tr}")));
+        }
+        if self.check("[") {
+            self.skip_balanced("[", "]")?;
+            return Ok(TypeExpr::Named("i64".to_string()));
+        }
+        let mut name = self.expect_ident("타입")?.value;
+        while self.check("::") {
+            self.advance();
+            let sub = self.expect_ident("연관 타입")?.value;
+            name.push_str("::");
+            name.push_str(&sub);
+        }
         if self.check("<") {
             self.advance();
             let mut args = Vec::new();
             while !self.check(">") && self.peek().kind != TokenKind::Eof {
-                args.push(self.parse_type()?);
+                if self.peek().kind == TokenKind::Lifetime {
+                    self.advance();
+                } else {
+                    args.push(self.parse_type()?);
+                }
                 if self.check(",") {
                     self.advance();
                 } else {
@@ -204,7 +418,11 @@ impl Parser {
                 }
             }
             self.expect(">")?;
-            Ok(TypeExpr::Generic(name, args))
+            if args.is_empty() {
+                Ok(TypeExpr::Named(name))
+            } else {
+                Ok(TypeExpr::Generic(name, args))
+            }
         } else {
             Ok(TypeExpr::Named(name))
         }
@@ -265,6 +483,7 @@ impl Parser {
     fn parse_struct(&mut self, is_pub: bool) -> Result<StructDecl, ParseError> {
         let span = self.expect("struct")?.span;
         let name = self.expect_ident("구조체 이름")?.value;
+        self.skip_generics()?;
         self.expect("{")?;
         let mut fields = Vec::new();
         let mut invariant = None;
@@ -301,12 +520,20 @@ impl Parser {
     fn parse_fn(&mut self, is_pub: bool, is_native: bool) -> Result<FnDecl, ParseError> {
         let span = self.expect("fn")?.span;
         let name = self.expect_ident("함수 이름")?.value;
+        self.skip_generics()?;
         self.expect("(")?;
         let mut params = Vec::new();
         while !self.check(")") && self.peek().kind != TokenKind::Eof {
+            if self.check("mut") {
+                self.advance();
+            }
             let p_tok = self.expect_ident("매개변수")?;
-            self.expect(":")?;
-            let ty = self.parse_type()?;
+            let ty = if self.check(":") {
+                self.advance();
+                self.parse_type()?
+            } else {
+                TypeExpr::Named("i64".to_string())
+            };
             params.push(Param {
                 name: p_tok.value,
                 ty,
@@ -357,9 +584,11 @@ impl Parser {
                 ));
             }
         } else {
-            // v2 계약·효과 절 파싱
+            // v2~v7 계약·효과·where 절 파싱
             loop {
-                if self.check("requires") {
+                if self.check("where") {
+                    self.skip_where_clause()?;
+                } else if self.check("requires") {
                     self.advance();
                     self.expect("{")?;
                     requires.push(self.parse_expr()?);
@@ -401,6 +630,8 @@ impl Parser {
             name,
             is_pub,
             is_native,
+            is_total: false,
+            never_panics: false,
             params,
             ret_type,
             transport,
@@ -543,8 +774,16 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.peek().span;
-        if self.check("let") {
-            self.advance();
+        if self.check("owned") || self.check("let") {
+            if self.check("owned") {
+                self.advance();
+            }
+            if self.check("let") {
+                self.advance();
+            }
+            if self.check("own") || self.check("owned") {
+                self.advance();
+            }
             let mutable = if self.check("mut") {
                 self.advance();
                 true
@@ -566,6 +805,103 @@ impl Parser {
                 mutable,
                 ty,
                 value,
+                span,
+            });
+        }
+        if self.check("prove") && self.peek_at(1).value == "{" {
+            self.advance();
+            self.expect("{")?;
+            let expr = self.parse_expr()?;
+            self.expect("}")?;
+            if self.check(";") {
+                self.advance();
+            }
+            return Ok(Stmt::Prove { expr, span });
+        }
+        if self.check("unsafe") && self.peek_at(1).value == "{" {
+            self.advance();
+            let body = self.parse_block()?;
+            return Ok(Stmt::UnsafeBlock { body, span });
+        }
+        if self.check("break") {
+            self.advance();
+            self.expect(";")?;
+            return Ok(Stmt::Break { span });
+        }
+        if self.check("continue") {
+            self.advance();
+            self.expect(";")?;
+            return Ok(Stmt::Continue { span });
+        }
+        if self.check("defer") || self.check("island") || self.check("handle") || self.check("match") {
+            self.advance();
+            while self.peek().kind != TokenKind::Eof && !self.check("{") {
+                self.advance();
+            }
+            self.skip_balanced("{", "}")?;
+            if self.check("with") {
+                self.advance();
+                while self.peek().kind != TokenKind::Eof && !self.check("{") {
+                    self.advance();
+                }
+                self.skip_balanced("{", "}")?;
+            }
+            if self.check(";") {
+                self.advance();
+            }
+            return Ok(Stmt::ExprStmt {
+                expr: Expr::Int { value: 0, span },
+                span,
+            });
+        }
+        if self.check("for") {
+            self.advance();
+            let var = self.expect_ident("for 루프 변수")?.value;
+            self.expect("in")?;
+            let start_e = self.parse_expr()?;
+            let inclusive = if self.check("..=") {
+                self.advance();
+                true
+            } else {
+                self.expect("..")?;
+                false
+            };
+            let end_e = self.parse_expr()?;
+            let mut body = self.parse_block()?;
+            body.push(Stmt::Assign {
+                name: var.clone(),
+                value: Expr::Binary {
+                    op: BinOp::Add,
+                    left: Box::new(Expr::Ident { name: var.clone(), span }),
+                    right: Box::new(Expr::Int { value: 1, span }),
+                    span,
+                },
+                span,
+            });
+            let cond = Expr::Binary {
+                op: if inclusive { BinOp::Le } else { BinOp::Lt },
+                left: Box::new(Expr::Ident { name: var.clone(), span }),
+                right: Box::new(end_e),
+                span,
+            };
+            return Ok(Stmt::If {
+                cond: Expr::Bool { value: true, span },
+                then_body: vec![
+                    Stmt::Let {
+                        name: var,
+                        mutable: true,
+                        ty: Some(TypeExpr::Named("i64".to_string())),
+                        value: start_e,
+                        span,
+                    },
+                    Stmt::While {
+                        cond,
+                        invariant: None,
+                        body,
+                        span,
+                    },
+                ],
+                else_body: Vec::new(),
                 span,
             });
         }
@@ -593,16 +929,27 @@ impl Parser {
         if self.check("while") {
             self.advance();
             let cond = self.parse_expr()?;
-            let invariant = if self.check("invariant") {
-                self.advance();
-                self.expect("{")?;
-                let inv = self.parse_expr()?;
-                self.expect("}")?;
-                Some(inv)
-            } else {
-                None
-            };
-            let body = self.parse_block()?;
+            let mut invariant = None;
+            let mut decreases_expr = None;
+            loop {
+                if self.check("invariant") {
+                    self.advance();
+                    self.expect("{")?;
+                    invariant = Some(self.parse_expr()?);
+                    self.expect("}")?;
+                } else if self.check("decreases") {
+                    self.advance();
+                    self.expect("{")?;
+                    decreases_expr = Some(self.parse_expr()?);
+                    self.expect("}")?;
+                } else {
+                    break;
+                }
+            }
+            let mut body = self.parse_block()?;
+            if let Some(dec) = decreases_expr {
+                body.insert(0, Stmt::Decreases { expr: dec, span });
+            }
             return Ok(Stmt::While {
                 cond,
                 invariant,
@@ -800,6 +1147,36 @@ impl Parser {
                 span,
             });
         }
+        if self.check("&") {
+            let span = self.advance().span;
+            let mutable = if self.check("mut") {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            let operand = self.parse_unary()?;
+            return Ok(Expr::AddrOf {
+                mutable,
+                inner: Box::new(operand),
+                span,
+            });
+        }
+        if self.check("*") {
+            let span = self.advance().span;
+            let operand = self.parse_unary()?;
+            return Ok(Expr::Deref {
+                inner: Box::new(operand),
+                span,
+            });
+        }
+        if self.check("perform") {
+            let span = self.advance().span;
+            return self.parse_postfix().map(|e| match e {
+                Expr::Call { callee, args, .. } => Expr::Call { callee: format!("perform_{callee}"), args, span },
+                other => other,
+            });
+        }
         self.parse_postfix()
     }
 
@@ -809,9 +1186,29 @@ impl Parser {
             if self.check(".") {
                 let span = self.advance().span;
                 let field = self.expect_ident("필드 이름")?.value;
-                expr = Expr::Field {
+                if self.check("(") {
+                    self.advance();
+                    let mut args = vec![expr];
+                    while !self.check(")") && self.peek().kind != TokenKind::Eof {
+                        args.push(self.parse_expr()?);
+                        if self.check(",") { self.advance(); } else { break; }
+                    }
+                    self.expect(")")?;
+                    expr = Expr::Call { callee: field, args, span };
+                } else {
+                    expr = Expr::Field {
+                        obj: Box::new(expr),
+                        field,
+                        span,
+                    };
+                }
+            } else if self.check("[") {
+                let span = self.advance().span;
+                let idx = self.parse_expr()?;
+                self.expect("]")?;
+                expr = Expr::Index {
                     obj: Box::new(expr),
-                    field,
+                    index: Box::new(idx),
                     span,
                 };
             } else if self.check("?") {
@@ -835,6 +1232,13 @@ impl Parser {
                 let value = parse_int_str(&tok.value, tok.span)?;
                 Ok(Expr::Int {
                     value,
+                    span: tok.span,
+                })
+            }
+            TokenKind::Float => {
+                self.advance();
+                Ok(Expr::Float {
+                    value: tok.value,
                     span: tok.span,
                 })
             }
@@ -880,7 +1284,17 @@ impl Parser {
                 })
             }
             TokenKind::Ident | TokenKind::Keyword => {
-                let name = self.advance().value;
+                let mut name = self.advance().value;
+                while self.check("::") {
+                    self.advance();
+                    if self.check("<") {
+                        self.skip_generics()?;
+                    } else {
+                        let sub = self.expect_ident("경로 항목")?.value;
+                        name.push_str("::");
+                        name.push_str(&sub);
+                    }
+                }
                 if self.check("(") {
                     self.advance();
                     let mut args = Vec::new();

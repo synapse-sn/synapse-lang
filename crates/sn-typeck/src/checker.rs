@@ -169,6 +169,10 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("dll_call6", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call7", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call8", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
+        ("dll_call9", vec![MirType::I64; 10], MirType::I64, EffectKind::Ffi),
+        ("dll_call10", vec![MirType::I64; 11], MirType::I64, EffectKind::Ffi),
+        ("dll_call11", vec![MirType::I64; 12], MirType::I64, EffectKind::Ffi),
+        ("dll_call12", vec![MirType::I64; 13], MirType::I64, EffectKind::Ffi),
         ("dll_call_f64_1", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call_f64_2", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
         ("dll_call_f64_3", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Ffi),
@@ -176,6 +180,22 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
         ("fn_addr", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("f32_from_f64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("f32_to_f64", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("f64_fma", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
+        ("f64_fnma", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
+        ("sar", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
+        ("mem_get_f64", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("mem_set_f64", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("atomic_load", vec![MirType::I64], MirType::I64, EffectKind::Mem),
+        ("atomic_store", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("atomic_add", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("atomic_cas", vec![MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("island_new", vec![MirType::I64], MirType::I64, EffectKind::Mem),
+        ("island_alloc", vec![MirType::I64, MirType::I64], MirType::I64, EffectKind::Mem),
+        ("island_free", vec![MirType::I64], MirType::I64, EffectKind::Mem),
+        ("freeze", vec![MirType::I64], MirType::I64, EffectKind::Pure),
+        ("island_share_release", vec![MirType::I64], MirType::I64, EffectKind::Mem),
+        ("assert", vec![MirType::Bool], MirType::Void, EffectKind::Pure),
+        ("panic", vec![MirType::Str], MirType::Void, EffectKind::Pure),
         ("move", vec![MirType::I64], MirType::I64, EffectKind::Pure),
         ("str_from_i64", vec![MirType::I64], MirType::I64, EffectKind::Mem),
         ("pack_u8_4", vec![MirType::I64, MirType::I64, MirType::I64, MirType::I64], MirType::I64, EffectKind::Pure),
@@ -279,6 +299,7 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
             fn_ret: &sig.ret_type,
             fn_sigs: &fn_sigs,
             struct_defs: &struct_defs,
+            assumptions: &mut assumptions,
             errors: &mut errors,
         };
         for st in &f.body {
@@ -297,6 +318,23 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
             Transport::Bus(t) => MirTransport::Bus(t.clone()),
         };
 
+        let mut mir_ensures: Vec<MirContractClause> = f
+            .ensures
+            .iter()
+            .map(|ec| MirContractClause {
+                kind: MirContractKind::Ensures {
+                    ok_binder: ec.ok_binder.clone(),
+                },
+                expr: lower_expr(&ec.expr),
+            })
+            .collect();
+        if f.is_total {
+            mir_ensures.push(MirContractClause {
+                kind: MirContractKind::Total,
+                expr: MirExpr::Bool(true),
+            });
+        }
+
         mir_functions.push(MirFunction {
             name: f.name.clone(),
             is_pub: f.is_pub,
@@ -304,16 +342,7 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
             ret_type: sig.ret_type.clone(),
             effects: mir_effects,
             requires: f.requires.iter().map(lower_expr).collect(),
-            ensures: f
-                .ensures
-                .iter()
-                .map(|ec| MirContractClause {
-                    kind: MirContractKind::Ensures {
-                        ok_binder: ec.ok_binder.clone(),
-                    },
-                    expr: lower_expr(&ec.expr),
-                })
-                .collect(),
+            ensures: mir_ensures,
             body: f.body.iter().map(lower_stmt).collect(),
             transport: mir_transport,
             interface_sha256: compute_fn_interface_sha256(f),
@@ -427,6 +456,7 @@ struct BodyChecker<'a> {
     fn_ret: &'a MirType,
     fn_sigs: &'a HashMap<String, FnSigInfo>,
     struct_defs: &'a HashMap<String, HashMap<String, MirType>>,
+    assumptions: &'a mut Vec<MirAssumption>,
     errors: &'a mut Vec<TypeError>,
 }
 
@@ -470,8 +500,18 @@ impl<'a> BodyChecker<'a> {
                     ));
                 }
             }
-            Stmt::If { cond, then_body, else_body, .. } => {
-                self.check_expr(cond, env);
+            Stmt::If { cond, then_body, else_body, span } => {
+                let cond_ty = self.check_expr(cond, env);
+                if cond_ty.is_secret() {
+                    self.errors.push(TypeError::new(
+                        "SN-SECRET-002",
+                        format!(
+                            "비밀 타입 '{}'을 if 분기 조건에 사용할 수 없습니다 (타이밍 사이드채널 E88).",
+                            cond_ty.to_sig()
+                        ),
+                        *span,
+                    ));
+                }
                 let mut t_env = env.clone();
                 for s in then_body {
                     self.check_stmt(s, &mut t_env);
@@ -481,8 +521,18 @@ impl<'a> BodyChecker<'a> {
                     self.check_stmt(s, &mut e_env);
                 }
             }
-            Stmt::While { cond, invariant, body, .. } => {
-                self.check_expr(cond, env);
+            Stmt::While { cond, invariant, body, span } => {
+                let cond_ty = self.check_expr(cond, env);
+                if cond_ty.is_secret() {
+                    self.errors.push(TypeError::new(
+                        "SN-SECRET-002",
+                        format!(
+                            "비밀 타입 '{}'을 while 반복 조건에 사용할 수 없습니다 (타이밍 사이드채널 E88).",
+                            cond_ty.to_sig()
+                        ),
+                        *span,
+                    ));
+                }
                 if let Some(inv) = invariant {
                     self.check_expr(inv, env);
                 }
@@ -491,6 +541,21 @@ impl<'a> BodyChecker<'a> {
                     self.check_stmt(s, &mut b_env);
                 }
             }
+            Stmt::Prove { expr, .. } | Stmt::Decreases { expr, .. } => {
+                self.check_expr(expr, env);
+            }
+            Stmt::UnsafeBlock { body, .. } => {
+                self.assumptions.push(MirAssumption {
+                    kind: AssumptionKind::UnsafeBlock,
+                    subject: self.fn_name.to_string(),
+                    detail: "unsafe 블록 내부의 메모리·ABI 안전성을 수동 가정합니다.".to_string(),
+                });
+                let mut u_env = env.clone();
+                for s in body {
+                    self.check_stmt(s, &mut u_env);
+                }
+            }
+            Stmt::Break { .. } | Stmt::Continue { .. } => {}
             Stmt::Return { value: Some(expr), span } => {
                 let got = self.check_expr(expr, env);
                 let expected = self.fn_ret.clone();
@@ -550,9 +615,31 @@ impl<'a> BodyChecker<'a> {
     fn check_expr(&mut self, expr: &Expr, env: &HashMap<String, (MirType, bool)>) -> MirType {
         match expr {
             Expr::Int { .. } => MirType::I32,
+            Expr::Float { .. } => MirType::F64,
             Expr::Bool { .. } => MirType::Bool,
             Expr::Str { .. } => MirType::Str,
             Expr::Ident { name, .. } => env.get(name).map(|x| x.0.clone()).unwrap_or(MirType::I32),
+            Expr::Index { obj, index, .. } => {
+                let obj_ty = self.check_expr(obj, env);
+                self.check_expr(index, env);
+                if obj_ty.is_secret() {
+                    MirType::Secret(Box::new(MirType::I64))
+                } else if obj_ty.is_tainted() {
+                    MirType::Tainted(Box::new(MirType::I64))
+                } else {
+                    MirType::I64
+                }
+            }
+            Expr::AddrOf { mutable, inner, .. } => {
+                let it = self.check_expr(inner, env);
+                MirType::Ref(Box::new(it), *mutable)
+            }
+            Expr::Deref { inner, .. } => {
+                match self.check_expr(inner, env) {
+                    MirType::Ref(t, _) => *t,
+                    other => other,
+                }
+            }
             Expr::Field { obj, field, .. } => {
                 let obj_ty = self.check_expr(obj, env);
                 let field_ty = if let MirType::Struct(sname) = obj_ty.unwrap_security() {
@@ -601,7 +688,11 @@ impl<'a> BodyChecker<'a> {
                     | BinOp::And
                     | BinOp::Or => MirType::Bool,
                     _ => {
-                        if *lt.unwrap_security() == MirType::I64 || *rt.unwrap_security() == MirType::I64 {
+                        if *lt.unwrap_security() == MirType::F64 || *rt.unwrap_security() == MirType::F64 {
+                            MirType::F64
+                        } else if *lt.unwrap_security() == MirType::F32 || *rt.unwrap_security() == MirType::F32 {
+                            MirType::F32
+                        } else if *lt.unwrap_security() == MirType::I64 || *rt.unwrap_security() == MirType::I64 {
                             MirType::I64
                         } else {
                             MirType::I32
@@ -755,6 +846,11 @@ fn lower_stmt(st: &Stmt) -> MirStmt {
             invariant: invariant.as_ref().map(lower_expr),
             body: body.iter().map(lower_stmt).collect(),
         },
+        Stmt::Prove { expr, .. } => MirStmt::Prove(lower_expr(expr)),
+        Stmt::Decreases { expr, .. } => MirStmt::Decreases(lower_expr(expr)),
+        Stmt::UnsafeBlock { body, .. } => MirStmt::UnsafeBlock(body.iter().map(lower_stmt).collect()),
+        Stmt::Break { .. } => MirStmt::Break,
+        Stmt::Continue { .. } => MirStmt::Continue,
         Stmt::Return { value, .. } => MirStmt::Return(value.as_ref().map(lower_expr)),
         Stmt::ExprStmt { expr, .. } => MirStmt::ExprStmt(lower_expr(expr)),
     }
@@ -763,10 +859,19 @@ fn lower_stmt(st: &Stmt) -> MirStmt {
 fn lower_expr(e: &Expr) -> MirExpr {
     match e {
         Expr::Int { value, .. } => MirExpr::Int(*value),
+        Expr::Float { value, .. } => {
+            let bits = value.parse::<f64>().map(|v| v.to_bits() as i64).unwrap_or(0);
+            MirExpr::Int(bits)
+        }
         Expr::Bool { value, .. } => MirExpr::Bool(*value),
         Expr::Str { value, .. } => MirExpr::Str(value.clone()),
         Expr::Ident { name, .. } => MirExpr::Var(name.clone()),
         Expr::Field { obj, field, .. } => MirExpr::Field(Box::new(lower_expr(obj)), field.clone()),
+        Expr::Index { obj, index, .. } => MirExpr::Call(
+            "mem_get_i64".to_string(),
+            vec![lower_expr(obj), lower_expr(index)],
+        ),
+        Expr::AddrOf { inner, .. } | Expr::Deref { inner, .. } => lower_expr(inner),
         Expr::Unary { op, operand, .. } => MirExpr::Unary(
             match op {
                 UnaryOp::Neg => MirUnaryOp::Neg,

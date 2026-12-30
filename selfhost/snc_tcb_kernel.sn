@@ -314,3 +314,501 @@ pub fn tcb_emit_verdict_json(c: i64, entry: i64, out_path: i64, strict: i64, ok:
   if out_path != 0 && wr != p { return -1; }
   return 0;
 }
+
+// ===================== SN-MIR v2 결정론적 직렬화 브릿지 (snc -> sn-core, 0-Bloat) =====================
+// st 슬롯: [0]=c, [1]=src, [2]=tcnt, [3]=out, [4]=p, [5]=cap, [6]=ti, [7]=end_ti
+
+fn tm_ch(st: i64, ch: i64) -> i64 effects { mem } {
+  let mut p = mem_get_i64(st, 4);
+  while p + 2 < mem_get_i64(st, 5) {
+    mem_set_u8(mem_get_i64(st, 3), p, ch);
+    p = p + 1; mem_set_i64(st, 4, p); return p;
+  }
+  return p;
+}
+
+fn tm_put(st: i64, lit: i64) -> i64 effects { mem } {
+  let out = mem_get_i64(st, 3); let mut p = mem_get_i64(st, 4); let cap = mem_get_i64(st, 5);
+  let mut i = 0;
+  while mem_get_u8(lit, i) != 0 && p + 2 < cap {
+    mem_set_u8(out, p, mem_get_u8(lit, i)); p = p + 1; i = i + 1;
+  }
+  mem_set_i64(st, 4, p); return p;
+}
+
+fn tm_sl(st: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  let src = mem_get_i64(st, 1); let out = mem_get_i64(st, 3);
+  let mut p = mem_get_i64(st, 4); let cap = mem_get_i64(st, 5); let mut i = 0;
+  while i < len && p + 2 < cap {
+    mem_set_u8(out, p, mem_get_u8(src, pos + i)); p = p + 1; i = i + 1;
+  }
+  mem_set_i64(st, 4, p); return p;
+}
+
+fn tm_hex(st: i64, pos: i64, len: i64) -> i64 effects { mem } {
+  let src = mem_get_i64(st, 1); let out = mem_get_i64(st, 3);
+  let mut p = mem_get_i64(st, 4); let cap = mem_get_i64(st, 5); let mut i = 0;
+  while i < len && p + 4 < cap {
+    let ch = mem_get_u8(src, pos + i);
+    let hi = bit_and(shr(ch, 4), 15); let lo = bit_and(ch, 15);
+    if hi < 10 { mem_set_u8(out, p, '0' + hi); } else { mem_set_u8(out, p, 'a' + hi - 10); }
+    if lo < 10 { mem_set_u8(out, p + 1, '0' + lo); } else { mem_set_u8(out, p + 1, 'a' + lo - 10); }
+    p = p + 2; i = i + 1;
+  }
+  mem_set_i64(st, 4, p); return p;
+}
+
+fn tm_i64(st: i64, v: i64) -> i64 effects { mem } {
+  let mut once = 1;
+  while once != 0 {
+    once = 0;
+    if v == -9223372036854775807 - 1 { return tm_put(st, "-9223372036854775808"); }
+    let mut vv = v;
+    if vv < 0 { tm_ch(st, '-'); vv = 0 - vv; }
+    let p = b_append_u64(mem_get_i64(st, 3), mem_get_i64(st, 4), vv);
+    mem_set_i64(st, 4, p); return p;
+  }
+  return 0;
+}
+
+fn tm_sym(st: i64, i: i64, v: i64) -> i64 effects { mem } {
+  while i < mem_get_i64(st, 7) {
+    let c = mem_get_i64(st, 0);
+    if tk_kind(c, i) == 4 && tk_val(c, i) == v { return 1; }
+    return 0;
+  }
+  return 0;
+}
+
+fn tm_kw(st: i64, i: i64, lit: i64) -> i64 effects { mem } {
+  while i < mem_get_i64(st, 7) {
+    let c = mem_get_i64(st, 0);
+    if tk_kind(c, i) == 2 && eq_cstr(mem_get_i64(st, 1), tk_pos(c, i), tk_len(c, i), lit) != 0 { return 1; }
+    return 0;
+  }
+  return 0;
+}
+
+fn tm_in_csv(st: i64, ti: i64, csv: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(st, 0);
+  if tk_kind(c, ti) != 2 { return 0; }
+  let s = mem_get_i64(st, 1); let tp = tk_pos(c, ti); let tl = tk_len(c, ti);
+  let mut i = 0;
+  while mem_get_u8(csv, i) != 0 {
+    let st0 = i;
+    while mem_get_u8(csv, i) != 0 && mem_get_u8(csv, i) != ',' { i = i + 1; }
+    if i - st0 == tl && tl > 0 {
+      let mut eq = 1; let mut k = 0;
+      while k < tl && eq != 0 { if mem_get_u8(csv, st0 + k) != mem_get_u8(s, tp + k) { eq = 0; } k = k + 1; }
+      if eq != 0 { return 1; }
+    }
+    if mem_get_u8(csv, i) == ',' { i = i + 1; }
+  }
+  return 0;
+}
+
+fn tm_skip(st: i64, ti0: i64, ov: i64) -> i64 effects { mem } {
+  if tm_sym(st, ti0, ov) == 0 { return ti0; }
+  let mut cv = ov + 2;
+  if ov == '(' { cv = ')'; }
+  let c = mem_get_i64(st, 0); let e = mem_get_i64(st, 7);
+  let mut i = ti0; let mut d = 0;
+  while i < e {
+    if tk_kind(c, i) == 4 {
+      let v = tk_val(c, i);
+      if v == ov { d = d + 1; }
+      else if v == cv { d = d - 1; if d == 0 { return i + 1; } }
+    }
+    i = i + 1;
+  }
+  return i;
+}
+
+fn tm_scan_ty_end(st: i64, j0: i64, stop1: i64, stop2: i64) -> i64 effects { mem } {
+  let e = mem_get_i64(st, 7); let mut j = j0; let mut ad = 0;
+  while j < e {
+    if tm_sym(st, j, '<') != 0 { ad = ad + 1; }
+    else if tm_sym(st, j, '>') != 0 && ad > 0 { ad = ad - 1; }
+    else if ad == 0 {
+      if tm_sym(st, j, stop1) != 0 || (stop2 != 0 && tm_sym(st, j, stop2) != 0) { break; }
+      if stop1 == '{' && tm_in_csv(st, j, "requires,ensures,effects,where") != 0 { break; }
+    }
+    j = j + 1;
+  }
+  return j;
+}
+
+fn tm_wrap(st: i64, p0: i64, pre: i64, sep: i64) -> i64 effects { mem } {
+  let mut once = 1;
+  while once != 0 {
+    once = 0;
+    let out = mem_get_i64(st, 3);
+    let ll = mem_get_i64(st, 4) - p0;
+    let tmp = mem_alloc(ll + 4);
+    b_append_slice(tmp, 0, out, p0, ll);
+    mem_set_i64(st, 4, p0);
+    if pre != 0 { tm_put(st, pre); }
+    else {
+      tm_put(st, "O(");
+      if sep > 255 { tm_ch(st, shr(sep, 8)); tm_ch(st, bit_and(sep, 255)); } else { tm_ch(st, sep); }
+      tm_ch(st, ',');
+    }
+    let p1 = b_append_slice(out, mem_get_i64(st, 4), tmp, 0, ll);
+    mem_set_i64(st, 4, p1);
+    mem_free(tmp);
+    if pre == 0 { tm_ch(st, ','); } else if sep != 0 { tm_ch(st, sep); }
+  }
+  return mem_get_i64(st, 4);
+}
+
+fn tm_bop_prec(v: i64) -> i64 effects { pure } {
+  let mut r = 0;
+  while r == 0 {
+    if v == 31868 { return 1; }
+    if v == 9766 { return 2; }
+    if v == 15677 || v == 8509 { return 3; }
+    if v == '<' || v == '>' || v == 15421 || v == 15933 { return 4; }
+    if v == '+' || v == '-' { return 5; }
+    if v == '*' || v == '/' || v == '%' { return 6; }
+    return 0;
+  }
+  return 0;
+}
+
+fn tm_expr(st: i64, mp: i64, dep: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(st, 0); let e = mem_get_i64(st, 7);
+  let ti = mem_get_i64(st, 6); let p0 = mem_get_i64(st, 4);
+  if dep > 40 || p0 + 128 >= mem_get_i64(st, 5) || ti >= e { return tm_put(st, "I:0"); }
+  let k = tk_kind(c, ti); let v = tk_val(c, ti);
+  if k == 4 && (v == '-' || v == '!') {
+    mem_set_i64(st, 6, ti + 1);
+    tm_put(st, "U("); tm_ch(st, v); tm_ch(st, ','); tm_expr(st, 7, dep + 1); tm_ch(st, ')');
+  } else if k == 4 && (v == '&' || v == '*') {
+    let mut nt = ti + 1;
+    if v == '&' && tm_kw(st, nt, "mut") != 0 { nt = nt + 1; }
+    mem_set_i64(st, 6, nt); tm_expr(st, 7, dep + 1);
+  } else if k == 4 && v == '(' {
+    mem_set_i64(st, 6, ti + 1); tm_expr(st, 1, dep + 1);
+    let ct = mem_get_i64(st, 6);
+    if tm_sym(st, ct, ')') != 0 { mem_set_i64(st, 6, ct + 1); }
+  } else if k == 1 || k == 6 {
+    mem_set_i64(st, 6, ti + 1); tm_put(st, "I:"); tm_i64(st, v);
+  } else if k == 3 {
+    mem_set_i64(st, 6, ti + 1); tm_put(st, "S:"); tm_hex(st, tk_pos(c, ti), tk_len(c, ti));
+  } else if k == 2 {
+    let tp = tk_pos(c, ti); let tl = tk_len(c, ti);
+    mem_set_i64(st, 6, ti + 1);
+    if tm_kw(st, ti, "true") != 0 { tm_put(st, "B:1"); }
+    else if tm_kw(st, ti, "false") != 0 { tm_put(st, "B:0"); }
+    else if (tm_kw(st, ti, "Ok") != 0 || tm_kw(st, ti, "Err") != 0) && tm_sym(st, ti + 1, '(') != 0 {
+      mem_set_i64(st, 6, ti + 2);
+      if mem_get_u8(mem_get_i64(st, 1), tp) == 'O' { tm_put(st, "OK("); } else { tm_put(st, "ER("); }
+      tm_expr(st, 1, dep + 1); tm_ch(st, ')');
+      let ct = mem_get_i64(st, 6);
+      if tm_sym(st, ct, ')') != 0 { mem_set_i64(st, 6, ct + 1); }
+    } else if tm_sym(st, ti + 1, '(') != 0 {
+      mem_set_i64(st, 6, ti + 2);
+      tm_put(st, "C("); tm_hex(st, tp, tl); tm_put(st, ",[");
+      let mut ac = 0;
+      while mem_get_i64(st, 6) < e {
+        let ct = mem_get_i64(st, 6);
+        if tm_sym(st, ct, ')') != 0 { mem_set_i64(st, 6, ct + 1); break; }
+        if ac > 0 { tm_ch(st, ';'); }
+        tm_expr(st, 1, dep + 1); ac = ac + 1;
+        let nt = mem_get_i64(st, 6);
+        if tm_sym(st, nt, ',') != 0 { mem_set_i64(st, 6, nt + 1); }
+        else if tm_sym(st, nt, ')') != 0 { mem_set_i64(st, 6, nt + 1); break; }
+        else { break; }
+      }
+      tm_put(st, "])");
+    } else if tm_sym(st, ti + 1, '{') != 0 && tk_kind(c, ti + 2) == 2 && tm_sym(st, ti + 3, ':') != 0 {
+      mem_set_i64(st, 6, ti + 2);
+      tm_put(st, "R("); tm_hex(st, tp, tl); tm_put(st, ",[");
+      let mut fc = 0;
+      while mem_get_i64(st, 6) < e {
+        let ct = mem_get_i64(st, 6);
+        if tm_sym(st, ct, '}') != 0 { mem_set_i64(st, 6, ct + 1); break; }
+        if tk_kind(c, ct) == 2 && tm_sym(st, ct + 1, ':') != 0 {
+          if fc > 0 { tm_ch(st, ';'); }
+          tm_hex(st, tk_pos(c, ct), tk_len(c, ct)); tm_ch(st, '=');
+          mem_set_i64(st, 6, ct + 2); tm_expr(st, 1, dep + 1); fc = fc + 1;
+          let nt = mem_get_i64(st, 6);
+          if tm_sym(st, nt, ',') != 0 { mem_set_i64(st, 6, nt + 1); }
+          else if tm_sym(st, nt, '}') != 0 { mem_set_i64(st, 6, nt + 1); break; }
+          else { break; }
+        } else { break; }
+      }
+      tm_put(st, "])");
+    } else { tm_put(st, "V:"); tm_hex(st, tp, tl); }
+  } else { mem_set_i64(st, 6, ti + 1); tm_put(st, "I:0"); }
+
+  while mem_get_i64(st, 6) < e {
+    let ct = mem_get_i64(st, 6);
+    if tm_sym(st, ct, '.') != 0 && ct + 1 < e && tk_kind(c, ct + 1) == 2 {
+      mem_set_i64(st, 6, ct + 2); tm_wrap(st, p0, "F(", ',');
+      tm_hex(st, tk_pos(c, ct + 1), tk_len(c, ct + 1)); tm_ch(st, ')');
+    } else if tm_sym(st, ct, '?') != 0 {
+      mem_set_i64(st, 6, ct + 1); tm_wrap(st, p0, "TR(", ')');
+    } else if tm_sym(st, ct, '[') != 0 {
+      mem_set_i64(st, 6, ct + 1); tm_wrap(st, p0, "C(6d656d5f6765745f693634,[", ';');
+      tm_expr(st, 1, dep + 1); tm_put(st, "])");
+      let nt = mem_get_i64(st, 6);
+      if tm_sym(st, nt, ']') != 0 { mem_set_i64(st, 6, nt + 1); }
+    } else { break; }
+  }
+
+  while mem_get_i64(st, 6) < e {
+    let ct = mem_get_i64(st, 6);
+    if tk_kind(c, ct) != 4 { break; }
+    let opv = tk_val(c, ct);
+    let prec = tm_bop_prec(opv);
+    if prec < mp { break; }
+    mem_set_i64(st, 6, ct + 1);
+    tm_wrap(st, p0, 0, opv);
+    tm_expr(st, prec + 1, dep + 1); tm_ch(st, ')');
+  }
+  return mem_get_i64(st, 4);
+}
+
+fn tm_expr_line(st: i64, pre: i64, s: i64, e: i64) -> i64 effects { mem } {
+  let saved_e = mem_get_i64(st, 7);
+  let mut once = 1;
+  while once != 0 {
+    once = 0;
+    mem_set_i64(st, 7, e);
+    if pre != 0 { tm_put(st, pre); }
+    mem_set_i64(st, 6, s);
+    tm_expr(st, 1, 0);
+    tm_ch(st, '\n');
+  }
+  mem_set_i64(st, 7, saved_e);
+  return mem_get_i64(st, 6);
+}
+
+fn tm_adv_semi(st: i64, i: i64) -> i64 effects { mem } {
+  while i < mem_get_i64(st, 7) {
+    if tm_sym(st, i, ';') != 0 { return i + 1; }
+    return i;
+  }
+  return i;
+}
+
+fn tm_ty(st: i64, s: i64, e: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(st, 0); let mut i = s; let mut w = 0;
+  let se = mem_get_i64(st, 7); mem_set_i64(st, 7, e);
+  while i < e {
+    let k = tk_kind(c, i); let v = tk_val(c, i);
+    if k == 4 && v == '&' {
+      tm_ch(st, '&'); w = 1;
+      if tm_kw(st, i + 1, "mut") != 0 { tm_put(st, "mut "); i = i + 2; continue; }
+    } else if k == 2 { tm_sl(st, tk_pos(c, i), tk_len(c, i)); w = 1; }
+    else if k == 4 && (v == '<' || v == '>' || v == ',') { tm_ch(st, v); w = 1; }
+    i = i + 1;
+  }
+  mem_set_i64(st, 7, se);
+  if w == 0 { tm_put(st, "i64"); }
+  return 0;
+}
+
+fn tm_stmts(st: i64, s_ti: i64, e_ti: i64, dep: i64) -> i64 effects { mem } {
+  let one = dep >= 100;
+  let mut d0 = dep; if one != 0 { d0 = dep - 100; }
+  if d0 > 32 { return s_ti; }
+  let c = mem_get_i64(st, 0); let se = mem_get_i64(st, 7); mem_set_i64(st, 7, e_ti);
+  let mut i = s_ti;
+  while i < e_ti && mem_get_i64(st, 4) + 512 < mem_get_i64(st, 5) {
+    let si = i;
+    if tm_sym(st, i, ';') != 0 { i = i + 1; continue; }
+    if tm_sym(st, i, '{') != 0 {
+      let be = tm_skip(st, i, '{'); tm_stmts(st, i + 1, be - 1, d0 + 1); i = be;
+    } else if tm_kw(st, i, "let") != 0 {
+      let mut j = i + 1; let mut im = 0;
+      if tm_kw(st, j, "mut") != 0 { im = 1; j = j + 1; }
+      if tm_kw(st, j, "own") != 0 || tm_kw(st, j, "owned") != 0 { j = j + 1; }
+      if j < e_ti && tk_kind(c, j) == 2 {
+        let np = tk_pos(c, j); let nl = tk_len(c, j); j = j + 1;
+        let mut ts = 0; let mut te = 0;
+        if tm_sym(st, j, ':') != 0 { ts = j + 1; j = tm_scan_ty_end(st, ts, '=', ';'); te = j; }
+        if tm_sym(st, j, '=') != 0 {
+          tm_put(st, "STM\tLET\t"); tm_sl(st, np, nl); tm_ch(st, '\t'); tm_i64(st, im); tm_ch(st, '\t');
+          if te > ts { tm_ty(st, ts, te); }
+          i = tm_adv_semi(st, tm_expr_line(st, "\t", j + 1, e_ti));
+        } else { i = j + 1; }
+      } else { i = i + 1; }
+    } else if tm_kw(st, i, "if") != 0 {
+      let tb = tm_expr_line(st, "STM\tIF\t", i + 1, e_ti); let te = tm_skip(st, tb, '{');
+      if te > tb + 1 { tm_stmts(st, tb + 1, te - 1, d0 + 1); }
+      tm_put(st, "STM\tELSE\n");
+      let mut ni = te;
+      if tm_kw(st, ni, "else") != 0 {
+        ni = ni + 1;
+        if tm_sym(st, ni, '{') != 0 {
+          let ee = tm_skip(st, ni, '{');
+          if ee > ni + 1 { tm_stmts(st, ni + 1, ee - 1, d0 + 1); }
+          ni = ee;
+        } else if tm_kw(st, ni, "if") != 0 {
+          ni = tm_stmts(st, ni, e_ti, d0 + 101);
+        }
+      }
+      tm_put(st, "STM\tENDIF\n"); i = ni;
+    } else if tm_kw(st, i, "while") != 0 {
+      tm_put(st, "STM\tWHL\t"); mem_set_i64(st, 6, i + 1); tm_expr(st, 1, 0); tm_ch(st, '\t');
+      let mut wi = mem_get_i64(st, 6);
+      let mut ds = 0; let mut de = 0; let mut is0 = 0; let mut ie0 = 0;
+      while wi < e_ti && tm_sym(st, wi, '{') == 0 {
+        if tm_kw(st, wi, "decreases") != 0 && tm_sym(st, wi + 1, '{') != 0 {
+          let x = tm_skip(st, wi + 1, '{'); ds = wi + 2; de = x - 1; wi = x;
+        } else if tm_kw(st, wi, "invariant") != 0 && tm_sym(st, wi + 1, '{') != 0 {
+          let x = tm_skip(st, wi + 1, '{'); is0 = wi + 2; ie0 = x - 1; wi = x;
+        } else { wi = wi + 1; }
+      }
+      if ie0 > is0 { let s2 = mem_get_i64(st, 7); mem_set_i64(st, 7, ie0); mem_set_i64(st, 6, is0); tm_expr(st, 1, 0); mem_set_i64(st, 7, s2); }
+      tm_ch(st, '\n');
+      if de > ds { tm_expr_line(st, "STM\tDEC\t", ds, de); }
+      let we = tm_skip(st, wi, '{');
+      if we > wi + 1 { tm_stmts(st, wi + 1, we - 1, d0 + 1); }
+      tm_put(st, "STM\tENDWHL\n"); i = we;
+    } else if (tm_kw(st, i, "prove") != 0 || tm_kw(st, i, "decreases") != 0) && tm_sym(st, i + 1, '{') != 0 {
+      let pe = tm_skip(st, i + 1, '{');
+      if mem_get_u8(mem_get_i64(st, 1), tk_pos(c, i)) == 'p' { tm_expr_line(st, "STM\tPRV\t", i + 2, pe - 1); }
+      else { tm_expr_line(st, "STM\tDEC\t", i + 2, pe - 1); }
+      i = tm_adv_semi(st, pe);
+    } else if tm_kw(st, i, "break") != 0 || tm_kw(st, i, "continue") != 0 {
+      if mem_get_u8(mem_get_i64(st, 1), tk_pos(c, i)) == 'b' { tm_put(st, "STM\tBRK\n"); } else { tm_put(st, "STM\tCNT\n"); }
+      i = tm_adv_semi(st, i + 1);
+    } else if tm_kw(st, i, "return") != 0 {
+      if i + 1 < e_ti && tm_sym(st, i + 1, ';') == 0 { i = tm_adv_semi(st, tm_expr_line(st, "STM\tRET\t", i + 1, e_ti)); }
+      else { tm_put(st, "STM\tRET\t\n"); i = tm_adv_semi(st, i + 1); }
+    } else if tk_kind(c, i) == 2 && tm_sym(st, i + 1, '=') != 0 {
+      tm_put(st, "STM\tASG\t"); tm_sl(st, tk_pos(c, i), tk_len(c, i));
+      i = tm_adv_semi(st, tm_expr_line(st, "\t", i + 2, e_ti));
+    } else {
+      i = tm_adv_semi(st, tm_expr_line(st, "STM\tEXP\t", i, e_ti));
+    }
+    if i <= si { i = si + 1; }
+    if one != 0 { break; }
+  }
+  mem_set_i64(st, 7, se);
+  return i;
+}
+
+pub fn tcb_emit_snmir_v2(c: i64, entry: i64, out_path: i64) -> i64 effects { fs_write, mem } {
+  let src = cget(c, 0); let slen = cget(c, 1); let tcnt = cget(c, 6);
+  let mod_sha = mem_alloc(128); let iface_sha = mem_alloc(128);
+  sha256_hex_buf(src, slen, mod_sha);
+  tcb_hash_opaque_interface(src, 0, slen, iface_sha);
+
+  let cap = 1048576; let out = mem_alloc(cap); let st = mem_alloc(64);
+  let mname = mem_alloc(256); path_basename(entry, mname);
+  mem_set_i64(st, 0, c); mem_set_i64(st, 1, src); mem_set_i64(st, 2, tcnt);
+  mem_set_i64(st, 3, out); mem_set_i64(st, 4, 0); mem_set_i64(st, 5, cap);
+  mem_set_i64(st, 6, 0); mem_set_i64(st, 7, tcnt);
+
+  tm_put(st, "SNMIR\t2\t"); tm_put(st, mname);
+  tm_put(st, "\nMOD\t"); tm_put(st, iface_sha); tm_ch(st, '\t'); tm_put(st, mod_sha); tm_ch(st, '\n');
+
+  let mut ti = 0; let mut ntot = 0; let mut npub = 0; let mut hffi = 0;
+  while ti < tcnt && mem_get_i64(st, 4) + 4096 < cap {
+    if tm_sym(st, ti, '#') != 0 && tm_sym(st, ti + 1, '[') != 0 {
+      let ae = tm_skip(st, ti + 1, '[');
+      let mut ai = ti + 2;
+      while ai < ae { if tm_kw(st, ai, "total") != 0 { ntot = 1; } ai = ai + 1; }
+      ti = ae; continue;
+    }
+    if tm_kw(st, ti, "pub") != 0 { npub = 1; ti = ti + 1; continue; }
+    if tm_kw(st, ti, "extern") != 0 {
+      hffi = 1; ti = ti + 1;
+      while ti < tcnt && tm_sym(st, ti, '{') == 0 && tm_sym(st, ti, ';') == 0 { ti = ti + 1; }
+      if tm_sym(st, ti, '{') != 0 { ti = tm_skip(st, ti, '{'); } else if ti < tcnt { ti = ti + 1; }
+      npub = 0; ntot = 0; continue;
+    }
+    if tm_kw(st, ti, "fn") != 0 && ti + 1 < tcnt && tk_kind(c, ti + 1) == 2 {
+      let mut j = ti + 2;
+      if tm_sym(st, j, '<') != 0 { j = tm_skip(st, j, '<'); }
+      let ps = j; let pe = tm_skip(st, j, '('); j = pe;
+      let mut rs = 0; let mut re = 0;
+      if tm_sym(st, j, 11582) != 0 { rs = j + 1; j = tm_scan_ty_end(st, rs, '{', ';'); re = j; }
+      let rqs = mem_alloc(128); let rqe = mem_alloc(128); let mut rqn = 0;
+      let ens = mem_alloc(128); let ene = mem_alloc(128); let mut enn = 0;
+      let mut efs = 0; let mut efe = 0;
+      while j < tcnt && tm_sym(st, j, '{') == 0 && tm_sym(st, j, ';') == 0 {
+        if tk_kind(c, j) == 2 && tm_sym(st, j + 1, '{') != 0 {
+          let ce = tm_skip(st, j + 1, '{');
+          if tm_kw(st, j, "requires") != 0 && rqn < 16 { mem_set_i64(rqs, rqn, j + 2); mem_set_i64(rqe, rqn, ce - 1); rqn = rqn + 1; }
+          else if tm_kw(st, j, "ensures") != 0 && enn < 16 { mem_set_i64(ens, enn, j + 2); mem_set_i64(ene, enn, ce - 1); enn = enn + 1; }
+          else if tm_kw(st, j, "effects") != 0 { efs = j + 2; efe = ce - 1; }
+          j = ce;
+        } else { j = j + 1; }
+      }
+      let hb = tm_sym(st, j, '{');
+      let mut be = j + 1;
+      if hb != 0 { be = tm_skip(st, j, '{'); }
+
+      tm_put(st, "FN\t"); tm_sl(st, tk_pos(c, ti + 1), tk_len(c, ti + 1)); tm_ch(st, '\t'); tm_i64(st, npub); tm_ch(st, '\t');
+      if re > rs { tm_ty(st, rs, re); } else { tm_put(st, "void"); }
+      tm_put(st, "\tnormal\t\t");
+      let mut ec = 0; let mut ei = efs;
+      while ei < efe {
+        if tm_in_csv(st, ei, "pure,io,mem,fs_read,fs_write,net,sql,shell,ffi,bus,gc") != 0 {
+          if ec > 0 { tm_ch(st, ','); }
+          tm_sl(st, tk_pos(c, ei), tk_len(c, ei)); ec = ec + 1;
+        }
+        ei = ei + 1;
+      }
+      if ec == 0 { tm_put(st, "pure"); }
+      tm_ch(st, '\t'); tm_put(st, iface_sha); tm_ch(st, '\t'); tm_put(st, mod_sha); tm_ch(st, '\n');
+
+      let mut pi = ps + 1;
+      mem_set_i64(st, 7, pe - 1);
+      while pi < pe - 1 {
+        if tk_kind(c, pi) == 2 && tm_sym(st, pi + 1, ':') != 0 {
+          let te = tm_scan_ty_end(st, pi + 2, ',', 0);
+          tm_put(st, "PAR\t"); tm_sl(st, tk_pos(c, pi), tk_len(c, pi)); tm_ch(st, '\t');
+          tm_ty(st, pi + 2, te); tm_ch(st, '\n'); pi = te + 1;
+        } else { pi = pi + 1; }
+      }
+      mem_set_i64(st, 7, tcnt);
+      let mut ri = 0;
+      while ri < rqn { tm_expr_line(st, "REQ\t", mem_get_i64(rqs, ri), mem_get_i64(rqe, ri)); ri = ri + 1; }
+      if ntot != 0 { tm_put(st, "TOT\n"); }
+      let mut eni = 0;
+      while eni < enn {
+        let es0 = mem_get_i64(ens, eni); let ee0 = mem_get_i64(ene, eni);
+        tm_put(st, "ENS\t"); let mut xs = es0;
+        mem_set_i64(st, 7, ee0);
+        if tm_kw(st, es0, "ok") != 0 && tm_sym(st, es0 + 1, '(') != 0 && es0 + 4 < ee0 && tk_kind(c, es0 + 2) == 2 && tm_sym(st, es0 + 3, ')') != 0 && tm_sym(st, es0 + 4, 15678) != 0 {
+          tm_sl(st, tk_pos(c, es0 + 2), tk_len(c, es0 + 2)); xs = es0 + 5;
+        }
+        mem_set_i64(st, 7, tcnt);
+        tm_expr_line(st, "\t", xs, ee0); eni = eni + 1;
+      }
+      if hb != 0 && be > j + 1 { tm_stmts(st, j + 1, be - 1, 0); }
+      tm_put(st, "ENDFN\n");
+      mem_free(rqs); mem_free(rqe); mem_free(ens); mem_free(ene);
+      npub = 0; ntot = 0; ti = be; continue;
+    }
+    npub = 0; ntot = 0;
+    if tm_sym(st, ti, '{') != 0 { ti = tm_skip(st, ti, '{'); continue; }
+    ti = ti + 1;
+  }
+
+  let mut fi = 0;
+  while fi < tcnt && hffi == 0 {
+    if tm_kw(st, fi, "dll_open") != 0 { hffi = 1; }
+    fi = fi + 1;
+  }
+  if hffi != 0 { tm_put(st, "ASM\tFfiAxiom\t"); tm_put(st, mname); tm_put(st, "\texternal FFI\n"); }
+  if cget(c, 182) > 0 { tm_put(st, "ASM\tUnsafeBlock\t"); tm_put(st, mname); tm_put(st, "\tunsafe block\n"); }
+
+  let mut blen = mem_get_i64(st, 4);
+  if blen > 0 && mem_get_u8(out, blen - 1) == '\n' { blen = blen - 1; }
+  let mh = mem_alloc(128);
+  sha256_hex_buf(out, blen, mh);
+  tm_put(st, "HASH\t"); tm_put(st, mh); tm_ch(st, '\n');
+
+  let final_len = mem_get_i64(st, 4);
+  let wr = fs_write_bytes(out_path, out, final_len);
+  mem_free(mh); mem_free(mname); mem_free(st); mem_free(out); mem_free(mod_sha); mem_free(iface_sha);
+  if wr != final_len { return -1; }
+  return 0;
+}

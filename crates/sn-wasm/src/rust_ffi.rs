@@ -7,10 +7,19 @@ fn to_rust_type(ty: &MirType) -> String {
         MirType::I32 => "i32".to_string(),
         MirType::I64 => "i64".to_string(),
         MirType::U64 => "u64".to_string(),
+        MirType::F64 => "f64".to_string(),
+        MirType::F32 => "f32".to_string(),
         MirType::Bool => "bool".to_string(),
         MirType::Str => "String".to_string(),
         MirType::Void => "()".to_string(),
         MirType::Struct(n) => n.clone(),
+        MirType::Ref(inner, mutable) => {
+            if *mutable {
+                format!("&mut {}", to_rust_type(inner))
+            } else {
+                format!("&{}", to_rust_type(inner))
+            }
+        }
         MirType::Result(ok, err) => format!("Result<{}, {}>", to_rust_type(ok), to_rust_type(err)),
         other => other.to_sig(),
     }

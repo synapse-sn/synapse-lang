@@ -1,7 +1,7 @@
 //! `sn-core`: 캐시·파서·백엔드를 일절 링크하지 않는 초소형 TCB 독립 검증 커널 (Rattle `antt-core` 계보)
 
 use sn_mir::{deserialize_mir, escape_json, sha256_hex, MirAssumption};
-use sn_verify::{verify_module, VerificationIssue};
+use sn_verify::{verify_module_with_options, VerificationIssue};
 
 #[derive(Debug, Clone)]
 pub struct CoreVerdict {
@@ -19,8 +19,17 @@ pub struct CoreVerdict {
 
 /// `.snmir` 텍스트를 캐시 없이 처음부터 역직렬화·무결성 해시 대조·재검증하고 가정 목록 JSON을 생성한다.
 pub fn recheck_mir_text(mir_text: &str, strict: bool) -> Result<CoreVerdict, String> {
+    recheck_mir_text_with_options(mir_text, strict, strict)
+}
+
+/// `forbid_unsafe`를 별도로 지정하는 `.snmir` 재검증 진입점 (`strict`이면 자동 활성화).
+pub fn recheck_mir_text_with_options(
+    mir_text: &str,
+    strict: bool,
+    forbid_unsafe: bool,
+) -> Result<CoreVerdict, String> {
     let module = deserialize_mir(mir_text)?;
-    let verify = verify_module(&module, strict);
+    let verify = verify_module_with_options(&module, strict, strict || forbid_unsafe);
     let status = if verify.ok { "PASSED" } else { "REFUSED" };
 
     let digest_input = format!(
@@ -204,5 +213,73 @@ mod tests {
         assert!(v_lenient.ok);
         let v_strict = recheck_mir_text(&mir_text, true).expect("엄격 재검증 성공");
         assert!(!v_strict.ok, "strict 모드에서는 FfiAxiom이 거부되어야 함");
+    }
+
+    #[test]
+    fn recheck_v2_prove_decreases_and_unsafe_block() {
+        let mut f = valid_fn();
+        f.body = vec![
+            MirStmt::Prove(MirExpr::Binary(
+                MirBinOp::Ge,
+                Box::new(MirExpr::Var("x".into())),
+                Box::new(MirExpr::Int(0)),
+            )),
+            MirStmt::Return(Some(MirExpr::Binary(
+                MirBinOp::Add,
+                Box::new(MirExpr::Var("x".into())),
+                Box::new(MirExpr::Int(10)),
+            ))),
+        ];
+        let (mir_v2, _) = serialize_mir(&base_module(f, vec![]));
+        assert!(mir_v2.starts_with("SNMIR\t2\t"));
+        let ok_v = recheck_mir_text(&mir_v2, true).expect("v2 prove 통과");
+        assert!(ok_v.ok && ok_v.proved_clauses >= 2);
+
+        let mut uf = valid_fn();
+        uf.body = vec![
+            MirStmt::UnsafeBlock(vec![MirStmt::ExprStmt(MirExpr::Int(1))]),
+            MirStmt::Return(Some(MirExpr::Var("x".into()))),
+        ];
+        let (mir_uns, _) = serialize_mir(&base_module(uf, vec![]));
+        assert!(recheck_mir_text_with_options(&mir_uns, false, false).unwrap().ok);
+        assert!(!recheck_mir_text_with_options(&mir_uns, false, true).unwrap().ok);
+        assert!(!recheck_mir_text(&mir_uns, true).unwrap().ok);
+    }
+
+    #[test]
+    fn recheck_v2_total_requires_decreases() {
+        let total_fn = MirFunction {
+            name: "sum_total".into(),
+            is_pub: true,
+            params: vec![MirParam { name: "n".into(), ty: MirType::I64 }],
+            ret_type: MirType::I64,
+            effects: vec![EffectKind::Pure],
+            requires: vec![MirExpr::Binary(MirBinOp::Ge, Box::new(MirExpr::Var("n".into())), Box::new(MirExpr::Int(0)))],
+            ensures: vec![MirContractClause { kind: MirContractKind::Total, expr: MirExpr::Bool(true) }],
+            body: vec![
+                MirStmt::Let { name: "i".into(), mutable: true, ty: Some(MirType::I64), value: MirExpr::Int(0) },
+                MirStmt::While {
+                    cond: MirExpr::Binary(MirBinOp::Lt, Box::new(MirExpr::Var("i".into())), Box::new(MirExpr::Var("n".into()))),
+                    invariant: None,
+                    body: vec![
+                        MirStmt::Decreases(MirExpr::Binary(MirBinOp::Sub, Box::new(MirExpr::Var("n".into())), Box::new(MirExpr::Var("i".into())))),
+                        MirStmt::Assign { name: "i".into(), value: MirExpr::Binary(MirBinOp::Add, Box::new(MirExpr::Var("i".into())), Box::new(MirExpr::Int(1))) },
+                    ],
+                },
+                MirStmt::Return(Some(MirExpr::Var("i".into()))),
+            ],
+            transport: MirTransport::Normal,
+            interface_sha256: String::new(),
+            body_sha256: String::new(),
+        };
+        let (mir_ok, _) = serialize_mir(&base_module(total_fn.clone(), vec![]));
+        assert!(recheck_mir_text(&mir_ok, true).unwrap().ok);
+
+        let mut bad = total_fn;
+        if let MirStmt::While { ref mut body, .. } = bad.body[1] {
+            body.remove(0);
+        }
+        let (mir_bad, _) = serialize_mir(&base_module(bad, vec![]));
+        assert!(!recheck_mir_text(&mir_bad, true).unwrap().ok);
     }
 }

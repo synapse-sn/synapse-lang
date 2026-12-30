@@ -6,6 +6,7 @@ use crate::token::Span;
 pub enum TypeExpr {
     Named(String),
     Generic(String, Vec<TypeExpr>),
+    Ref { mutable: bool, inner: Box<TypeExpr> },
 }
 
 impl TypeExpr {
@@ -15,6 +16,13 @@ impl TypeExpr {
             TypeExpr::Generic(n, args) => {
                 let inner: Vec<String> = args.iter().map(TypeExpr::to_sig).collect();
                 format!("{n}<{}>", inner.join(","))
+            }
+            TypeExpr::Ref { mutable, inner } => {
+                if *mutable {
+                    format!("&mut {}", inner.to_sig())
+                } else {
+                    format!("&{}", inner.to_sig())
+                }
             }
         }
     }
@@ -46,11 +54,15 @@ pub enum BinOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Int { value: i64, span: Span },
+    Float { value: String, span: Span },
     Bool { value: bool, span: Span },
     Str { value: String, span: Span },
     Ident { name: String, span: Span },
     Field { obj: Box<Expr>, field: String, span: Span },
+    Index { obj: Box<Expr>, index: Box<Expr>, span: Span },
     Unary { op: UnaryOp, operand: Box<Expr>, span: Span },
+    AddrOf { mutable: bool, inner: Box<Expr>, span: Span },
+    Deref { inner: Box<Expr>, span: Span },
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr>, span: Span },
     Call { callee: String, args: Vec<Expr>, span: Span },
     StructInit { name: String, fields: Vec<(String, Expr)>, span: Span },
@@ -83,6 +95,24 @@ pub enum Stmt {
         cond: Expr,
         invariant: Option<Expr>,
         body: Vec<Stmt>,
+        span: Span,
+    },
+    Prove {
+        expr: Expr,
+        span: Span,
+    },
+    Decreases {
+        expr: Expr,
+        span: Span,
+    },
+    UnsafeBlock {
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
         span: Span,
     },
     Return {
@@ -122,6 +152,8 @@ pub struct FnDecl {
     pub name: String,
     pub is_pub: bool,
     pub is_native: bool,
+    pub is_total: bool,
+    pub never_panics: bool,
     pub params: Vec<Param>,
     pub ret_type: TypeExpr,
     pub transport: Transport,

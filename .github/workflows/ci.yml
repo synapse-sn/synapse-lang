@@ -109,7 +109,9 @@ jobs:
             'sandbox_seed_trace_test.sn','snn_v3_convergence_test.sn','v6_1_slp_unroll_peel_test.sn',
             'v6_2_algebraic_effects_test.sn','v6_2_ctfe_qspec_test.sn','v6_2_wasm_simd_ctfe_test.sn',
             'v6_2_security_hardening_test.sn','sn_sec_test.sn','v6_3_hardening_and_effects_test.sn','tier1_hardening_test.sn',
-            'v6_4_a1_a2_hardening_test.sn','v6_4_b_stdlib_test.sn'
+            'v6_4_a1_a2_hardening_test.sn','v6_4_b_stdlib_test.sn',
+            'v7_0_c1_generics_v2_test.sn','v7_0_c1_lifetimes_test.sn','v7_0_c1_traits_dyn_test.sn',
+            'v7_0_c2_audio_stream_test.sn','v7_0_c2_gui_svg_test.sn'
           )
           foreach ($t in $vmRun) {
             Write-Host "VM Integration Testing $t..."
@@ -226,11 +228,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed cache prune --dry-run" }
           Write-Host "VM_PROD_AND_SANDBOX_SUITE_PASSED=True"
           exit 0
-      - name: "Rust Reference Micro-TCB Workspace Tests & WASM Playground Build"
+      - name: "Rust Reference Micro-TCB Workspace Tests, Dual-Verifier CI & WASM Playground Build"
         shell: pwsh
         run: |
           cargo test --workspace
           if ($LASTEXITCODE -ne 0) { throw "cargo test --workspace failed" }
+          cargo build --release -p sn-core -p sn-cli
+          if ($LASTEXITCODE -ne 0) { throw "sn-core/sn-cli release build failed" }
+          python scripts\dual_verify.py --snc build\snc3.exe
+          if ($LASTEXITCODE -ne 0) { throw "Dual-Implementation Verification failed" }
           rustup target add wasm32-unknown-unknown
           cargo build -p sn-playground-wasm --target wasm32-unknown-unknown --release
           if ($LASTEXITCODE -ne 0) { throw "wasm32 build failed" }
@@ -272,6 +278,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed simd_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\arm64_macos_runtime_test.sn --target arm64-linux --release -o build\rt_arm64.elf
           if ($LASTEXITCODE -ne 0) { throw "Failed rt_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v7_0_c1_traits_dyn_test.sn --target arm64-linux --release -o build\v70_traits_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v70_traits_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v7_0_c2_gui_svg_test.sn --target arm64-linux --release -o build\v70_gui_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v70_gui_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\v5_1_arm64_test.sn --target arm64-macos --release -o build\hello_arm64.macho
           if ($LASTEXITCODE -ne 0) { throw "Failed hello_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\v5_3_0_prod_hardening_test.sn --target arm64-macos --release -o build\v530_arm64.macho
@@ -292,6 +302,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed simd_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\arm64_macos_runtime_test.sn --target arm64-macos --release -o build\rt_arm64.macho
           if ($LASTEXITCODE -ne 0) { throw "Failed rt_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v7_0_c1_traits_dyn_test.sn --target arm64-macos --release -o build\v70_traits_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v70_traits_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v7_0_c2_gui_svg_test.sn --target arm64-macos --release -o build\v70_gui_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v70_gui_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\own_island_ga_closure_test.sn --target wasm -o build\island.wasm
           if ($LASTEXITCODE -ne 0) { throw "Failed island.wasm cross-compile" }
           .\build\snc3.exe build tests\v6_2_wasm_simd_ctfe_test.sn --target wasm --release -o build\v62_simd.wasm
@@ -318,6 +332,8 @@ jobs:
             build/ctfe_arm64.elf
             build/simd_arm64.elf
             build/rt_arm64.elf
+            build/v70_traits_arm64.elf
+            build/v70_gui_arm64.elf
             build/hello_arm64.macho
             build/v530_arm64.macho
             build/island_arm64.macho
@@ -328,6 +344,8 @@ jobs:
             build/ctfe_arm64.macho
             build/simd_arm64.macho
             build/rt_arm64.macho
+            build/v70_traits_arm64.macho
+            build/v70_gui_arm64.macho
             build/island.wasm
             build/v62_simd.wasm
             build/v62_ctfe.wasm
@@ -348,7 +366,7 @@ jobs:
       - name: Verify Native Linux snc Self-Hosting & ELF64 x86-64 / ARM64 QEMU
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user file
-          chmod +x cross/snc-linux-x86_64 cross/snc-linux-aarch64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/slp_arm64.elf cross/eff_arm64.elf cross/ctfe_arm64.elf cross/simd_arm64.elf cross/rt_arm64.elf
+          chmod +x cross/snc-linux-x86_64 cross/snc-linux-aarch64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/slp_arm64.elf cross/eff_arm64.elf cross/ctfe_arm64.elf cross/simd_arm64.elf cross/rt_arm64.elf cross/v70_traits_arm64.elf cross/v70_gui_arm64.elf
           file cross/snc-linux-x86_64 cross/snc-linux-aarch64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/rt_arm64.elf
           readelf -h cross/hello_arm64.elf | grep -E "AArch64|Entry point"
           ./cross/snc-linux-x86_64 --version
@@ -367,6 +385,11 @@ jobs:
           ./cross/snc-linux-x86_64 run tests/secret_constant_time_test.sn --release
           ./cross/snc-linux-x86_64 run tests/rattle_o3_passes_test.sn --release
           ./cross/snc-linux-x86_64 run tests/model_checker_verify_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v7_0_c1_generics_v2_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v7_0_c1_lifetimes_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v7_0_c1_traits_dyn_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v7_0_c2_audio_stream_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v7_0_c2_gui_svg_test.sn --release
           ./cross/snc-linux-x86_64 check std/https_posix.sn --no-cache >/dev/null
           ./cross/snc-linux-x86_64 check std/sanitize.sn --no-cache >/dev/null
           printf 'use std.audio_posix;\nuse std.env_posix;\nuse std.net_posix;\nuse std.thread_posix;\npub fn main() -> i32 effects { pure } { return 0; }\n' > /tmp/posix_std_chk.sn
@@ -387,6 +410,8 @@ jobs:
           qemu-aarch64 ./cross/ctfe_arm64.elf
           qemu-aarch64 ./cross/simd_arm64.elf
           qemu-aarch64 ./cross/rt_arm64.elf
+          qemu-aarch64 ./cross/v70_traits_arm64.elf
+          qemu-aarch64 ./cross/v70_gui_arm64.elf
           rm -rf _sn_a64_rt_tmp
           qemu-aarch64 ./cross/snc-linux-aarch64 --version
           test "$(qemu-aarch64 ./cross/snc-linux-aarch64 eval '21 * 2')" = "42"
@@ -419,7 +444,7 @@ jobs:
           codesign -dvv cross/hello_arm64.macho
           codesign --verify --strict --verbose=4 cross/hello_arm64.macho
           codesign --verify --strict --verbose=4 cross/snc-darwin-aarch64
-          for bin in hello_arm64 v530_arm64 island_arm64 v410_arm64 p2_bigframe_arm64 slp_arm64 eff_arm64 ctfe_arm64 simd_arm64 rt_arm64; do
+          for bin in hello_arm64 v530_arm64 island_arm64 v410_arm64 p2_bigframe_arm64 slp_arm64 eff_arm64 ctfe_arm64 simd_arm64 rt_arm64 v70_traits_arm64 v70_gui_arm64; do
             echo "=== Native Apple Silicon Test: ${bin}.macho ==="
             codesign --verify --strict "cross/${bin}.macho"
             "./cross/${bin}.macho"
@@ -431,6 +456,9 @@ jobs:
           ./cross/snc-darwin-aarch64 verify selfhost/snc_self.sn --strict --forbid-unsafe
           ./cross/snc-darwin-aarch64 run tests/v5_1_arm64_test.sn --release
           ./cross/snc-darwin-aarch64 run tests/arm64_macos_runtime_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v7_0_c1_traits_dyn_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v7_0_c2_audio_stream_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v7_0_c2_gui_svg_test.sn --release
           rm -rf _sn_a64_rt_tmp
           ./cross/snc-darwin-aarch64 run tests/vm_prod_interpreter_test.sn --vm --no-cache
           echo "=== Native Apple Silicon 2-Stage Self-Hosting Fixed Point ==="

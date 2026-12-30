@@ -1,7 +1,7 @@
 //! `sn-mir` 중앙 설정 상수
 
-/// SN-MIR 텍스트 포맷 버전
-pub const MIR_FORMAT_VERSION: u32 = 1;
+/// SN-MIR 텍스트 포맷 최신 버전 (v1 하위 호환 유지, v2에서 prove/decreases/total/unsafe/f64 지원)
+pub const MIR_FORMAT_VERSION: u32 = 2;
 
 /// SN-MIR 매직 헤더
 pub const MIR_MAGIC_HEADER: &str = "SNMIR";

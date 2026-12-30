@@ -184,6 +184,11 @@ fn inline_in_stmts(stmts: Vec<MirStmt>, cands: &HashMap<String, InlineCand>) -> 
                 invariant,
                 body: inline_in_stmts(body, cands),
             },
+            MirStmt::Prove(e) => MirStmt::Prove(inline_in_expr(e, cands)),
+            MirStmt::Decreases(e) => MirStmt::Decreases(inline_in_expr(e, cands)),
+            MirStmt::UnsafeBlock(body) => MirStmt::UnsafeBlock(inline_in_stmts(body, cands)),
+            MirStmt::Break => MirStmt::Break,
+            MirStmt::Continue => MirStmt::Continue,
         })
         .collect()
 }
@@ -477,6 +482,23 @@ fn simplify_stmts(stmts: Vec<MirStmt>, base_bounds: &BoundsInfo) -> Vec<MirStmt>
                     body: simplify_stmts(body, &loop_bounds),
                 });
             }
+            MirStmt::Prove(e) => {
+                out.push(MirStmt::Prove(simplify_expr(e, &cur_bounds)));
+            }
+            MirStmt::Decreases(e) => {
+                out.push(MirStmt::Decreases(simplify_expr(e, &cur_bounds)));
+            }
+            MirStmt::UnsafeBlock(body) => {
+                out.push(MirStmt::UnsafeBlock(simplify_stmts(body, &cur_bounds)));
+            }
+            MirStmt::Break => {
+                out.push(MirStmt::Break);
+                break;
+            }
+            MirStmt::Continue => {
+                out.push(MirStmt::Continue);
+                break;
+            }
         }
     }
     out
@@ -534,6 +556,9 @@ fn stmt_reads_var(st: &MirStmt, var: &str) -> bool {
         MirStmt::While { cond, body, .. } => {
             expr_reads_var(cond, var) || body.iter().any(|s| stmt_reads_var(s, var))
         }
+        MirStmt::Prove(e) | MirStmt::Decreases(e) => expr_reads_var(e, var),
+        MirStmt::UnsafeBlock(body) => body.iter().any(|s| stmt_reads_var(s, var)),
+        MirStmt::Break | MirStmt::Continue => false,
     }
 }
 
@@ -548,7 +573,9 @@ fn stmt_writes_or_shadows_var(st: &MirStmt, var: &str) -> bool {
             then_body.iter().any(|s| stmt_writes_or_shadows_var(s, var))
                 || else_body.iter().any(|s| stmt_writes_or_shadows_var(s, var))
         }
-        MirStmt::While { body, .. } => body.iter().any(|s| stmt_writes_or_shadows_var(s, var)),
+        MirStmt::While { body, .. } | MirStmt::UnsafeBlock(body) => {
+            body.iter().any(|s| stmt_writes_or_shadows_var(s, var))
+        }
         _ => false,
     }
 }
@@ -558,10 +585,17 @@ fn subst_var_in_stmt(st: &mut MirStmt, from: &str, to: &str) {
         MirStmt::Let { value, .. }
         | MirStmt::Assign { value, .. }
         | MirStmt::ExprStmt(value)
-        | MirStmt::Return(Some(value)) => {
+        | MirStmt::Return(Some(value))
+        | MirStmt::Prove(value)
+        | MirStmt::Decreases(value) => {
             *value = subst_var_in_expr(value, from, to);
         }
-        MirStmt::Return(None) => {}
+        MirStmt::Return(None) | MirStmt::Break | MirStmt::Continue => {}
+        MirStmt::UnsafeBlock(body) => {
+            for s in body {
+                subst_var_in_stmt(s, from, to);
+            }
+        }
         MirStmt::If {
             cond,
             then_body,

@@ -35,8 +35,17 @@ pub struct VerificationVerdict {
     pub assumptions: Vec<MirAssumption>,
 }
 
-/// 모듈 내 모든 함수의 사전/사후 조건, 구조체 불변식 및 0 나눗셈 안전성을 검증한다.
+/// 모듈 내 모든 함수의 사전/사후 조건, 구조체 불변식, `prove`, `#[total]`/`decreases` 및 0 나눗셈 안전성을 검증한다.
 pub fn verify_module(module: &MirModule, strict: bool) -> VerificationVerdict {
+    verify_module_with_options(module, strict, strict)
+}
+
+/// `forbid_unsafe`를 별도 제어할 수 있는 검증 진입점 (`strict` 모드에서는 자동 강제).
+pub fn verify_module_with_options(
+    module: &MirModule,
+    strict: bool,
+    forbid_unsafe: bool,
+) -> VerificationVerdict {
     let mut struct_map: HashMap<&str, &MirStruct> = HashMap::new();
     for s in &module.structs {
         struct_map.insert(s.name.as_str(), s);
@@ -55,20 +64,32 @@ pub fn verify_module(module: &MirModule, strict: bool) -> VerificationVerdict {
         verify_function(f, &struct_map, strict, &mut verdict);
     }
 
-    if strict {
-        for asm in &verdict.assumptions {
-            if matches!(asm.kind, AssumptionKind::FfiAxiom) {
-                verdict.ok = false;
-                verdict.unknown_clauses += 1;
-                verdict.issues.push(VerificationIssue {
-                    fn_name: asm.subject.clone(),
-                    severity: "error".to_string(),
-                    message: format!(
-                        "[strict] 외부 FFI 가정('{}')은 엄격 모드에서 허용되지 않습니다: {}",
-                        asm.subject, asm.detail
-                    ),
-                });
-            }
+    let reject_unsafe = strict || forbid_unsafe;
+    let existing = verdict.assumptions.clone();
+    for asm in &existing {
+        if strict && matches!(asm.kind, AssumptionKind::FfiAxiom) {
+            verdict.ok = false;
+            verdict.unknown_clauses += 1;
+            verdict.issues.push(VerificationIssue {
+                fn_name: asm.subject.clone(),
+                severity: "error".to_string(),
+                message: format!(
+                    "[strict] 외부 FFI 가정('{}')은 엄격 모드에서 허용되지 않습니다: {}",
+                    asm.subject, asm.detail
+                ),
+            });
+        }
+        if reject_unsafe && matches!(asm.kind, AssumptionKind::UnsafeBlock) {
+            verdict.ok = false;
+            verdict.refuted_clauses += 1;
+            verdict.issues.push(VerificationIssue {
+                fn_name: asm.subject.clone(),
+                severity: "error".to_string(),
+                message: format!(
+                    "[forbid-unsafe] unsafe 블록('{}')은 엄격/안전 검증 모드에서 허용되지 않습니다 (E86): {}",
+                    asm.subject, asm.detail
+                ),
+            });
         }
     }
 
@@ -96,18 +117,28 @@ fn verify_function(
         assume_constraint(&mut env, req, true);
     }
 
-    // 2) 본문 실행 및 반환 경로 수집
+    // 2) 본문 실행 및 반환 경로·prove·decreases·unsafe 수집
+    let is_total = f
+        .ensures
+        .iter()
+        .any(|e| matches!(e.kind, MirContractKind::Total));
     let mut returns: Vec<(AbsEnv, MirExpr)> = Vec::new();
     let mut div_zero_risks = Vec::new();
     let mut struct_checks: Vec<StructInitCheck> = Vec::new();
+    let mut ctx = ExecCtx {
+        fn_name: &f.name,
+        is_total,
+        strict,
+        check_assertions: true,
+        returns: &mut returns,
+        div_zero_risks: &mut div_zero_risks,
+        struct_checks: &mut struct_checks,
+        verdict,
+        break_env: None,
+        continue_env: None,
+    };
 
-    exec_stmts(
-        &f.body,
-        &mut env,
-        &mut returns,
-        &mut div_zero_risks,
-        &mut struct_checks,
-    );
+    exec_stmts(&f.body, &mut env, &mut ctx);
 
     for risk in div_zero_risks {
         verdict.refuted_clauses += 1;
@@ -162,6 +193,9 @@ fn verify_function(
     }
 
     for ens in &f.ensures {
+        if matches!(ens.kind, MirContractKind::Total) {
+            continue;
+        }
         let ok_binder = match &ens.kind {
             MirContractKind::Ensures { ok_binder } => ok_binder.as_deref(),
             _ => None,
@@ -242,21 +276,192 @@ fn handle_unknown(fn_name: &str, msg: &str, strict: bool, verdict: &mut Verifica
 
 type StructInitCheck = (String, AbsEnv, Vec<(String, MirExpr)>);
 
-fn exec_stmts(
-    stmts: &[MirStmt],
-    env: &mut AbsEnv,
-    returns: &mut Vec<(AbsEnv, MirExpr)>,
-    div_zero_risks: &mut Vec<String>,
-    struct_checks: &mut Vec<StructInitCheck>,
-) {
+struct ExecCtx<'a> {
+    fn_name: &'a str,
+    is_total: bool,
+    strict: bool,
+    check_assertions: bool,
+    returns: &'a mut Vec<(AbsEnv, MirExpr)>,
+    div_zero_risks: &'a mut Vec<String>,
+    struct_checks: &'a mut Vec<StructInitCheck>,
+    verdict: &'a mut VerificationVerdict,
+    break_env: Option<AbsEnv>,
+    continue_env: Option<AbsEnv>,
+}
+
+fn join_opt_env(slot: &mut Option<AbsEnv>, env: &AbsEnv) {
+    if env.unreachable {
+        return;
+    }
+    match slot {
+        Some(prev) => *prev = prev.join(env),
+        None => *slot = Some(env.clone()),
+    }
+}
+
+fn check_variant_non_negative(dec: &MirExpr, env: &AbsEnv) -> TriBool {
+    if let MirExpr::Binary(sn_mir::MirBinOp::Sub, a, b) = dec {
+        if let (Some(ak), Some(bk)) = (expr_as_key(a), expr_as_key(b)) {
+            if let Some(&c) = env.diffs.get(&(bk, ak)) {
+                if c <= 0 {
+                    return TriBool::Proved;
+                }
+            }
+        }
+    }
+    check_predicate(
+        &MirExpr::Binary(sn_mir::MirBinOp::Ge, Box::new(dec.clone()), Box::new(MirExpr::Int(0))),
+        env,
+    )
+}
+
+fn check_variant_decreases_in_body(dec: &MirExpr, body: &[MirStmt]) -> TriBool {
+    match dec {
+        MirExpr::Int(_) | MirExpr::Bool(_) => {
+            TriBool::Refuted("상수 decreases 변량은 반복해도 감소하지 않습니다.".to_string())
+        }
+        MirExpr::Var(v) => {
+            if stmt_has_strict_dec_only(body, v) {
+                TriBool::Proved
+            } else if stmt_has_strict_inc_only(body, v) {
+                TriBool::Refuted(format!("decreases 변량 '{v}'가 루프 본문에서 증가합니다."))
+            } else {
+                TriBool::Unknown(format!("decreases 변량 '{v}'의 단조 감소를 정적으로 증명할 수 없습니다."))
+            }
+        }
+        MirExpr::Binary(sn_mir::MirBinOp::Sub, a, b) => {
+            let a_key = expr_as_key(a);
+            let b_key = expr_as_key(b);
+            if let Some(ref bk) = b_key {
+                let a_unchanged = a_key.as_ref().map(|ak| !stmt_assigns_var(body, ak)).unwrap_or(true);
+                if a_unchanged && stmt_has_strict_inc_only(body, bk) {
+                    return TriBool::Proved;
+                }
+                if a_unchanged && stmt_has_strict_dec_only(body, bk) {
+                    return TriBool::Refuted(format!("decreases 변량 '- {bk}'가 루프 본문에서 오히려 증가합니다."));
+                }
+            }
+            if let Some(ref ak) = a_key {
+                let b_unchanged = b_key.as_ref().map(|bk| !stmt_assigns_var(body, bk)).unwrap_or(true);
+                if b_unchanged && stmt_has_strict_dec_only(body, ak) {
+                    return TriBool::Proved;
+                }
+            }
+            TriBool::Unknown("복합 decreases 차분 변량의 단조 감소를 정적으로 확정할 수 없습니다.".to_string())
+        }
+        _ => TriBool::Unknown("복잡한 decreases 변량의 단조 감소를 정적으로 확정할 수 없습니다.".to_string()),
+    }
+}
+
+fn stmt_assigns_var(stmts: &[MirStmt], var: &str) -> bool {
+    stmts.iter().any(|st| match st {
+        MirStmt::Assign { name, .. } => name == var,
+        MirStmt::If { then_body, else_body, .. } => {
+            stmt_assigns_var(then_body, var) || stmt_assigns_var(else_body, var)
+        }
+        MirStmt::While { body, .. } | MirStmt::UnsafeBlock(body) => stmt_assigns_var(body, var),
+        _ => false,
+    })
+}
+
+fn stmt_has_strict_inc_only(stmts: &[MirStmt], var: &str) -> bool {
+    let mut incs = 0usize;
+    for st in stmts {
+        match st {
+            MirStmt::Assign { name, value } if name == var => {
+                let ok = matches!(
+                    value,
+                    MirExpr::Binary(sn_mir::MirBinOp::Add, l, r)
+                        if matches!(l.as_ref(), MirExpr::Var(v) if v == var)
+                            && matches!(r.as_ref(), MirExpr::Int(k) if *k > 0)
+                );
+                if !ok {
+                    return false;
+                }
+                incs += 1;
+            }
+            MirStmt::UnsafeBlock(body) => {
+                if stmt_has_strict_inc_only(body, var) {
+                    incs += 1;
+                } else if stmt_assigns_var(body, var) {
+                    return false;
+                }
+            }
+            MirStmt::If { then_body, else_body, .. } => {
+                if stmt_assigns_var(then_body, var) || stmt_assigns_var(else_body, var) {
+                    if stmt_has_strict_inc_only(then_body, var)
+                        && stmt_has_strict_inc_only(else_body, var)
+                    {
+                        incs += 1;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            MirStmt::While { body, .. } if stmt_assigns_var(body, var) => return false,
+            _ => {}
+        }
+    }
+    incs >= 1
+}
+
+fn stmt_has_strict_dec_only(stmts: &[MirStmt], var: &str) -> bool {
+    let mut decs = 0usize;
+    for st in stmts {
+        match st {
+            MirStmt::Assign { name, value } if name == var => {
+                let ok = matches!(
+                    value,
+                    MirExpr::Binary(sn_mir::MirBinOp::Sub, l, r)
+                        if matches!(l.as_ref(), MirExpr::Var(v) if v == var)
+                            && matches!(r.as_ref(), MirExpr::Int(k) if *k > 0)
+                ) || matches!(
+                    value,
+                    MirExpr::Binary(sn_mir::MirBinOp::Div, l, r)
+                        if matches!(l.as_ref(), MirExpr::Var(v) if v == var)
+                            && matches!(r.as_ref(), MirExpr::Int(k) if *k >= 2)
+                );
+                if !ok {
+                    return false;
+                }
+                decs += 1;
+            }
+            MirStmt::UnsafeBlock(body) => {
+                if stmt_has_strict_dec_only(body, var) {
+                    decs += 1;
+                } else if stmt_assigns_var(body, var) {
+                    return false;
+                }
+            }
+            MirStmt::If { then_body, else_body, .. } => {
+                if stmt_assigns_var(then_body, var) || stmt_assigns_var(else_body, var) {
+                    if stmt_has_strict_dec_only(then_body, var)
+                        && stmt_has_strict_dec_only(else_body, var)
+                    {
+                        decs += 1;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            MirStmt::While { body, .. } if stmt_assigns_var(body, var) => return false,
+            _ => {}
+        }
+    }
+    decs >= 1
+}
+
+fn exec_stmts(stmts: &[MirStmt], env: &mut AbsEnv, ctx: &mut ExecCtx<'_>) {
     for st in stmts {
         if env.unreachable {
             break;
         }
         match st {
             MirStmt::Let { name, value, .. } => {
-                collect_struct_inits(value, env, struct_checks);
-                let val_iv = eval_interval(value, env, div_zero_risks);
+                if ctx.check_assertions {
+                    collect_struct_inits(value, env, ctx.struct_checks);
+                }
+                let val_iv = eval_interval(value, env, ctx.div_zero_risks);
                 env.kill_var(name);
                 env.set(name.clone(), val_iv);
                 if let Some(src_key) = expr_as_key(value) {
@@ -265,9 +470,11 @@ fn exec_stmts(
                 bind_expr_relations(env, name, value);
             }
             MirStmt::Assign { name, value } => {
-                collect_struct_inits(value, env, struct_checks);
+                if ctx.check_assertions {
+                    collect_struct_inits(value, env, ctx.struct_checks);
+                }
                 let prev_iv = env.get(name);
-                let val_iv = eval_interval(value, env, div_zero_risks);
+                let val_iv = eval_interval(value, env, ctx.div_zero_risks);
                 let is_mono_inc = matches!(
                     value,
                     sn_mir::MirExpr::Binary(sn_mir::MirBinOp::Add, l, r)
@@ -305,8 +512,8 @@ fn exec_stmts(
                 let mut e_env = env.clone();
                 assume_constraint(&mut t_env, cond, true);
                 assume_constraint(&mut e_env, cond, false);
-                exec_stmts(then_body, &mut t_env, returns, div_zero_risks, struct_checks);
-                exec_stmts(else_body, &mut e_env, returns, div_zero_risks, struct_checks);
+                exec_stmts(then_body, &mut t_env, ctx);
+                exec_stmts(else_body, &mut e_env, ctx);
                 *env = t_env.join(&e_env);
             }
             MirStmt::While { cond, invariant, body } => {
@@ -339,11 +546,28 @@ fn exec_stmts(
                     }
                     _ => None,
                 };
+                let saved_check = ctx.check_assertions;
+                let saved_break = ctx.break_env.take();
+                let saved_cont = ctx.continue_env.take();
+                let mut acc_break: Option<AbsEnv> = None;
+
+                // 1) 고정점 수렴 패스 (중복 assertion·div0 경고 집계 방지)
+                ctx.check_assertions = false;
+                let saved_div_len = ctx.div_zero_risks.len();
                 for _ in 0..MAX_LOOP_WIDEN_ITERS {
                     let prev = loop_env.clone();
                     let mut body_env = loop_env.clone();
                     assume_constraint(&mut body_env, cond, true);
-                    exec_stmts(body, &mut body_env, returns, div_zero_risks, struct_checks);
+                    ctx.break_env = None;
+                    ctx.continue_env = None;
+                    exec_stmts(body, &mut body_env, ctx);
+                    ctx.div_zero_risks.truncate(saved_div_len);
+                    if let Some(ce) = ctx.continue_env.take() {
+                        body_env = body_env.join(&ce);
+                    }
+                    if let Some(be) = ctx.break_env.take() {
+                        join_opt_env(&mut acc_break, &be);
+                    }
                     if let Some((ref ik, ref nk, bc)) = mono_bound {
                         body_env.add_diff(ik, nk, bc);
                     }
@@ -353,24 +577,141 @@ fn exec_stmts(
                     }
                     loop_env = next;
                 }
+
+                // 2) 수렴된 루프 환경에서 1회 정밀 검증 (prove, decreases, unsafe, struct invariant)
+                ctx.check_assertions = saved_check;
+                if saved_check {
+                    let mut check_body_env = loop_env.clone();
+                    assume_constraint(&mut check_body_env, cond, true);
+                    let dec_expr = body.iter().find_map(|s| match s {
+                        MirStmt::Decreases(e) => Some(e),
+                        _ => None,
+                    });
+                    if ctx.is_total && dec_expr.is_none() {
+                        ctx.verdict.refuted_clauses += 1;
+                        ctx.verdict.ok = false;
+                        ctx.verdict.issues.push(VerificationIssue {
+                            fn_name: ctx.fn_name.to_string(),
+                            severity: "error".to_string(),
+                            message: "#[total] 함수의 while 루프에는 decreases 종료 변량이 필수입니다.".to_string(),
+                        });
+                    }
+                    if let Some(dec) = dec_expr {
+                        let non_neg = check_variant_non_negative(dec, &check_body_env);
+                        let dec_ok = check_variant_decreases_in_body(dec, body);
+                        match (non_neg, dec_ok) {
+                            (TriBool::Proved, TriBool::Proved) => {
+                                ctx.verdict.proved_clauses += 1;
+                            }
+                            (TriBool::Refuted(m), _) | (_, TriBool::Refuted(m)) => {
+                                ctx.verdict.refuted_clauses += 1;
+                                ctx.verdict.ok = false;
+                                ctx.verdict.issues.push(VerificationIssue {
+                                    fn_name: ctx.fn_name.to_string(),
+                                    severity: "error".to_string(),
+                                    message: format!("루프 decreases 종료 변량 위반: {m}"),
+                                });
+                            }
+                            (TriBool::Unknown(m), _) | (_, TriBool::Unknown(m)) => {
+                                handle_unknown(
+                                    ctx.fn_name,
+                                    &format!("루프 decreases 종료 변량 미확정: {m}"),
+                                    ctx.strict,
+                                    ctx.verdict,
+                                );
+                            }
+                        }
+                    }
+                    ctx.break_env = None;
+                    ctx.continue_env = None;
+                    exec_stmts(body, &mut check_body_env, ctx);
+                    if let Some(be) = ctx.break_env.take() {
+                        join_opt_env(&mut acc_break, &be);
+                    }
+                }
+                ctx.break_env = saved_break;
+                ctx.continue_env = saved_cont;
+
                 assume_constraint(&mut loop_env, cond, false);
                 if let Some((ref ik, ref nk, bc)) = mono_bound {
                     loop_env.add_diff(ik, nk, bc);
                 }
+                if let Some(be) = acc_break {
+                    loop_env = loop_env.join(&be);
+                }
                 *env = loop_env;
             }
+            MirStmt::Prove(expr) => {
+                if ctx.check_assertions {
+                    match check_predicate(expr, env) {
+                        TriBool::Proved => {
+                            ctx.verdict.proved_clauses += 1;
+                        }
+                        TriBool::Refuted(reason) => {
+                            ctx.verdict.refuted_clauses += 1;
+                            ctx.verdict.ok = false;
+                            ctx.verdict.issues.push(VerificationIssue {
+                                fn_name: ctx.fn_name.to_string(),
+                                severity: "error".to_string(),
+                                message: format!("prove 단언 위반: {reason}"),
+                            });
+                        }
+                        TriBool::Unknown(reason) => {
+                            handle_unknown(
+                                ctx.fn_name,
+                                &format!("prove 단언 미확정: {reason}"),
+                                ctx.strict,
+                                ctx.verdict,
+                            );
+                        }
+                    }
+                }
+                assume_constraint(env, expr, true);
+            }
+            MirStmt::Decreases(expr) => {
+                let _ = eval_interval(expr, env, ctx.div_zero_risks);
+            }
+            MirStmt::UnsafeBlock(body) => {
+                if ctx.check_assertions {
+                    let already = ctx.verdict.assumptions.iter().any(|a| {
+                        a.kind == AssumptionKind::UnsafeBlock && a.subject == ctx.fn_name
+                    });
+                    if !already {
+                        ctx.verdict.assumptions.push(MirAssumption {
+                            kind: AssumptionKind::UnsafeBlock,
+                            subject: ctx.fn_name.to_string(),
+                            detail: "unsafe 블록 내부의 메모리·ABI 안전성을 수동 가정합니다.".to_string(),
+                        });
+                    }
+                }
+                exec_stmts(body, env, ctx);
+            }
+            MirStmt::Break => {
+                join_opt_env(&mut ctx.break_env, env);
+                env.unreachable = true;
+            }
+            MirStmt::Continue => {
+                join_opt_env(&mut ctx.continue_env, env);
+                env.unreachable = true;
+            }
             MirStmt::Return(Some(expr)) => {
-                collect_struct_inits(expr, env, struct_checks);
-                let _ = eval_interval(expr, env, div_zero_risks);
-                returns.push((env.clone(), expr.clone()));
+                if ctx.check_assertions {
+                    collect_struct_inits(expr, env, ctx.struct_checks);
+                }
+                let _ = eval_interval(expr, env, ctx.div_zero_risks);
+                if ctx.check_assertions {
+                    ctx.returns.push((env.clone(), expr.clone()));
+                }
                 env.unreachable = true;
             }
             MirStmt::Return(None) => {
                 env.unreachable = true;
             }
             MirStmt::ExprStmt(expr) => {
-                collect_struct_inits(expr, env, struct_checks);
-                let _ = eval_interval(expr, env, div_zero_risks);
+                if ctx.check_assertions {
+                    collect_struct_inits(expr, env, ctx.struct_checks);
+                }
+                let _ = eval_interval(expr, env, ctx.div_zero_risks);
             }
         }
     }

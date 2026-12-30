@@ -157,60 +157,104 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
             continue;
         }
 
-        // ASCII 문자 리터럴 ('a', '\n', '\0' 등 -> 정수 코드)
+        // ASCII 문자 리터럴 ('a', '\n', '\0') vs 명시적 수명 토큰 ('a, 'static)
         if ch == '\'' {
-            i += 1;
-            col += 1;
-            if i >= chars.len() {
-                return Err(ParseError::new("닫히지 않은 문자 리터럴입니다.", start));
-            }
-            let code_ch = if chars[i] == '\\' {
+            let is_esc_char = i + 3 < chars.len() && chars[i + 1] == '\\' && chars[i + 3] == '\'';
+            let is_plain_char = i + 2 < chars.len() && chars[i + 1] != '\\' && chars[i + 2] == '\'';
+            if is_esc_char || is_plain_char {
                 i += 1;
                 col += 1;
-                if i >= chars.len() {
-                    return Err(ParseError::new("닫히지 않은 문자 이스케이프입니다.", start));
-                }
-                let esc = match chars[i] {
-                    'n' => '\n',
-                    't' => '\t',
-                    'r' => '\r',
-                    '\\' => '\\',
-                    '\'' => '\'',
-                    '0' => '\0',
-                    other => other,
+                let code_ch = if chars[i] == '\\' {
+                    i += 1;
+                    col += 1;
+                    let esc = match chars[i] {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        '\\' => '\\',
+                        '\'' => '\'',
+                        '0' => '\0',
+                        other => other,
+                    };
+                    i += 1;
+                    col += 1;
+                    esc
+                } else {
+                    let c = chars[i];
+                    i += 1;
+                    col += 1;
+                    c
                 };
                 i += 1;
                 col += 1;
-                esc
-            } else {
-                let c = chars[i];
+                tokens.push(Token {
+                    kind: TokenKind::Int,
+                    value: (code_ch as u32).to_string(),
+                    span: start,
+                });
+                continue;
+            }
+            if i + 1 < chars.len() && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_') {
+                let mut lt = String::from("'");
                 i += 1;
                 col += 1;
-                c
-            };
-            if i >= chars.len() || chars[i] != '\'' {
-                return Err(ParseError::new("닫히지 않은 문자 리터럴입니다.", start));
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    lt.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Lifetime,
+                    value: lt,
+                    span: start,
+                });
+                continue;
             }
-            i += 1;
-            col += 1;
-            tokens.push(Token {
-                kind: TokenKind::Int,
-                value: (code_ch as u32).to_string(),
-                span: start,
-            });
-            continue;
+            return Err(ParseError::new("닫히지 않은 문자 리터럴입니다.", start));
         }
 
-        // 정수 리터럴
+        // 정수 또는 부동소수점 리터럴 (`3.14`, `1.0e-5`, `0..10` 구분)
         if ch.is_ascii_digit() {
             let mut num = String::new();
-            while i < chars.len() && chars[i].is_ascii_digit() {
+            let mut is_float = false;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                if chars[i] != '_' {
+                    num.push(chars[i]);
+                }
+                i += 1;
+                col += 1;
+            }
+            if i + 1 < chars.len() && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                is_float = true;
+                num.push('.');
+                i += 1;
+                col += 1;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    if chars[i] != '_' {
+                        num.push(chars[i]);
+                    }
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                is_float = true;
                 num.push(chars[i]);
                 i += 1;
                 col += 1;
+                if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    num.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                }
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    num.push(chars[i]);
+                    i += 1;
+                    col += 1;
+                }
             }
             tokens.push(Token {
-                kind: TokenKind::Int,
+                kind: if is_float { TokenKind::Float } else { TokenKind::Int },
                 value: num,
                 span: start,
             });
@@ -238,10 +282,25 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
             continue;
         }
 
+        // 3문자 연산자 (..=)
+        if i + 2 < chars.len() && chars[i] == '.' && chars[i + 1] == '.' && chars[i + 2] == '=' {
+            tokens.push(Token {
+                kind: TokenKind::Op,
+                value: "..=".to_string(),
+                span: start,
+            });
+            i += 3;
+            col += 3;
+            continue;
+        }
+
         // 2문자 연산자
         if i + 1 < chars.len() {
             let two: String = [ch, chars[i + 1]].iter().collect();
-            if matches!(two.as_str(), "->" | "=>" | "==" | "!=" | "<=" | ">=" | "&&" | "||") {
+            if matches!(
+                two.as_str(),
+                "->" | "=>" | "==" | "!=" | "<=" | ">=" | "&&" | "||" | "::" | ".."
+            ) {
                 tokens.push(Token {
                     kind: TokenKind::Op,
                     value: two,
@@ -254,7 +313,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
         }
 
         // 1문자 연산자
-        if matches!(ch, '+' | '-' | '*' | '/' | '%' | '!' | '<' | '>' | '=' | '?') {
+        if matches!(ch, '+' | '-' | '*' | '/' | '%' | '!' | '<' | '>' | '=' | '?' | '&' | '|') {
             tokens.push(Token {
                 kind: TokenKind::Op,
                 value: ch.to_string(),
@@ -266,7 +325,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
         }
 
         // 구두점
-        if matches!(ch, '{' | '}' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.') {
+        if matches!(ch, '{' | '}' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.' | '#') {
             tokens.push(Token {
                 kind: TokenKind::Punct,
                 value: ch.to_string(),

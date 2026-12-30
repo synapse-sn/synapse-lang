@@ -133,10 +133,12 @@ fn fn_interface_signature(f: &FnDecl) -> String {
         .map(ensures_sig)
         .collect();
     format!(
-        "{}|pub={}|nat={}|({})->{}|eff={}|req=[{}]|ens=[{}]|tr={:?}",
+        "{}|pub={}|nat={}|tot={}|np={}|({})->{}|eff={}|req=[{}]|ens=[{}]|tr={:?}",
         f.name,
         f.is_pub,
         f.is_native,
+        f.is_total,
+        f.never_panics,
         ps.join(","),
         f.ret_type.to_sig(),
         effs,
@@ -178,6 +180,14 @@ fn stmt_preview(st: &Stmt) -> String {
             invariant.as_ref().map(|e| encode_expr(&ast_expr_to_mir_preview(e))).unwrap_or_default(),
             body.iter().map(stmt_preview).collect::<Vec<_>>().join(","),
         ),
+        Stmt::Prove { expr, .. } => format!("prv:{}", encode_expr(&ast_expr_to_mir_preview(expr))),
+        Stmt::Decreases { expr, .. } => format!("dec:{}", encode_expr(&ast_expr_to_mir_preview(expr))),
+        Stmt::UnsafeBlock { body, .. } => format!(
+            "uns:[{}]",
+            body.iter().map(stmt_preview).collect::<Vec<_>>().join(",")
+        ),
+        Stmt::Break { .. } => "brk".to_string(),
+        Stmt::Continue { .. } => "cnt".to_string(),
         Stmt::Return { value, .. } => format!(
             "ret:{}",
             value.as_ref().map(|e| encode_expr(&ast_expr_to_mir_preview(e))).unwrap_or_default()
@@ -191,12 +201,20 @@ fn stmt_preview(st: &Stmt) -> String {
 fn ast_expr_to_mir_preview(e: &Expr) -> MirExpr {
     match e {
         Expr::Int { value, .. } => MirExpr::Int(*value),
+        Expr::Float { value, .. } => {
+            MirExpr::Int(value.parse::<f64>().map(|v| v.to_bits() as i64).unwrap_or(0))
+        }
         Expr::Bool { value, .. } => MirExpr::Bool(*value),
         Expr::Str { value, .. } => MirExpr::Str(value.clone()),
         Expr::Ident { name, .. } => MirExpr::Var(name.clone()),
         Expr::Field { obj, field, .. } => {
             MirExpr::Field(Box::new(ast_expr_to_mir_preview(obj)), field.clone())
         }
+        Expr::Index { obj, index, .. } => MirExpr::Call(
+            "mem_get_i64".to_string(),
+            vec![ast_expr_to_mir_preview(obj), ast_expr_to_mir_preview(index)],
+        ),
+        Expr::AddrOf { inner, .. } | Expr::Deref { inner, .. } => ast_expr_to_mir_preview(inner),
         Expr::Unary { op, operand, .. } => MirExpr::Unary(
             match op {
                 UnaryOp::Neg => sn_mir::MirUnaryOp::Neg,

@@ -158,7 +158,7 @@ impl FnEmitter {
                     self.collect_let_locals(then_body);
                     self.collect_let_locals(else_body);
                 }
-                MirStmt::While { body, .. } => {
+                MirStmt::While { body, .. } | MirStmt::UnsafeBlock(body) => {
                     self.collect_let_locals(body);
                 }
                 _ => {}
@@ -481,6 +481,18 @@ impl FnEmitter {
                     let ty = self.infer_ty(expr);
                     self.emit_expr(expr, ty, code)?;
                     code.push(0x1a); // drop
+                }
+                MirStmt::Prove(_) | MirStmt::Decreases(_) => {}
+                MirStmt::UnsafeBlock(body) => {
+                    self.emit_stmts(body, code)?;
+                }
+                MirStmt::Break => {
+                    code.push(0x0c); // br 1 (outer block)
+                    encode_u32(1, code);
+                }
+                MirStmt::Continue => {
+                    code.push(0x0c); // br 0 (loop)
+                    encode_u32(0, code);
                 }
             }
         }

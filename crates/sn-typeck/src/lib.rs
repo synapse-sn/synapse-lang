@@ -229,4 +229,34 @@ pub fn bypass_fake_sanitizer(raw: Tainted<i32>) -> i32 effects { pure } {
         assert!(sec_cnt >= 3, "Secret 우회(산술·비교·필드) 차단 부족: {errs:?}");
         assert!(taint_cnt >= 2, "Tainted 우회(필드·가짜 sanitize_*) 차단 부족: {errs:?}");
     }
+
+    #[test]
+    fn blocks_secret_branch_and_records_unsafe_assumption() {
+        let src_branch = r#"
+pub fn timing_leak(s: Secret<i64>) -> i64 effects { pure } {
+  if s == 42 {
+    return 1;
+  }
+  while s > 0 {
+    break;
+  }
+  return 0;
+}
+"#;
+        let prog = parse_source(src_branch).unwrap();
+        let errs = check_and_lower("sec_br", src_branch, &prog).unwrap_err();
+        let br_cnt = errs.iter().filter(|e| e.code == "SN-SECRET-002").count();
+        assert_eq!(br_cnt, 2, "if/while 비밀 조건 분기 모두 SN-SECRET-002 차단 필수: {errs:?}");
+
+        let src_uns = r#"
+pub fn with_unsafe(x: i64) -> i64 effects { pure } {
+  unsafe {
+    return x + 1;
+  }
+}
+"#;
+        let prog2 = parse_source(src_uns).unwrap();
+        let mir = check_and_lower("uns_mod", src_uns, &prog2).unwrap();
+        assert!(mir.assumptions.iter().any(|a| a.kind == sn_mir::AssumptionKind::UnsafeBlock));
+    }
 }

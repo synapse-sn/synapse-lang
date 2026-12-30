@@ -38,7 +38,7 @@ use sn_typeck::{
     check_and_lower, compute_program_interface_sha256, plan_incremental_check, ModuleInput,
     OpaqueIncrementalCache,
 };
-use sn_verify::verify_module;
+use sn_verify::{verify_module, verify_module_with_options};
 use sn_wasm::{
     emit_rust_ffi_stub, emit_svelte_ts_client, emit_tauri_capabilities_json,
     emit_tauri_rust_bridge_with_hash, emit_wasm_module,
@@ -73,11 +73,11 @@ fn collect_sn_files(target: &Path, out: &mut Vec<PathBuf>) {
 
 fn print_help() {
     eprintln!(
-        "Synapse Lang Reference TCB & Legacy Seed CLI (snc-ref v1.3.0 — Zero-Dep Rust)\n\
+        "Synapse Lang Reference TCB & Legacy Seed CLI (snc-ref v7.0.0 — Zero-Dep Rust)\n\
          사용법:\n\
          \tsnc init [dir]\n\
          \tsnc check [path] [--no-cache]\n\
-         \tsnc verify <file.sn> [--strict] [--emit-mir <out.snmir>] [--emit-assumptions <out.json>]\n\
+         \tsnc verify <file.sn> [--strict] [--forbid-unsafe] [--emit-mir|--emit-snmir <out.snmir>] [--emit-assumptions <out.json>]\n\
          \tsnc build [file.sn] [--target wasm|rust-ffi|native|native-dll|elf64] [-o <out>] [--emit-map <out.json>] [--strict] [--tcb] [--selfhost] [--no-cache]\n\
          \tsnc bindgen <file.sn> --tauri [--dll <name.dll>] [-o <out_dir>] [--strict]\n\
          \tsnc run [file.sn] [--strict] [--selfhost]\n\
@@ -250,6 +250,7 @@ fn cmd_check(args: &[String]) -> ExitCode {
 fn cmd_verify(args: &[String]) -> ExitCode {
     let mut file_s: Option<String> = None;
     let mut strict = false;
+    let mut forbid_unsafe = false;
     let mut emit_mir: Option<String> = None;
     let mut emit_assumptions: Option<String> = None;
 
@@ -257,7 +258,8 @@ fn cmd_verify(args: &[String]) -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
-            "--emit-mir" => {
+            "--forbid-unsafe" => forbid_unsafe = true,
+            "--emit-mir" | "--emit-snmir" => {
                 i += 1;
                 if i >= args.len() {
                     eprintln!("오류: --emit-mir 뒤에 출력 경로가 필요합니다.");
@@ -313,7 +315,7 @@ fn cmd_verify(args: &[String]) -> ExitCode {
         }
     }
 
-    let verdict = verify_module(&module, strict);
+    let verdict = verify_module_with_options(&module, strict, strict || forbid_unsafe);
     let status = if verdict.ok { "PASSED" } else { "REFUSED" };
 
     if let Some(asm_out) = emit_assumptions {

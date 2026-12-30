@@ -5,23 +5,25 @@ use std::env;
 use std::fs;
 use std::process::ExitCode;
 
-use sn_core::recheck_mir_text;
+use sn_core::recheck_mir_text_with_options;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("사용법: sn-core <file.snmir> [--strict] [--emit-assumptions <out.json>]");
+        eprintln!("사용법: sn-core <file.snmir> [--strict] [--forbid-unsafe] [--emit-assumptions <out.json>]");
         return ExitCode::from(2);
     }
 
     let mut mir_path: Option<String> = None;
     let mut strict = false;
+    let mut forbid_unsafe = false;
     let mut emit_assumptions: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
+            "--forbid-unsafe" => forbid_unsafe = true,
             "--emit-assumptions" => {
                 i += 1;
                 if i >= args.len() {
@@ -52,7 +54,7 @@ fn main() -> ExitCode {
         }
     };
 
-    match recheck_mir_text(&mir_text, strict) {
+    match recheck_mir_text_with_options(&mir_text, strict, strict || forbid_unsafe) {
         Ok(verdict) => {
             if let Some(out_path) = emit_assumptions {
                 if let Err(e) = fs::write(&out_path, &verdict.assumptions_json) {
