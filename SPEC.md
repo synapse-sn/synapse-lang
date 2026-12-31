@@ -1,6 +1,6 @@
-# Synapse Lang (`.sn` v7.0.0) 정식 언어 명세 (`SPEC.md`)
+# Synapse Lang (`.sn` v8.0.0 Final LTS) 정식 언어 명세 (`SPEC.md`)
 
-> **버전**: 7.0.0 (풀 프로덕션 0-Dep 크로스-OS 4대 아키텍처 네이티브 셀프호스팅 `snc` v7.0.0 — `2.08 MiB` (`2,179,072 B`) · `1,158 fns | smt=0` · Windows x64 / Linux x64 / Linux ARM64 / **macOS Apple Silicon 실기 2-Stage 고정점** · 다중 패스 제네릭 v2 · 명시적 수명 `'a` outlives 검사기(`E103`) · 0-Leak 정적 태그 `dyn Trait`(`E104`) · 68종 표준 라이브러리(`std/regex`·`time`·`fs_ext`·`sqlite` + WASAPI/CoreAudio/ALSA 오디오 스트림 + Wayland/X11/Cocoa/CoreText/FreeType/`rgba`/`hsla`/`<svg>`) · `.snmir` v2 SHA-256 이중 구현 검증(`snc` ↔ `sn-core` 352줄, 외부 크레이트 0개))
+> **버전**: 8.0.0 Final LTS — 공식 기능 동결 및 장기 유지보수 모드 (풀 프로덕션 0-Dep 크로스-OS 4대 아키텍처 네이티브 셀프호스팅 `snc` v8.0.0 — **`1.84 MiB` (`1,927,680 B`, v7.0 대비 `-251 KB` 경량화)** · `1,214 fns | smt=0` · Windows x64 / Linux x64 / Linux ARM64 / **macOS Apple Silicon 실기 2-Stage 고정점** · `f"..."` 문자열 보간 & 일반화 `if let`/`while let` · 제네릭 `Vec<T>`/`Map<K, V>`/`Option<T>`/`Result<T, E>` · 공식 코드 포매터 `snc fmt` & LSP 포매팅 · 초경량 네이티브 컨테이너 `std/container.sn` + `snc box` · 0-Shell POSIX HTTPS(`std/https_posix.sn`) · 69종 표준 라이브러리 · `.snmir` v2 SHA-256 이중 구현 검증(`snc` ↔ `sn-core` 352줄, 외부 크레이트 0개))
 > **원칙**: 외부 런타임/LLVM/Cargo 의존성 **0%**, 셀프호스팅 x86-64(PE32+/ELF64/RELRO-DYN/SO) · AArch64(Linux ELF64 `ET_DYN` PIE `arm64-linux` / macOS Apple Silicon 14-Cmd 16KB `__DATA`+`__bss` + 다중 페이지 SHA-256 CodeDirectory Mach-O `arm64-macos`) · WebAssembly 1.0 + Import/Table/Elem/`call_indirect` + SIMD128 + WASI Preview 2 WIT/ESM · 세대-태그 안전 바이트코드 VM 쿼드 백엔드.
 
 ---
@@ -9,7 +9,7 @@
 
 | 계층 | 구현 경로 | 역할 |
 |---|---|---|
-| **셀프호스팅 컴파일러 (`snc`)** | `selfhost/snc_self.sn` + 32개 모듈 | Windows 3단계 고정점(`SHA256(snc2) == SHA256(snc3)`) 및 Linux x86-64 크로스-OS 고정점(`SHA256(cross) == SHA256(linux-stage2)`) 자가 빌드 네이티브 컴파일러 + 멀티파일 SourceMap(`file:line:col` 캐럿 진단) + 8MB 전처리 버퍼 + 1024 로컬 슬롯 & Windows 4KB 스택 프로브 + `--trace` Perfetto + `--hardened`/`--fuel` |
+| **셀프호스팅 컴파일러 (`snc`)** | `selfhost/snc_self.sn` + 34개 모듈 | Windows 3단계 고정점(`SHA256(snc2) == SHA256(snc3)`) 및 Linux x86-64 크로스-OS 고정점(`SHA256(cross) == SHA256(linux-stage2)`) 자가 빌드 네이티브 컴파일러 + 멀티파일 SourceMap(`file:line:col` 캐럿 진단) + 8MB 전처리 버퍼 + 1024 로컬 슬롯 & Windows 4KB 스택 프로브 + `--trace` Perfetto + `--hardened`/`--fuel` + 공식 포매터(`snc_fmt.sn`) + 초경량 컨테이너(`snc_box.sn`) |
 | **타깃별 Slab+FreeList 메모리 런타임** | `snc_runtime_x64.sn`, `snc_arm64.sn`, `snc_wasm.sn`, `snc_self.sn` | Linux x86-64 / ARM64 7-사이즈 클래스(32..2048B) O(1) Slab+FreeList + 원자적 스핀락 + Linux 간접 함수 호출(`dll_call0..4`) + ELF 실행 권한(`0755`) 자동 설정 + WASM 전체 Free-List 순회 재사용 + REPL/RPC `ctx_reset(c)` 무누수 재사용 |
 | **SSA `-O3` & 자동 벡터화** | `snc_ssa.sn`, `snc_ssa_opt.sn`, `snc_regalloc.sn`, `snc_autovec.sn`, `snc_pgo_lto.sn` | Braun SSA IR, 비탈출 Struct SROA, `enum`/`match`(`E83` 전수 검사)/안전 `let own` 자동 해제 및 배열 리터럴/인덱싱(`arr[i]`) 네이티브 SSA-O3 + ARM64 `LOAD_OFF`/`STORE_OFF`, GVN/LICM/If-Conversion/DCE, 14 GPR / 16 XMM 선형 스캔 RegAlloc, AVX2 256-bit 자동 벡터화, LTO/DFE & PGO |
 | **조건부 컴파일 · 제네릭 · Trait 2.0 · Async · 매크로** | `snc_cfg.sn`, `snc_generics.sn`, `snc_traits.sn`, `snc_async.sn`, `snc_macro.sn` | `#[cfg(target_os/target_arch/target_env/all/any/not(...))]` 조건부 컴파일, 풀 제네릭 모노모피제이션, Trait Bounds(`E84`), 연관 타입, `dyn Trait`, 임의 중첩 `while`/`if`/`else`·다중 `.await`·조기 `return`·`pub async fn` 지원 스택리스 `async fn` + `.await` 경계 차용 차단(`E87`), `macro_rules!`, `#[derive(...)]` |
@@ -19,7 +19,7 @@
 | **세대-태그 안전 VM** | `selfhost/snc_vm.sn` | `.snb` v4(1024 로컬 슬롯, `ADD_LOC_IMM`/`ADD_LOC_LOC`/`BLT_LOC_LOC_JZ`/`BLE_LOC_LOC_JZ` 슈퍼인스트럭션), UAF/Double-Free/OOB/OOM/Leak 실시간 탐지, AI 샌드박스(`--sandbox`, `--max-steps`), REPL, NDJSON `vm-rpc` |
 | **WebAssembly 백엔드** | `selfhost/snc_wasm.sn` | Import 섹션(ID 2, `extern "wasm"`), `funcref` Table(ID 4)/Elem(ID 9) + `fn_addr`/`call_indirect(0x11)`, 배열 리터럴/인덱싱(`arr[i]`/`arr[i]=v`), `impl` 메서드 호출, Data 섹션(ID 11) 힙 메타 상시 초기화 & 쓰기 보호 가드, SIMD128 `f64x2`/`f32x4`, WASI Preview 2 WIT(`f64`/`f32`/`s64`) & ESM 바인드젠(`--emit-wit`) |
 | **대수적 이펙트 · CTFE · Quick-Specialize** | `snc_effects.sn`, `snc_ctfe.sn`, `std/effects.sn` | `effect`/`eff fn`/`perform`/`handle ... with ...`/`resume`/`resume_clone`/`abort`(16파라미터·8인자·`f64`/`Secret`/`Tainted` 보존, `E97`–`E99`) + 자동 이펙트 정합 파이버 스케줄러(`fiber_sched_step`/`fiber_sched_run`), 내장 VM 샌드박스 기반 `const fn`/`const_table` CTFE(`E100`–`E101`), 고차 `fn_addr` 상수 전문화(`quick-specialize`) |
-| **LSP 3.0 · DWARF v5 / PDB MSF 7.0 · DAP · `sn-sec`** | `snc_lsp.sn`, `snc_dwarf_pdb.sn`, `snc_debug.sn`, `snc_dap.sn`, `tools/sn_sec/` | 무오염 JSON-RPC 2.0 LSP 3.0(소유권 진단 포함), DWARF v5 SLEB128 라인 프로그램(`.dwarf`) + CodeView 매니페스트(`.cv.json`) + MSF 7.00 BlockMap 간접참조 `.pdb`, DAP 다중 64 브레이크포인트/`initialized`·`stopped` 이벤트/`next` step-over/라이브 로컬 `evaluate`, 0-Dep `sn-sec` 보안 스캐너(Mach-O W^X·PIE·CodeSig, PE ASLR/DEP, ELF, SARIF 2.1.0) |
+| **LSP 3.0 · 포매터 · 컨테이너 · DWARF v5 / PDB MSF 7.0 · DAP · `sn-sec`** | `snc_lsp.sn`, `snc_fmt.sn`, `snc_box.sn`, `snc_dwarf_pdb.sn`, `snc_debug.sn`, `snc_dap.sn`, `tools/sn_sec/` | 무오염 JSON-RPC 2.0 LSP 3.0(소유권 진단 및 `textDocument/formatting` 포함), 결정론 멱등 포매터 `snc fmt`, OS 네이티브 격리 `snc box` + `std/container.sn`, DWARF v5 SLEB128 라인 프로그램(`.dwarf`) + CodeView 매니페스트(`.cv.json`) + MSF 7.00 BlockMap 간접참조 `.pdb`, DAP 다중 64 브레이크포인트/`initialized`·`stopped` 이벤트/`next` step-over/라이브 로컬 `evaluate`, 0-Dep `sn-sec` 보안 스캐너(Mach-O W^X·PIE·CodeSig, PE ASLR/DEP, ELF, SARIF 2.1.0) |
 | **레퍼런스 TCB (`crates/`)** | `crates/sn-core`, `sn-mir`, `sn-verify` | 순수 Rust `std` 독립 검증 레퍼런스 커널 (`verdict.assumptions.json` 규격 호환) |
 
 ---
@@ -28,8 +28,8 @@
 
 ### 2.1 기본·복합 타입
 - **스칼라**: `i32`, `i64`, `u64`, `f32`, `f64`, `bool`, `Str`, `void`
-- **사용자 정의**: `struct S { ... }`, `enum E { A, B(i64) }`, `trait T { ... }`, `impl [T for] S { ... }`, `const NAME: T = expr;`
-- **제네릭**: 함수/메서드 타입 파라미터 `<T>` 단형화 지원
+- **사용자 정의·편의 문법**: `struct S { ... }`, `enum E { A, B(i64) }`, `trait T { ... }`, `impl [T for] S { ... }`, `const NAME: T = expr;`, `f"..."` 타입 인식 문자열 보간(`:s`/`:d`/`:x`/`:b`/`:f`/`:.N`, `Secret<T>` `E82` 차단), 일반화 `if let` / `else if let` / `while let` 패턴 매칭
+- **제네릭**: 함수/메서드/구조체/열거형 타입 파라미터 `<T>` 다중 패스 단형화, `where` 트레이트 바운드(`E102`), 제네릭 표준 컬렉션 `Vec<T>` / `Map<K, V>` / `Option<T>` / `Result<T, E>` (0-박싱)
 - **보안 정보흐름 타입 (CaMeL)**:
   - `Tainted<T>`: 외부 비신뢰 입력. `sanitize_i32` 또는 `Trusted<T>` 승격 없이 I/O·FS·Shell·FFI 싱크 또는 일반 파라미터로 흐르면 컴파일 차단 (`E81`, `SN-TAINT-001`).
   - `Secret<T>`: 기밀 값. 출력/로그 싱크 유출 시 컴파일 차단 (`E82`, `SN-SECRET-001`).
@@ -109,22 +109,25 @@ b6:<len>:<entry_body_sha256>:<len>:<deps_opaque_interface_sha256>:<strict>:<forb
 
 ---
 
-## 7. 표준 라이브러리 (`std/`)
+## 7. 표준 라이브러리 (`std/` — 69종 모듈)
 
-- **전 플랫폼 0-Dep**: `std.math`(`f64_sin/cos/tan/exp/log/pow/atan/atan2`), `std.float`(`-0.0`/NaN 안전), `std.collections`(Introsort + StrMap), `std.str`, `std.vec`, `std.map`, `std.json`, `std.rand`(기각 샘플링 무편향 `rng_range` + `rng_os_u64`), `std.utf8`(`utf8_encode_checked`), `std.path`(Windows 예약 장치명·ADS·Traversal 차단), `std.own`, `std.f128`(Double-Double 106-bit), `std.simd`, `std.snn`(Q16.16 SNN).
-- **크로스플랫폼 통합 OS 모듈 (`#[cfg]` 기반)**: `std.net`, `std.sync`, `std.env`, `std.thread`, `std.async_rt` (Windows / Linux GNU / Static·WASM 안전 폴백 자동 분기).
-- **플랫폼 전용 확장**: Windows `std.https`(WinHTTP TLS)·`std.audio`(VirtualLock + MMCSS), Linux POSIX `std.https_posix`·`std.audio_posix`·`std.net_posix`·`std.thread_posix`·`std.env_posix`.
+- **전 플랫폼 0-Dep**: `std.math`(`f64_sin/cos/tan/exp/log/pow/atan/atan2`), `std.float`(`-0.0`/NaN 안전), `std.collections`(Introsort + StrMap), `std.str`, `std.vec`(`Vec<T>`), `std.map`(`Map<K, V>`), `std.option`(`Option<T>`), `std.result`(`Result<T, E>`), `std.regex`(Thompson/Pike NFA $O(nm)$), `std.time`, `std.fs_ext`, `std.json`, `std.rand`(기각 샘플링 무편향 `rng_range` + `rng_os_u64`), `std.utf8`(`utf8_encode_checked`), `std.path`(Windows 예약 장치명·ADS·Traversal 차단), `std.own`, `std.f128`(Double-Double 106-bit), `std.simd`, `std.snn`(Q16.16 SNN), `std.container`(초경량 네이티브/VM 격리 샌드박스).
+- **크로스플랫폼 통합 OS 모듈 (`#[cfg]` 기반)**: `std.net`, `std.sync`, `std.env`, `std.thread`, `std.async_rt`, `std.sqlite`, `std.audio`(WASAPI/CoreAudio/ALSA) (Windows / Linux / macOS / Static·WASM 안전 폴백 자동 분기).
+- **플랫폼 전용 확장**: Windows `std.https`(WinHTTP TLS)·`std.audio`(VirtualLock + MMCSS), Linux POSIX `std.https_posix`(0-Shell `libcurl`+`fmemopen` 인메모리 TLS 1.2+)·`std.audio_posix`·`std.net_posix`·`std.thread_posix`·`std.env_posix`.
 
 ---
 
-## 8. CLI 레퍼런스 (`snc v7.0.0`)
+## 8. CLI 레퍼런스 (`snc v8.0.0 Final LTS`)
 
 ```bash
 snc build <in.sn> [--release|-O3|-O1|-O0] [--cpu avx2|sse2] [--lto] [--pgo-gen] [--pgo-use <prof>] [--incremental] [--trace <file.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target native|native-dll|elf64|elf64-dyn|elf64-so|arm64-linux|arm64-macos|wasm|bytecode] [--emit-wit] [-o <out>] [--debug] [--emit-map <p>]
 snc run <in.sn> [--release|-O3] [--vm] [--sandbox] [--leak-fail] [--max-steps N] [--mock-time <ms>] [--json]
 snc check <in.sn> [--strict] [--no-cache] [--json]
-snc verify <in.sn> [--strict] [--forbid-unsafe|--require-unsafe-blocks] [--emit-verdict <path>]
+snc verify <in.sn> [--strict] [--forbid-unsafe|--require-unsafe-blocks] [--emit-verdict <path>] [--emit-snmir <out.snmir>]
 snc test <in.sn> [--release|-O3] [--vm] [--sandbox] [--leak-fail] [--seed <N>] [--cases <N>] [--replay <seed>] [--incremental] [--mock-time <ms>]
+snc fmt <path...> [--check] [--write] [--stdout]
+snc box check [--json]
+snc box run <file.sn|bin> [--vm] [--mem-mb N] [--cpu-ms N] [--timeout-ms N] [--max-procs N] [--no-net] [--strict-isolate] [--leak-fail]
 snc eval "<expr>" [--json]
 snc repl | vm-rpc | lsp | dap
 snc snn status|bench|compile-md|keygen|sign|verify|export-md|inspect

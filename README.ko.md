@@ -83,6 +83,22 @@ snc build src\main.sn --release --incremental --trace build_trace.json -o out\my
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
 
+### ✨ `v8.0.0 Final LTS` 주요 개편 사항 (최종 기능 완결 — 공식 포매터 `snc fmt`, 초경량 네이티브 컨테이너 `snc box`, `f"..."` & 일반화 `if let`, 제네릭 표준 컬렉션, `-251 KB` 경량화, 0-Shell POSIX TLS)
+- **Track A — 최종 갭 완결**:
+  - **바이너리 경량화 (v8.0 전 기능 추가 후에도 순감 `-251 KB`!)**: 선형 스캔 스필-슬롯 컬러링 + 호출자 크기/콜드패스 인라인 예산 제어로 `snc.exe`를 `2,179,072 B` → **`1,927,680 B` (`1.84 MiB`)**로, ARM64 바이너리를 **`-406 KB`** 감량 (`0` O3 폴백, 3-Stage SHA-256 고정점).
+  - **ARM64·x64 SSA 비진입 블록 `let own` RAII 완성 (`E129` 완전 해소)**: 엔트리 블록 NULL 호이스팅 + 모든 CFG 탈출 경로(`return`/`break`/`continue`/블록 종료) NULL 가드 커스텀 `Drop`을 x64 · ARM64 Linux/macOS · VM(`--leak-fail` 누수 0건) 전 타깃에서 통일.
+  - **0-Shell 네이티브 POSIX HTTPS (`std/https_posix.sn`)**: `proc_run("curl ...")` 및 `/tmp` 임시 파일을 완전 제거하고 순수 인메모리 `libcurl` + POSIX `fmemopen` FFI(`effects { ffi, mem }`), Fail-Closed TLS 1.2+ 및 HTTPS 전용 리다이렉트 고정을 구현.
+  - **웹 WASM Playground `v8.0` 완전 대칭 (`458,608 B`, 외부 크레이트 0개)**: `E102`/`E103`/`E104`, `f"..."` 문자열 보간(`E82`/`E81` Secret/Tainted 차단), 일반화 `if let`/`while let`까지 브라우저에서 동일 실행.
+- **Track B — 최종 핵심 4대 기능**:
+  - **`f"..."` 문자열 보간 & 일반화 `if let` / `while let`**: 타입 인식 `{expr}`(`:s`/`:d`/`:x`/`:b`/`:f`/`:.N` + `{{`/`}}`), 0-누수 RAII, AOT/VM/WASM 전 타깃 `Secret<T>` `E82` 차단, 임의/제네릭 `Enum::Variant(...)` `if let`·`else if let`·`while let` 지원.
+  - **제네릭 표준 컬렉션 (`Vec<T>`, `Map<K, V>`, `Option<T>`, `Result<T, E>`)**: 0-박싱 `slot_get::<T>`/`slot_set::<T>`, `impl Enum` 점 메서드 지원, 기존 `vec_*`/`map_*`/`opt_*`/`res_*` 100% 하위 호환 및 미사용 블로트 `0 B`.
+  - **공식 코드 포매터 (`snc fmt` + LSP `textDocument/formatting`)**: 결정론적·멱등(`fmt(fmt(x)) == fmt(x)`), 주석·제네릭·수명 보존 Fail-Closed 포매터(`--check`, `--write`, `--stdout`) 및 VS Code / Open VSX (`Shift+Alt+F`) 연동.
+  - **초경량 네이티브 컨테이너 (`std.container` + `snc box`)**: Docker 없이 동작하는 네이티브 격리 — Linux `fork`+`unshare`+`setrlimit`+`PR_SET_NO_NEW_PRIVS`+`seccomp-bpf`+`execve`(0-Shell), Windows `CreateJobObjectW`(`JOB_MEMORY`·`ACTIVE_PROCESS`·`PROCESS_TIME`·`KILL_ON_CLOSE`·원자적 타임아웃 강제종료), 전 OS 결정론 VM 샌드박스(`snc box run --vm`) + Fail-Closed `--strict-isolate`.
+
+### ✨ 이전 주요 마일스톤 (`v7.0.0` Track C & `v6.4`)
+- **`v7.0.0` Track C — 언어·표준 라이브러리·이중 검증 완결**: 다중 패스 제네릭 v2 + `where` 바운드(`E102`), 명시적 수명 `'a` outlives 검사(`E103`), 0-Leak 정적 태그 `dyn Trait`(`E104`), `std.regex`·`std.time`·`std.fs_ext`·`std.sqlite`·크로스플랫폼 오디오(WASAPI/CoreAudio/ALSA)·Linux Wayland/macOS Cocoa/`<svg>` GUI, 그리고 0-Dep Rust `sn-core`(352줄)와 `.snmir` v2 SHA-256으로 교차 검증하는 `dual_verify.py` CI를 완성했습니다.
+- **`v6.4` — 4대 아키텍처 네이티브 셀프호스팅(Apple Silicon 실기 고정점 포함) & WASM/Debug 완성**: Windows x64 · Linux x64 · Linux ARM64 · macOS Apple Silicon 4타깃 자가 컴파일 고정점, WASM Import/`call_indirect`/WASI Preview 2 WIT 바인드젠, DWARF v5/PDB MSF 7.0/라이브 브레이크포인트 DAP 디버거를 완성했습니다.
+
 ### ✨ `v6.3` 주요 개편 사항 (아키텍처·보안 강화 — Frozen Island RO 가드 · VM 통합 검증 · 컨테이너 정보 흐름 · 대수적 이펙트 v2 · ARM64 PIE)
 - **Frozen Island 읽기 전용 가드 & VM 통합 보안 파이프라인 (`selfhost/snc_own.sn`, `snc_vm.sn`, `std/island.sn`)**: `island_freeze` 이후 기존 포인터·별칭을 통한 변조(`mem_set_*`, `atomic_*`, `*p=`)를 정적 소유권 검사(`E91`)로 차단하고, `mem_freeze_ro`로 VM 청크를 `READONLY_FROZEN`으로 잠가 런타임 변조 시 `E_VM_READONLY_WRITE (115)`로 즉시 트랩합니다(AOT/WASM/ARM64에서는 0-비용 no-op). `vm_build_or_load_pol`이 `--vm`과 `--sandbox`에 동일한 엄격 SMT·`--forbid-unsafe`·`--require-unsafe-blocks`·`Secret`/`Tainted` 상수-시간 감사를 적용(정책 솔트 `.snb` 캐시)하며, FFI 반환 포인터 화이트리스트로 위조 정수 포인터 역참조를 차단(`E_VM_OOB 109`)합니다.
 - **컨테이너 정보 흐름 추적 강화 (`selfhost/snc_lang_ext.sn`, `snc_self.sn`, `snc_vm.sn`)**: 구조체·배열·원시 버퍼(`mem_set_*` → `mem_get_*`)·클로저 캡처·`dll_call2..12` / `dll_call_f64_1..4` / `extern "C"` 및 WASM/ARM64 타깃을 경유하는 `Secret<T>`/`Tainted<T>` 세탁을 정적으로 차단합니다.
