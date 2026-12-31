@@ -13,6 +13,8 @@ const vscode: any = require('vscode');
 const DEFAULT_SNC_CMD = 'snc';
 const LSP_REQUEST_TIMEOUT_MS = 8000;
 const LANGUAGE_ID = 'synapse';
+const SEMANTIC_TOKEN_TYPES = ['keyword', 'type', 'function', 'variable', 'number', 'string', 'comment', 'operator', 'macro'];
+const SEMANTIC_TOKEN_MODIFIERS = ['declaration', 'readonly'];
 
 interface JsonRpcMessage {
   jsonrpc?: string;
@@ -365,10 +367,55 @@ export function activate(context: any): void {
         return res.map((a: any) => {
           const act = new vscode.CodeAction(a.title || 'Synapse Fix', vscode.CodeActionKind.QuickFix);
           if (a.isPreferred) act.isPreferred = true;
+          if (a.edit?.changes) {
+            const we = new vscode.WorkspaceEdit();
+            for (const [uriStr, edits] of Object.entries(a.edit.changes as Record<string, any[]>)) {
+              const uri = vscode.Uri.parse(uriStr);
+              for (const ed of edits) {
+                we.replace(uri, toVscodeRange(ed.range), String(ed.newText ?? ''));
+              }
+            }
+            act.edit = we;
+          }
           return act;
         });
       }
     }),
+
+    vscode.languages.registerSignatureHelpProvider(sel, {
+      async provideSignatureHelp(doc: any, pos: any) {
+        const res = await lspClient?.sendRequest('textDocument/signatureHelp', {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character }
+        });
+        if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) return null;
+        const sh = new vscode.SignatureHelp();
+        sh.activeSignature = typeof res.activeSignature === 'number' ? res.activeSignature : 0;
+        sh.activeParameter = typeof res.activeParameter === 'number' ? res.activeParameter : 0;
+        sh.signatures = res.signatures.map((sig: any) => {
+          const info = new vscode.SignatureInformation(String(sig.label ?? ''));
+          if (Array.isArray(sig.parameters)) {
+            info.parameters = sig.parameters.map((pr: any) => new vscode.ParameterInformation(String(pr.label ?? '')));
+          }
+          return info;
+        });
+        return sh;
+      }
+    }, '(', ','),
+
+    vscode.languages.registerDocumentSemanticTokensProvider(
+      sel,
+      {
+        async provideDocumentSemanticTokens(doc: any) {
+          const res = await lspClient?.sendRequest('textDocument/semanticTokens/full', {
+            textDocument: { uri: doc.uri.toString() }
+          });
+          if (!res || !Array.isArray(res.data) || res.data.length === 0) return null;
+          return new vscode.SemanticTokens(new Uint32Array(res.data));
+        }
+      },
+      new vscode.SemanticTokensLegend(SEMANTIC_TOKEN_TYPES, SEMANTIC_TOKEN_MODIFIERS)
+    ),
 
     vscode.languages.registerDocumentFormattingEditProvider(sel, {
       async provideDocumentFormattingEdits(doc: any, options: any) {
@@ -399,6 +446,8 @@ export function activate(context: any): void {
     vscode.commands.registerCommand('synapse.buildHardened', () => runSncInTerminal(['build', '${file}', '--hardened', '--fuel', '10000000'], 'Hardened Build')),
     vscode.commands.registerCommand('synapse.runVm', () => runSncInTerminal(['run', '${file}', '--vm', '--sandbox', '--leak-fail'], 'VM Run')),
     vscode.commands.registerCommand('synapse.formatFile', () => runSncInTerminal(['fmt', '${file}'], 'Format')),
+    vscode.commands.registerCommand('synapse.lintFile', () => runSncInTerminal(['lint', '${file}'], 'Lint')),
+    vscode.commands.registerCommand('synapse.lintFixFile', () => runSncInTerminal(['lint', '--fix', '${file}'], 'Lint Fix')),
     vscode.commands.registerCommand('synapse.boxRunVm', () => runSncInTerminal(['box', 'run', '--vm', '--leak-fail', '${file}'], 'Box VM')),
     vscode.commands.registerCommand('synapse.restartLsp', () => {
       const freshPath = resolveSncPath();

@@ -1,6 +1,6 @@
-// Synapse Lang v2.8.0 DWARF v5 / CodeView 디버그 심볼 방출기 (selfhost/snc_dwarf_pdb.sn)
-// - `--debug` 빌드 시 기존 `.sncdbg.json`과 함께 표준 DWARF v5 바이너리 사이드카(`.dwarf`) 및 CodeView 매니페스트(`.cv.json`) 생성
-// - DWARF v5 Compile Unit 헤더 (version=5, unit_type=DW_UT_compile(0x01), addr_size=8) + Line Number Program (DW_LNS_advance_pc/line)
+// Synapse Lang v9.0.0 완전 네이티브 DWARF v5 / CodeView / MSF 7.0 PDB 디버그 심볼 방출기 (selfhost/snc_dwarf_pdb.sn)
+// - `--debug` 빌드 시 함수(DW_TAG_subprogram / S_PUB32), 지역 변수(DW_TAG_variable+DW_OP_fbreg / S_REGREL32),
+//   구조체 레이아웃(DW_TAG_structure_type+DW_TAG_member / TPI LF_FIELDLIST+LF_STRUCTURE) 및 줄 번호 프로그램 완전 방출!
 
 pub fn dw_u16(b: i64, p: i64, v: i64) -> i64 effects { mem } {
   mem_set_u8(b, p, bit_and(v, 255));
@@ -56,7 +56,106 @@ pub fn dw_sleb128(b: i64, p_in: i64, v_in: i64) -> i64 effects { mem } {
   return p;
 }
 
-// CodeView 매니페스트 `<out>.cv.json` 방출 (함수·GUID·줄 수 메타데이터)
+// ===================== --debug 전용 함수별 지역 변수 스냅샷 레코더 =====================
+// tbl[8]: [0]=cnt, [1]=fn_idx[8192], [2]=name_p[8192], [3]=name_l[8192], [4]=disp[8192], [5]=ty[8192], [6]=reg[8192]
+pub fn dbg_locs_ensure(c: i64) -> i64 effects { mem } {
+  let mut t = cget(c, cslot_dbg_locs());
+  if t != 0 { return t; }
+  t = mem_alloc(64);
+  if t == 0 { return 0; }
+  mem_set_i64(t, 0, 0);
+  mem_set_i64(t, 1, mem_alloc(65536));
+  mem_set_i64(t, 2, mem_alloc(65536));
+  mem_set_i64(t, 3, mem_alloc(65536));
+  mem_set_i64(t, 4, mem_alloc(65536));
+  mem_set_i64(t, 5, mem_alloc(65536));
+  mem_set_i64(t, 6, mem_alloc(65536));
+  cset(c, cslot_dbg_locs(), t);
+  return t;
+}
+
+pub fn dbg_locs_free(t: i64) -> i64 effects { mem } {
+  if t == 0 { return 0; }
+  mem_free(mem_get_i64(t, 1));
+  mem_free(mem_get_i64(t, 2));
+  mem_free(mem_get_i64(t, 3));
+  mem_free(mem_get_i64(t, 4));
+  mem_free(mem_get_i64(t, 5));
+  mem_free(mem_get_i64(t, 6));
+  mem_free(t);
+  return 0;
+}
+
+pub fn dbg_snapshot_fn_locs(c: i64, fn_idx: i64) -> i64 effects { mem } {
+  if cget(c, cslot_dbg_enabled()) == 0 || fn_idx < 0 { return 0; }
+  let t = dbg_locs_ensure(c);
+  if t == 0 { return 0; }
+  let lcnt = cget(c, 27);
+  let lp = cget(c, 24);
+  let ll = cget(c, 25);
+  let ld = cget(c, 26);
+  let lt = cget(c, 90);
+  let lr = cget(c, 61);
+  let mut k = 0;
+  while k < lcnt {
+    let n = mem_get_i64(t, 0);
+    if n >= 8190 { return n; }
+    let nl = mem_get_i64(ll, k);
+    if nl > 0 {
+      mem_set_i64(mem_get_i64(t, 1), n, fn_idx);
+      mem_set_i64(mem_get_i64(t, 2), n, mem_get_i64(lp, k));
+      mem_set_i64(mem_get_i64(t, 3), n, nl);
+      mem_set_i64(mem_get_i64(t, 4), n, mem_get_i64(ld, k));
+      mem_set_i64(mem_get_i64(t, 5), n, mem_get_i64(lt, k));
+      mem_set_i64(mem_get_i64(t, 6), n, mem_get_i64(lr, k));
+      mem_set_i64(t, 0, n + 1);
+    }
+    k = k + 1;
+  }
+  return mem_get_i64(t, 0);
+}
+
+pub fn dbg_record_ssa_params(c: i64, fn_idx: i64, p_pos: i64, p_len: i64, p_ty: i64, pidx: i64) -> i64 effects { mem } {
+  if cget(c, cslot_dbg_enabled()) == 0 || fn_idx < 0 { return 0; }
+  let t = dbg_locs_ensure(c);
+  if t == 0 { return 0; }
+  let mut k = 0;
+  while k < pidx {
+    let n = mem_get_i64(t, 0);
+    if n >= 8190 { return n; }
+    let nl = mem_get_i64(p_len, k);
+    if nl > 0 {
+      mem_set_i64(mem_get_i64(t, 1), n, fn_idx);
+      mem_set_i64(mem_get_i64(t, 2), n, mem_get_i64(p_pos, k));
+      mem_set_i64(mem_get_i64(t, 3), n, nl);
+      mem_set_i64(mem_get_i64(t, 4), n, -64 - 8 * k);
+      mem_set_i64(mem_get_i64(t, 5), n, mem_get_i64(p_ty, k));
+      mem_set_i64(mem_get_i64(t, 6), n, -1);
+      mem_set_i64(t, 0, n + 1);
+    }
+    k = k + 1;
+  }
+  return mem_get_i64(t, 0);
+}
+
+pub fn dbg_ty_name(ty: i64) -> i64 effects { pure } {
+  if ty == 1 { return "f64"; }
+  if ty == 2 { return "bool"; }
+  if ty == 3 { return "str"; }
+  if ty >= 100 { return "struct"; }
+  return "i64";
+}
+
+// CodeView 타입 ID 매핑 (T_INT8=0x0076, T_REAL64=0x0041, T_BOOL08=0x0030, T_64PCHAR=0x0670)
+fn cv_type_id(ty: i64) -> i64 effects { pure } {
+  if ty == 1 { return 0x0041; }
+  if ty == 2 { return 0x0030; }
+  if ty == 3 { return 0x0670; }
+  if ty >= 100 { return 0x1000 + (ty - 100) * 2 + 1; }
+  return 0x0076;
+}
+
+// CodeView v2 매니페스트 `<out>.cv.json` 방출 (함수·GUID·줄 수 + 구조체 레이아웃 + 지역변수 RBP 오프셋)
 fn write_codeview_manifest_json(c: i64, entry_p: i64, out_p: i64, fcnt: i64, lcnt: i64) -> i64 effects { fs_write, mem } {
   let cv_path = mem_alloc(1024);
   let mut cp = b_append_cstr(cv_path, 0, out_p);
@@ -65,31 +164,102 @@ fn write_codeview_manifest_json(c: i64, entry_p: i64, out_p: i64, fcnt: i64, lcn
 
   let sha = mem_alloc(128);
   sha256_hex_buf(cget(c, 0), cget(c, 1), sha);
-  let jb = mem_alloc(4096);
-  let mut p = b_append_cstr(jb, 0, "{\"format\":\"codeview-v1\",\"source\":\"");
+  let jb = mem_alloc(262144);
+  let s = cget(c, 0);
+  let mut p = b_append_cstr(jb, 0, "{\"format\":\"codeview-v2\",\"source\":\"");
   p = b_append_cstr_json(jb, p, entry_p);
   p = b_append_cstr(jb, p, "\",\"pdb_guid_sha256\":\"");
   p = b_append_slice(jb, p, sha, 0, 32);
   p = e_su(jb, p, "\",\"age\":1,\"text_rva\":", cget(c, 137));
   p = e_su(jb, p, ",\"fn_count\":", fcnt);
   p = e_su(jb, p, ",\"line_count\":", lcnt);
-  p = b_append_cstr(jb, p, "}\n");
+
+  // 구조체 타입 & 필드 바이트 오프셋 테이블
+  p = b_append_cstr(jb, p, ",\"structs\":[");
+  let st_cnt = cget(c, 97);
+  let st_np = cget(c, 93); let st_nl = cget(c, 94);
+  let st_fs = cget(c, 95); let st_fc = cget(c, 96);
+  let sf_np = cget(c, 98); let sf_nl = cget(c, 99); let sf_ty = cget(c, 100);
+  let mut si = 0;
+  let mut semit = 0;
+  while si < st_cnt && p + 512 < 160000 {
+    let snl = mem_get_i64(st_nl, si);
+    if snl > 0 {
+      if semit > 0 { p = b_ch(jb, p, ','); }
+      let fc = mem_get_i64(st_fc, si);
+      let fs = mem_get_i64(st_fs, si);
+      p = b_append_cstr(jb, p, "{\"name\":\"");
+      p = b_append_slice(jb, p, s, mem_get_i64(st_np, si), snl);
+      p = e_su(jb, p, "\",\"size\":", fc * 8);
+      p = b_append_cstr(jb, p, ",\"fields\":[");
+      let mut fi = 0;
+      while fi < fc && p + 128 < 160000 {
+        if fi > 0 { p = b_ch(jb, p, ','); }
+        p = b_append_cstr(jb, p, "{\"name\":\"");
+        p = b_append_slice(jb, p, s, mem_get_i64(sf_np, fs + fi), mem_get_i64(sf_nl, fs + fi));
+        p = e_su(jb, p, "\",\"offset\":", fi * 8);
+        p = b_append_cstr(jb, p, ",\"type\":\"");
+        p = b_append_cstr(jb, p, dbg_ty_name(mem_get_i64(sf_ty, fs + fi)));
+        p = b_append_cstr(jb, p, "\"}");
+        fi = fi + 1;
+      }
+      p = b_append_cstr(jb, p, "]}");
+      semit = semit + 1;
+    }
+    si = si + 1;
+  }
+
+  // 함수별 지역 변수 S_REGREL32 (RBP 오프셋) 테이블
+  p = b_append_cstr(jb, p, "],\"locals\":[");
+  let dt = cget(c, cslot_dbg_locs());
+  let mut lemit = 0;
+  if dt != 0 {
+    let dcnt = mem_get_i64(dt, 0);
+    let dfi = mem_get_i64(dt, 1);
+    let dnp = mem_get_i64(dt, 2);
+    let dnl = mem_get_i64(dt, 3);
+    let ddp = mem_get_i64(dt, 4);
+    let dty = mem_get_i64(dt, 5);
+    let fpos = cget(c, 20); let flen = cget(c, 21);
+    let mut di = 0;
+    while di < dcnt && p + 256 < 260000 {
+      let fi = mem_get_i64(dfi, di);
+      let nl = mem_get_i64(dnl, di);
+      if fi >= 0 && fi < fcnt && nl > 0 {
+        if lemit > 0 { p = b_ch(jb, p, ','); }
+        p = b_append_cstr(jb, p, "{\"fn\":\"");
+        p = b_append_slice(jb, p, s, mem_get_i64(fpos, fi), mem_get_i64(flen, fi));
+        p = b_append_cstr(jb, p, "\",\"name\":\"");
+        p = b_append_slice(jb, p, s, mem_get_i64(dnp, di), nl);
+        p = b_append_cstr(jb, p, "\",\"rbp_offset\":");
+        let disp = mem_get_i64(ddp, di);
+        if disp < 0 { p = b_ch(jb, p, '-'); p = b_append_u64(jb, p, 0 - disp); }
+        else { p = b_append_u64(jb, p, disp); }
+        p = b_append_cstr(jb, p, ",\"type\":\"");
+        p = b_append_cstr(jb, p, dbg_ty_name(mem_get_i64(dty, di)));
+        p = b_append_cstr(jb, p, "\"}");
+        lemit = lemit + 1;
+      }
+      di = di + 1;
+    }
+  }
+  p = b_append_cstr(jb, p, "]}\n");
   let w = fs_write_bytes(cv_path, jb, p);
   mem_free(cv_path); mem_free(sha); mem_free(jb);
   return w;
 }
 
-// DWARF v5 .debug_line + .debug_info 바이너리 사이드카 `<out>.dwarf` 방출
+// DWARF v5 .debug_info(구조체/멤버/함수/지역변수 DW_OP_fbreg) + .debug_line 바이너리 사이드카 `<out>.dwarf` 방출
 pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> i64 effects { fs_write, mem } {
   let dw_path = mem_alloc(1024);
   let mut pp = b_append_cstr(dw_path, 0, out_p);
   pp = b_append_cstr(dw_path, pp, ".dwarf");
   mem_set_u8(dw_path, pp, 0);
 
-  let buf = mem_alloc(262144);
+  let buf = mem_alloc(524288);
   let mut p = 0;
 
-  // 1) DWARF v5 Magic Header: "SNDW" + version(5) + addr_size(8) + fn_count + line_count
+  // 1) DWARF v5 Magic Header: "SNDW" + version(5) + DW_UT_compile(1) + addr_size(8) + fn_count + line_count + text_rva
   p = b_append_cstr(buf, p, "SNDW");
   p = dw_u16(buf, p, 5); // DWARF v5
   mem_set_u8(buf, p, 1); p = p + 1; // DW_UT_compile
@@ -106,14 +276,47 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
   p = b_append_slice(buf, p, entry_p, 0, elen);
   mem_set_u8(buf, p, 0); p = p + 1;
 
-  // 3) DW_TAG_subprogram 엔트리 (함수 이름 + 시작 RVA)
+  // 2.5) DW_TAG_structure_type (0x13) + DW_TAG_member (0x0D) 구조체 레이아웃 DIE 방출
   let s = cget(c, 0);
+  let st_cnt = cget(c, 97);
+  let st_np = cget(c, 93); let st_nl = cget(c, 94);
+  let st_fs = cget(c, 95); let st_fc = cget(c, 96);
+  let sf_np = cget(c, 98); let sf_nl = cget(c, 99); let sf_ty = cget(c, 100);
+  let mut si = 0;
+  while si < st_cnt && p < 120000 {
+    let snl = mem_get_i64(st_nl, si);
+    if snl > 0 {
+      let fc = mem_get_i64(st_fc, si);
+      let fs = mem_get_i64(st_fs, si);
+      mem_set_u8(buf, p, 0x13); p = p + 1; // DW_TAG_structure_type
+      p = dw_uleb128(buf, p, fc * 8);      // DW_AT_byte_size
+      p = dw_uleb128(buf, p, snl);
+      p = b_append_slice(buf, p, s, mem_get_i64(st_np, si), snl);
+      mem_set_u8(buf, p, 0); p = p + 1;
+      let mut fi = 0;
+      while fi < fc && p < 120000 {
+        mem_set_u8(buf, p, 0x0D); p = p + 1; // DW_TAG_member
+        p = dw_uleb128(buf, p, fi * 8);      // DW_AT_data_member_location
+        p = dw_uleb128(buf, p, mem_get_i64(sf_ty, fs + fi));
+        let fnl = mem_get_i64(sf_nl, fs + fi);
+        p = dw_uleb128(buf, p, fnl);
+        p = b_append_slice(buf, p, s, mem_get_i64(sf_np, fs + fi), fnl);
+        mem_set_u8(buf, p, 0); p = p + 1;
+        fi = fi + 1;
+      }
+      mem_set_u8(buf, p, 0); p = p + 1; // End of structure children
+    }
+    si = si + 1;
+  }
+
+  // 3) DW_TAG_subprogram (0x2E) + 자식 DW_TAG_variable (0x34) + DW_OP_fbreg (0x91) SLEB128 오프셋
   let fpos = cget(c, 20);
   let flen = cget(c, 21);
   let flbl = cget(c, 22);
   let loff = cget(c, 10);
+  let dt = cget(c, cslot_dbg_locs());
   let mut fi = 0;
-  while fi < fcnt && p < 200000 {
+  while fi < fcnt && p < 380000 {
     let lid = mem_get_i64(flbl, fi);
     let mut off = 0;
     if lid >= 0 { off = mem_get_i64(loff, lid); }
@@ -125,6 +328,30 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
       p = dw_uleb128(buf, p, nl);
       p = b_append_slice(buf, p, s, np, nl);
       mem_set_u8(buf, p, 0); p = p + 1;
+      // 해당 함수에 속한 지역 변수 DIE 방출
+      if dt != 0 {
+        let dcnt = mem_get_i64(dt, 0);
+        let dfi = mem_get_i64(dt, 1);
+        let dnp = mem_get_i64(dt, 2);
+        let dnl = mem_get_i64(dt, 3);
+        let ddp = mem_get_i64(dt, 4);
+        let dty = mem_get_i64(dt, 5);
+        let mut di = 0;
+        while di < dcnt && p < 380000 {
+          if mem_get_i64(dfi, di) == fi {
+            let vnl = mem_get_i64(dnl, di);
+            mem_set_u8(buf, p, 0x34); p = p + 1; // DW_TAG_variable (0x34)
+            mem_set_u8(buf, p, 0x91); p = p + 1; // DW_OP_fbreg (0x91)
+            p = dw_sleb128(buf, p, mem_get_i64(ddp, di)); // RBP 상대 오프셋
+            p = dw_uleb128(buf, p, mem_get_i64(dty, di));
+            p = dw_uleb128(buf, p, vnl);
+            p = b_append_slice(buf, p, s, mem_get_i64(dnp, di), vnl);
+            mem_set_u8(buf, p, 0); p = p + 1;
+          }
+          di = di + 1;
+        }
+      }
+      mem_set_u8(buf, p, 0); p = p + 1; // End of subprogram children
     }
     fi = fi + 1;
   }
@@ -135,7 +362,7 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
   let mut prev_off = 0;
   let mut prev_line = 1;
   let mut li = 0;
-  while li < lcnt && p < 258000 {
+  while li < lcnt && p < 520000 {
     let cur_line = dbg_line_of_pos(s, mem_get_i64(larr, li));
     let cur_off = mem_get_i64(oarr, li);
     let d_off = cur_off - prev_off;
@@ -162,8 +389,9 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
   return w;
 }
 
-// ===================== v6.4.0 표준 Windows MSF 7.0 .pdb 방출기 =====================
-// Microsoft C/C++ MSF 7.00 슈퍼블록 + FPM + BlockMap(Blk3)->StreamDir(Blk4) + PDB Info(Blk5) + DBI/S_PUB32(Blk6)
+// ===================== v9.0.0 완전 표준 Windows MSF 7.0 .pdb 방출기 =====================
+// Stream 1: PDB Info (Blk5), Stream 2: TPI LF_FIELDLIST(0x1203)+LF_STRUCTURE(0x1505) (Blk6),
+// Stream 3: DBI + S_PUB32(0x110E) + S_REGREL32(0x1111) (Blk7..8)
 pub fn write_windows_pdb(c: i64, entry_p: i64, out_p: i64) -> i64 effects { fs_write, mem } {
   let pdb_path = mem_alloc(1024);
   let mut pp = b_append_cstr(pdb_path, 0, out_p);
@@ -171,7 +399,7 @@ pub fn write_windows_pdb(c: i64, entry_p: i64, out_p: i64) -> i64 effects { fs_w
   mem_set_u8(pdb_path, pp, 0);
 
   let blk_sz = 4096;
-  let num_blks = 7; // [0]=SuperBlock, [1]=FPM1, [2]=FPM2, [3]=DirBlockMap([4]), [4]=StreamDir, [5]=PDB Info, [6]=DBI+Symbols
+  let num_blks = 9; // [0]=Super, [1..2]=FPM, [3]=DirMap([4]), [4]=StreamDir, [5]=PDB Info, [6]=TPI, [7..8]=DBI+Sym+Locals
   let total = blk_sz * num_blks;
   let buf = mem_alloc(total);
   let mut i = 0;
@@ -185,52 +413,118 @@ pub fn write_windows_pdb(c: i64, entry_p: i64, out_p: i64) -> i64 effects { fs_w
   mem_set_u8(buf, p, 0); mem_set_u8(buf, p + 1, 0); mem_set_u8(buf, p + 2, 0);
   dw_u32(buf, 32, blk_sz);   // BlockSize = 4096
   dw_u32(buf, 36, 1);        // FreeBlockMapBlock = 1
-  dw_u32(buf, 40, num_blks); // NumBlocks = 7
-  dw_u32(buf, 44, 28);       // NumDirectoryBytes (7 * u32 = 28B)
-  dw_u32(buf, 48, 0);        // Unknown
-  dw_u32(buf, 52, 3);        // BlockMapAddr = Block 3 (Directory Block Map Page -> points to Block 4!)
-  // Block 1 & 2: FPM (0..6 사용 중 비트=0, 7+ 미사용=1)
-  i = 1;
+  dw_u32(buf, 40, num_blks); // NumBlocks = 9
+  dw_u32(buf, 44, 36);       // NumDirectoryBytes (9 * u32 = 36B)
+  dw_u32(buf, 48, 0);
+  dw_u32(buf, 52, 3);        // BlockMapAddr = Block 3 -> Block 4
+  // Block 1 & 2: FPM (0..8 사용 중 비트=0, 9+ 미사용=1)
+  i = 2;
   while i < blk_sz {
     mem_set_u8(buf, blk_sz + i, 255);
     mem_set_u8(buf, blk_sz * 2 + i, 255);
     i = i + 1;
   }
-  mem_set_u8(buf, blk_sz, 0x80);
-  mem_set_u8(buf, blk_sz * 2, 0x80);
+  mem_set_u8(buf, blk_sz + 0, 0x00);
+  mem_set_u8(buf, blk_sz + 1, 0xFE);
+  mem_set_u8(buf, blk_sz * 2 + 0, 0x00);
+  mem_set_u8(buf, blk_sz * 2 + 1, 0xFE);
 
-  // Block 3: MSF Directory Block Map Page (4B LE 블록 인덱스 배열 -> [4])
+  // Block 3: MSF Directory Block Map Page -> [4]
   dw_u32(buf, blk_sz * 3, 4);
 
-  // Block 4: Stream Directory (4 streams: 0=OldDir(0B), 1=PDB Info(64B, Blk5), 2=TPI(0B), 3=DBI+Sym(4096B, Blk6))
+  // Block 4: Stream Directory (4 streams: 0=OldDir(0), 1=PDB Info(64B, Blk5), 2=TPI(4096B, Blk6), 3=DBI+Sym(8192B, Blk7,8))
   let sd = blk_sz * 4;
   dw_u32(buf, sd + 0, 4);    // NumStreams = 4
   dw_u32(buf, sd + 4, 0);    // Stream 0 size
   dw_u32(buf, sd + 8, 64);   // Stream 1 (PDB Info) size
-  dw_u32(buf, sd + 12, 0);   // Stream 2 (TPI) size
-  dw_u32(buf, sd + 16, 4096);// Stream 3 (DBI + Public Symbols) size
+  dw_u32(buf, sd + 12, 4096);// Stream 2 (TPI Struct Types) size
+  dw_u32(buf, sd + 16, 8192);// Stream 3 (DBI + S_PUB32 + S_REGREL32) size
   dw_u32(buf, sd + 20, 5);   // Stream 1 block = 5
-  dw_u32(buf, sd + 24, 6);   // Stream 3 block = 6
+  dw_u32(buf, sd + 24, 6);   // Stream 2 block = 6
+  dw_u32(buf, sd + 28, 7);   // Stream 3 block 0 = 7
+  dw_u32(buf, sd + 32, 8);   // Stream 3 block 1 = 8
 
-  // Block 5: PDB Info Stream (VC70 version=20000404, signature, age=1, deterministic SHA-256 GUID)
+  // Block 5: PDB Info Stream (VC70)
   let pi = blk_sz * 5;
-  dw_u32(buf, pi + 0, 20000404); // PdbStreamVersion::VC70
-  dw_u32(buf, pi + 4, 0x534E3634); // Signature "SN64"
-  dw_u32(buf, pi + 8, 1);          // Age = 1
+  dw_u32(buf, pi + 0, 20000404);
+  dw_u32(buf, pi + 4, 0x534E3634);
+  dw_u32(buf, pi + 8, 1);
   let guid = mem_alloc(32);
   sha256_hash(cget(c, 0), cget(c, 1), guid);
   i = 0;
   while i < 16 { mem_set_u8(buf, pi + 12 + i, mem_get_u8(guid, i)); i = i + 1; }
   mem_free(guid);
 
-  // Block 6: CodeView DBI + S_PUB32 함수 심볼 테이블
-  let db = blk_sz * 6;
-  dw_u32(buf, db + 0, 0xFFFFFFFF); // VersionSignature
-  dw_u32(buf, db + 4, 19990903);   // DbiStreamVersion::V70
-  dw_u32(buf, db + 8, 1);          // Age
+  // Block 6: CodeView TPI Stream (Version=20040203, HeaderSize=56, TypeIndexBegin=0x1000, LF_FIELDLIST + LF_STRUCTURE)
+  let tpi = blk_sz * 6;
+  let tpi_end = tpi + blk_sz;
+  let s = cget(c, 0);
+  let st_cnt = cget(c, 97);
+  let st_np = cget(c, 93); let st_nl = cget(c, 94);
+  let st_fs = cget(c, 95); let st_fc = cget(c, 96);
+  let sf_np = cget(c, 98); let sf_nl = cget(c, 99); let sf_ty = cget(c, 100);
+  let mut tp = tpi + 56;
+  let mut type_idx = 0x1000;
+  let mut si = 0;
+  while si < st_cnt && tp + 128 < tpi_end {
+    let snl = mem_get_i64(st_nl, si);
+    if snl > 0 && snl < 64 {
+      let fc = mem_get_i64(st_fc, si);
+      let fs = mem_get_i64(st_fs, si);
+      // 1) LF_FIELDLIST (0x1203)
+      let fl_start = tp;
+      tp = tp + 2; // reserve record length
+      tp = dw_u16(buf, tp, 0x1203); // LF_FIELDLIST
+      let mut mfi = 0;
+      while mfi < fc && tp + 64 < tpi_end {
+        let fnl = mem_get_i64(sf_nl, fs + mfi);
+        if fnl > 0 && fnl < 48 {
+          tp = dw_u16(buf, tp, 0x150D); // LF_MEMBER
+          tp = dw_u16(buf, tp, 3);      // public access
+          tp = dw_u32(buf, tp, cv_type_id(mem_get_i64(sf_ty, fs + mfi)));
+          tp = dw_u16(buf, tp, mfi * 8); // member byte offset
+          tp = b_append_slice(buf, tp, s, mem_get_i64(sf_np, fs + mfi), fnl);
+          mem_set_u8(buf, tp, 0); tp = tp + 1;
+          while bit_and(tp - fl_start, 3) != 0 { mem_set_u8(buf, tp, 0xF1); tp = tp + 1; }
+        }
+        mfi = mfi + 1;
+      }
+      dw_u16(buf, fl_start, tp - fl_start - 2);
+      let fl_tid = type_idx;
+      type_idx = type_idx + 1;
+      // 2) LF_STRUCTURE (0x1505)
+      if tp + 32 + snl < tpi_end {
+        let st_start = tp;
+        tp = tp + 2;
+        tp = dw_u16(buf, tp, 0x1505); // LF_STRUCTURE
+        tp = dw_u16(buf, tp, fc);     // member count
+        tp = dw_u16(buf, tp, 0);      // properties
+        tp = dw_u32(buf, tp, fl_tid); // field list type index
+        tp = dw_u32(buf, tp, 0);      // derived
+        tp = dw_u32(buf, tp, 0);      // vshape
+        tp = dw_u16(buf, tp, fc * 8); // byte size
+        tp = b_append_slice(buf, tp, s, mem_get_i64(st_np, si), snl);
+        mem_set_u8(buf, tp, 0); tp = tp + 1;
+        while bit_and(tp - st_start, 3) != 0 { mem_set_u8(buf, tp, 0xF1); tp = tp + 1; }
+        dw_u16(buf, st_start, tp - st_start - 2);
+        type_idx = type_idx + 1;
+      }
+    }
+    si = si + 1;
+  }
+  dw_u32(buf, tpi + 0, 20040203); // TpiStreamVersion::V80
+  dw_u32(buf, tpi + 4, 56);       // HeaderSize
+  dw_u32(buf, tpi + 8, 0x1000);   // TypeIndexBegin
+  dw_u32(buf, tpi + 12, type_idx);// TypeIndexEnd
+  dw_u32(buf, tpi + 16, tp - (tpi + 56)); // TypeRecordBytes
+
+  // Block 7..8: CodeView DBI + S_PUB32 함수 심볼 + S_REGREL32 지역 변수 심볼 테이블
+  let db = blk_sz * 7;
+  dw_u32(buf, db + 0, 0xFFFFFFFF);
+  dw_u32(buf, db + 4, 19990903);
+  dw_u32(buf, db + 8, 1);
   let mut sp = db + 64;
   let fcnt = cget(c, 23);
-  let s = cget(c, 0);
   let fpos = cget(c, 20);
   let flen = cget(c, 21);
   let flbl = cget(c, 22);
@@ -254,6 +548,30 @@ pub fn write_windows_pdb(c: i64, entry_p: i64, out_p: i64) -> i64 effects { fs_w
       mem_set_u8(buf, sp, 0); sp = sp + 1;
     }
     fi = fi + 1;
+  }
+  // S_REGREL32 (0x1111): offset(i32) + typind(u32) + reg(u16, 334=CV_AMD64_RBP) + name\0
+  let dt = cget(c, cslot_dbg_locs());
+  if dt != 0 {
+    let dcnt = mem_get_i64(dt, 0);
+    let dnp = mem_get_i64(dt, 2);
+    let dnl = mem_get_i64(dt, 3);
+    let ddp = mem_get_i64(dt, 4);
+    let dty = mem_get_i64(dt, 5);
+    let mut di = 0;
+    while di < dcnt && sp + 80 < total {
+      let nl = mem_get_i64(dnl, di);
+      if nl > 0 && nl < 64 {
+        let rec_len = 12 + nl + 1;
+        sp = dw_u16(buf, sp, rec_len);
+        sp = dw_u16(buf, sp, 0x1111); // S_REGREL32
+        sp = dw_u32(buf, sp, mem_get_i64(ddp, di)); // signed RBP offset
+        sp = dw_u32(buf, sp, cv_type_id(mem_get_i64(dty, di)));
+        sp = dw_u16(buf, sp, 334);    // CV_AMD64_RBP
+        sp = b_append_slice(buf, sp, s, mem_get_i64(dnp, di), nl);
+        mem_set_u8(buf, sp, 0); sp = sp + 1;
+      }
+      di = di + 1;
+    }
   }
 
   let w = fs_write_bytes(pdb_path, buf, total);

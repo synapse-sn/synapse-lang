@@ -439,26 +439,36 @@ pub fn dx_check_require_unsafe_raw(raw_s: i64, raw_n: i64) -> i64 effects { mem 
   return 0;
 }
 
-pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
+pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let t0 = sys_time_ms();
   let entry = mem_alloc(1024);
   let verdict_p = mem_alloc(1024);
   let snmir_p = mem_alloc(1024);
   let arg = mem_alloc(1024);
+  let files_buf = mem_alloc(131072);
+  let file_offs = mem_alloc(2048);
+  let mut fbp = 0;
+  let mut file_cnt = 0;
   let mut has_entry = 0;
   let mut has_verdict = 0;
   let mut has_snmir = 0;
   let mut json_out = 0;
   let mut strict = 0;
+  let mut use_inc = 0;
+  let mut jobs = 1;
+  let jbox = mem_alloc(8);
   let mut unsafe_pol = 0; // 0=audit, 1=forbid-unsafe, 2=require-unsafe-blocks
 
   let mut idx = 2;
-  while idx < 16 {
+  while idx < 256 {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 {
-      idx = 16;
+      idx = 256;
     } else if eq_cstr(arg, 0, al, "--strict") {
       strict = 1;
+      idx = idx + 1;
+    } else if eq_cstr(arg, 0, al, "--incremental") {
+      use_inc = 1;
       idx = idx + 1;
     } else if eq_cstr(arg, 0, al, "--json") {
       json_out = 1;
@@ -477,21 +487,52 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
       idx = idx + 1;
       if cli_arg_copy(idx, snmir_p, 1020) > 0 { has_snmir = 1; }
       idx = idx + 1;
-    } else if mem_get_u8(arg, 0) == '-' {
-      idx = idx + 1;
     } else {
-      cstr_copy(entry, arg);
-      has_entry = 1;
-      idx = idx + 1;
+      let jm = par_match_jobs_arg(arg, al, idx, jbox);
+      if jm > 0 {
+        jobs = mem_get_i64(jbox, 0);
+        idx = idx + jm;
+      } else if mem_get_u8(arg, 0) == '-' {
+        idx = idx + 1;
+      } else {
+        if file_cnt < 250 && fbp + al + 2 < 130000 {
+          mem_set_i64(file_offs, file_cnt, fbp);
+          fbp = b_append_slice(files_buf, fbp, arg, 0, al);
+          mem_set_u8(files_buf, fbp, 0);
+          fbp = fbp + 1;
+          file_cnt = file_cnt + 1;
+        }
+        cstr_copy(entry, arg);
+        has_entry = 1;
+        idx = idx + 1;
+      }
     }
   }
+  mem_free(jbox);
   if has_entry == 0 {
+    mem_free(files_buf); mem_free(file_offs);
     say_err_code('V', 1);
     return 2;
   }
+  if file_cnt > 1 {
+    let fstr = mem_alloc(256);
+    let mut fp = 0;
+    if strict != 0 { fp = b_append_cstr(fstr, fp, "--strict "); }
+    if use_inc != 0 { fp = b_append_cstr(fstr, fp, "--incremental "); }
+    if json_out != 0 { fp = b_append_cstr(fstr, fp, "--json "); }
+    if unsafe_pol == 1 { fp = b_append_cstr(fstr, fp, "--forbid-unsafe "); }
+    else if unsafe_pol == 2 { fp = b_append_cstr(fstr, fp, "--require-unsafe-blocks "); }
+    if fp > 0 && mem_get_u8(fstr, fp - 1) == ' ' { fp = fp - 1; }
+    mem_set_u8(fstr, fp, 0);
+    let prc = par_run_multi("verify", fstr, files_buf, file_offs, file_cnt, jobs, json_out, 0, 0);
+    mem_free(fstr); mem_free(files_buf); mem_free(file_offs);
+    return prc;
+  }
+  mem_free(files_buf); mem_free(file_offs);
 
   let c = ctx_new();
   cset(c, 56, 0);
+  cset(c, cslot_jobs(), jobs);
   let n = fs_read_bytes(entry, cget(c, 0), 8380000);
   if n <= 0 {
     say_err_code('V', 4);
@@ -538,8 +579,20 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
   let smt_proved = mem_alloc(8);
   mem_set_i64(smt_proved, 0, 0);
   cset(c, cslot_smt_wit_kind(), 0);
+  let mut b7_tbl = 0;
+  if use_inc != 0 {
+    let mod_if_sha = mem_alloc(128);
+    tcb_hash_opaque_interface(cget(c, 0), 0, cget(c, 1), mod_if_sha);
+    b7_tbl = b7_new(entry, strict, mod_if_sha);
+    mem_free(mod_if_sha);
+    cset(c, cslot_b7_tbl(), b7_tbl);
+  }
   let smt_rc = smt_verify_contracts_strict(c, smt_proved, strict);
+  let b7_h = b7_hits(b7_tbl);
+  let b7_t = b7_total(b7_tbl);
+  cset(c, cslot_b7_tbl(), 0);
   if smt_rc != 0 {
+    b7_free(b7_tbl);
     if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, mem_get_i64(smt_proved, 0), smt_rc); }
     if json_out != 0 {
       tcb_emit_verdict_json(c, entry, 0, strict, 0, mem_get_i64(smt_proved, 0), smt_rc);
@@ -579,6 +632,7 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
   init_rt_labels(c);
   scan_functions(c);
   if strict != 0 && cget(c, 23) == 0 {
+    b7_free(b7_tbl);
     if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, mem_get_i64(smt_proved, 0), 6); }
     if json_out != 0 { tcb_emit_verdict_json(c, entry, 0, strict, 0, mem_get_i64(smt_proved, 0), 6); }
     else { say_err_code('V', 6); }
@@ -586,10 +640,15 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
   }
   emit_runtime_helpers(c);
   if compile_all_functions(c) != 0 {
+    b7_free(b7_tbl);
     if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, mem_get_i64(smt_proved, 0), 7); }
     if json_out != 0 { tcb_emit_verdict_json(c, entry, 0, strict, 0, mem_get_i64(smt_proved, 0), 7); }
     else { say_err_ctx(c, 'V', 7); }
     return 1;
+  }
+  if b7_tbl != 0 {
+    b7_save(b7_tbl);
+    b7_free(b7_tbl);
   }
   if has_verdict != 0 {
     tcb_emit_verdict_json(c, entry, verdict_p, strict, 1, mem_get_i64(smt_proved, 0), 0);
@@ -607,6 +666,11 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, mem } {
   p = b_append_cstr(out, p, entry);
   p = e_su(out, p, " | fns=", cget(c, 23));
   p = e_su(out, p, " | smt=", mem_get_i64(smt_proved, 0));
+  if use_inc != 0 {
+    p = e_su(out, p, " | cache:b7=", b7_h);
+    p = b_ch(out, p, '/');
+    p = b_append_u64(out, p, b7_t);
+  }
   p = b_append_cstr(out, p, " | sha=");
   p = b_append_slice(out, p, sha, 0, 12);
   p = e_su(out, p, " | ", dt);

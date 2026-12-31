@@ -166,13 +166,18 @@ fn hash_bytes_pair(buf: i64, len: i64, h2_box: i64) -> i64 effects { mem } {
   return h1;
 }
 
-fn say_check_status(is_hit: i64, strict: i64, in_p: i64, ms: i64) -> i64 effects { io, mem } {
+fn say_check_status_b7(is_hit: i64, strict: i64, in_p: i64, ms: i64, b7_h: i64, b7_t: i64) -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
   let mut p = b_append_cstr(b, 0, "[snc check]");
   if strict != 0 { p = b_append_cstr(b, p, "[selfhost-strict]"); }
   if is_hit != 0 { p = b_append_cstr(b, p, "[cache:b6] HIT | "); }
   else { p = b_append_cstr(b, p, " OK | "); }
   p = b_append_cstr(b, p, in_p);
+  if is_hit == 0 && b7_h > 0 {
+    p = e_su(b, p, " | b7=", b7_h);
+    p = b_ch(b, p, '/');
+    p = b_append_u64(b, p, b7_t);
+  }
   p = e_su(b, p, " | ", ms);
   p = b_append_cstr(b, p, "ms\n");
   let rc = say_buf(b, p);
@@ -180,21 +185,31 @@ fn say_check_status(is_hit: i64, strict: i64, in_p: i64, ms: i64) -> i64 effects
   return rc;
 }
 
-fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
+fn say_check_status(is_hit: i64, strict: i64, in_p: i64, ms: i64) -> i64 effects { io, mem } {
+  return say_check_status_b7(is_hit, strict, in_p, ms, 0, 0);
+}
+
+fn cmd_check() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let t0 = sys_time_ms();
   let entry = mem_alloc(1024);
   let arg = mem_alloc(1024);
+  let files_buf = mem_alloc(131072);
+  let file_offs = mem_alloc(2048);
+  let mut fbp = 0;
+  let mut file_cnt = 0;
   let mut has_entry = 0;
   let mut strict = 0;
   let mut no_cache = 0;
   let mut json_out = 0;
   let mut forbid_u = 0;
+  let mut jobs = 1;
+  let jbox = mem_alloc(8);
 
   let mut idx = 2;
-  while idx < 10 {
+  while idx < 256 {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 {
-      idx = 10;
+      idx = 256;
     } else if eq_cstr(arg, 0, al, "--strict") || eq_cstr(arg, 0, al, "--own-strict") {
       strict = 1;
       idx = idx + 1;
@@ -209,21 +224,54 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
     } else if eq_cstr(arg, 0, al, "--no-cache") {
       no_cache = 1;
       idx = idx + 1;
-    } else if mem_get_u8(arg, 0) == '-' {
+    } else if eq_cstr(arg, 0, al, "--incremental") {
+      no_cache = 0;
       idx = idx + 1;
     } else {
-      cstr_copy(entry, arg);
-      has_entry = 1;
-      idx = idx + 1;
+      let jm = par_match_jobs_arg(arg, al, idx, jbox);
+      if jm > 0 {
+        jobs = mem_get_i64(jbox, 0);
+        idx = idx + jm;
+      } else if mem_get_u8(arg, 0) == '-' {
+        idx = idx + 1;
+      } else {
+        if file_cnt < 250 && fbp + al + 2 < 130000 {
+          mem_set_i64(file_offs, file_cnt, fbp);
+          fbp = b_append_slice(files_buf, fbp, arg, 0, al);
+          mem_set_u8(files_buf, fbp, 0);
+          fbp = fbp + 1;
+          file_cnt = file_cnt + 1;
+        }
+        cstr_copy(entry, arg);
+        has_entry = 1;
+        idx = idx + 1;
+      }
     }
   }
+  mem_free(jbox);
   if has_entry == 0 {
+    mem_free(files_buf); mem_free(file_offs);
     say_err_code('C', 1);
     return 1;
   }
+  if file_cnt > 1 {
+    let fstr = mem_alloc(256);
+    let mut fp = 0;
+    if strict != 0 { fp = b_append_cstr(fstr, fp, "--strict "); }
+    if forbid_u != 0 { fp = b_append_cstr(fstr, fp, "--forbid-unsafe "); }
+    if json_out != 0 { fp = b_append_cstr(fstr, fp, "--json "); }
+    if no_cache != 0 { fp = b_append_cstr(fstr, fp, "--no-cache "); }
+    if fp > 0 && mem_get_u8(fstr, fp - 1) == ' ' { fp = fp - 1; }
+    mem_set_u8(fstr, fp, 0);
+    let prc = par_run_multi("check", fstr, files_buf, file_offs, file_cnt, jobs, json_out, 0, 0);
+    mem_free(fstr); mem_free(files_buf); mem_free(file_offs);
+    return prc;
+  }
+  mem_free(files_buf); mem_free(file_offs);
 
   let c = ctx_new();
   cset(c, 56, 0);
+  cset(c, cslot_jobs(), jobs);
   let n = fs_read_bytes(entry, cget(c, 0), 8380000);
   if n <= 0 {
     say_err_code('C', 4);
@@ -297,8 +345,21 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
   if own_rc != 0 {
     return own_rc;
   }
+  // b7 함수 단위 증분 SMT 캐시 (모듈 전체 불투명 인터페이스 SHA-256 일치 시 미변경 함수 SMT 스킵)
+  let mut b7_tbl = 0;
+  if no_cache == 0 && json_out == 0 {
+    let mod_if_sha = mem_alloc(128);
+    tcb_hash_opaque_interface(cget(c, 0), 0, cget(c, 1), mod_if_sha);
+    b7_tbl = b7_new(entry, strict, mod_if_sha);
+    mem_free(mod_if_sha);
+    cset(c, cslot_b7_tbl(), b7_tbl);
+  }
   let smt_rc_c = smt_verify_contracts_strict(c, 0, strict);
+  let b7_h = b7_hits(b7_tbl);
+  let b7_t = b7_total(b7_tbl);
+  cset(c, cslot_b7_tbl(), 0);
   if smt_rc_c != 0 {
+    b7_free(b7_tbl);
     say_err_code('C', smt_rc_c);
     return smt_rc_c;
   }
@@ -306,19 +367,23 @@ fn cmd_check() -> i64 effects { io, fs_read, fs_write, mem } {
 
   scan_functions(c);
   if strict != 0 && cget(c, 23) == 0 {
+    b7_free(b7_tbl);
     say_err_code('C', 6);
     return 6;
   }
   emit_runtime_helpers(c);
   if compile_all_functions(c) != 0 {
+    b7_free(b7_tbl);
     say_err_ctx(c, 'C', 7);
     return 7;
   }
   if no_cache == 0 {
     fs_write_bytes(cache_p, key_buf, kp);
     cli_cache_record(cache_p);
+    b7_save(b7_tbl);
   }
-  say_check_status(0, strict, entry, sys_time_ms() - t0);
+  b7_free(b7_tbl);
+  say_check_status_b7(0, strict, entry, sys_time_ms() - t0, b7_h, b7_t);
   return 0;
 }
 
@@ -362,13 +427,19 @@ fn write_trace_json(c: i64, trace_p: i64) -> i64 effects { fs_write, mem } {
   return 0;
 }
 
-fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
+fn cmd_build() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let t0 = sys_time_ms();
   let pkg = mem_alloc(256);
   let entry = mem_alloc(1024);
   let out_dir = mem_alloc(256);
   let out_p = mem_alloc(1024);
   let map_p = mem_alloc(1024);
+  let files_buf = mem_alloc(131072);
+  let file_offs = mem_alloc(2048);
+  let mut fbp = 0;
+  let mut file_cnt = 0;
+  let mut jobs = 1;
+  let jbox = mem_alloc(8);
   let mut has_entry = 0;
   let mut has_out = 0;
   let mut has_map = 0;
@@ -407,10 +478,10 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
   // CLI 인자 스캔 (build 이후 idx=2..)
   let arg = mem_alloc(1024);
   let mut idx = 2;
-  while idx < 16 {
+  while idx < 256 {
     let al = cli_arg_copy(idx, arg, 1020);
     if al <= 0 {
-      idx = 16;
+      idx = 256;
     } else if eq_cstr(arg, 0, al, "-o") {
       idx = idx + 1;
       if cli_arg_copy(idx, out_p, 1020) > 0 { has_out = 1; }
@@ -504,25 +575,69 @@ fn cmd_build() -> i64 effects { io, fs_read, fs_write, mem } {
       if eq_cstr(arg, 0, sl, "gui") { subsys_gui = 1; }
       else { subsys_gui = 0; }
       idx = idx + 1;
-    } else if mem_get_u8(arg, 0) == '-' {
-      idx = idx + 1;
     } else {
-      cstr_copy(entry, arg);
-      has_entry = 1;
-      idx = idx + 1;
+      let jm = par_match_jobs_arg(arg, al, idx, jbox);
+      if jm > 0 {
+        jobs = mem_get_i64(jbox, 0);
+        idx = idx + jm;
+      } else if mem_get_u8(arg, 0) == '-' {
+        idx = idx + 1;
+      } else {
+        if file_cnt < 250 && fbp + al + 2 < 130000 {
+          mem_set_i64(file_offs, file_cnt, fbp);
+          fbp = b_append_slice(files_buf, fbp, arg, 0, al);
+          mem_set_u8(files_buf, fbp, 0);
+          fbp = fbp + 1;
+          file_cnt = file_cnt + 1;
+        }
+        cstr_copy(entry, arg);
+        has_entry = 1;
+        idx = idx + 1;
+      }
     }
   }
+  mem_free(jbox);
 
   if has_entry == 0 {
+    mem_free(files_buf); mem_free(file_offs);
     say_err_code('E', 1);
     return 1;
   }
+  if file_cnt > 1 {
+    let fstr = mem_alloc(512);
+    let mut fp = 0;
+    if opt_lvl >= 3 { fp = b_append_cstr(fstr, fp, "--release "); }
+    else if opt_lvl == 0 { fp = b_append_cstr(fstr, fp, "-O0 "); }
+    if use_lto != 0 { fp = b_append_cstr(fstr, fp, "--lto "); }
+    if use_inc != 0 { fp = b_append_cstr(fstr, fp, "--incremental "); }
+    if has_dbg != 0 { fp = b_append_cstr(fstr, fp, "--debug "); }
+    if forbid_u != 0 { fp = b_append_cstr(fstr, fp, "--forbid-unsafe "); }
+    if hard_fuel > 0 { fp = e_su(fstr, fp, "--fuel ", hard_fuel); fp = b_ch(fstr, fp, ' '); }
+    if cpu_mode == 1 { fp = b_append_cstr(fstr, fp, "--cpu sse2 "); }
+    if show_notes != 0 { fp = b_append_cstr(fstr, fp, "--notes "); }
+    if is_dll == 1 { fp = b_append_cstr(fstr, fp, "--target native-dll "); }
+    else if is_dll == 2 { fp = b_append_cstr(fstr, fp, "--target elf64 "); }
+    else if is_dll == 3 { fp = b_append_cstr(fstr, fp, "--target elf64-dyn "); }
+    else if is_dll == 4 { fp = b_append_cstr(fstr, fp, "--target wasm "); }
+    else if is_dll == 5 { fp = b_append_cstr(fstr, fp, "--target bytecode "); }
+    else if is_dll == 6 { fp = b_append_cstr(fstr, fp, "--target elf64-so "); }
+    else if is_dll == 7 { fp = b_append_cstr(fstr, fp, "--target arm64-linux "); }
+    else if is_dll == 8 { fp = b_append_cstr(fstr, fp, "--target arm64-macos "); }
+    if fp > 0 && mem_get_u8(fstr, fp - 1) == ' ' { fp = fp - 1; }
+    mem_set_u8(fstr, fp, 0);
+    let prc = par_run_multi("build", fstr, files_buf, file_offs, file_cnt, jobs, 0, out_dir, is_dll);
+    mem_free(fstr); mem_free(files_buf); mem_free(file_offs);
+    return prc;
+  }
+  mem_free(files_buf); mem_free(file_offs);
   if has_out == 0 {
     fs_mkdir(out_dir);
     fill_default_out_bin(out_p, out_dir, pkg, is_dll);
   }
   let sz_box = mem_alloc(16);
   let c = ctx_new();
+  cset(c, cslot_jobs(), jobs);
+  cset(c, cslot_dbg_enabled(), has_dbg);
   cset(c, 170, opt_lvl);
   cset(c, 180, use_lto);
   cset(c, 184, use_pgo_gen);
@@ -823,11 +938,17 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let mut no_cache_t = 0;
   let mut has_replay = 0;
   let targ = mem_alloc(1024);
+  let t_files = mem_alloc(131072);
+  let t_offs = mem_alloc(2048);
+  let mut tfbp = 0;
+  let mut tfile_cnt = 0;
+  let mut t_jobs = 1;
+  let tjbox = mem_alloc(8);
   let mut tidx = 2;
   let mut has_tpath = 0;
-  while tidx < 16 {
+  while tidx < 256 {
     let tal = cli_arg_copy(tidx, targ, 1020);
-    if tal <= 0 { tidx = 16; }
+    if tal <= 0 { tidx = 256; }
     else if (tal == 9 && mem_get_u8(targ, 0) == '-' && mem_get_u8(targ, 1) == '-' && eq_cstr(targ, 2, 7, "release")) || (tal == 3 && eq_cstr(targ, 0, 3, "-O3")) {
       opt_lvl = 3; tidx = tidx + 1;
     } else if tal == 13 && eq_cstr(targ, 0, 6, "--incr") && eq_cstr(targ, 6, 7, "emental") {
@@ -855,12 +976,43 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
         cpu_mode_t = 0;
       }
       tidx = tidx + 1;
-    } else if mem_get_u8(targ, 0) == '-' {
-      tidx = tidx + 1;
     } else {
-      cstr_copy(tpath, targ); has_tpath = 1; tidx = tidx + 1;
+      let jm = par_match_jobs_arg(targ, tal, tidx, tjbox);
+      if jm > 0 {
+        t_jobs = mem_get_i64(tjbox, 0);
+        tidx = tidx + jm;
+      } else if mem_get_u8(targ, 0) == '-' {
+        tidx = tidx + 1;
+      } else {
+        if tfile_cnt < 250 && tfbp + tal + 2 < 130000 {
+          mem_set_i64(t_offs, tfile_cnt, tfbp);
+          tfbp = b_append_slice(t_files, tfbp, targ, 0, tal);
+          mem_set_u8(t_files, tfbp, 0);
+          tfbp = tfbp + 1;
+          tfile_cnt = tfile_cnt + 1;
+        }
+        cstr_copy(tpath, targ); has_tpath = 1; tidx = tidx + 1;
+      }
     }
   }
+  mem_free(tjbox);
+  if tfile_cnt > 1 {
+    let fstr = mem_alloc(256);
+    let mut fp = 0;
+    if opt_lvl >= 3 { fp = b_append_cstr(fstr, fp, "--release "); }
+    if use_inc_t != 0 { fp = b_append_cstr(fstr, fp, "--incremental "); }
+    if no_cache_t != 0 { fp = b_append_cstr(fstr, fp, "--no-cache "); }
+    if cpu_mode_t == 1 { fp = b_append_cstr(fstr, fp, "--cpu sse2 "); }
+    if has_replay != 0 { fp = e_su(fstr, fp, "--replay ", prop_seed); fp = b_ch(fstr, fp, ' '); }
+    else if prop_seed != 0 { fp = e_su(fstr, fp, "--seed ", prop_seed); fp = b_ch(fstr, fp, ' '); }
+    if prop_cases != 100 && has_replay == 0 { fp = e_su(fstr, fp, "--cases ", prop_cases); fp = b_ch(fstr, fp, ' '); }
+    if fp > 0 && mem_get_u8(fstr, fp - 1) == ' ' { fp = fp - 1; }
+    mem_set_u8(fstr, fp, 0);
+    let prc = par_run_multi("test", fstr, t_files, t_offs, tfile_cnt, t_jobs, 0, 0, 0);
+    mem_free(fstr); mem_free(t_files); mem_free(t_offs);
+    return prc;
+  }
+  mem_free(t_files); mem_free(t_offs);
 
   if has_tpath != 0 {
     n = fs_read_bytes(tpath, src, 1000000);
@@ -1021,8 +1173,9 @@ fn cmd_test() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   let tmp_src = mem_alloc(1024);
   let tmp_name = mem_alloc(64);
   let tmp_exe = mem_alloc(64);
-  fill_tmp_name(tmp_name, 2, t0);
-  fill_tmp_name(tmp_exe, 1, t0);
+  let tmp_tag = bit_and(bit_xor(bit_xor(t0, par_hash_cstr(tpath)), par_pid_salt(tmp_src)), 2147483647);
+  fill_tmp_name(tmp_name, 2, tmp_tag);
+  fill_tmp_name(tmp_exe, 1, tmp_tag);
   // 테스트 파일과 같은 디렉토리에 임시 소스를 생성하여 상대 `use` 경로 100% 보존!
   let mut tdir_len = 0;
   let mut tpi = 0;
@@ -1302,6 +1455,12 @@ pub fn cmd_inspect() -> i64 effects { io, fs_read, mem } {
     effects_expand_source(c);
     async_expand_source(c);
     gen_expand_source(c);
+    pat_tup_expand_source(c);
+    gen_expand_post_fstrings(c);
+    op_iter_expand_source(c);
+    clos_str_expand_source(c);
+    packed_expand_source(c);
+    value_types_expand_source(c);
     qspec_expand_source(c);
   }
   say_buf(cget(c, 0), cget(c, 1));

@@ -261,12 +261,22 @@ pub fn ra_e_idiv(c: i64, r: i64) -> i64 effects { mem } {
   return e2(c, 0xF7, modrm(3, 7, r));
 }
 
+// v9.0 Intel/AMD 표준 멀티바이트 NOP 16B 루프 정렬 (1~9B 명령, 0 VEX -> SSE2/AVX2 전 호환)
 pub fn ra_e_align16(c: i64) -> i64 effects { mem } {
   let rem = bit_and(cget(c, 9), 15);
   if rem == 0 { return 0; }
-  let pad = 16 - rem;
-  let mut i = 0;
-  while i < pad { e1(c, 0x90); i = i + 1; }
+  let mut pad = 16 - rem;
+  while pad > 0 {
+    if pad >= 9 { e4(c, 0x66, 0x0F, 0x1F, 0x84); e4(c, 0x00, 0x00, 0x00, 0x00); e1(c, 0x00); pad = pad - 9; }
+    else if pad == 8 { e4(c, 0x0F, 0x1F, 0x84, 0x00); e4(c, 0x00, 0x00, 0x00, 0x00); pad = 0; }
+    else if pad == 7 { e4(c, 0x0F, 0x1F, 0x80, 0x00); e3(c, 0x00, 0x00, 0x00); pad = 0; }
+    else if pad == 6 { e4(c, 0x66, 0x0F, 0x1F, 0x44); e2(c, 0x00, 0x00); pad = 0; }
+    else if pad == 5 { e4(c, 0x0F, 0x1F, 0x44, 0x00); e1(c, 0x00); pad = 0; }
+    else if pad == 4 { e4(c, 0x0F, 0x1F, 0x40, 0x00); pad = 0; }
+    else if pad == 3 { e3(c, 0x0F, 0x1F, 0x00); pad = 0; }
+    else if pad == 2 { e2(c, 0x66, 0x90); pad = 0; }
+    else { e1(c, 0x90); pad = 0; }
+  }
   return 0;
 }
 
@@ -2612,6 +2622,12 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
     let rval = ra_load_i_to(c, sc, ob, 11, ngpr);
     return ra_e_mov_mr_base(c, rbase, oim, rval);
   }
+  // STACK_ALLOC(54): 0-힙 스택 프레임 슬롯 주소 로드 (`lea dst, [rbp + oim]`)
+  if op == 54 {
+    let dst = ra_pick_gpr(drg);
+    e_lea_rbp(c, dst, oim);
+    return ra_store_i_from(c, sc, id, dst, ngpr);
+  }
   // LOAD_F64(48): VEX vmovsd xmm(dst), [rbase + ridx*8 + disp8] (SSE/VEX 혼용 패널티 0!)
   if op == 48 {
     let dst_x = ra_pick_xmm(drg);
@@ -3177,6 +3193,31 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
     }
   }
 
+  // v9.0 OP_STACK_ALLOC(54) 연속 스택 프레임 슬롯 예약 (컬러링 스필 영역과 비중첩, 0-힙 할당)
+  let ops_sa = mem_get_i64(sc, 2);
+  let flg_sa = mem_get_i64(sc, 9);
+  let imm_sa = mem_get_i64(sc, 7);
+  let heads_sa = mem_get_i64(sc, 45);
+  let inext_sa = mem_get_i64(sc, 47);
+  let nrpo_sa = mem_get_i64(sc, 70);
+  let rpo_sa = mem_get_i64(sc, 68);
+  let mut rsa = 0;
+  while rsa < nrpo_sa {
+    let mut id_sa = mem_get_i64(heads_sa, mem_get_i64(rpo_sa, rsa));
+    while id_sa >= 0 {
+      if bit_and(mem_get_i64(flg_sa, id_sa), 1) == 0 && mem_get_i64(ops_sa, id_sa) == 54 {
+        let mut nq_s = mem_get_i64(imm_sa, id_sa);
+        if nq_s < 1 { nq_s = 1; }
+        if nq_s > 512 { nq_s = 512; }
+        let slot_end_s = spill_cnt + nq_s;
+        mem_set_i64(imm_sa, id_sa, 0 - 8 * (ngpr + slot_end_s));
+        spill_cnt = slot_end_s;
+      }
+      id_sa = mem_get_i64(inext_sa, id_sa);
+    }
+    rsa = rsa + 1;
+  }
+
   // 프레임 모드 결정:
   // mode 0 = True Leaf Frameless (0B 프롤로그, 즉시 ret!)
   // mode 1 = Push/Pop Only Leaf Frameless (rbp/sub rsp 생략!)
@@ -3482,7 +3523,19 @@ pub fn ssa_codegen_fn(c: i64, sc: i64) -> i64 effects { mem } {
   while ri < nrpo {
     let cur_bb = mem_get_i64(rpo_order, ri);
     let mut is_cold = 0;
-    if ri > 0 && ri + 1 < nrpo && mem_get_i64(bb_pre, cur_bb) < 0 {
+    if ri > 0 && mem_get_i64(bb_pre, cur_bb) < 0 {
+      // 1) 패닉/어설션 실패 블록(OP_CALL_RT(rt_panic)) 무조건 Cold로 침강 (핫 I-Cache 보호!)
+      let mut has_panic = 0;
+      let mut pk_c = mem_get_i64(heads, cur_bb);
+      while pk_c >= 0 && has_panic == 0 {
+        if bit_and(mem_get_i64(flags, pk_c), 1) == 0 && mem_get_i64(ops, pk_c) == 51 && mem_get_i64(a_arr, pk_c) == cslot_rt_panic() {
+          has_panic = 1;
+        }
+        pk_c = mem_get_i64(inext, pk_c);
+      }
+      if has_panic != 0 { is_cold = 1; }
+    }
+    if is_cold == 0 && ri > 0 && ri + 1 < nrpo && mem_get_i64(bb_pre, cur_bb) < 0 {
       let tm_c = mem_get_i64(terms_a, cur_bb);
       let mrg_c = mem_get_i64(rpo_order, ri + 1);
       let prev_c = mem_get_i64(rpo_order, ri - 1);

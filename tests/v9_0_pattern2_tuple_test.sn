@@ -1,0 +1,133 @@
+// Synapse Lang v9.0.0 — 패턴 매칭 2.0(중첩·OR·범위·가드·식 위치) & 0-힙 1급 튜플(다중 반환·구조분해·혼합 타입) 종합 검증
+use std.option;
+
+enum Color {
+  Red,
+  Green,
+  Blue,
+}
+
+#[value]
+enum Inner {
+  Empty,
+  Pair(i64, i64),
+}
+
+#[value]
+enum Outer {
+  Nil,
+  Wrap(Inner),
+}
+
+fn divmod(a: i64, b: i64) -> (i64, i64) effects { mem } {
+  return (a / b, a % b);
+}
+
+fn make_mixed(k: i64) -> (i64, f64) effects { mem } {
+  return (k * 2, f64_add(f64_from_i64(k), 0.5));
+}
+
+fn eval_pair(p: (i64, f64)) -> i64 effects { mem } {
+  return p.0 + f64_to_i64(f64_mul(p.1, 2.0));
+}
+
+fn classify_num(n: i64) -> i64 effects { pure } {
+  return match n {
+    1 | 2 | 3 => 10,
+    4..=9 => 20,
+    10..20 => 30,
+    x if (x % 2) == 0 => x / 2,
+    x => x * 3 + 1,
+  };
+}
+
+fn classify_char(ch: i64) -> i64 effects { pure } {
+  let res = match ch {
+    'a' | 'e' | 'i' | 'o' | 'u' => 1,
+    'b'..='z' => 2,
+    '0'..='9' => 3,
+    _ => 0,
+  };
+  return res;
+}
+
+fn score_nested(o: Outer) -> i64 effects { mem } {
+  let ans = match o {
+    Outer::Wrap(Inner::Pair(x, _)) if x > 50 => x + 100,
+    Outer::Wrap(Inner::Pair(x, y)) if x + y == 10 => 77,
+    Outer::Wrap(Inner::Pair(x, y)) => x * y,
+    Outer::Wrap(Inner::Empty) => 5,
+    Outer::Nil => 0,
+  };
+  return ans;
+}
+
+fn check_valopt_guard(v: ValOption<i64>) -> i64 effects { mem } {
+  return match v {
+    ValOption<i64>::Some(x) if x > 100 => 1,
+    ValOption<i64>::Some(x) if x > 10 => 2,
+    ValOption<i64>::Some(x) => 3,
+    ValOption<i64>::None => 0,
+  };
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  let mut score: i64 = 0;
+
+  // 1) 0-힙 1급 튜플 다중 반환 + 구조분해 (`let (q, r) = divmod(23, 5);`)
+  let (q, r) = divmod(23, 5);
+  if q == 4 && r == 3 { score = score + 15; }
+
+  // 2) 혼합 타입 튜플 `(i64, f64)` + 파라미터 전달 + `.0`/`.1` 타입 보존 인덱싱
+  let mp = make_mixed(5); // (10, 5.5)
+  if mp.0 == 10 && f64_to_i64(f64_mul(mp.1, 2.0)) == 11 && eval_pair(mp) == 21 {
+    score = score + 15;
+  }
+
+  // 3) 3-튜플 리터럴 + mut 및 와일드카드 `_` 구조분해
+  let (mut a, _, c) = (10, 2.5, 30);
+  a = a + c;
+  if a == 40 { score = score + 10; }
+
+  // 4) OR 패턴(`|`) + 범위 패턴(`..=`/`..`) + 식별자 가드(`x if ...`) + `return match`
+  if classify_num(2) == 10 && classify_num(9) == 20 && classify_num(10) == 30
+    && classify_num(19) == 30 && classify_num(20) == 10 && classify_num(21) == 64
+  {
+    score = score + 20;
+  }
+
+  // 5) 문자 OR/범위 패턴 + `let res = match ...;`
+  if classify_char('e') == 1 && classify_char('m') == 2 && classify_char('7') == 3 && classify_char('!') == 0 {
+    score = score + 10;
+  }
+
+  // 6) 유닛 Enum OR 패턴 (`Color::Red | Color::Blue`)
+  let c_val = match Color::Blue {
+    Color::Red | Color::Blue => 42,
+    Color::Green => 1,
+  };
+  if c_val == 42 { score = score + 10; }
+
+  // 7) 중첩 #[value] Enum 패턴 + 와일드카드 `_` + 가드 폴스루
+  if score_nested(Outer::Wrap(Inner::Pair(60, 1))) == 160
+    && score_nested(Outer::Wrap(Inner::Pair(4, 6))) == 77
+    && score_nested(Outer::Wrap(Inner::Pair(3, 5))) == 15
+    && score_nested(Outer::Wrap(Inner::Empty)) == 5
+    && score_nested(Outer::Nil) == 0
+  {
+    score = score + 20;
+  }
+
+  // 8) 제네릭 0-힙 ValOption<i64> 다단 가드 폴스루
+  if check_valopt_guard(ValOption<i64>::Some(200)) == 1
+    && check_valopt_guard(ValOption<i64>::Some(50)) == 2
+    && check_valopt_guard(ValOption<i64>::Some(5)) == 3
+    && check_valopt_guard(ValOption<i64>::None) == 0
+  {
+    score = score + 10;
+  }
+
+  print_i64(score);
+  if score == 110 { return 0; }
+  return 1;
+}

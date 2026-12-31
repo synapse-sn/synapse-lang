@@ -1,0 +1,533 @@
+// Synapse Lang v9.0.0 정적 린터 & 자동 수정기 (selfhost/snc_lint.sn)
+// CLI: snc lint [--fix] [--json] [--deny-warnings] <file1.sn> [file2.sn ...]
+// 규칙:
+//   L01 unused-variable  : 선언 후 함수 본문에서 미사용된 지역 변수 (`_` 접두사 제외)
+//   L02 unnecessary-mut  : 재대입/가변참조(&mut)/필드·인덱스 변이가 없는 `let mut` (--fix 자동 수정)
+//   L03 unreachable-code : `return`/`break`/`continue` 이후 같은 블록 내 도달 불가 문장
+//   L04 duplicate-import : 동일 파일 내 중복 `use <mod>;` 선언 (--fix 자동 수정)
+//   L05 empty-block      : 빈 본문 `if/while ... {}`
+
+// 경고 테이블 layout: wtbl[8]
+// [0]=cnt, [1]=code[512], [2]=line[512], [3]=col[512], [4]=fix_s[512], [5]=fix_e[512], [6]=name_p[512], [7]=name_l[512]
+fn lint_tbl_new() -> i64 effects { mem } {
+  let w = mem_alloc(64);
+  mem_set_i64(w, 0, 0);
+  mem_set_i64(w, 1, mem_alloc(4096));
+  mem_set_i64(w, 2, mem_alloc(4096));
+  mem_set_i64(w, 3, mem_alloc(4096));
+  mem_set_i64(w, 4, mem_alloc(4096));
+  mem_set_i64(w, 5, mem_alloc(4096));
+  mem_set_i64(w, 6, mem_alloc(4096));
+  mem_set_i64(w, 7, mem_alloc(4096));
+  return w;
+}
+
+fn lint_tbl_free(w: i64) -> i64 effects { mem } {
+  if w == 0 { return 0; }
+  mem_free(mem_get_i64(w, 1));
+  mem_free(mem_get_i64(w, 2));
+  mem_free(mem_get_i64(w, 3));
+  mem_free(mem_get_i64(w, 4));
+  mem_free(mem_get_i64(w, 5));
+  mem_free(mem_get_i64(w, 6));
+  mem_free(mem_get_i64(w, 7));
+  mem_free(w);
+  return 0;
+}
+
+fn lint_pos_to_lc(src: i64, pos: i64, col_box: i64) -> i64 effects { mem } {
+  let mut ln = 1;
+  let mut col = 1;
+  let mut i = 0;
+  while i < pos {
+    if mem_get_u8(src, i) == '\n' { ln = ln + 1; col = 1; }
+    else { col = col + 1; }
+    i = i + 1;
+  }
+  mem_set_i64(col_box, 0, col);
+  return ln;
+}
+
+fn lint_add_warn(w: i64, src: i64, code: i64, pos: i64, fix_s: i64, fix_e: i64, np: i64, nl: i64) -> i64 effects { mem } {
+  let n = mem_get_i64(w, 0);
+  if n >= 510 { return 0; }
+  let cb = mem_alloc(8);
+  let ln = lint_pos_to_lc(src, pos, cb);
+  let col = mem_get_i64(cb, 0);
+  mem_free(cb);
+  mem_set_i64(mem_get_i64(w, 1), n, code);
+  mem_set_i64(mem_get_i64(w, 2), n, ln);
+  mem_set_i64(mem_get_i64(w, 3), n, col);
+  mem_set_i64(mem_get_i64(w, 4), n, fix_s);
+  mem_set_i64(mem_get_i64(w, 5), n, fix_e);
+  mem_set_i64(mem_get_i64(w, 6), n, np);
+  mem_set_i64(mem_get_i64(w, 7), n, nl);
+  mem_set_i64(w, 0, n + 1);
+  return 1;
+}
+
+fn lint_find_rbrace(c: i64, lb: i64, end_ti: i64) -> i64 effects { mem } {
+  let mut d = 1;
+  let mut i = lb + 1;
+  while i < end_ti && d > 0 {
+    if tk_kind(c, i) == 4 && tk_val(c, i) == '{' { d = d + 1; }
+    else if tk_kind(c, i) == 4 && tk_val(c, i) == '}' { d = d - 1; if d == 0 { return i; } }
+    i = i + 1;
+  }
+  return end_ti - 1;
+}
+
+fn lint_find_semi(c: i64, start_ti: i64, end_ti: i64) -> i64 effects { mem } {
+  let mut pd = 0;
+  let mut bd = 0;
+  let mut i = start_ti;
+  while i < end_ti {
+    if tk_kind(c, i) == 4 {
+      let v = tk_val(c, i);
+      if v == '(' || v == '[' { pd = pd + 1; }
+      else if v == ')' || v == ']' { if pd > 0 { pd = pd - 1; } }
+      else if v == '{' { bd = bd + 1; }
+      else if v == '}' {
+        if bd == 0 { return i; }
+        bd = bd - 1;
+      } else if v == ';' && pd == 0 && bd == 0 {
+        return i;
+      }
+    }
+    i = i + 1;
+  }
+  return end_ti;
+}
+
+// 문자열 보간 f"...{var}..." 내부 식별자 사용 여부도 스캔하여 L01 오탐 차단
+fn lint_fstr_mentions(src: i64, sp: i64, sl: i64, vp: i64, vl: i64) -> i64 effects { mem } {
+  if sl < vl + 2 || vl <= 0 { return 0; }
+  let mut i = sp;
+  let end = sp + sl;
+  while i + vl <= end {
+    if eq_slice(src, i, vl, vp, vl) {
+      let prev_ok = (i == sp) || !is_alnum(mem_get_u8(src, i - 1));
+      let next_ok = (i + vl >= end) || !is_alnum(mem_get_u8(src, i + vl));
+      if prev_ok && next_ok { return 1; }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+pub fn lint_analyze_ctx(c: i64, w: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let slen = cget(c, 1);
+  let tcnt = cget(c, 6);
+
+  // 1) L04: 최상위 중복 `use <path>;` 탐지
+  let use_s = mem_alloc(2048);
+  let use_l = mem_alloc(2048);
+  let mut ucnt = 0;
+  let mut depth = 0;
+  let mut i = 0;
+  while i < tcnt {
+    if tk_kind(c, i) == 4 && tk_val(c, i) == '{' { depth = depth + 1; i = i + 1; continue; }
+    if tk_kind(c, i) == 4 && tk_val(c, i) == '}' { if depth > 0 { depth = depth - 1; } i = i + 1; continue; }
+    if depth == 0 && tk_kind(c, i) == 2 && eq_cstr(s, tk_pos(c, i), tk_len(c, i), "use") {
+      let semi = lint_find_semi(c, i + 1, tcnt);
+      if semi < tcnt && semi > i + 1 {
+        let up = tk_pos(c, i + 1);
+        let ue = tk_pos(c, semi);
+        let ul = ue - up;
+        let mut dup = 0;
+        let mut ui = 0;
+        while ui < ucnt && dup == 0 {
+          if eq_slice(s, mem_get_i64(use_s, ui), mem_get_i64(use_l, ui), up, ul) { dup = 1; }
+          ui = ui + 1;
+        }
+        if dup != 0 {
+          // 전체 줄 삭제 범위 [line_start .. line_end_after_nl]
+          let mut fs = tk_pos(c, i);
+          while fs > 0 && (mem_get_u8(s, fs - 1) == ' ' || mem_get_u8(s, fs - 1) == '\t') { fs = fs - 1; }
+          let mut fe = tk_pos(c, semi) + 1;
+          while fe < slen && (mem_get_u8(s, fe) == ' ' || mem_get_u8(s, fe) == '\t' || mem_get_u8(s, fe) == '\r') { fe = fe + 1; }
+          if fe < slen && mem_get_u8(s, fe) == '\n' { fe = fe + 1; }
+          lint_add_warn(w, s, 4, tk_pos(c, i), fs, fe, up, ul);
+        } else if ucnt < 250 {
+          mem_set_i64(use_s, ucnt, up);
+          mem_set_i64(use_l, ucnt, ul);
+          ucnt = ucnt + 1;
+        }
+        i = semi + 1;
+        continue;
+      }
+    }
+    i = i + 1;
+  }
+  mem_free(use_s);
+  mem_free(use_l);
+
+  // 2) 함수 본문별 L01 (미사용 변수), L02 (불필요 mut), L03 (도달 불가 코드), L05 (빈 블록) 검사
+  i = 0;
+  while i < tcnt {
+    if tk_kind(c, i) == 2 && eq_cstr(s, tk_pos(c, i), tk_len(c, i), "fn") && i + 1 < tcnt && tk_kind(c, i + 1) == 2 {
+      let mut j = i + 2;
+      while j < tcnt && !(tk_kind(c, j) == 4 && (tk_val(c, j) == '{' || tk_val(c, j) == ';')) {
+        if tk_kind(c, j) == 2 && (eq_cstr(s, tk_pos(c, j), tk_len(c, j), "requires")
+          || eq_cstr(s, tk_pos(c, j), tk_len(c, j), "ensures")
+          || eq_cstr(s, tk_pos(c, j), tk_len(c, j), "effects"))
+        {
+          j = j + 1;
+          if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' { j = lint_find_rbrace(c, j, tcnt) + 1; continue; }
+        }
+        j = j + 1;
+      }
+      if j < tcnt && tk_kind(c, j) == 4 && tk_val(c, j) == '{' {
+        let bend = lint_find_rbrace(c, j, tcnt);
+        let mut k = j + 1;
+        while k < bend {
+          // L05: 빈 `if/while ... {}` 본문 탐지
+          if tk_kind(c, k) == 2 && (eq_cstr(s, tk_pos(c, k), tk_len(c, k), "if") || eq_cstr(s, tk_pos(c, k), tk_len(c, k), "while")) {
+            let mut lb = k + 1;
+            while lb < bend && !(tk_kind(c, lb) == 4 && tk_val(c, lb) == '{') { lb = lb + 1; }
+            if lb + 1 < bend && tk_kind(c, lb) == 4 && tk_val(c, lb) == '{' && tk_kind(c, lb + 1) == 4 && tk_val(c, lb + 1) == '}' {
+              lint_add_warn(w, s, 5, tk_pos(c, k), -1, -1, tk_pos(c, k), tk_len(c, k));
+            }
+          }
+          // L03: `return`/`break`/`continue` 이후 같은 블록 내 도달 불가 코드 탐지
+          if tk_kind(c, k) == 2 && (eq_cstr(s, tk_pos(c, k), tk_len(c, k), "return")
+            || eq_cstr(s, tk_pos(c, k), tk_len(c, k), "break")
+            || eq_cstr(s, tk_pos(c, k), tk_len(c, k), "continue"))
+          {
+            // 바로 앞이 `=>` 인 match arm 표현식은 스킵
+            let is_arm = k > j + 1 && tk_kind(c, k - 1) == 4 && tk_val(c, k - 1) == ('=' * 256 + '>');
+            if !is_arm {
+              let semi = lint_find_semi(c, k + 1, bend);
+              if semi < bend && tk_kind(c, semi) == 4 && tk_val(c, semi) == ';' {
+                let nxt = semi + 1;
+                if nxt < bend && !(tk_kind(c, nxt) == 4 && tk_val(c, nxt) == '}') {
+                  lint_add_warn(w, s, 3, tk_pos(c, nxt), -1, -1, tk_pos(c, nxt), tk_len(c, nxt));
+                }
+              }
+            }
+          }
+          // L01 / L02: `let [own] [mut] v ... = ...;`
+          if tk_kind(c, k) == 2 && eq_cstr(s, tk_pos(c, k), tk_len(c, k), "let") {
+            let mut p = k + 1;
+            let mut mut_ti = -1;
+            if p < bend && tk_kind(c, p) == 2 && (eq_cstr(s, tk_pos(c, p), tk_len(c, p), "own") || eq_cstr(s, tk_pos(c, p), tk_len(c, p), "owned")) {
+              p = p + 1;
+            }
+            if p < bend && tk_kind(c, p) == 2 && eq_cstr(s, tk_pos(c, p), tk_len(c, p), "mut") {
+              mut_ti = p;
+              p = p + 1;
+            }
+            if p < bend && tk_kind(c, p) == 2 {
+              let vp = tk_pos(c, p);
+              let vl = tk_len(c, p);
+              let semi = lint_find_semi(c, p + 1, bend);
+              let scan_s = semi + 1;
+              if vl > 0 && mem_get_u8(s, vp) != '_' && scan_s <= bend {
+                let mut used = 0;
+                let mut mutated = 0;
+                let mut t = scan_s;
+                while t < bend {
+                  if tk_kind(c, t) == 2 && eq_slice(s, tk_pos(c, t), tk_len(c, t), vp, vl) {
+                    // 필드 접근 `.v`는 로컬 변수 사용이 아님
+                    let is_field = t > scan_s && tk_kind(c, t - 1) == 4 && tk_val(c, t - 1) == '.';
+                    if !is_field {
+                      used = 1;
+                      if t + 1 < bend && tk_kind(c, t + 1) == 4 {
+                        let nv = tk_val(c, t + 1);
+                        if nv == '=' || nv == ('+' * 256 + '=') || nv == ('-' * 256 + '=') || nv == ('*' * 256 + '=') || nv == ('/' * 256 + '=') {
+                          mutated = 1;
+                        } else if nv == '.' || nv == '[' {
+                          // v.f = ..., v[i] = ..., v.push(...) 등 메서드/필드/인덱스 변이 보수적 허용
+                          mutated = 1;
+                        }
+                      }
+                      if t > scan_s && tk_kind(c, t - 1) == 2 && eq_cstr(s, tk_pos(c, t - 1), tk_len(c, t - 1), "mut") {
+                        mutated = 1;
+                      }
+                    }
+                  } else if tk_kind(c, t) == 3 {
+                    // f-string 내부 `{v}` 참조 체크
+                    if lint_fstr_mentions(s, tk_pos(c, t), tk_len(c, t), vp, vl) != 0 {
+                      used = 1;
+                    }
+                  }
+                  t = t + 1;
+                }
+                if used == 0 {
+                  lint_add_warn(w, s, 1, vp, -1, -1, vp, vl);
+                } else if mut_ti >= 0 && mutated == 0 {
+                  let ms = tk_pos(c, mut_ti);
+                  let mut me = ms + 3;
+                  while me < slen && (mem_get_u8(s, me) == ' ' || mem_get_u8(s, me) == '\t') { me = me + 1; }
+                  lint_add_warn(w, s, 2, ms, ms, me, vp, vl);
+                }
+              }
+            }
+          }
+          k = k + 1;
+        }
+        i = bend + 1;
+        continue;
+      }
+    }
+    i = i + 1;
+  }
+  return mem_get_i64(w, 0);
+}
+
+// LSP codeAction 연동용: 첫 번째 자동 수정 가능 L02 (`mut `) 범위 조회
+pub fn lint_find_first_unused_mut(doc: i64, dlen: i64, out_s: i64, out_e: i64) -> i64 effects { mem } {
+  let c = ctx_new();
+  let s = cget(c, 0);
+  let mut i = 0;
+  while i < dlen && i < 1040000 { mem_set_u8(s, i, mem_get_u8(doc, i)); i = i + 1; }
+  mem_set_u8(s, i, 0);
+  cset(c, 1, i);
+  if tokenize(c) != 0 { ctx_free(c); return 0; }
+  let w = lint_tbl_new();
+  lint_analyze_ctx(c, w);
+  let n = mem_get_i64(w, 0);
+  let mut found = 0;
+  let mut k = 0;
+  while k < n {
+    if mem_get_i64(mem_get_i64(w, 1), k) == 2 {
+      let fs = mem_get_i64(mem_get_i64(w, 4), k);
+      let fe = mem_get_i64(mem_get_i64(w, 5), k);
+      if fs >= 0 && fe > fs {
+        mem_set_i64(out_s, 0, fs);
+        mem_set_i64(out_e, 0, fe);
+        found = 1;
+        break;
+      }
+    }
+    k = k + 1;
+  }
+  lint_tbl_free(w);
+  ctx_free(c);
+  return found;
+}
+
+fn lint_rule_code(code: i64) -> i64 effects { pure } {
+  if code == 1 { return "L01"; }
+  if code == 2 { return "L02"; }
+  if code == 3 { return "L03"; }
+  if code == 4 { return "L04"; }
+  return "L05";
+}
+
+fn lint_rule_msg(code: i64) -> i64 effects { pure } {
+  if code == 1 { return "unused variable (prefix with _ to silence)"; }
+  if code == 2 { return "variable does not need to be mutable"; }
+  if code == 3 { return "unreachable statement after control-flow exit"; }
+  if code == 4 { return "duplicate use import"; }
+  return "empty control-flow block";
+}
+
+// 수집된 자동 수정 삭제 범위 [fix_s..fix_e) 적용 (오프셋 오름차순 정렬 + 비중첩 보장)
+fn lint_apply_fixes(src: i64, slen: i64, w: i64, out: i64, out_cap: i64, fixed_out: i64) -> i64 effects { mem } {
+  let n = mem_get_i64(w, 0);
+  let fs_arr = mem_alloc(4096);
+  let fe_arr = mem_alloc(4096);
+  let mut ec = 0;
+  let mut i = 0;
+  while i < n && ec < 510 {
+    let fs = mem_get_i64(mem_get_i64(w, 4), i);
+    let fe = mem_get_i64(mem_get_i64(w, 5), i);
+    if fs >= 0 && fe > fs && fe <= slen {
+      mem_set_i64(fs_arr, ec, fs);
+      mem_set_i64(fe_arr, ec, fe);
+      ec = ec + 1;
+    }
+    i = i + 1;
+  }
+  // 삽입 정렬 (시작 오프셋 오름차순)
+  let mut a = 1;
+  while a < ec {
+    let ks = mem_get_i64(fs_arr, a);
+    let ke = mem_get_i64(fe_arr, a);
+    let mut b = a - 1;
+    while b >= 0 && mem_get_i64(fs_arr, b) > ks {
+      mem_set_i64(fs_arr, b + 1, mem_get_i64(fs_arr, b));
+      mem_set_i64(fe_arr, b + 1, mem_get_i64(fe_arr, b));
+      b = b - 1;
+    }
+    mem_set_i64(fs_arr, b + 1, ks);
+    mem_set_i64(fe_arr, b + 1, ke);
+    a = a + 1;
+  }
+
+  let mut op = 0;
+  let mut pos = 0;
+  let mut applied = 0;
+  i = 0;
+  while i < ec {
+    let fs = mem_get_i64(fs_arr, i);
+    let fe = mem_get_i64(fe_arr, i);
+    if fs >= pos {
+      while pos < fs && op < out_cap {
+        mem_set_u8(out, op, mem_get_u8(src, pos));
+        op = op + 1; pos = pos + 1;
+      }
+      pos = fe;
+      applied = applied + 1;
+    }
+    i = i + 1;
+  }
+  while pos < slen && op < out_cap {
+    mem_set_u8(out, op, mem_get_u8(src, pos));
+    op = op + 1; pos = pos + 1;
+  }
+  mem_set_u8(out, op, 0);
+  mem_free(fs_arr); mem_free(fe_arr);
+  mem_set_i64(fixed_out, 0, applied);
+  return op;
+}
+
+pub fn cmd_lint() -> i64 effects { io, fs_read, fs_write, mem } {
+  let mut do_fix = 0;
+  let mut json_out = 0;
+  let mut deny_warn = 0;
+  let files = mem_alloc(1024);
+  let mut fcnt = 0;
+  let arg = mem_alloc(1024);
+  let mut idx = 2;
+  while idx < 128 {
+    let al = cli_arg_copy(idx, arg, 1020);
+    if al <= 0 { break; }
+    if eq_cstr(arg, 0, al, "--fix") { do_fix = 1; }
+    else if eq_cstr(arg, 0, al, "--json") { json_out = 1; }
+    else if eq_cstr(arg, 0, al, "--deny-warnings") || eq_cstr(arg, 0, al, "--strict") { deny_warn = 1; }
+    else if mem_get_u8(arg, 0) != '-' && fcnt < 120 {
+      let fp = mem_alloc(1024);
+      cstr_copy(fp, arg);
+      mem_set_i64(files, fcnt, fp);
+      fcnt = fcnt + 1;
+    }
+    idx = idx + 1;
+  }
+  mem_free(arg);
+
+  if fcnt == 0 {
+    mem_free(files);
+    let u = mem_alloc(128);
+    let ul = b_append_cstr(u, 0, "Usage: snc lint [--fix] [--json] [--deny-warnings] <file.sn> [...]\n");
+    say_buf(u, ul);
+    mem_free(u);
+    return 2;
+  }
+
+  let c = ctx_new();
+  let obuf = mem_alloc(262144);
+  let fix_buf = mem_alloc(4194304);
+  let fix_cnt_b = mem_alloc(8);
+  let mut total_warns = 0;
+  let mut total_fixed = 0;
+  let mut err_cnt = 0;
+
+  let mut fi = 0;
+  while fi < fcnt {
+    let path = mem_get_i64(files, fi);
+    ctx_reset(c);
+    let n = fs_read_bytes(path, cget(c, 0), 4190000);
+    if n < 0 {
+      err_cnt = err_cnt + 1;
+    } else {
+      cset(c, 1, n);
+      if tokenize(c) != 0 {
+        err_cnt = err_cnt + 1;
+      } else {
+        let w = lint_tbl_new();
+        let wc = lint_analyze_ctx(c, w);
+        let mut fixed = 0;
+        if do_fix != 0 && wc > 0 {
+          mem_set_i64(fix_cnt_b, 0, 0);
+          let flen = lint_apply_fixes(cget(c, 0), n, w, fix_buf, 4190000, fix_cnt_b);
+          let ap = mem_get_i64(fix_cnt_b, 0);
+          // Fail-Closed: 구문 균형 검증 통과 시에만 파일 덮어쓰기!
+          if ap > 0 && fmt_validate(fix_buf, flen) == 0 {
+            if fs_write_bytes(path, fix_buf, flen) == flen {
+              fixed = ap;
+              total_fixed = total_fixed + ap;
+            }
+          }
+        }
+        let s = cget(c, 0);
+        let mut p = 0;
+        if json_out != 0 {
+          p = b_append_cstr(obuf, 0, "{\"file\":\"");
+          p = b_append_cstr_json(obuf, p, path);
+          p = b_append_cstr(obuf, p, "\",\"warnings\":[");
+          let mut wi = 0;
+          while wi < wc && p + 256 < 260000 {
+            let code = mem_get_i64(mem_get_i64(w, 1), wi);
+            let ln = mem_get_i64(mem_get_i64(w, 2), wi);
+            let col = mem_get_i64(mem_get_i64(w, 3), wi);
+            let fs = mem_get_i64(mem_get_i64(w, 4), wi);
+            let np = mem_get_i64(mem_get_i64(w, 6), wi);
+            let nl = mem_get_i64(mem_get_i64(w, 7), wi);
+            if wi > 0 { p = b_ch(obuf, p, ','); }
+            p = b_append_cstr(obuf, p, "{\"code\":\"");
+            p = b_append_cstr(obuf, p, lint_rule_code(code));
+            p = e_su(obuf, p, "\",\"line\":", ln);
+            p = e_su(obuf, p, ",\"col\":", col);
+            if fs >= 0 { p = b_append_cstr(obuf, p, ",\"fixable\":true"); }
+            else { p = b_append_cstr(obuf, p, ",\"fixable\":false"); }
+            p = b_append_cstr(obuf, p, ",\"symbol\":\"");
+            p = b_append_json_esc(obuf, p, s, np, nl);
+            p = b_append_cstr(obuf, p, "\",\"message\":\"");
+            p = b_append_cstr(obuf, p, lint_rule_msg(code));
+            p = b_append_cstr(obuf, p, "\"}");
+            wi = wi + 1;
+          }
+          p = e_su(obuf, p, "],\"fixed\":", fixed);
+          p = b_append_cstr(obuf, p, "}\n");
+          say_buf(obuf, p);
+        } else {
+          let mut wi = 0;
+          while wi < wc && p + 256 < 260000 {
+            let code = mem_get_i64(mem_get_i64(w, 1), wi);
+            let ln = mem_get_i64(mem_get_i64(w, 2), wi);
+            let col = mem_get_i64(mem_get_i64(w, 3), wi);
+            let np = mem_get_i64(mem_get_i64(w, 6), wi);
+            let nl = mem_get_i64(mem_get_i64(w, 7), wi);
+            p = b_append_cstr(obuf, p, path);
+            p = e_su(obuf, p, ":", ln);
+            p = e_su(obuf, p, ":", col);
+            p = b_append_cstr(obuf, p, ": warning[");
+            p = b_append_cstr(obuf, p, lint_rule_code(code));
+            p = b_append_cstr(obuf, p, "]: ");
+            p = b_append_cstr(obuf, p, lint_rule_msg(code));
+            if nl > 0 {
+              p = b_append_cstr(obuf, p, " `");
+              p = b_append_slice(obuf, p, s, np, nl);
+              p = b_ch(obuf, p, '`');
+            }
+            p = b_ch(obuf, p, '\n');
+            wi = wi + 1;
+          }
+          p = b_append_cstr(obuf, p, "[snc lint] ");
+          p = b_append_cstr(obuf, p, path);
+          p = e_su(obuf, p, " | warnings=", wc);
+          if do_fix != 0 { p = e_su(obuf, p, " | fixed=", fixed); }
+          p = b_ch(obuf, p, '\n');
+          say_buf(obuf, p);
+        }
+        total_warns = total_warns + (wc - fixed);
+        lint_tbl_free(w);
+      }
+    }
+    mem_free(path);
+    fi = fi + 1;
+  }
+
+  ctx_free(c);
+  mem_free(files);
+  mem_free(obuf);
+  mem_free(fix_buf);
+  mem_free(fix_cnt_b);
+
+  if err_cnt > 0 { return 1; }
+  if deny_warn != 0 && total_warns > 0 { return 1; }
+  return 0;
+}

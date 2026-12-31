@@ -2,6 +2,18 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [9.0.0] - 2027-01-01 (5 MiB Frontier — Full Language, SMT 2.0, Parallel CLI & Native Debug)
+
+### Added
+- Bundled `snc v9.0.0 (5 MiB Frontier)` binaries (`2.18 MiB` / `2,289,152 B` 3-Stage Fixed Point — `2.82 MiB` under the 5 MiB ceiling, `1,372 fns | smt=0 | 0 unsafe | 0 O3 fallbacks | 10/10 Strict Security Audit`):
+  - **Value Semantics & Zero-Heap Containers**: `stack_alloc` + `__ptr_cast`, multi-field value `struct`s, tagged-union value `enum`s, and value-stride `Vec<T>` / `ValOption<T>` / `ValResult<T, E>` alongside 8× expanded compiler table ceilings.
+  - **First-Class Tuples & Pattern Matching 2.0**: Multi-element tuples `(T1, T2, ...)` with `.0`/`.1` indexing, destructuring `let (a, b) = ...`, OR-patterns `A | B`, range patterns `1..=5`, match guards `if cond`, nested destructuring, and `E83` exhaustiveness checking.
+  - **Default Trait Methods, Operator Overloading & `Iterator` Protocol**: `trait` default implementations, `Add`/`Sub`/`Mul`/`Div`/`Eq`/`Ord`/`Display` overloading (`f"{obj}"`), and zero-overhead `Iterator` (`for x in iter` + `.map`/`.filter`/`.fold`/`.take`/`.sum`).
+  - **Unlimited Closure Captures (`FnMut`) & First-Class `String`/`str`**: Up to 64 captured bindings including mutable `FnMut` state, plus ergonomic `String` methods (`push`, `concat`, `slice`, `split`, `trim`, `contains`, `replace`, `len`).
+  - **Unified HIR & Multi-Arch Layout Optimization**: Expression-valued `if`/`match` + nested `f"..."`, `#[packed]` struct layout + `size_of`/`align_of`/`packed_size_of`, and x64/ARM64/WASM layout optimizations.
+  - **Parallel Multi-File CLI (`-j N`) & `b7` Function-Level SMT Cache**: Zero-shell parallel runner (Windows `CreateProcessW` / POSIX `fork+execvp` pool with deterministic output replay) and function-granular SHA-256 incremental verification (`--incremental`).
+  - **SMT 2.0, Native DWARF v5 / PDB, `snc lint` & Workspace LSP 3.0**: 128-edge 5-hop Difference Graph + Octagon sum constraints (`x + y <= c`) + automatic 2-pass loop-invariant inference + proof-guided BCE; DWARF v5 (`DW_TAG_structure_type`/`DW_OP_fbreg`) + MSF 7.0 PDB (`TPI`/`S_REGREL32`) + CodeView v2; `snc fmt` import sorting & `snc lint` (`L01`–`L05`, `--fix`, `--json`, `--deny-warnings`); LSP 3.0 `signatureHelp`, `semanticTokens/full`, 64-doc sibling workspace auto-indexer, and executable `WorkspaceEdit` Quick Fixes.
+
 ## [8.0.0] - 2026-12-31 (Final LTS — Feature Complete)
 
 ### Added

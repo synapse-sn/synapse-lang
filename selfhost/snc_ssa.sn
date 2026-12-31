@@ -560,6 +560,37 @@ pub fn ssa_check_var_sroa_safe(c: i64, bt: i64, vp: i64, vl: i64) -> i64 effects
   return 1;
 }
 
+// 함수 본문에서 특정 로컬 enum 변수가 탈출하는지(호출 인자/반환/메서드/단독 참조) 정밀 스캔 -> 0-힙 Enum SROA
+pub fn ssa_check_enum_sroa_safe(c: i64, bt: i64, vp: i64, vl: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let mut ti = bt;
+  if tk_kind(c, ti) != 4 || tk_val(c, ti) != '{' { return 0; }
+  let mut depth = 0;
+  let mut started = 0;
+  let op_col2 = ':' * 256 + ':';
+  while tk_kind(c, ti) != 5 {
+    let k = tk_kind(c, ti);
+    let v = tk_val(c, ti);
+    if k == 4 && v == '{' { depth = depth + 1; started = 1; }
+    else if k == 4 && v == '}' {
+      depth = depth - 1;
+      if started != 0 && depth <= 0 { return 1; }
+    } else if k == 2 && eq_slice(s, tk_pos(c, ti), tk_len(c, ti), vp, vl) {
+      let pk = tk_kind(c, ti - 1);
+      let prev_dot = pk == 4 && tk_val(c, ti - 1) == '.';
+      let next_colon = tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == ':';
+      if !prev_dot && !next_colon {
+        let is_decl = (pk == 2 && (eq_cstr(s, tk_pos(c, ti - 1), tk_len(c, ti - 1), "let") || eq_cstr(s, tk_pos(c, ti - 1), tk_len(c, ti - 1), "mut")));
+        let is_match_scr = (pk == 2 && eq_cstr(s, tk_pos(c, ti - 1), tk_len(c, ti - 1), "match") && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '{');
+        let is_enum_assign = (tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '=' && tk_kind(c, ti + 2) == 2 && tk_kind(c, ti + 3) == 4 && tk_val(c, ti + 3) == op_col2);
+        if !is_decl && !is_match_scr && !is_enum_assign { return 0; }
+      }
+    }
+    ti = ti + 1;
+  }
+  return 1;
+}
+
 // ===================== 적격성 사전 스캔 (안전 폴백 보장) =====================
 
 pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64, ret_ty: i64, ret_sec: i64) -> i64 effects { mem } {
@@ -569,7 +600,7 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
   let mut pi = 0;
   while pi < pidx {
     let pt = mem_get_i64(p_ty_arr, pi);
-    if pt != 0 && pt != 1 && pt < 100 { return 0; }
+    if pt != 0 && pt != 1 && pt != 3 && pt < 100 { return 0; }
     if mem_get_i64(p_sec_arr, pi) != 0 { return 0; }
     pi = pi + 1;
   }
@@ -619,7 +650,7 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
           // 15=mem_get_i64, 16=mem_set_i64, 26=sys_time_ms, 34=mem_free,
           // 35=f64_from_i64, 36=f64_to_i64, 37=f64_sqrt, 38..43=f64_add..eq,
           // 54=f32_from_f64, 55=f32_to_f64, 75=mem_get_f32, 76=mem_set_f32, 86=f64_fma
-          let mut ok_b = (bid >= 1 && bid <= 25) || bid == 26 || bid == 27 || bid == 28 || (bid >= 34 && bid <= 44) || bid == 54 || bid == 55 || bid == 57 || bid == 63 || bid == 64 || bid == 75 || bid == 76 || bid == 86 || bid == 90 || bid == 91 || bid == 98 || bid == 103 || bid == 104 || bid == 105 || (bid >= 110 && bid <= 115);
+          let mut ok_b = (bid >= 1 && bid <= 25) || bid == 26 || bid == 27 || bid == 28 || (bid >= 34 && bid <= 44) || bid == 54 || bid == 55 || bid == 57 || bid == 63 || bid == 64 || bid == 75 || bid == 76 || bid == 86 || bid == 90 || bid == 91 || bid == 98 || bid == 103 || bid == 104 || bid == 105 || (bid >= 110 && bid <= 117);
           if cget(c, 214) == 1 && (bid == 86 || bid == 103) { ok_b = 0; }
           if is_a64 && ((bid >= 29 && bid <= 33) || (bid >= 45 && bid <= 53) || (bid >= 58 && bid <= 61) || (bid >= 70 && bid <= 74) || bid == 87 || bid == 88 || bid == 89 || (bid >= 92 && bid <= 97) || (bid >= 99 && bid <= 102) || bid == bid_simd_i8_dot()) { ok_b = 1; }
           if !ok_b { return 0; }
@@ -1262,6 +1293,25 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
     expect_sym(c, ')');
     return ssa_emit_const_i(sc, 0);
   }
+  if bid == 116 { // stack_alloc(const_bytes): 0-힙 스택 프레임 슬롯 직접 할당 (OP_STACK_ALLOC=54)
+    let mut sz_sa = 8;
+    if cur_k(c) == 1 { sz_sa = cur_v(c); adv(c); }
+    else { return ssa_fail(sc, 108); }
+    expect_sym(c, ')');
+    if sz_sa < 8 { sz_sa = 8; }
+    if sz_sa > 4096 { sz_sa = 4096; }
+    let nq_sa = shr(sz_sa + 7, 3);
+    return ssa_emit(sc, 54, 0, 0, 0, 0, nq_sa);
+  }
+  if bid == 117 { // __ptr_cast(TypeName, expr): 0-명령어 정적 타입 포인터 재해석
+    let cty_pc = parse_type_code(c);
+    expect_sym(c, ',');
+    let ev_pc = ssa_lower_expr(sc);
+    expect_sym(c, ')');
+    if cty_pc >= 100 && cty_pc < 200 { mem_set_i64(sc, 80, cty_pc - 100); }
+    else if cty_pc >= 200 { mem_set_i64(sc, 80, 1000 + (cty_pc - 200)); }
+    return ev_pc;
+  }
   return ssa_fail(sc, 108);
 }
 
@@ -1679,26 +1729,43 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         }
         expect_sym(c, ')');
         if argc != mem_get_i64(cget(c, 57), mfidx) { mem_free(avals); return ssa_fail(sc, 111); }
-        let inl_res = ssa_try_inline_call(sc, mfidx, avals, argc);
-        if inl_res >= 0 { mem_free(avals); return inl_res; }
-        mem_set_i64(sc, 41, 1);
-        let cs = mem_get_i64(sc, 32);
-        if cs + argc >= 32700 { mem_free(avals); return ssa_fail(sc, 107); }
-        let pool = mem_get_i64(sc, 31);
-        let mut ai = 0;
-        while ai < argc { mem_set_i64(pool, cs + ai, mem_get_i64(avals, ai)); ai = ai + 1; }
-        mem_set_i64(sc, 32, cs + argc);
-        mem_free(avals);
-        if argc > mem_get_i64(sc, 62) { mem_set_i64(sc, 62, argc); }
-        let flbl = mem_get_i64(cget(c, 22), mfidx);
         let rty = mem_get_i64(cget(c, 91), mfidx);
-        let mut ssa_rty = 0;
-        if rty == 1 { ssa_rty = 1; }
-        let cid = ssa_emit(sc, 50, ssa_rty, flbl, cs, argc, mfidx);
-        if mem_get_i64(cget(c, 60), mfidx) == 1 { mem_set_i64(mem_get_i64(sc, 9), cid, 8); }
-        if rty >= 100 && rty < 200 { mem_set_i64(sc, 80, rty - 100); }
-      else if rty >= 200 { mem_set_i64(sc, 80, 1000 + (rty - 200)); }
-        return cid;
+        let inl_res = ssa_try_inline_call(sc, mfidx, avals, argc);
+        let mut cur_mval = inl_res;
+        if inl_res >= 0 {
+          mem_free(avals);
+        } else {
+          mem_set_i64(sc, 41, 1);
+          let cs = mem_get_i64(sc, 32);
+          if cs + argc >= 32700 { mem_free(avals); return ssa_fail(sc, 107); }
+          let pool = mem_get_i64(sc, 31);
+          let mut ai = 0;
+          while ai < argc { mem_set_i64(pool, cs + ai, mem_get_i64(avals, ai)); ai = ai + 1; }
+          mem_set_i64(sc, 32, cs + argc);
+          mem_free(avals);
+          if argc > mem_get_i64(sc, 62) { mem_set_i64(sc, 62, argc); }
+          let flbl = mem_get_i64(cget(c, 22), mfidx);
+          let mut ssa_rty = 0;
+          if rty == 1 { ssa_rty = 1; }
+          cur_mval = ssa_emit(sc, 50, ssa_rty, flbl, cs, argc, mfidx);
+          if mem_get_i64(cget(c, 60), mfidx) == 1 { mem_set_i64(mem_get_i64(sc, 9), cur_mval, 8); }
+        }
+        let mut cur_rty = rty;
+        while is_sym(c, '.') && cur_rty >= 100 && cur_rty < 200 {
+          adv(c);
+          let cfp = cur_p(c); let cfl = cur_l(c); adv(c);
+          let csid = cur_rty - 100;
+          let cfidx = find_struct_field(c, csid, cfp, cfl);
+          if cfidx < 0 { return ssa_fail(sc, 113); }
+          let cfty = struct_field_ty(c, csid, cfidx);
+          let mut ssa_cfty = 0;
+          if cfty == 1 { ssa_cfty = 1; }
+          cur_mval = ssa_emit(sc, 46, ssa_cfty, cur_mval, 0, 0, cfidx * 8);
+          cur_rty = cfty;
+        }
+        if cur_rty >= 100 && cur_rty < 200 { mem_set_i64(sc, 80, cur_rty - 100); }
+        else if cur_rty >= 200 { mem_set_i64(sc, 80, 1000 + (cur_rty - 200)); }
+        return cur_mval;
       }
       if vty >= 100 && vty < 200 {
         // SROA 스칼라 필드 직결 읽기 (메모리 접근 0회!)
@@ -1716,18 +1783,27 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         let mut rty_f = 0;
         if fty == 1 { rty_f = 1; }
         let ptr = ssa_read_var(sc, mem_get_i64(sc, 18), vid);
-        return ssa_emit(sc, 46, rty_f, ptr, 0, 0, fidx * 8);
+        let fv_res = ssa_emit(sc, 46, rty_f, ptr, 0, 0, fidx * 8);
+        if fty >= 100 && fty < 200 { mem_set_i64(sc, 80, fty - 100); }
+        else if fty >= 200 { mem_set_i64(sc, 80, 1000 + (fty - 200)); }
+        return fv_res;
       }
       return ssa_fail(sc, 114);
     }
     if vty >= 100 { return ssa_fail(sc, 115); }
     let mut cur_v_id = ssa_read_var(sc, mem_get_i64(sc, 18), vid);
+    let mut did_idx = 0;
     // v5.0 배열 인덱싱 읽기 `arr[idx]` (다차원 `a[i][j]` 포함) SSA-O3 지원
     while is_sym(c, '[') {
+      did_idx = 1;
       adv(c);
       let idx_v = ssa_lower_expr(sc);
       expect_sym(c, ']');
       cur_v_id = ssa_emit(sc, 40, 0, cur_v_id, idx_v, 0, 0);
+    }
+    if did_idx == 0 {
+      let hsid_v = mem_get_i64(mem_get_i64(sc, 67), vid);
+      if hsid_v >= 0 { mem_set_i64(sc, 80, hsid_v); }
     }
     return cur_v_id;
   }
@@ -2035,6 +2111,70 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
         }
       }
     }
+    // v9.0 비탈출 Enum SROA 감지: `let [mut] v = Enum::Variant(...);` -> 0-힙 순수 스칼라 SSA 레지스터 분해!
+    if is_own == 0 && cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == (':' * 256 + ':') {
+      let eid_sr = find_enum_idx(c, cur_p(c), cur_l(c));
+      if eid_sr >= 0 && enum_is_boxed(c, eid_sr) != 0 && ssa_check_enum_sroa_safe(c, fn_bt, np, nl) != 0 {
+        let ev_s = mem_get_i64(cget(c, 104), eid_sr);
+        let ev_c = mem_get_i64(cget(c, 105), eid_sr);
+        let mut max_ar = 0;
+        let mut evi = 0;
+        while evi < ev_c {
+          let ar_k = mem_get_i64(cget(c, 109), ev_s + evi);
+          if ar_k > max_ar { max_ar = ar_k; }
+          evi = evi + 1;
+        }
+        if max_ar > 0 && max_ar <= 8 {
+          adv(c); adv(c); // Enum '::'
+          let vnp_sr = cur_p(c); let vnl_sr = cur_l(c); adv(c);
+          let vidx_sr = find_enum_variant(c, eid_sr, vnp_sr, vnl_sr);
+          if vidx_sr < 0 { fail_err(c, 40); return ssa_fail(sc, 110); }
+          let varity_sr = enum_variant_arity(c, eid_sr, vidx_sr);
+          let pvals_sr = mem_alloc(64);
+          let mut vc_sr = 0;
+          if varity_sr > 0 {
+            expect_sym(c, '(');
+            while vc_sr < varity_sr && vc_sr < 8 {
+              if vc_sr > 0 { expect_sym(c, ','); }
+              mem_set_i64(pvals_sr, vc_sr, ssa_lower_expr(sc));
+              vc_sr = vc_sr + 1;
+            }
+            expect_sym(c, ')');
+          }
+          expect_sym(c, ';');
+          let vid_e = ssa_add_var(sc, np, nl, 200 + eid_sr);
+          mem_set_i64(mem_get_i64(sc, 90), vid_e, is_mut);
+          let ebase = mem_get_i64(sc, 19);
+          mem_set_i64(mem_get_i64(sc, 23), vid_e, ebase);
+          mem_set_i64(mem_get_i64(sc, 24), vid_e, max_ar);
+          // sub-vars: [0]=tag(i64), [1..max_ar]=i64 payloads, [1+max_ar..2*max_ar]=f64 payloads
+          let cur_bb_sr = mem_get_i64(sc, 18);
+          let tv_e = ssa_add_var(sc, 0, -1, 0);
+          ssa_write_var(sc, cur_bb_sr, tv_e, ssa_emit_const_i(sc, vidx_sr));
+          let mut si_e = 0;
+          while si_e < max_ar {
+            let sv_i = ssa_add_var(sc, 0, -1, 0);
+            ssa_write_var(sc, cur_bb_sr, sv_i, ssa_emit_const_i(sc, 0));
+            si_e = si_e + 1;
+          }
+          si_e = 0;
+          while si_e < max_ar {
+            let sv_f = ssa_add_var(sc, 0, -1, 1);
+            ssa_write_var(sc, cur_bb_sr, sv_f, ssa_emit_const_f(sc, 0));
+            si_e = si_e + 1;
+          }
+          let mut kv_sr = 0;
+          while kv_sr < vc_sr {
+            let pty_sr = enum_variant_pty(c, eid_sr, vidx_sr, kv_sr);
+            if pty_sr == 1 { ssa_write_var(sc, cur_bb_sr, ebase + 1 + max_ar + kv_sr, mem_get_i64(pvals_sr, kv_sr)); }
+            else { ssa_write_var(sc, cur_bb_sr, ebase + 1 + kv_sr, mem_get_i64(pvals_sr, kv_sr)); }
+            kv_sr = kv_sr + 1;
+          }
+          mem_free(pvals_sr);
+          return 0;
+        }
+      }
+    }
     // v8.0 커스텀 Drop 구현 struct 감지 (SSA에서 NULL 가드 후 Drop::drop 직접 호출)
     let mut own_sid = -1;
     let mut own_dlbl = -1;
@@ -2094,10 +2234,23 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     ssa_emit(sc, 62, ssa_val_ty(sc, rv), rv, 0, 0, 0);
     return 0;
   }
-  // 2.5) match expr { pat => body, ... } (v5.1 SSA-O3 + ARM64 네이티브 지원 + Enum 완전성 E83)
+  // 2.5) match expr { pat => body, ... } (v5.1 SSA-O3 + ARM64 네이티브 지원 + v9.0 Enum SROA + E83)
   if is_kw(c, "match") {
     adv(c);
-    let scr = ssa_lower_expr(sc);
+    let mut sroa_evid = -1;
+    let mut sroa_ebase = -1;
+    let mut sroa_emax = 0;
+    if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '{' {
+      let cand_ev = ssa_find_var(sc, cur_p(c), cur_l(c));
+      if cand_ev >= 0 && mem_get_i64(mem_get_i64(sc, 22), cand_ev) >= 200 {
+        sroa_evid = cand_ev;
+        sroa_ebase = mem_get_i64(mem_get_i64(sc, 23), cand_ev);
+        sroa_emax = mem_get_i64(mem_get_i64(sc, 24), cand_ev);
+        adv(c);
+      }
+    }
+    let mut scr = -1;
+    if sroa_evid < 0 { scr = ssa_lower_expr(sc); }
     let op_fat = '=' * 256 + '>';
     let op_col2 = ':' * 256 + ':';
     let cur_b = mem_get_i64(sc, 18);
@@ -2148,7 +2301,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
         if vidx >= 0 && vidx < 63 { matched_mask = bit_or(matched_mask, shl(1, vidx)); }
         let boxed = enum_is_boxed(c, eid);
         let mut tag_v = scr;
-        if boxed != 0 { tag_v = ssa_emit(sc, 46, 0, scr, 0, 0, 0); }
+        if sroa_evid >= 0 { tag_v = ssa_read_var(sc, mem_get_i64(sc, 18), sroa_ebase); }
+        else if boxed != 0 { tag_v = ssa_emit(sc, 46, 0, scr, 0, 0, 0); }
         let vc_i = ssa_emit_const_i(sc, vidx);
         let cond = ssa_emit(sc, 30, 0, tag_v, vc_i, 0x4, 0);
         let arm_bb = ssa_new_bb(sc, d, lh);
@@ -2164,8 +2318,16 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
           while !is_sym(c, ')') && cur_k(c) != 5 {
             let bp = cur_p(c); let bl = cur_l(c); adv(c);
             let bty = enum_variant_pty(c, eid, vidx, bi);
-            let bvid = ssa_add_var(sc, bp, bl, bty);
-            let pv_load = ssa_emit(sc, 46, bty, scr, 0, 0, (bi + 1) * 8);
+            let mut ssa_bty = 0;
+            if bty == 1 { ssa_bty = 1; }
+            let bvid = ssa_add_var(sc, bp, bl, ssa_bty);
+            let mut pv_load = -1;
+            if sroa_evid >= 0 {
+              if ssa_bty == 1 { pv_load = ssa_read_var(sc, arm_bb, sroa_ebase + 1 + sroa_emax + bi); }
+              else { pv_load = ssa_read_var(sc, arm_bb, sroa_ebase + 1 + bi); }
+            } else {
+              pv_load = ssa_emit(sc, 46, ssa_bty, scr, 0, 0, (bi + 1) * 8);
+            }
             ssa_write_var(sc, arm_bb, bvid, pv_load);
             bi = bi + 1;
             if is_sym(c, ',') { adv(c); }
@@ -2433,6 +2595,41 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
           if is_sym(c, ',') { adv(c); }
         }
         expect_sym(c, '}'); expect_sym(c, ';');
+        return 0;
+      }
+      if vty >= 200 {
+        // v9.0 SROA 전체 enum 재대입 (`v = Enum::Variant(a0, ...);`)
+        let eid_ra = vty - 200;
+        let ebase_ra = mem_get_i64(mem_get_i64(sc, 23), vid);
+        let emax_ra = mem_get_i64(mem_get_i64(sc, 24), vid);
+        if find_enum_idx(c, cur_p(c), cur_l(c)) != eid_ra { return ssa_fail(sc, 124); }
+        adv(c); expect_sym(c, ':' * 256 + ':');
+        let vnp_ra = cur_p(c); let vnl_ra = cur_l(c); adv(c);
+        let vidx_ra = find_enum_variant(c, eid_ra, vnp_ra, vnl_ra);
+        if vidx_ra < 0 { fail_err(c, 40); return ssa_fail(sc, 124); }
+        let varity_ra = enum_variant_arity(c, eid_ra, vidx_ra);
+        let pvals_ra = mem_alloc(64);
+        let mut vc_ra = 0;
+        if varity_ra > 0 {
+          expect_sym(c, '(');
+          while vc_ra < varity_ra && vc_ra < 8 {
+            if vc_ra > 0 { expect_sym(c, ','); }
+            mem_set_i64(pvals_ra, vc_ra, ssa_lower_expr(sc));
+            vc_ra = vc_ra + 1;
+          }
+          expect_sym(c, ')');
+        }
+        expect_sym(c, ';');
+        let cur_bb_ra = mem_get_i64(sc, 18);
+        ssa_write_var(sc, cur_bb_ra, ebase_ra, ssa_emit_const_i(sc, vidx_ra));
+        let mut kv_ra = 0;
+        while kv_ra < vc_ra {
+          let pty_ra = enum_variant_pty(c, eid_ra, vidx_ra, kv_ra);
+          if pty_ra == 1 { ssa_write_var(sc, cur_bb_ra, ebase_ra + 1 + emax_ra + kv_ra, mem_get_i64(pvals_ra, kv_ra)); }
+          else { ssa_write_var(sc, cur_bb_ra, ebase_ra + 1 + kv_ra, mem_get_i64(pvals_ra, kv_ra)); }
+          kv_ra = kv_ra + 1;
+        }
+        mem_free(pvals_ra);
         return 0;
       }
       let rhs = ssa_lower_expr(sc);

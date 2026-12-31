@@ -113,7 +113,10 @@ jobs:
             'v7_0_c1_generics_v2_test.sn','v7_0_c1_lifetimes_test.sn','v7_0_c1_traits_dyn_test.sn',
             'v7_0_c2_audio_stream_test.sn','v7_0_c2_gui_svg_test.sn',
             'v8_0_arm64_own_raii_test.sn','v8_0_https_posix_test.sn','v8_0_fstring_iflet_test.sn',
-            'v8_0_generic_collections_test.sn','v8_0_fmt_test.sn','v8_0_container_test.sn'
+            'v8_0_generic_collections_test.sn','v8_0_fmt_test.sn','v8_0_container_test.sn',
+            'v9_0_value_enum_vec_struct_test.sn','v9_0_pattern2_tuple_test.sn','v9_0_iter_trait_ops_test.sn',
+            'v9_0_closure_fnmut_str_test.sn','v9_0_hir_nested_combo_test.sn','v9_0_layout_opt_test.sn',
+            'v9_0_smt2_auto_bce_test.sn','v9_0_debug_dwarf_pdb_test.sn'
           )
           foreach ($t in $vmRun) {
             Write-Host "VM Integration Testing $t..."
@@ -127,7 +130,8 @@ jobs:
             'snn_mx_moe_test.sn','algebra_spectrum_test.sn','snn_stream_anomaly_test.sn',
             'security_hardening_p1_p4_test.sn','gap_completion_test.sn',
             'p0_v1_5_1_regression_test.sn','snn_std_test.sn','v1_3_regression_test.sn',
-            'v1_7_0_parity_test.sn','v2_2_0_ssa_opt_test.sn','v2_4_0_autovec_slab_test.sn'
+            'v1_7_0_parity_test.sn','v2_2_0_ssa_opt_test.sn','v2_4_0_autovec_slab_test.sn',
+            'v9_0_inc_par_test.sn'
           )
           foreach ($t in $vmUnit) {
             Write-Host "VM Unit Testing $t..."
@@ -238,6 +242,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed snc box run native Job Object" }
           .\build\snc3.exe box run --strict-isolate --no-net tests\v8_0_fmt_test.sn | Out-Null
           if ($LASTEXITCODE -ne 125) { throw "Expected fail-closed 125 on Windows --strict-isolate --no-net, got $LASTEXITCODE" }
+          # v9.0.0 CLI checks: snc lint, -j parallel check/test, b7 incremental verify, DWARF5/PDB --debug
+          .\build\snc3.exe lint tests\v9_0_debug_dwarf_pdb_test.sn --deny-warnings
+          if ($LASTEXITCODE -ne 0) { throw "Failed snc lint --deny-warnings" }
+          .\build\snc3.exe check -j 4 tests\v9_0_inc_par_test.sn tests\v9_0_smt2_auto_bce_test.sn tests\v9_0_layout_opt_test.sn tests\v9_0_debug_dwarf_pdb_test.sn
+          if ($LASTEXITCODE -ne 0) { throw "Failed snc check -j 4" }
+          .\build\snc3.exe test -j 2 tests\v9_0_inc_par_test.sn --no-cache
+          if ($LASTEXITCODE -ne 0) { throw "Failed snc test -j 2" }
+          .\build\snc3.exe verify tests\v9_0_inc_par_test.sn --incremental
+          if ($LASTEXITCODE -ne 0) { throw "Failed snc verify --incremental (cold)" }
+          .\build\snc3.exe verify tests\v9_0_inc_par_test.sn --incremental
+          if ($LASTEXITCODE -ne 0) { throw "Failed snc verify --incremental (warm b7)" }
+          .\build\snc3.exe verify tests\v9_0_smt2_auto_bce_test.sn --strict
+          if ($LASTEXITCODE -ne 0) { throw "Failed SMT 2.0 auto-invariant verify" }
+          .\build\snc3.exe build tests\v9_0_debug_dwarf_pdb_test.sn --debug -o build\v90_dbg_ci.exe
+          if ($LASTEXITCODE -ne 0) { throw "Failed snc build --debug" }
+          foreach ($ext in @('.dwarf','.pdb','.cv.json','.sndbg.json')) {
+            if (-not (Test-Path "build\v90_dbg_ci.exe$ext")) { throw "Missing debug artifact: build\v90_dbg_ci.exe$ext" }
+          }
           Write-Host "VM_PROD_AND_SANDBOX_SUITE_PASSED=True"
           exit 0
       - name: "Rust Reference Micro-TCB Workspace Tests, Dual-Verifier CI & WASM Playground Build"
@@ -252,7 +274,7 @@ jobs:
           rustup target add wasm32-unknown-unknown
           cargo build -p sn-playground-wasm --target wasm32-unknown-unknown --release
           if ($LASTEXITCODE -ne 0) { throw "wasm32 build failed" }
-      - name: "Monotonic Quality Ratchet Gate (Size <= 2.18MB, 0 Fallbacks, 0-VEX SSE2, WASM Cap)"
+      - name: "Monotonic Quality Ratchet Gate (Size <= 5 MiB, 0 Fallbacks, 0-VEX SSE2, WASM Cap)"
         shell: pwsh
         run: python scripts\ratchet_gate.py --snc build\snc3.exe --wasm target\wasm32-unknown-unknown\release\sn_playground_wasm.wasm
       - name: "Differential Fuzzing (5-Mode -O0 vs -O1 vs avx2 vs sse2 vs --vm)"
@@ -300,6 +322,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed v80_fstr_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\v8_0_generic_collections_test.sn --target arm64-linux --release -o build\v80_col_arm64.elf
           if ($LASTEXITCODE -ne 0) { throw "Failed v80_col_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_value_enum_vec_struct_test.sn --target arm64-linux --release -o build\v90_val_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_val_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_pattern2_tuple_test.sn --target arm64-linux --release -o build\v90_pat_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_pat_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_iter_trait_ops_test.sn --target arm64-linux --release -o build\v90_iter_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_iter_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_hir_nested_combo_test.sn --target arm64-linux --release -o build\v90_hir_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_hir_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_layout_opt_test.sn --target arm64-linux --release -o build\v90_lay_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_lay_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_smt2_auto_bce_test.sn --target arm64-linux --release -o build\v90_smt2_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_smt2_arm64.elf cross-compile" }
+          .\build\snc3.exe build tests\v9_0_debug_dwarf_pdb_test.sn --target arm64-linux --release -o build\v90_dbg_arm64.elf
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_dbg_arm64.elf cross-compile" }
           .\build\snc3.exe build tests\v5_1_arm64_test.sn --target arm64-macos --release -o build\hello_arm64.macho
           if ($LASTEXITCODE -ne 0) { throw "Failed hello_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\v5_3_0_prod_hardening_test.sn --target arm64-macos --release -o build\v530_arm64.macho
@@ -330,6 +366,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Failed v80_fstr_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\v8_0_generic_collections_test.sn --target arm64-macos --release -o build\v80_col_arm64.macho
           if ($LASTEXITCODE -ne 0) { throw "Failed v80_col_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_value_enum_vec_struct_test.sn --target arm64-macos --release -o build\v90_val_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_val_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_pattern2_tuple_test.sn --target arm64-macos --release -o build\v90_pat_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_pat_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_iter_trait_ops_test.sn --target arm64-macos --release -o build\v90_iter_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_iter_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_hir_nested_combo_test.sn --target arm64-macos --release -o build\v90_hir_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_hir_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_layout_opt_test.sn --target arm64-macos --release -o build\v90_lay_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_lay_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_smt2_auto_bce_test.sn --target arm64-macos --release -o build\v90_smt2_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_smt2_arm64.macho cross-compile" }
+          .\build\snc3.exe build tests\v9_0_debug_dwarf_pdb_test.sn --target arm64-macos --release -o build\v90_dbg_arm64.macho
+          if ($LASTEXITCODE -ne 0) { throw "Failed v90_dbg_arm64.macho cross-compile" }
           .\build\snc3.exe build tests\own_island_ga_closure_test.sn --target wasm -o build\island.wasm
           if ($LASTEXITCODE -ne 0) { throw "Failed island.wasm cross-compile" }
           .\build\snc3.exe build tests\v6_2_wasm_simd_ctfe_test.sn --target wasm --release -o build\v62_simd.wasm
@@ -361,6 +411,13 @@ jobs:
             build/v80_own_arm64.elf
             build/v80_fstr_arm64.elf
             build/v80_col_arm64.elf
+            build/v90_val_arm64.elf
+            build/v90_pat_arm64.elf
+            build/v90_iter_arm64.elf
+            build/v90_hir_arm64.elf
+            build/v90_lay_arm64.elf
+            build/v90_smt2_arm64.elf
+            build/v90_dbg_arm64.elf
             build/hello_arm64.macho
             build/v530_arm64.macho
             build/island_arm64.macho
@@ -376,6 +433,13 @@ jobs:
             build/v80_own_arm64.macho
             build/v80_fstr_arm64.macho
             build/v80_col_arm64.macho
+            build/v90_val_arm64.macho
+            build/v90_pat_arm64.macho
+            build/v90_iter_arm64.macho
+            build/v90_hir_arm64.macho
+            build/v90_lay_arm64.macho
+            build/v90_smt2_arm64.macho
+            build/v90_dbg_arm64.macho
             build/island.wasm
             build/v62_simd.wasm
             build/v62_ctfe.wasm
@@ -396,7 +460,7 @@ jobs:
       - name: Verify Native Linux snc Self-Hosting & ELF64 x86-64 / ARM64 QEMU
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user file
-          chmod +x cross/snc-linux-x86_64 cross/snc-linux-aarch64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/slp_arm64.elf cross/eff_arm64.elf cross/ctfe_arm64.elf cross/simd_arm64.elf cross/rt_arm64.elf cross/v70_traits_arm64.elf cross/v70_gui_arm64.elf cross/v80_own_arm64.elf cross/v80_fstr_arm64.elf cross/v80_col_arm64.elf
+          chmod +x cross/snc-linux-x86_64 cross/snc-linux-aarch64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/slp_arm64.elf cross/eff_arm64.elf cross/ctfe_arm64.elf cross/simd_arm64.elf cross/rt_arm64.elf cross/v70_traits_arm64.elf cross/v70_gui_arm64.elf cross/v80_own_arm64.elf cross/v80_fstr_arm64.elf cross/v80_col_arm64.elf cross/v90_val_arm64.elf cross/v90_pat_arm64.elf cross/v90_iter_arm64.elf cross/v90_hir_arm64.elf cross/v90_lay_arm64.elf cross/v90_smt2_arm64.elf cross/v90_dbg_arm64.elf
           file cross/snc-linux-x86_64 cross/snc-linux-aarch64 cross/hello_x64.elf cross/hello_arm64.elf cross/v530_arm64.elf cross/island_arm64.elf cross/v410_arm64.elf cross/p2_bigframe_arm64.elf cross/rt_arm64.elf
           readelf -h cross/hello_arm64.elf | grep -E "AArch64|Entry point"
           ./cross/snc-linux-x86_64 --version
@@ -424,6 +488,16 @@ jobs:
           ./cross/snc-linux-x86_64 run tests/v8_0_fstring_iflet_test.sn --release
           ./cross/snc-linux-x86_64 run tests/v8_0_generic_collections_test.sn --release
           ./cross/snc-linux-x86_64 run tests/v8_0_fmt_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_value_enum_vec_struct_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_pattern2_tuple_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_iter_trait_ops_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_closure_fnmut_str_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_hir_nested_combo_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_layout_opt_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_smt2_auto_bce_test.sn --release
+          ./cross/snc-linux-x86_64 run tests/v9_0_debug_dwarf_pdb_test.sn --release
+          ./cross/snc-linux-x86_64 test -j 2 tests/v9_0_inc_par_test.sn --no-cache
+          ./cross/snc-linux-x86_64 lint tests/v9_0_debug_dwarf_pdb_test.sn --deny-warnings
           ./cross/snc-linux-x86_64 fmt --check tests/v8_0_fmt_test.sn
           ./cross/snc-linux-x86_64 box check --json
           ./cross/snc-linux-x86_64 box run --vm --leak-fail tests/v8_0_fmt_test.sn
@@ -458,6 +532,13 @@ jobs:
           qemu-aarch64 ./cross/v80_own_arm64.elf
           qemu-aarch64 ./cross/v80_fstr_arm64.elf
           qemu-aarch64 ./cross/v80_col_arm64.elf
+          qemu-aarch64 ./cross/v90_val_arm64.elf
+          qemu-aarch64 ./cross/v90_pat_arm64.elf
+          qemu-aarch64 ./cross/v90_iter_arm64.elf
+          qemu-aarch64 ./cross/v90_hir_arm64.elf
+          qemu-aarch64 ./cross/v90_lay_arm64.elf
+          qemu-aarch64 ./cross/v90_smt2_arm64.elf
+          qemu-aarch64 ./cross/v90_dbg_arm64.elf
           rm -rf _sn_a64_rt_tmp
           qemu-aarch64 ./cross/snc-linux-aarch64 --version
           test "$(qemu-aarch64 ./cross/snc-linux-aarch64 eval '21 * 2')" = "42"
@@ -490,7 +571,7 @@ jobs:
           codesign -dvv cross/hello_arm64.macho
           codesign --verify --strict --verbose=4 cross/hello_arm64.macho
           codesign --verify --strict --verbose=4 cross/snc-darwin-aarch64
-          for bin in hello_arm64 v530_arm64 island_arm64 v410_arm64 p2_bigframe_arm64 slp_arm64 eff_arm64 ctfe_arm64 simd_arm64 rt_arm64 v70_traits_arm64 v70_gui_arm64 v80_own_arm64 v80_fstr_arm64 v80_col_arm64; do
+          for bin in hello_arm64 v530_arm64 island_arm64 v410_arm64 p2_bigframe_arm64 slp_arm64 eff_arm64 ctfe_arm64 simd_arm64 rt_arm64 v70_traits_arm64 v70_gui_arm64 v80_own_arm64 v80_fstr_arm64 v80_col_arm64 v90_val_arm64 v90_pat_arm64 v90_iter_arm64 v90_hir_arm64 v90_lay_arm64 v90_smt2_arm64 v90_dbg_arm64; do
             echo "=== Native Apple Silicon Test: ${bin}.macho ==="
             codesign --verify --strict "cross/${bin}.macho"
             "./cross/${bin}.macho"
@@ -508,6 +589,14 @@ jobs:
           ./cross/snc-darwin-aarch64 run tests/v8_0_arm64_own_raii_test.sn --release
           ./cross/snc-darwin-aarch64 run tests/v8_0_fstring_iflet_test.sn --release
           ./cross/snc-darwin-aarch64 run tests/v8_0_generic_collections_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_value_enum_vec_struct_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_pattern2_tuple_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_iter_trait_ops_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_hir_nested_combo_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_layout_opt_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_smt2_auto_bce_test.sn --release
+          ./cross/snc-darwin-aarch64 run tests/v9_0_debug_dwarf_pdb_test.sn --release
+          ./cross/snc-darwin-aarch64 lint tests/v9_0_debug_dwarf_pdb_test.sn --deny-warnings
           ./cross/snc-darwin-aarch64 fmt --check tests/v8_0_fmt_test.sn
           ./cross/snc-darwin-aarch64 box check --json
           ./cross/snc-darwin-aarch64 box run --vm --leak-fail tests/v8_0_fmt_test.sn

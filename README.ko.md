@@ -1,13 +1,13 @@
-﻿# ⚡ Synapse Lang (`snc`) v8.0.0 Final LTS
+﻿# ⚡ Synapse Lang (`snc`) v9.0.0 (5 MiB Frontier)
 
-> **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `OWN-ISLAND 5계층 하이브리드 메모리`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `공식 포매터(snc fmt) & 초경량 네이티브 컨테이너(snc box)`, `48kHz 뉴로모픽 SNN 오디오 DSP`, `Zero-WebView HTML/CSS UI`, `#[cfg(vm|aot)]` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `값 타입 Struct/Enum/Vec<T> · 패턴 매칭 2.0 · 1급 튜플`, `트레이트 기본 메서드 · 연산자 오버로딩 · Iterator`, `64-캡처 FnMut · 1급 String`, `0-Shell -j 병렬 실행 · b7 함수 단위 캐시`, `SMT 2.0 옥타곤 · 자동 루프 불변식`, `네이티브 DWARF v5 / MSF 7.0 PDB`, `snc fmt / lint / box · 워크스페이스 LSP 3.0` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **공식 사이트 & 문서 포털**: [**sn.minseok.online**](https://sn.minseok.online) ([웹 Playground (WASM)](https://sn.minseok.online/playground) · [공식 문서](https://sn.minseok.online/docs/overview) · [설치](https://sn.minseok.online/install) · [벤치마크](https://sn.minseok.online/benchmarks) · [실전 예제](https://sn.minseok.online/examples))  
 > ☁️ **무설치 클라우드 IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v8.0.0 Final LTS](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v9.0.0 (5 MiB Frontier)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!IMPORTANT]
-> **v8.0.0 Final LTS — 공식 기능 동결 및 장기 유지보수 모드 전환:** Synapse Lang `v8.0.0`은 언어 문법·타입 시스템·69개 표준 라이브러리·툴체인(`snc fmt`, `snc box`, LSP/DAP, Dual-Verifier)을 완결한 최종 장기 지원(LTS) 릴리즈입니다. 이후 `v8.0.x` 패치는 버그 수정, 보안 패치, OS 호환성 유지에 한정됩니다.
+> **v9.0.0 (5 MiB Frontier):** 바이너리 상한을 `5 MiB`로 확장해 완전한 시스템 언어 기능·병렬 CLI·SMT 2.0·네이티브 디버그(DWARF5/PDB)·린터·워크스페이스 LSP 3.0을 모두 단일 바이너리에 통합하면서도 실측 크기는 **`2.18 MiB` (`2,289,152 B` — `2.82 MiB` 여유!)**를 유지합니다. 3-Stage SHA-256 고정점 · **`1,372 fns | smt=0 | 0 unsafe | 0 O3 폴백`** · **10계층 엄격 보안 감사 10/10 통과**.
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -42,23 +42,26 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/8.0.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\8.0.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/9.0.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\9.0.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v8.0.0 Final LTS 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0)에서 `snc.exe` (`1,927,680 B`, 1.84 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`1,924,096 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`1,926,506 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`3,240,240 B`, ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`)를 바로 내려받아 사용할 수 있습니다.
+[v9.0.0 (5 MiB Frontier) 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.0)에서 `snc.exe` (`2,289,152 B`, 2.18 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`2,285,056 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,288,069 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`3,810,856 B`, ARM64 PIE), `snc-darwin-aarch64` (`3,825,156 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,492 B`) / `sn-sec-linux-aarch64` (`73,968 B`) / `sn-sec-darwin-aarch64` (`82,308 B`)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v8.0.0 Final LTS --release 3-Stage 고정점)
+# SHA-256 무결성 검증 (v9.0.0 5 MiB Frontier --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):        551E0511C444A9107E6D84FECD9C2C19A8C99BE639DE3FCC5A7A85FDF6C4A001
-# snc-sse2.exe (SSE2 0-VEX):  A6898B4133844AC32A0356677762EDE633276D76127F21E35F158A6E08DF33A2
-# snc-linux-x86_64 (ELF64):   1C2EFE914DC638945506D6645746FE6C39549B08F6661EBA54AAA48A47DD4B44
-# snc-linux-aarch64 (ARM64):  263623485316E94C1139422106F4C26293F78A427E40923C0075CF86C4DD2197
-# snc-darwin-aarch64 (macOS): CA04F5F1F47B3AC41D95B84D2DD9F03FD07EAC3BD5AAF454AACA96488F3154C2
-# sn-sec.exe (Win64 0-dep):   DB67FFFB731F0E3F3EA41C0344E8D24F4DDB689D951E45D3EECA0983409083BA
-# sn-sec-linux-x86_64:        1B1D139C2D51708AD4D446D482B50CF20E9C38AA8FB71E42B1DDB26ED50ED4FF
+# snc.exe (AVX2/FMA3):            8A18333B5C788E89AAAB054D1C1F9B24CD1B47F6FF92D4C61169081B24103C21
+# snc-sse2.exe (SSE2 0-VEX):      CE50FFF482890E961EFF5A7D024E8DD371732EE7E4E15F583C153D9079517113
+# snc-linux-x86_64 (ELF64):       860CD2B740A7B001857B06EE0C30642E9652337BB70C52FEBDE700DBC5A43C41
+# snc-linux-aarch64 (ARM64):      7694A1C234DF27992003C1C0DAAEEEB9CED7A72C1F25E84BB332AAD2A8BDE96F
+# snc-darwin-aarch64 (macOS):     818A94973D8587FC43AACD5CB05D4CADFB4E24485548C9BF5CEEF0502F2F2F31
+# sn-sec.exe (Win64 0-dep):       435C12F36732E11885EBD63780CAA474E0454B0B67FDE8A328DE374876780DD4
+# sn-sec-linux-x86_64:            0B0212D117E84BAA784046E02228ED335AEC4934A3A50C6BADEAE890C925D08D
+# sn-sec-linux-aarch64:           B6CA2879CFB441A0748ED541A95903DD082C843332F2C708FCDF53E01AF60B09
+# sn-sec-darwin-aarch64:          6000178F453625BE3C71C93E2CB26302830A2C3AE9BCDF43C2D25901A93631AF
+# sn_playground_wasm.wasm:        2413E3C9EE3805975B85F00BDB7A62EF33CE1133DE0E658FD3FF1AD0158F0A98
 
 # VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc
@@ -83,7 +86,16 @@ snc build src\main.sn --release --incremental --trace build_trace.json -o out\my
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
 
-### ✨ `v8.0.0 Final LTS` 주요 개편 사항 (최종 기능 완결 — 공식 포매터 `snc fmt`, 초경량 네이티브 컨테이너 `snc box`, `f"..."` & 일반화 `if let`, 제네릭 표준 컬렉션, `-251 KB` 경량화, 0-Shell POSIX TLS)
+### ✨ `v9.0.0` 주요 개편 사항 (5 MiB Frontier — 값 타입 · 패턴 매칭 2.0 · 트레이트/연산자/Iterator · `FnMut`/String · 통합 HIR · `-j` 병렬 & `b7` 캐시 · SMT 2.0 · DWARF5/PDB · `snc lint` · LSP 3.0)
+- **값 타입 시맨틱 · 무힙 컨테이너 & 컴파일러 테이블 8배 확장**: 내부 심볼·AST·SSA 한도 8배 확장, `stack_alloc` + `__ptr_cast`, 다중 필드 값 `struct`·태그드 유니온 값 `enum`, 연속 값-스트라이드 `Vec<T>` · `ValOption<T>` · `ValResult<T, E>` 지원.
+- **1급 튜플 & 패턴 매칭 2.0 (`selfhost/snc_pat_tup.sn`)**: `(T1, T2, ...)` 튜플과 `.0`/`.1` 인덱싱, 구조 분해 `let (a, b) = ...`, OR-패턴 `A | B`, 범위 패턴 `1..=5`, 매치 가드 `if cond`, 중첩 패턴 및 엄격 `E83` 전수성 검증.
+- **트레이트 기본 메서드 · 연산자 오버로딩 · `Display` · `Iterator` (`selfhost/snc_op_iter.sn`)**: `trait` 기본 구현, `Add`/`Sub`/`Mul`/`Div`/`Eq`/`Ord`/`Display`(`f"{obj}"`) 오버로딩, 무오버헤드 `Iterator`(`for x in iter` + `.map`/`.filter`/`.fold`/`.take`/`.sum`).
+- **64-캡처 `FnMut` 클로저 & 1급 `String`/`str` (`selfhost/snc_clos_str.sn`)**: 최대 64개 가변(`FnMut`) 포함 클로저 캡처 및 `String` 메서드(`push`, `concat`, `slice`, `split`, `trim`, `contains`, `replace`, `len`).
+- **통합 HIR & 멀티아키텍처 레이아웃 최적화 (`selfhost/snc_packed.sn`, `snc_ssa.sn`, `snc_arm64.sn`, `snc_wasm.sn`)**: 식 위치 `if`/`match` + 중첩 `f"..."`, `#[packed]` 구조체 및 `size_of`/`align_of`/`packed_size_of`, x64/ARM64/WASM 레이아웃 최적화.
+- **0-Shell 병렬 CLI (`-j N`) & `b7` 함수 단위 증분 SMT 캐시 (`selfhost/snc_inc_par.sn`)**: Windows `CreateProcessW` 및 POSIX `fork+execvp` 네이티브 워커 풀(셸 호출 0회) + 결정론 `0..N-1` 출력 재생 + PID/ASLR 솔트 임시 경로, 함수 단위 SHA-256 증분 검증 캐시(`snc verify --incremental`).
+- **SMT 2.0 · 네이티브 DWARF v5 / MSF 7.0 PDB · `snc lint` · 워크스페이스 LSP 3.0 (`snc_verify_smt.sn`, `snc_dwarf_pdb.sn`, `snc_fmt.sn`, `snc_lint.sn`, `snc_lsp.sn`)**: 128-간선 5-Hop 차분 그래프 + 옥타곤 합 제약(`x + y <= c`) + 2-Pass 자동 루프 불변식 추론 + 증명 기반 BCE; DWARF v5(`DW_TAG_structure_type`/`DW_OP_fbreg`) + MSF 7.0 PDB(`TPI`/`S_REGREL32`) + CodeView v2; `snc fmt` 최상위 `use` 정렬·중복 제거 & `snc lint`(`L01`–`L05`, `--fix`, `--json`, `--deny-warnings`); 워크스페이스 LSP 3.0(`signatureHelp`, `semanticTokens/full`, 64문서 형제 `use` 자동 색인, 실행 가능 `WorkspaceEdit` Quick Fix) — 전체 크기 **`2.18 MiB` (`2,289,152 B`)**, **`1,372 fns | smt=0`**, **10계층 엄격 보안 감사 10/10 통과**.
+
+### ✨ 이전 마일스톤 (`v8.0.0 Final LTS`)
 - **Track A — 최종 갭 완결**:
   - **바이너리 경량화 (v8.0 전 기능 추가 후에도 순감 `-251 KB`!)**: 선형 스캔 스필-슬롯 컬러링 + 호출자 크기/콜드패스 인라인 예산 제어로 `snc.exe`를 `2,179,072 B` → **`1,927,680 B` (`1.84 MiB`)**로, ARM64 바이너리를 **`-406 KB`** 감량 (`0` O3 폴백, 3-Stage SHA-256 고정점).
   - **ARM64·x64 SSA 비진입 블록 `let own` RAII 완성 (`E129` 완전 해소)**: 엔트리 블록 NULL 호이스팅 + 모든 CFG 탈출 경로(`return`/`break`/`continue`/블록 종료) NULL 가드 커스텀 `Drop`을 x64 · ARM64 Linux/macOS · VM(`--leak-fail` 누수 0건) 전 타깃에서 통일.
@@ -221,12 +233,15 @@ snc build app.sn --target bytecode -o app.snb
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `snc build <in.sn> [--release] [--incremental] [--lto] [--trace <f.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target <t>] [-o <out>]` | `b4:` 전량 콘텐츠 SHA-256 증분 캐시, PE32+ `.rsrc` 아이콘 임베드 및 8종 타깃 네이티브/WASM/바이트코드 빌드 |
-| `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Micro-TCB 정적 증명(SMT 관계형 계약, 소유권 v2, 효과 격리, `unsafe` 금지) |
-| `snc check <in.sn> [--strict] [--json]` | 고속 증분 타입·효과·소유권 검사 + AI Fix-It JSON 출력 |
-| `snc run` / `snc test` / `snc eval` / `snc repl` / `snc vm-rpc` | 네이티브 및 세대-태그 힙 가드 VM(`--vm --sandbox --leak-fail`) 즉시 실행 |
+| `snc build <in.sn> [--release] [--incremental] [--lto] [--trace <f.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target <t>] [--debug] [-j N] [-o <out>]` | `b6:`/`b7:` SHA-256 증분 캐시, DWARF v5 / MSF 7.0 PDB / CodeView v2 디버그 정보, 8종 타깃 네이티브/WASM/바이트코드 빌드 |
+| `snc verify <in.sn> [--strict] [--forbid-unsafe] [--incremental]` | Micro-TCB 정적 증명(SMT 2.0 옥타곤 + 자동 루프 불변식, `b7` 함수 단위 캐시, 소유권 v2, 효과 격리, `unsafe` 금지) |
+| `snc check <in.sn...> [--strict] [--json] [-j N]` | 0-Shell 병렬 증분 타입·효과·소유권 검사 + AI Fix-It JSON 출력 |
+| `snc lint <in.sn...> [--fix] [--json] [--deny-warnings]` | 공식 정적 린터(`L01`–`L05`: 미사용 변수, 불필요한 `mut`, 도달 불가 코드, 중복 `use`, 빈 블록) 및 Fail-Closed `--fix` |
+| `snc fmt <in.sn...> [--check] [--write] [--stdout]` | 최상위 `use` 정렬·중복 제거 포함 결정론·멱등 코드 포매터 |
+| `snc box <check\|run> [file.sn] [--vm] [--mem N] [--cpu N] [--strict-isolate]` | 초경량 네이티브 컨테이너 격리(Linux 네임스페이스/seccomp-bpf, Windows Job Object, 크로스 OS VM 샌드박스) |
+| `snc run` / `snc test [-j N]` / `snc eval` / `snc repl` / `snc vm-rpc` | 네이티브·병렬(`-j N`) 및 세대-태그 힙 가드 VM(`--vm --sandbox --leak-fail`) 즉시 실행 |
 | `snc pkg <search\|publish\|install\|lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | 중앙 레지스트리 검색·게시·설치 + **0-Dep RFC 8032 Ed25519** 서명·변조 검증 (`bun run registry/server.ts` 연동) |
-| `snc lsp` | 0-Dep **LSP 3.0** 서버 (진단, 호버, 정의, **워크스페이스 크로스-파일 `references`/`rename`**, **타입 추론 `inlayHint`**, **진단 연동 `codeAction`**) |
+| `snc lsp` | 0-Dep **LSP 3.0** 서버 (진단, 호버, 정의, 형제 `use` 자동 색인 크로스-파일 `references`/`rename`, `signatureHelp`, `semanticTokens/full`, `inlayHint`, 실행 가능 `WorkspaceEdit` Quick Fix, `formatting`) |
 | `snc dap` | `snc_vm` **실시간 브레이크포인트 정지·라인 스텝(`next`/`stepIn`/`continue`)·라이브 지역변수 값 조회·`evaluate`** DAP 디버거 |
 | `snc cimport` / `rsimport` / `cppimport` / `bindgen` | C / Rust / C++ / Tauri v2 자동 바인딩 생성기 |
 | `snc evolve` / `snc snn` / `snc bootstrap` | 시계열 자가진화 원장, Q16.16 SNN v2.0 (양방향 STDP·불응기·적응임계치·1024 해시·PGO 연동), 3단계 고정점 부트스트랩 |

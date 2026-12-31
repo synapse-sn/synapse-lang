@@ -596,6 +596,12 @@ fn a64_emit_slp_group(c: i64, sc: i64, reg_of: i64, trig_id: i64) -> i64 effects
   return 1;
 }
 
+// v9.0 ARM64 16B 핫 루프 헤더 정렬 (AArch64 NOP 0xD503201F)
+pub fn a64_align16(c: i64) -> i64 effects { mem } {
+  while bit_and(cget(c, 9), 15) != 0 { a64_emit(c, 0xD503201F); }
+  return 0;
+}
+
 pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
   let ninst = mem_get_i64(sc, 1);
   let nrpo = mem_get_i64(sc, 70);
@@ -645,7 +651,7 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           let fl = mem_get_i64(flags, id);
           if bit_and(fl, 1025) == 0 && mem_get_i64(reg_of, id) < 0 {
             let op = mem_get_i64(ops, id);
-            if op == 3 || op == 6 || (op >= 10 && op <= 39) || op == 40 || op == 42 || op == 44 || op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53 {
+            if op == 3 || op == 6 || (op >= 10 && op <= 39) || op == 40 || op == 42 || op == 44 || op == 46 || op == 48 || op == 50 || op == 51 || op == 52 || op == 53 || op == 54 {
               mem_set_i64(reg_of, id, next_reg);
               next_reg = next_reg + 1;
             }
@@ -659,7 +665,26 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
   }
   let n_saved = next_reg - 19;
 
-  let fsz = bit_and(160 + (ninst + 36) * 8 + 15, -16);
+  // v9.0 OP_STACK_ALLOC(54) ARM64 연속 스택 슬롯 예약 (SP+base+offset)
+  let a64_sa_base = 160 + (ninst + 36) * 8;
+  let mut a64_sa_bytes = 0;
+  ri = 0;
+  while ri < nrpo {
+    let mut id_sa = mem_get_i64(heads, mem_get_i64(rpo, ri));
+    while id_sa >= 0 {
+      if bit_and(mem_get_i64(flags, id_sa), 1) == 0 && mem_get_i64(ops, id_sa) == 54 {
+        let mut nq_a = mem_get_i64(imm_arr, id_sa);
+        if nq_a < 1 { nq_a = 1; }
+        if nq_a > 512 { nq_a = 512; }
+        mem_set_i64(imm_arr, id_sa, a64_sa_base + a64_sa_bytes);
+        a64_sa_bytes = a64_sa_bytes + nq_a * 8;
+      }
+      id_sa = mem_get_i64(inext, id_sa);
+    }
+    ri = ri + 1;
+  }
+
+  let fsz = bit_and(160 + (ninst + 36) * 8 + a64_sa_bytes + 15, -16);
   a64_pro_fp(c);
   if fsz > 0 && fsz < 4096 { a64_sub_imm(c, 31, 31, fsz); }
   else if fsz >= 4096 {
@@ -692,20 +717,64 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
     id = mem_get_i64(inext, id);
   }
 
+  // v9.0 ARM64 Cold-Block Sinking + 16B 루프 정렬 + Fallthrough 제거 + Fused CMP/BR 대칭화!
+  let hot_ord = mem_alloc(nrpo * 8 + 16);
+  let cold_ord = mem_alloc(nrpo * 8 + 16);
+  let mut nhot = 0;
+  let mut ncold = 0;
   ri = 0;
   while ri < nrpo {
-    let cbb = mem_get_i64(rpo, ri);
-    bind_lbl(c, mem_get_i64(bb_lbl, cbb));
-    id = mem_get_i64(heads, cbb);
-    while id >= 0 {
-      let ifl = mem_get_i64(flags, id);
-      if bit_and(ifl, 1) == 0 {
-        if bit_and(ifl, 3072) != 0 {
-          // flags & 1024 (SLP 내부 흡수) 또는 2048 (SLP 보조 레인): NEON 그룹에서 일괄 방출 -> 스킵!
-        } else if bit_and(ifl, 4096) != 0 {
-          a64_emit_slp_group(c, sc, reg_of, id);
-        } else {
-        let op = mem_get_i64(ops, id);
+    let cur_b = mem_get_i64(rpo, ri);
+    let mut is_c = 0;
+    if ri > 0 && mem_get_i64(bb_pre, cur_b) < 0 {
+      let mut pk_a = mem_get_i64(heads, cur_b);
+      while pk_a >= 0 && is_c == 0 {
+        if bit_and(mem_get_i64(flags, pk_a), 1) == 0 && mem_get_i64(ops, pk_a) == 51 && mem_get_i64(a_arr, pk_a) == cslot_rt_panic() {
+          is_c = 1;
+        }
+        pk_a = mem_get_i64(inext, pk_a);
+      }
+    }
+    if is_c != 0 { mem_set_i64(cold_ord, ncold, cur_b); ncold = ncold + 1; }
+    else { mem_set_i64(hot_ord, nhot, cur_b); nhot = nhot + 1; }
+    ri = ri + 1;
+  }
+
+  let mut pass_idx = 0;
+  while pass_idx < 2 {
+    let mut cnt_p = nhot;
+    let mut arr_p = hot_ord;
+    if pass_idx == 1 {
+      bind_lbl(c, epi);
+      sr = 0;
+      while sr < n_saved {
+        a64_ldr_uoff(c, 19 + sr, 31, 64 + sr * 8);
+        sr = sr + 1;
+      }
+      a64_epi_fp(c);
+      cnt_p = ncold;
+      arr_p = cold_ord;
+    }
+    ri = 0;
+    while ri < cnt_p {
+      let cbb = mem_get_i64(arr_p, ri);
+      let mut next_bb = -1;
+      if pass_idx == 0 && ri + 1 < nhot { next_bb = mem_get_i64(hot_ord, ri + 1); }
+      if pass_idx == 0 && mem_get_i64(bb_pre, cbb) >= 0 { a64_align16(c); }
+      bind_lbl(c, mem_get_i64(bb_lbl, cbb));
+      id = mem_get_i64(heads, cbb);
+      while id >= 0 {
+        let ifl = mem_get_i64(flags, id);
+        if bit_and(ifl, 1) == 0 {
+          if bit_and(ifl, 3072) != 0 {
+            // flags & 1024 (SLP 내부 흡수) 또는 2048 (SLP 보조 레인): NEON 그룹에서 일괄 방출 -> 스킵!
+          } else if bit_and(ifl, 4096) != 0 {
+            a64_emit_slp_group(c, sc, reg_of, id);
+          } else {
+          let op = mem_get_i64(ops, id);
+          if op == 30 && bit_and(ifl, 16) != 0 {
+            // Fused CMP(flags & 16): BR(61)에서 직접 CMP + B.cc 방출 -> CSET 생략!
+          } else {
         let oa = mem_get_i64(a_arr, id);
         let ob = mem_get_i64(b_arr, id);
         let oc = mem_get_i64(cop_arr, id);
@@ -824,6 +893,11 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           let ra = a64_val_reg(c, sc, reg_of, oa, 9);
           let rb = a64_val_reg(c, sc, reg_of, ob, 10);
           a64_str_uoff(c, rb, ra, mem_get_i64(imm_arr, id));
+        } else if op == 54 {
+          let off_sa = mem_get_i64(imm_arr, id);
+          if off_sa < 4096 { a64_add_imm(c, dr, 31, off_sa); }
+          else { a64_mov_imm64(c, 12, off_sa); a64_add_rr(c, dr, 31, 12); }
+          if dr == 9 { a64_store_slot(c, id, 9); }
         } else if op == 32 {
           // OP_SELECT(a=tv, b=fv, cop=cond): cond != 0 ? tv : fv -> CMP X11, XZR; CSEL X9, X9, X10, NE
           a64_load_val(c, sc, reg_of, oa, 9); a64_load_val(c, sc, reg_of, ob, 10); a64_load_val(c, sc, reg_of, oc, 11);
@@ -887,41 +961,47 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
           if oa >= 0 && mem_get_i64(bb_pre, oa) == cbb {
             a64_try_emit_neon_sum_loop(c, sc, reg_of, cbb, oa);
           }
-          a64_b(c, mem_get_i64(bb_lbl, oa));
+          if oa != next_bb { a64_b(c, mem_get_i64(bb_lbl, oa)); }
         } else if op == 61 {
           let t_has_phi = a64_has_edge_phis(sc, cbb, ob);
           let f_has_phi = a64_has_edge_phis(sc, cbb, oc);
           let mut f_lbl = mem_get_i64(bb_lbl, oc);
           if f_has_phi != 0 { f_lbl = new_lbl(c); }
-          let ra = a64_val_reg(c, sc, reg_of, oa, 9);
-          a64_cmp_rr(c, ra, 31);
-          a64_bcc(c, 0, f_lbl); // B.EQ false_path
+          if oa >= 0 && bit_and(mem_get_i64(flags, oa), 16) != 0 && mem_get_i64(ops, oa) == 30 {
+            let ca = a64_val_reg(c, sc, reg_of, mem_get_i64(a_arr, oa), 9);
+            let cb = a64_val_reg(c, sc, reg_of, mem_get_i64(b_arr, oa), 10);
+            a64_cmp_rr(c, ca, cb);
+            a64_bcc(c, bit_xor(a64_cc_from_x86(mem_get_i64(cop_arr, oa)), 1), f_lbl);
+          } else {
+            let ra = a64_val_reg(c, sc, reg_of, oa, 9);
+            a64_cmp_rr(c, ra, 31);
+            a64_bcc(c, 0, f_lbl); // B.EQ false_path
+          }
           if t_has_phi != 0 { a64_emit_edge_phis(c, sc, reg_of, cbb, ob); }
-          a64_b(c, mem_get_i64(bb_lbl, ob)); // B true_bb
+          if ob != next_bb || f_has_phi != 0 { a64_b(c, mem_get_i64(bb_lbl, ob)); }
           if f_has_phi != 0 {
             bind_lbl(c, f_lbl);
             a64_emit_edge_phis(c, sc, reg_of, cbb, oc);
-            a64_b(c, mem_get_i64(bb_lbl, oc));
+            if oc != next_bb { a64_b(c, mem_get_i64(bb_lbl, oc)); }
           }
         } else if op == 62 {
           a64_load_val(c, sc, reg_of, oa, 0);
-          a64_b(c, epi);
+          if !(pass_idx == 0 && next_bb < 0) { a64_b(c, epi); }
+        }
         }
         }
       }
       id = mem_get_i64(inext, id);
     }
     ri = ri + 1;
+    }
+    pass_idx = pass_idx + 1;
   }
 
-  bind_lbl(c, epi);
-  sr = 0;
-  while sr < n_saved {
-    a64_ldr_uoff(c, 19 + sr, 31, 64 + sr * 8);
-    sr = sr + 1;
-  }
+  mem_free(hot_ord);
+  mem_free(cold_ord);
   mem_free(reg_of);
-  return a64_epi_fp(c);
+  return 0;
 }
 
 // ===================== AArch64 런타임(print_i64 / _start) + Linux ELF64(EM_AARCH64=183) =====================

@@ -1,0 +1,1022 @@
+// Synapse Lang v9.0.0 0-힙 할당 값 타입 `#[value] enum` / `#[value] struct` 하향 모듈 (selfhost/snc_value_types.sn)
+// - `#[value] enum E { ... }` / `#[value] struct S { ... }`:
+//   1) 로컬 생성 -> `stack_alloc(slot_cnt * 8)` (0 heap alloc, 0 leak, --sandbox --leak-fail 100% 통과)
+//   2) 함수 반환(`-> ValType`) -> 호출자 스택 `__sret` 아웃-포인터 자동 주입 (전 타깃/VM 호환)
+//   3) `let own x: ValType = ...` -> 스택 소유로 취급해 잘못된 `mem_free(stack_ptr)` 원천 차단
+
+fn vt_has_attr(s: i64, n: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i + 8 <= n {
+    if mem_get_u8(s, i) == '#' && mem_get_u8(s, i + 1) == '['
+      && eq_cstr(s, i + 2, 5, "value") != 0 && mem_get_u8(s, i + 7) == ']'
+    {
+      return 1;
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn vt_is_ty_f64(s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  return eq_cstr(s, p, l, "f64") != 0;
+}
+
+fn vt_is_ty_f32(s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  return eq_cstr(s, p, l, "f32") != 0;
+}
+
+// vc 레이아웃 (40 slots * 8 = 320B):
+// [0]=tcnt (max 64)
+// [1]=tkind (0=struct, 1=enum), [2]=tnp, [3]=tnl, [4]=tslots, [5]=t_mstart, [6]=t_mcnt
+// [7]=mcnt (max 512): enum 배리언트 또는 struct 필드 목록
+// [8]=mnp, [9]=mnl, [10]=marity (enum only), [11]=mf64_mask (bit k = arg k is f64), [12]=mf32_mask
+// [13]=m_ty_p (512 * 8 = 4096: enum arg0..7 타입 문자열 시작), [14]=m_ty_l (512 * 8)
+// [15]=sret_fn_cnt (max 256), [16]=sfn_p, [17]=sfn_l, [18]=sfn_tid (반환 #[value] 타입 인덱스)
+// [19]=sfn_own_p (impl 타입명, 자유함수=0), [20]=sfn_own_l
+// [21]=var_cnt (max 512, 현재 함수 내 변수 타입 추적), [22]=v_np, [23]=v_nl, [24]=v_tp, [25]=v_tl
+fn vt_ctx_new() -> i64 effects { mem } {
+  let vc = mem_alloc(320);
+  mem_set_i64(vc, 0, 0);
+  mem_set_i64(vc, 1, mem_alloc(512));
+  mem_set_i64(vc, 2, mem_alloc(512));
+  mem_set_i64(vc, 3, mem_alloc(512));
+  mem_set_i64(vc, 4, mem_alloc(512));
+  mem_set_i64(vc, 5, mem_alloc(512));
+  mem_set_i64(vc, 6, mem_alloc(512));
+  mem_set_i64(vc, 7, 0);
+  mem_set_i64(vc, 8, mem_alloc(4096));
+  mem_set_i64(vc, 9, mem_alloc(4096));
+  mem_set_i64(vc, 10, mem_alloc(4096));
+  mem_set_i64(vc, 11, mem_alloc(4096));
+  mem_set_i64(vc, 12, mem_alloc(4096));
+  mem_set_i64(vc, 13, mem_alloc(32768));
+  mem_set_i64(vc, 14, mem_alloc(32768));
+  mem_set_i64(vc, 15, 0);
+  mem_set_i64(vc, 16, mem_alloc(2048));
+  mem_set_i64(vc, 17, mem_alloc(2048));
+  mem_set_i64(vc, 18, mem_alloc(2048));
+  mem_set_i64(vc, 19, mem_alloc(2048));
+  mem_set_i64(vc, 20, mem_alloc(2048));
+  mem_set_i64(vc, 21, 0);
+  mem_set_i64(vc, 22, mem_alloc(4096));
+  mem_set_i64(vc, 23, mem_alloc(4096));
+  mem_set_i64(vc, 24, mem_alloc(4096));
+  mem_set_i64(vc, 25, mem_alloc(4096));
+  return vc;
+}
+
+fn vt_ctx_free(vc: i64) -> i64 effects { mem } {
+  let mut i = 1;
+  while i <= 25 {
+    if i != 7 && i != 15 && i != 21 {
+      let p = mem_get_i64(vc, i);
+      if p != 0 { mem_free(p); }
+    }
+    i = i + 1;
+  }
+  mem_free(vc);
+  return 0;
+}
+
+fn vt_var_add(vc: i64, vp: i64, vl: i64, tp: i64, tl: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(vc, 21);
+  if c >= 508 || vl <= 0 || tl <= 0 { return 0; }
+  mem_set_i64(mem_get_i64(vc, 22), c, vp);
+  mem_set_i64(mem_get_i64(vc, 23), c, vl);
+  mem_set_i64(mem_get_i64(vc, 24), c, tp);
+  mem_set_i64(mem_get_i64(vc, 25), c, tl);
+  mem_set_i64(vc, 21, c + 1);
+  return 1;
+}
+
+fn vt_var_find(vc: i64, s: i64, vp: i64, vl: i64, out_tp: i64, out_tl: i64) -> i64 effects { mem } {
+  let c = mem_get_i64(vc, 21);
+  let vnp = mem_get_i64(vc, 22);
+  let vnl = mem_get_i64(vc, 23);
+  let mut i = c - 1;
+  while i >= 0 {
+    if eq_slice(s, mem_get_i64(vnp, i), mem_get_i64(vnl, i), vp, vl) {
+      mem_set_i64(out_tp, 0, mem_get_i64(mem_get_i64(vc, 24), i));
+      mem_set_i64(out_tl, 0, mem_get_i64(mem_get_i64(vc, 25), i));
+      return 1;
+    }
+    i = i - 1;
+  }
+  return 0;
+}
+
+fn vt_find_type(vc: i64, s: i64, p: i64, l: i64) -> i64 effects { mem } {
+  if l <= 0 { return -1; }
+  let cnt = mem_get_i64(vc, 0);
+  let tnp = mem_get_i64(vc, 2);
+  let tnl = mem_get_i64(vc, 3);
+  let mut i = 0;
+  while i < cnt {
+    if eq_slice(s, mem_get_i64(tnp, i), mem_get_i64(tnl, i), p, l) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn vt_find_member(vc: i64, s: i64, tid: i64, mp: i64, ml: i64) -> i64 effects { mem } {
+  let ms = mem_get_i64(mem_get_i64(vc, 5), tid);
+  let mc = mem_get_i64(mem_get_i64(vc, 6), tid);
+  let mnp = mem_get_i64(vc, 8);
+  let mnl = mem_get_i64(vc, 9);
+  let mut i = 0;
+  while i < mc {
+    if eq_slice(s, mem_get_i64(mnp, ms + i), mem_get_i64(mnl, ms + i), mp, ml) { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn vt_find_sret_fn(vc: i64, s: i64, fp: i64, fl: i64) -> i64 effects { mem } {
+  if fl <= 0 { return -1; }
+  let cnt = mem_get_i64(vc, 15);
+  let sp = mem_get_i64(vc, 16);
+  let sl = mem_get_i64(vc, 17);
+  let op = mem_get_i64(vc, 19);
+  let ol = mem_get_i64(vc, 20);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(ol, i) == 0 && eq_slice(s, mem_get_i64(sp, i), mem_get_i64(sl, i), fp, fl) {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn vt_find_sret_assoc(vc: i64, s: i64, tp: i64, tl: i64, mp: i64, ml: i64) -> i64 effects { mem } {
+  if tl <= 0 || ml <= 0 { return -1; }
+  let cnt = mem_get_i64(vc, 15);
+  let sp = mem_get_i64(vc, 16);
+  let sl = mem_get_i64(vc, 17);
+  let op = mem_get_i64(vc, 19);
+  let ol = mem_get_i64(vc, 20);
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(ol, i) > 0
+      && eq_slice(s, mem_get_i64(op, i), mem_get_i64(ol, i), tp, tl)
+      && eq_slice(s, mem_get_i64(sp, i), mem_get_i64(sl, i), mp, ml)
+    {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn vt_find_sret_method_any(vc: i64, s: i64, mp: i64, ml: i64) -> i64 effects { mem } {
+  if ml <= 0 { return -1; }
+  let cnt = mem_get_i64(vc, 15);
+  let sp = mem_get_i64(vc, 16);
+  let sl = mem_get_i64(vc, 17);
+  let ol = mem_get_i64(vc, 20);
+  let mut hit = -1;
+  let mut i = 0;
+  while i < cnt {
+    if mem_get_i64(ol, i) > 0 && eq_slice(s, mem_get_i64(sp, i), mem_get_i64(sl, i), mp, ml) {
+      if hit < 0 { hit = i; }
+      else {
+        // 여러 타입에 동일 이름의 sret 메서드가 있으면 반환 슬롯 크기가 가장 큰 것을 안전 확보
+        let t_old = mem_get_i64(mem_get_i64(vc, 18), hit);
+        let t_new = mem_get_i64(mem_get_i64(vc, 18), i);
+        if mem_get_i64(mem_get_i64(vc, 4), t_new) > mem_get_i64(mem_get_i64(vc, 4), t_old) { hit = i; }
+      }
+    }
+    i = i + 1;
+  }
+  return hit;
+}
+
+pub fn vt_split_args(s: i64, n: i64, lp: i64, as_a: i64, ae_a: i64, max_a: i64, cnt_box: i64) -> i64 effects { mem } {
+  let mut k = tr_skip_ws(s, n, lp + 1);
+  let mut cnt = 0;
+  if k < n && mem_get_u8(s, k) == ')' {
+    mem_set_i64(cnt_box, 0, 0);
+    return k + 1;
+  }
+  let mut seg = k;
+  let mut pd = 0;
+  let mut bd = 0;
+  let mut sd = 0;
+  while k < n {
+    let ch = mem_get_u8(s, k);
+    if ch == '"' {
+      k = k + 1;
+      while k < n && mem_get_u8(s, k) != '"' { if mem_get_u8(s, k) == '\\' { k = k + 1; } k = k + 1; }
+      if k < n { k = k + 1; }
+      continue;
+    }
+    if ch == '(' { pd = pd + 1; }
+    else if ch == ')' {
+      if pd == 0 && bd == 0 && sd == 0 {
+        let mut se = k;
+        while se > seg && (mem_get_u8(s, se - 1) == ' ' || mem_get_u8(s, se - 1) == '\t' || mem_get_u8(s, se - 1) == '\r' || mem_get_u8(s, se - 1) == '\n') { se = se - 1; }
+        if se > seg && cnt < max_a {
+          mem_set_i64(as_a, cnt, seg);
+          mem_set_i64(ae_a, cnt, se);
+          cnt = cnt + 1;
+        }
+        mem_set_i64(cnt_box, 0, cnt);
+        return k + 1;
+      }
+      if pd > 0 { pd = pd - 1; }
+    }
+    else if ch == '{' { bd = bd + 1; }
+    else if ch == '}' { if bd > 0 { bd = bd - 1; } }
+    else if ch == '[' { sd = sd + 1; }
+    else if ch == ']' { if sd > 0 { sd = sd - 1; } }
+    else if ch == ',' && pd == 0 && bd == 0 && sd == 0 {
+      let mut se = k;
+      while se > seg && (mem_get_u8(s, se - 1) == ' ' || mem_get_u8(s, se - 1) == '\t' || mem_get_u8(s, se - 1) == '\r' || mem_get_u8(s, se - 1) == '\n') { se = se - 1; }
+      if cnt < max_a {
+        mem_set_i64(as_a, cnt, seg);
+        mem_set_i64(ae_a, cnt, se);
+        cnt = cnt + 1;
+      }
+      seg = tr_skip_ws(s, n, k + 1);
+    }
+    k = k + 1;
+  }
+  mem_set_i64(cnt_box, 0, cnt);
+  return k;
+}
+
+// Pass 1: `#[value] [pub] enum|struct Name { ... }` 전수 스캔
+fn vt_scan_decls(vc: i64, s: i64, n: i64) -> i64 effects { mem } {
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' { if mem_get_u8(s, i) == '\\' { i = i + 1; } i = i + 1; }
+      if i < n { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < n && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { i = i + 1; }
+      if i + 1 < n { i = i + 2; }
+    } else if ch == '#' && i + 8 <= n && mem_get_u8(s, i + 1) == '[' && eq_cstr(s, i + 2, 5, "value") != 0 && mem_get_u8(s, i + 7) == ']' {
+      let mut j = tr_skip_ws(s, n, i + 8);
+      if tr_match_kw(s, n, j, "pub") != 0 { j = tr_skip_ws(s, n, j + 3); }
+      let mut is_en = -1;
+      if tr_match_kw(s, n, j, "enum") != 0 { is_en = 1; j = tr_skip_ws(s, n, j + 4); }
+      else if tr_match_kw(s, n, j, "struct") != 0 { is_en = 0; j = tr_skip_ws(s, n, j + 6); }
+      if is_en >= 0 {
+        let j1 = tr_read_id(s, n, j, pbox, lbox);
+        let tnp = mem_get_i64(pbox, 0); let tnl = mem_get_i64(lbox, 0);
+        let j2 = tr_skip_ws(s, n, j1);
+        if tnl > 0 && j2 < n && mem_get_u8(s, j2) == '{' && mem_get_i64(vc, 0) < 62 {
+          let bend = tr_skip_balanced(s, n, j2, '{', '}');
+          let tid = mem_get_i64(vc, 0);
+          let ms = mem_get_i64(vc, 7);
+          let mut mc = 0;
+          let mut max_ar = 0;
+          let mut k = tr_skip_ws(s, bend - 1, j2 + 1);
+          while k < bend - 1 {
+            if is_en == 0 && tr_match_kw(s, bend - 1, k, "pub") != 0 { k = tr_skip_ws(s, bend - 1, k + 3); }
+            let k1 = tr_read_id(s, bend - 1, k, pbox, lbox);
+            let mp = mem_get_i64(pbox, 0); let ml = mem_get_i64(lbox, 0);
+            if ml <= 0 { k = k + 1; continue; }
+            let mi = ms + mc;
+            let mut ar = 0;
+            let mut f64m = 0;
+            let mut f32m = 0;
+            let mut k2 = tr_skip_ws(s, bend - 1, k1);
+            if is_en == 1 {
+              if k2 < bend - 1 && mem_get_u8(s, k2) == '(' {
+                let mut kp = tr_skip_ws(s, bend - 1, k2 + 1);
+                while kp < bend - 1 && mem_get_u8(s, kp) != ')' {
+                  let ts_p = kp;
+                  let mut td = 0;
+                  while kp < bend - 1 && !(td == 0 && (mem_get_u8(s, kp) == ',' || mem_get_u8(s, kp) == ')')) {
+                    if mem_get_u8(s, kp) == '<' { td = td + 1; }
+                    else if mem_get_u8(s, kp) == '>' && td > 0 { td = td - 1; }
+                    kp = kp + 1;
+                  }
+                  let mut te_p = kp;
+                  while te_p > ts_p && (mem_get_u8(s, te_p - 1) == ' ' || mem_get_u8(s, te_p - 1) == '\t') { te_p = te_p - 1; }
+                  if ar < 8 && mi < 508 {
+                    mem_set_i64(mem_get_i64(vc, 13), mi * 8 + ar, ts_p);
+                    mem_set_i64(mem_get_i64(vc, 14), mi * 8 + ar, te_p - ts_p);
+                    if vt_is_ty_f64(s, ts_p, te_p - ts_p) != 0 { f64m = bit_or(f64m, shl(1, ar)); }
+                    if vt_is_ty_f32(s, ts_p, te_p - ts_p) != 0 { f32m = bit_or(f32m, shl(1, ar)); }
+                  }
+                  ar = ar + 1;
+                  if kp < bend - 1 && mem_get_u8(s, kp) == ',' { kp = tr_skip_ws(s, bend - 1, kp + 1); }
+                }
+                if kp < bend - 1 && mem_get_u8(s, kp) == ')' { k2 = kp + 1; }
+              }
+              if ar > max_ar { max_ar = ar; }
+            } else {
+              if k2 < bend - 1 && mem_get_u8(s, k2) == ':' {
+                let ts_f = tr_skip_ws(s, bend - 1, k2 + 1);
+                let mut kp = ts_f;
+                let mut td = 0;
+                while kp < bend - 1 && !(td == 0 && mem_get_u8(s, kp) == ',') {
+                  if mem_get_u8(s, kp) == '<' { td = td + 1; }
+                  else if mem_get_u8(s, kp) == '>' && td > 0 { td = td - 1; }
+                  kp = kp + 1;
+                }
+                let mut te_f = kp;
+                while te_f > ts_f && (mem_get_u8(s, te_f - 1) == ' ' || mem_get_u8(s, te_f - 1) == '\t' || mem_get_u8(s, te_f - 1) == '\r' || mem_get_u8(s, te_f - 1) == '\n') { te_f = te_f - 1; }
+                if mi < 508 {
+                  mem_set_i64(mem_get_i64(vc, 13), mi * 8, ts_f);
+                  mem_set_i64(mem_get_i64(vc, 14), mi * 8, te_f - ts_f);
+                  if vt_is_ty_f64(s, ts_f, te_f - ts_f) != 0 { f64m = 1; }
+                  if vt_is_ty_f32(s, ts_f, te_f - ts_f) != 0 { f32m = 1; }
+                }
+                k2 = kp;
+              }
+            }
+            if mi < 508 {
+              mem_set_i64(mem_get_i64(vc, 8), mi, mp);
+              mem_set_i64(mem_get_i64(vc, 9), mi, ml);
+              mem_set_i64(mem_get_i64(vc, 10), mi, ar);
+              mem_set_i64(mem_get_i64(vc, 11), mi, f64m);
+              mem_set_i64(mem_get_i64(vc, 12), mi, f32m);
+              mc = mc + 1;
+            }
+            k = tr_skip_ws(s, bend - 1, k2);
+            if k < bend - 1 && mem_get_u8(s, k) == ',' { k = tr_skip_ws(s, bend - 1, k + 1); }
+          }
+          let mut slots = mc;
+          if is_en == 1 { slots = 1 + max_ar; }
+          if slots < 1 { slots = 1; }
+          mem_set_i64(mem_get_i64(vc, 1), tid, is_en);
+          mem_set_i64(mem_get_i64(vc, 2), tid, tnp);
+          mem_set_i64(mem_get_i64(vc, 3), tid, tnl);
+          mem_set_i64(mem_get_i64(vc, 4), tid, slots);
+          mem_set_i64(mem_get_i64(vc, 5), tid, ms);
+          mem_set_i64(mem_get_i64(vc, 6), tid, mc);
+          mem_set_i64(vc, 0, tid + 1);
+          mem_set_i64(vc, 7, ms + mc);
+          i = bend;
+          continue;
+        }
+      }
+      i = i + 8;
+    } else {
+      i = i + 1;
+    }
+  }
+  mem_free(pbox); mem_free(lbox);
+  return mem_get_i64(vc, 0);
+}
+
+// Pass 2: 반환 타입이 #[value] 타입인 모든 함수/메서드 수집 (`sret` 후보)
+fn vt_scan_sret_fns(vc: i64, s: i64, n: i64) -> i64 effects { mem } {
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+  let mut cur_own_p = 0;
+  let mut cur_own_l = 0;
+  let mut cur_impl_end = -1;
+  let mut i = 0;
+  while i < n {
+    if cur_impl_end >= 0 && i >= cur_impl_end { cur_own_p = 0; cur_own_l = 0; cur_impl_end = -1; }
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      i = i + 1;
+      while i < n && mem_get_u8(s, i) != '"' { if mem_get_u8(s, i) == '\\' { i = i + 1; } i = i + 1; }
+      if i < n { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '/' {
+      while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
+    } else if ch == '/' && i + 1 < n && mem_get_u8(s, i + 1) == '*' {
+      i = i + 2;
+      while i + 1 < n && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { i = i + 1; }
+      if i + 1 < n { i = i + 2; }
+    } else if tr_match_kw(s, n, i, "impl") != 0 {
+      let j1 = tr_read_id(s, n, i + 4, pbox, lbox);
+      let mut tp = mem_get_i64(pbox, 0); let mut tl = mem_get_i64(lbox, 0);
+      let jf = tr_skip_ws(s, n, j1);
+      let mut jb = jf;
+      if tr_match_kw(s, n, jf, "for") != 0 {
+        let j2 = tr_read_id(s, n, jf + 3, pbox, lbox);
+        tp = mem_get_i64(pbox, 0); tl = mem_get_i64(lbox, 0);
+        jb = tr_skip_ws(s, n, j2);
+      }
+      if jb < n && mem_get_u8(s, jb) == '{' && tl > 0 {
+        cur_own_p = tp; cur_own_l = tl;
+        cur_impl_end = tr_skip_balanced(s, n, jb, '{', '}');
+        i = jb + 1;
+        continue;
+      }
+      i = i + 4;
+    } else if tr_match_kw(s, n, i, "fn") != 0 {
+      let j1 = tr_read_id(s, n, i + 2, pbox, lbox);
+      let fp = mem_get_i64(pbox, 0); let fl = mem_get_i64(lbox, 0);
+      let j2 = tr_skip_ws(s, n, j1);
+      if fl > 0 && j2 < n && mem_get_u8(s, j2) == '(' {
+        let rp = tr_skip_balanced(s, n, j2, '(', ')');
+        let j3 = tr_skip_ws(s, n, rp);
+        if j3 + 1 < n && mem_get_u8(s, j3) == '-' && mem_get_u8(s, j3 + 1) == '>' {
+          let j4 = tr_read_id(s, n, j3 + 2, pbox, lbox);
+          let rtid = vt_find_type(vc, s, mem_get_i64(pbox, 0), mem_get_i64(lbox, 0));
+          // 함수 본문이 `__ptr_cast(`를 직접 반환하는 제로카피 참조 접근자(예: Vec::get_ref/get_or/pop_or)면 sret 제외!
+          let mut bk_s = j4;
+          while bk_s < n && mem_get_u8(s, bk_s) != '{' && mem_get_u8(s, bk_s) != ';' {
+            if tr_match_kw(s, n, bk_s, "effects") != 0 || tr_match_kw(s, n, bk_s, "requires") != 0 || tr_match_kw(s, n, bk_s, "ensures") != 0 {
+              while bk_s < n && mem_get_u8(s, bk_s) != '{' { bk_s = bk_s + 1; }
+              if bk_s < n { bk_s = tr_skip_balanced(s, n, bk_s, '{', '}'); }
+            } else { bk_s = bk_s + 1; }
+          }
+          let mut is_ref_ret = 0;
+          if bk_s < n && mem_get_u8(s, bk_s) == '{' {
+            let bend_s = tr_skip_balanced(s, n, bk_s, '{', '}');
+            let mut pk = bk_s + 1;
+            while pk + 11 < bend_s {
+              if eq_cstr(s, pk, 11, "__ptr_cast(") != 0 { is_ref_ret = 1; break; }
+              pk = pk + 1;
+            }
+          }
+          let sc = mem_get_i64(vc, 15);
+          if rtid >= 0 && is_ref_ret == 0 && sc < 252 {
+            mem_set_i64(mem_get_i64(vc, 16), sc, fp);
+            mem_set_i64(mem_get_i64(vc, 17), sc, fl);
+            mem_set_i64(mem_get_i64(vc, 18), sc, rtid);
+            mem_set_i64(mem_get_i64(vc, 19), sc, cur_own_p);
+            mem_set_i64(mem_get_i64(vc, 20), sc, cur_own_l);
+            mem_set_i64(vc, 15, sc + 1);
+          }
+          i = j4;
+          continue;
+        }
+      }
+      i = i + 2;
+    } else {
+      i = i + 1;
+    }
+  }
+  mem_free(pbox); mem_free(lbox);
+  return mem_get_i64(vc, 15);
+}
+
+// 값 타입 헬퍼 방출 (`__sn_val_copy`, `__sn_val_mk_<Type>_<Variant>`, `__sn_val_mk_<Struct>`)
+fn vt_emit_helpers(vc: i64, s: i64, out: i64, op0: i64) -> i64 effects { mem } {
+  let mut op = op0;
+  op = b_append_cstr(out, op, "\n// @sn_file <generated:value_types>\n");
+  op = b_append_cstr(out, op, "fn __sn_val_copy(__d: i64, __s: i64, __n: i64) -> i64 effects { mem } {\n  let mut __i: i64 = 0;\n  while __i < __n { mem_set_i64(__d, __i, mem_get_i64(__s, __i)); __i = __i + 1; }\n  return __d;\n}\n");
+  let tcnt = mem_get_i64(vc, 0);
+  let mut ti = 0;
+  while ti < tcnt {
+    let is_en = mem_get_i64(mem_get_i64(vc, 1), ti);
+    let tnp = mem_get_i64(mem_get_i64(vc, 2), ti);
+    let tnl = mem_get_i64(mem_get_i64(vc, 3), ti);
+    let ms = mem_get_i64(mem_get_i64(vc, 5), ti);
+    let mc = mem_get_i64(mem_get_i64(vc, 6), ti);
+    if is_en == 1 {
+      let mut vi = 0;
+      while vi < mc {
+        let mi = ms + vi;
+        let vp = mem_get_i64(mem_get_i64(vc, 8), mi);
+        let vl = mem_get_i64(mem_get_i64(vc, 9), mi);
+        let ar = mem_get_i64(mem_get_i64(vc, 10), mi);
+        let f64m = mem_get_i64(mem_get_i64(vc, 11), mi);
+        let f32m = mem_get_i64(mem_get_i64(vc, 12), mi);
+        op = b_append_cstr(out, op, "fn __sn_vmk_");
+        op = b_append_slice(out, op, s, tnp, tnl);
+        op = b_ch(out, op, '_');
+        op = b_append_slice(out, op, s, vp, vl);
+        op = b_append_cstr(out, op, "(__b: i64");
+        let mut ak = 0;
+        while ak < ar && ak < 8 {
+          op = e_su(out, op, ", __a", ak);
+          op = b_append_cstr(out, op, ": ");
+          let tp_a = mem_get_i64(mem_get_i64(vc, 13), mi * 8 + ak);
+          let tl_a = mem_get_i64(mem_get_i64(vc, 14), mi * 8 + ak);
+          if tl_a > 0 { op = b_append_slice(out, op, s, tp_a, tl_a); }
+          else { op = b_append_cstr(out, op, "i64"); }
+          ak = ak + 1;
+        }
+        op = b_append_cstr(out, op, ") -> ");
+        op = b_append_slice(out, op, s, tnp, tnl);
+        op = b_append_cstr(out, op, " effects { mem } { mem_set_i64(__b, 0, ");
+        op = b_append_u64(out, op, vi);
+        op = b_append_cstr(out, op, "); ");
+        ak = 0;
+        while ak < ar && ak < 8 {
+          if bit_and(f64m, shl(1, ak)) != 0 { op = b_append_cstr(out, op, "mem_set_f64(__b, "); }
+          else if bit_and(f32m, shl(1, ak)) != 0 { op = b_append_cstr(out, op, "mem_set_f32(__b, "); }
+          else { op = b_append_cstr(out, op, "mem_set_i64(__b, "); }
+          op = b_append_u64(out, op, ak + 1);
+          op = e_su(out, op, ", __a", ak);
+          op = b_append_cstr(out, op, "); ");
+          ak = ak + 1;
+        }
+        op = b_append_cstr(out, op, "return __ptr_cast(");
+        op = b_append_slice(out, op, s, tnp, tnl);
+        op = b_append_cstr(out, op, ", __b); }\n");
+        vi = vi + 1;
+      }
+    } else {
+      op = b_append_cstr(out, op, "fn __sn_vmk_");
+      op = b_append_slice(out, op, s, tnp, tnl);
+      op = b_append_cstr(out, op, "(__b: i64");
+      let mut fi = 0;
+      while fi < mc && fi < 15 {
+        let mi = ms + fi;
+        op = e_su(out, op, ", __f", fi);
+        op = b_append_cstr(out, op, ": ");
+        let tp_f = mem_get_i64(mem_get_i64(vc, 13), mi * 8);
+        let tl_f = mem_get_i64(mem_get_i64(vc, 14), mi * 8);
+        if tl_f > 0 { op = b_append_slice(out, op, s, tp_f, tl_f); }
+        else { op = b_append_cstr(out, op, "i64"); }
+        fi = fi + 1;
+      }
+      op = b_append_cstr(out, op, ") -> ");
+      op = b_append_slice(out, op, s, tnp, tnl);
+      op = b_append_cstr(out, op, " effects { mem } { ");
+      fi = 0;
+      while fi < mc && fi < 15 {
+        let mi = ms + fi;
+        let f64m = mem_get_i64(mem_get_i64(vc, 11), mi);
+        let f32m = mem_get_i64(mem_get_i64(vc, 12), mi);
+        if f64m != 0 { op = b_append_cstr(out, op, "mem_set_f64(__b, "); }
+        else if f32m != 0 { op = b_append_cstr(out, op, "mem_set_f32(__b, "); }
+        else { op = b_append_cstr(out, op, "mem_set_i64(__b, "); }
+        op = b_append_u64(out, op, fi);
+        op = e_su(out, op, ", __f", fi);
+        op = b_append_cstr(out, op, "); ");
+        fi = fi + 1;
+      }
+      op = b_append_cstr(out, op, "return __ptr_cast(");
+      op = b_append_slice(out, op, s, tnp, tnl);
+      op = b_append_cstr(out, op, ", __b); }\n");
+    }
+    ti = ti + 1;
+  }
+  return op;
+}
+
+// 본문 구간 재귀 치환 (표현식 인자·리턴·호출·생성자)
+fn vt_rewrite_slice(vc: i64, s: i64, st: i64, en: i64, out: i64, op0: i64, cur_sret_tid: i64) -> i64 effects { mem } {
+  let mut op = op0;
+  let pbox = mem_alloc(16);
+  let lbox = mem_alloc(16);
+  let as_a = mem_alloc(128);
+  let ae_a = mem_alloc(128);
+  let cnt_box = mem_alloc(16);
+  let mut i = st;
+  while i < en && op < 8320000 {
+    let ch = mem_get_u8(s, i);
+    if ch == '"' {
+      op = b_ch(out, op, ch); i = i + 1;
+      while i < en && mem_get_u8(s, i) != '"' {
+        if mem_get_u8(s, i) == '\\' && i + 1 < en { op = b_ch(out, op, mem_get_u8(s, i)); op = b_ch(out, op, mem_get_u8(s, i + 1)); i = i + 2; }
+        else { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+      }
+      if i < en { op = b_ch(out, op, '"'); i = i + 1; }
+      continue;
+    }
+    if ch == '\'' {
+      if i + 3 < en && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' {
+        op = b_append_slice(out, op, s, i, 4); i = i + 4; continue;
+      }
+      if i + 2 < en && mem_get_u8(s, i + 2) == '\'' {
+        op = b_append_slice(out, op, s, i, 3); i = i + 3; continue;
+      }
+    }
+    if ch == '/' && i + 1 < en && mem_get_u8(s, i + 1) == '/' {
+      while i < en && mem_get_u8(s, i) != '\n' { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+      continue;
+    }
+    if ch == '/' && i + 1 < en && mem_get_u8(s, i + 1) == '*' {
+      op = b_ch(out, op, '/'); op = b_ch(out, op, '*'); i = i + 2;
+      while i + 1 < en && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+      if i + 1 < en { op = b_ch(out, op, '*'); op = b_ch(out, op, '/'); i = i + 2; }
+      continue;
+    }
+    // `#[value]` 속성 제거
+    if ch == '#' && i + 8 <= en && mem_get_u8(s, i + 1) == '[' && eq_cstr(s, i + 2, 5, "value") != 0 && mem_get_u8(s, i + 7) == ']' {
+      i = i + 8;
+      continue;
+    }
+    // `let [own] [mut] x [: Type] = ...`: 변수 타입 기록 + #[value]에 대한 `own` 제거
+    if tr_match_kw(s, en, i, "let") != 0 {
+      let j1 = tr_skip_ws(s, en, i + 3);
+      let has_own = tr_match_kw(s, en, j1, "own") != 0;
+      let mut sc = j1;
+      if has_own { sc = tr_skip_ws(s, en, j1 + 3); }
+      if tr_match_kw(s, en, sc, "mut") != 0 { sc = tr_skip_ws(s, en, sc + 3); }
+      sc = tr_read_id(s, en, sc, pbox, lbox);
+      let vnp = mem_get_i64(pbox, 0); let vnl = mem_get_i64(lbox, 0);
+      sc = tr_skip_ws(s, en, sc);
+      let mut is_v_let = 0;
+      let mut rec_tp = 0; let mut rec_tl = 0;
+      if sc < en && mem_get_u8(s, sc) == ':' {
+        tr_read_id(s, en, sc + 1, pbox, lbox);
+        rec_tp = mem_get_i64(pbox, 0); rec_tl = mem_get_i64(lbox, 0);
+        if vt_find_type(vc, s, rec_tp, rec_tl) >= 0 { is_v_let = 1; }
+      } else if sc < en && mem_get_u8(s, sc) == '=' {
+        let r1 = tr_read_id(s, en, sc + 1, pbox, lbox);
+        let rp = mem_get_i64(pbox, 0); let rl = mem_get_i64(lbox, 0);
+        let r_nx = tr_skip_ws(s, en, r1);
+        if vt_find_type(vc, s, rp, rl) >= 0 { is_v_let = 1; rec_tp = rp; rec_tl = rl; }
+        else if vt_find_sret_fn(vc, s, rp, rl) >= 0 {
+          is_v_let = 1;
+          let rtid_v = mem_get_i64(mem_get_i64(vc, 18), vt_find_sret_fn(vc, s, rp, rl));
+          rec_tp = mem_get_i64(mem_get_i64(vc, 2), rtid_v); rec_tl = mem_get_i64(mem_get_i64(vc, 3), rtid_v);
+        } else if rl > 0 && r_nx < en && (mem_get_u8(s, r_nx) == '{' || (r_nx + 1 < en && mem_get_u8(s, r_nx) == ':' && mem_get_u8(s, r_nx + 1) == ':')) {
+          rec_tp = rp; rec_tl = rl;
+        } else if rl > 0 {
+          // `let __itc = oi;` 변수 복사 시 타입 전파
+          let tp_b = mem_alloc(16); let tl_b = mem_alloc(16);
+          if vt_var_find(vc, s, rp, rl, tp_b, tl_b) != 0 { rec_tp = mem_get_i64(tp_b, 0); rec_tl = mem_get_i64(tl_b, 0); }
+          mem_free(tp_b); mem_free(tl_b);
+        }
+      }
+      if vnl > 0 && rec_tl > 0 { vt_var_add(vc, vnp, vnl, rec_tp, rec_tl); }
+      if has_own && is_v_let != 0 {
+        op = b_append_cstr(out, op, "let");
+        i = j1 + 3;
+        continue;
+      }
+    }
+    // `fn name(params...)` 진입 시 변수 타입 테이블 초기화 + 파라미터 타입 등록 + `-> ValType` `__sret` 주입
+    if cur_sret_tid < 0 && tr_match_kw(s, en, i, "fn") != 0 {
+      let j1 = tr_read_id(s, en, i + 2, pbox, lbox);
+      let fp = mem_get_i64(pbox, 0); let fl = mem_get_i64(lbox, 0);
+      let j2 = tr_skip_ws(s, en, j1);
+      if fl > 0 && j2 < en && mem_get_u8(s, j2) == '(' {
+        let rp = tr_skip_balanced(s, en, j2, '(', ')');
+        mem_set_i64(vc, 21, 0);
+        let mut pk_p = tr_skip_ws(s, rp - 1, j2 + 1);
+        while pk_p < rp - 1 {
+          if tr_match_kw(s, rp - 1, pk_p, "mut") != 0 { pk_p = tr_skip_ws(s, rp - 1, pk_p + 3); }
+          let p1 = tr_read_id(s, rp - 1, pk_p, pbox, lbox);
+          let pnp = mem_get_i64(pbox, 0); let pnl = mem_get_i64(lbox, 0);
+          let p2 = tr_skip_ws(s, rp - 1, p1);
+          if pnl > 0 && p2 < rp - 1 && mem_get_u8(s, p2) == ':' {
+            tr_read_id(s, rp - 1, p2 + 1, pbox, lbox);
+            vt_var_add(vc, pnp, pnl, mem_get_i64(pbox, 0), mem_get_i64(lbox, 0));
+          }
+          while pk_p < rp - 1 && mem_get_u8(s, pk_p) != ',' { pk_p = pk_p + 1; }
+          if pk_p < rp - 1 { pk_p = tr_skip_ws(s, rp - 1, pk_p + 1); }
+        }
+        let j3 = tr_skip_ws(s, en, rp);
+        let mut rtid = -1;
+        if j3 + 1 < en && mem_get_u8(s, j3) == '-' && mem_get_u8(s, j3 + 1) == '>' {
+          tr_read_id(s, en, j3 + 2, pbox, lbox);
+          rtid = vt_find_type(vc, s, mem_get_i64(pbox, 0), mem_get_i64(lbox, 0));
+        }
+        let mut bk = j3;
+        while bk < en && mem_get_u8(s, bk) != '{' && mem_get_u8(s, bk) != ';' {
+          if tr_match_kw(s, en, bk, "effects") != 0 || tr_match_kw(s, en, bk, "requires") != 0 || tr_match_kw(s, en, bk, "ensures") != 0 {
+            while bk < en && mem_get_u8(s, bk) != '{' { bk = bk + 1; }
+            if bk < en { bk = tr_skip_balanced(s, en, bk, '{', '}'); }
+          } else { bk = bk + 1; }
+        }
+        if rtid >= 0 && bk < en && mem_get_u8(s, bk) == '{' {
+          let bend = tr_skip_balanced(s, en, bk, '{', '}');
+          // 본문에 `__ptr_cast(`를 포함한 제로카피 참조 접근자(Vec::get_ref 등)는 sret 변환 제외!
+          let mut is_ref_b = 0;
+          let mut pk_b = bk + 1;
+          while pk_b + 11 < bend {
+            if eq_cstr(s, pk_b, 11, "__ptr_cast(") != 0 { is_ref_b = 1; break; }
+            pk_b = pk_b + 1;
+          }
+          if is_ref_b == 0 {
+            // 파라미터 닫는 ')' 직전에 `__sret: i64` 추가
+            op = b_append_slice(out, op, s, i, (rp - 1) - i);
+            let has_params = tr_skip_ws(s, rp - 1, j2 + 1) < (rp - 1);
+            if has_params != 0 { op = b_append_cstr(out, op, ", __sret: i64"); }
+            else { op = b_append_cstr(out, op, "__sret: i64"); }
+            op = b_append_slice(out, op, s, rp - 1, (bk + 1) - (rp - 1));
+            op = vt_rewrite_slice(vc, s, bk + 1, bend - 1, out, op, rtid);
+            op = b_ch(out, op, '}');
+            i = bend;
+            continue;
+          }
+        }
+      }
+    }
+    // `-> ValType` 함수 내부의 `return expr;` -> `__sret`에 직접 기록 후 반환
+    if cur_sret_tid >= 0 && tr_match_kw(s, en, i, "return") != 0 {
+      let rs = tr_skip_ws(s, en, i + 6);
+      let mut re = rs;
+      let mut pd = 0; let mut bd = 0;
+      while re < en && !(pd == 0 && bd == 0 && mem_get_u8(s, re) == ';') {
+        let rc = mem_get_u8(s, re);
+        if rc == '"' { re = re + 1; while re < en && mem_get_u8(s, re) != '"' { if mem_get_u8(s, re) == '\\' { re = re + 1; } re = re + 1; } }
+        else if rc == '(' { pd = pd + 1; } else if rc == ')' && pd > 0 { pd = pd - 1; }
+        else if rc == '{' { bd = bd + 1; } else if rc == '}' && bd > 0 { bd = bd - 1; }
+        re = re + 1;
+      }
+      if re < en && mem_get_u8(s, re) == ';' && re > rs {
+        let slots = mem_get_i64(mem_get_i64(vc, 4), cur_sret_tid);
+        let tnp = mem_get_i64(mem_get_i64(vc, 2), cur_sret_tid);
+        let tnl = mem_get_i64(mem_get_i64(vc, 3), cur_sret_tid);
+        // 직접 `return ValEnum::Variant(args);` 패턴이면 `__sn_vmk_...(__sret, args...)`로 무복사 직결!
+        let r1 = tr_read_id(s, re, rs, pbox, lbox);
+        let rtp = mem_get_i64(pbox, 0); let rtl = mem_get_i64(lbox, 0);
+        if eq_slice(s, rtp, rtl, tnp, tnl) && mem_get_i64(mem_get_i64(vc, 1), cur_sret_tid) == 1
+          && r1 + 1 < re && mem_get_u8(s, r1) == ':' && mem_get_u8(s, r1 + 1) == ':'
+        {
+          let r2 = tr_read_id(s, re, r1 + 2, pbox, lbox);
+          let vp = mem_get_i64(pbox, 0); let vl = mem_get_i64(lbox, 0);
+          let vidx = vt_find_member(vc, s, cur_sret_tid, vp, vl);
+          if vidx >= 0 {
+            let r3 = tr_skip_ws(s, re, r2);
+            op = b_append_cstr(out, op, "return __sn_vmk_");
+            op = b_append_slice(out, op, s, tnp, tnl);
+            op = b_ch(out, op, '_');
+            op = b_append_slice(out, op, s, vp, vl);
+            op = b_append_cstr(out, op, "(__sret");
+            if r3 < re && mem_get_u8(s, r3) == '(' {
+              vt_split_args(s, re, r3, as_a, ae_a, 8, cnt_box);
+              let ac = mem_get_i64(cnt_box, 0);
+              let mut ak = 0;
+              while ak < ac {
+                op = b_append_cstr(out, op, ", ");
+                op = vt_rewrite_slice(vc, s, mem_get_i64(as_a, ak), mem_get_i64(ae_a, ak), out, op, -1);
+                ak = ak + 1;
+              }
+            }
+            op = b_append_cstr(out, op, ");");
+            i = re + 1;
+            continue;
+          }
+        }
+        // 직접 `return ValStruct { f0: e0, ... };` 패턴도 `__sn_vmk_ValStruct(__sret, ...)`로 무복사 직결!
+        let r_lb = tr_skip_ws(s, re, r1);
+        if eq_slice(s, rtp, rtl, tnp, tnl) && mem_get_i64(mem_get_i64(vc, 1), cur_sret_tid) == 0
+          && r_lb < re && mem_get_u8(s, r_lb) == '{'
+        {
+          let bend_rs = tr_skip_balanced(s, re, r_lb, '{', '}');
+          let mc_r = mem_get_i64(mem_get_i64(vc, 6), cur_sret_tid);
+          let f_es = mem_alloc(128); let f_ee = mem_alloc(128);
+          let mut fi_r = 0;
+          while fi_r < mc_r && fi_r < 16 { mem_set_i64(f_es, fi_r, -1); mem_set_i64(f_ee, fi_r, -1); fi_r = fi_r + 1; }
+          let mut fk_r = tr_skip_ws(s, bend_rs - 1, r_lb + 1);
+          while fk_r < bend_rs - 1 {
+            let fk1_r = tr_read_id(s, bend_rs - 1, fk_r, pbox, lbox);
+            let fnp_r = mem_get_i64(pbox, 0); let fnl_r = mem_get_i64(lbox, 0);
+            let fk2_r = tr_skip_ws(s, bend_rs - 1, fk1_r);
+            if fnl_r > 0 && fk2_r < bend_rs - 1 && mem_get_u8(s, fk2_r) == ':' {
+              let ves_r = tr_skip_ws(s, bend_rs - 1, fk2_r + 1);
+              let mut vee_r = ves_r;
+              let mut pd_r = 0; let mut bd_r = 0; let mut sd_r = 0;
+              while vee_r < bend_rs - 1 && !(pd_r == 0 && bd_r == 0 && sd_r == 0 && mem_get_u8(s, vee_r) == ',') {
+                let fc_r = mem_get_u8(s, vee_r);
+                if fc_r == '(' { pd_r = pd_r + 1; } else if fc_r == ')' && pd_r > 0 { pd_r = pd_r - 1; }
+                else if fc_r == '{' { bd_r = bd_r + 1; } else if fc_r == '}' && bd_r > 0 { bd_r = bd_r - 1; }
+                else if fc_r == '[' { sd_r = sd_r + 1; } else if fc_r == ']' && sd_r > 0 { sd_r = sd_r - 1; }
+                vee_r = vee_r + 1;
+              }
+              let fidx_r = vt_find_member(vc, s, cur_sret_tid, fnp_r, fnl_r);
+              if fidx_r >= 0 && fidx_r < 16 { mem_set_i64(f_es, fidx_r, ves_r); mem_set_i64(f_ee, fidx_r, vee_r); }
+              fk_r = vee_r;
+              if fk_r < bend_rs - 1 && mem_get_u8(s, fk_r) == ',' { fk_r = tr_skip_ws(s, bend_rs - 1, fk_r + 1); }
+            } else { fk_r = fk_r + 1; }
+          }
+          op = b_append_cstr(out, op, "return __sn_vmk_");
+          op = b_append_slice(out, op, s, tnp, tnl);
+          op = b_append_cstr(out, op, "(__sret");
+          fi_r = 0;
+          while fi_r < mc_r && fi_r < 15 {
+            op = b_append_cstr(out, op, ", ");
+            if mem_get_i64(f_es, fi_r) >= 0 {
+              op = vt_rewrite_slice(vc, s, mem_get_i64(f_es, fi_r), mem_get_i64(f_ee, fi_r), out, op, -1);
+            } else { op = b_ch(out, op, '0'); }
+            fi_r = fi_r + 1;
+          }
+          op = b_append_cstr(out, op, ");");
+          mem_free(f_es); mem_free(f_ee);
+          i = re + 1;
+          continue;
+        }
+        // 일반 표현식 반환: 임시 평가 결과를 `__sret`에 슬롯 복사 후 반환
+        op = b_append_cstr(out, op, "return __ptr_cast(");
+        op = b_append_slice(out, op, s, tnp, tnl);
+        op = b_append_cstr(out, op, ", __sn_val_copy(__sret, __ptr_cast(i64, ");
+        op = vt_rewrite_slice(vc, s, rs, re, out, op, -1);
+        op = b_append_cstr(out, op, "), ");
+        op = b_append_u64(out, op, slots);
+        op = b_append_cstr(out, op, "));");
+        i = re + 1;
+        continue;
+      }
+    }
+    // 식별자 처리: `ValEnum::Variant[(args)]`, `ValStruct { ... }`, `sret_fn(args)`
+    if is_alpha(ch) != 0 {
+      let id_s = i;
+      let mut id_e = i + 1;
+      while id_e < en && tr_is_id_ch(mem_get_u8(s, id_e)) != 0 { id_e = id_e + 1; }
+      let id_l = id_e - id_s;
+      // match 패턴 위치(`=>` 앞)인지 확인 -> 패턴은 건드리지 않고 그대로 보존!
+      let tid = vt_find_type(vc, s, id_s, id_l);
+      if tid >= 0 {
+        let is_en = mem_get_i64(mem_get_i64(vc, 1), tid);
+        let slots = mem_get_i64(mem_get_i64(vc, 4), tid);
+        // 1) `ValEnum::Variant[(args)]` 또는 `ValType::assoc_sret(args)`
+        if id_e + 1 < en && mem_get_u8(s, id_e) == ':' && mem_get_u8(s, id_e + 1) == ':' {
+          let m_e = tr_read_id(s, en, id_e + 2, pbox, lbox);
+          let mp = mem_get_i64(pbox, 0); let ml = mem_get_i64(lbox, 0);
+          let m_nx = tr_skip_ws(s, en, m_e);
+          // 정적 연관 sret 메서드 호출인지 먼저 확인
+          let saf = vt_find_sret_assoc(vc, s, id_s, id_l, mp, ml);
+          if saf >= 0 && m_nx < en && mem_get_u8(s, m_nx) == '(' {
+            let ret_tid = mem_get_i64(mem_get_i64(vc, 18), saf);
+            let rslots = mem_get_i64(mem_get_i64(vc, 4), ret_tid);
+            let after_call = vt_split_args(s, en, m_nx, as_a, ae_a, 15, cnt_box);
+            let ac = mem_get_i64(cnt_box, 0);
+            op = b_append_slice(out, op, s, id_s, m_e - id_s);
+            op = b_ch(out, op, '(');
+            let mut ak = 0;
+            while ak < ac {
+              if ak > 0 { op = b_append_cstr(out, op, ", "); }
+              op = vt_rewrite_slice(vc, s, mem_get_i64(as_a, ak), mem_get_i64(ae_a, ak), out, op, -1);
+              ak = ak + 1;
+            }
+            if ac > 0 { op = b_append_cstr(out, op, ", "); }
+            op = e_su(out, op, "stack_alloc(", rslots * 8);
+            op = b_append_cstr(out, op, "))");
+            i = after_call;
+            continue;
+          }
+          // `ValEnum::Variant[(args)]` 생성자 (단, match 패턴 `=>` 직전이 아닐 때만!)
+          if is_en == 1 && vt_find_member(vc, s, tid, mp, ml) >= 0 {
+            let mut end_v = m_e;
+            let mut has_par = 0;
+            if m_nx < en && mem_get_u8(s, m_nx) == '(' {
+              end_v = tr_skip_balanced(s, en, m_nx, '(', ')');
+              has_par = 1;
+            }
+            let after_v = tr_skip_ws(s, en, end_v);
+            let is_pat = after_v + 1 < en && mem_get_u8(s, after_v) == '=' && mem_get_u8(s, after_v + 1) == '>';
+            if is_pat == 0 {
+              op = b_append_cstr(out, op, "__sn_vmk_");
+              op = b_append_slice(out, op, s, id_s, id_l);
+              op = b_ch(out, op, '_');
+              op = b_append_slice(out, op, s, mp, ml);
+              op = e_su(out, op, "(stack_alloc(", slots * 8);
+              op = b_ch(out, op, ')');
+              if has_par != 0 {
+                vt_split_args(s, en, m_nx, as_a, ae_a, 8, cnt_box);
+                let ac = mem_get_i64(cnt_box, 0);
+                let mut ak = 0;
+                while ak < ac {
+                  op = b_append_cstr(out, op, ", ");
+                  op = vt_rewrite_slice(vc, s, mem_get_i64(as_a, ak), mem_get_i64(ae_a, ak), out, op, -1);
+                  ak = ak + 1;
+                }
+              }
+              op = b_ch(out, op, ')');
+              i = end_v;
+              continue;
+            }
+          }
+        }
+        // 2) `ValStruct { f0: e0, f1: e1 }` 리터럴 생성자 -> `__sn_vmk_ValStruct(stack_alloc(sz), e0, e1)`
+        let j_lb = tr_skip_ws(s, en, id_e);
+        if is_en == 0 && j_lb < en && mem_get_u8(s, j_lb) == '{' {
+          // 이전 비공백 단어가 `struct` / `impl` / `for` 키워드면 선언/impl 헤더이므로 건너뜀
+          let mut pb = id_s - 1;
+          while pb >= st && (mem_get_u8(s, pb) == ' ' || mem_get_u8(s, pb) == '\t' || mem_get_u8(s, pb) == '\r' || mem_get_u8(s, pb) == '\n') { pb = pb - 1; }
+          let is_decl_st = (pb >= st + 5 && eq_cstr(s, pb - 5, 6, "struct") != 0)
+            || (pb >= st + 3 && eq_cstr(s, pb - 3, 4, "impl") != 0)
+            || (pb >= st + 2 && eq_cstr(s, pb - 2, 3, "for") != 0);
+          if is_decl_st == 0 {
+            let bend_s = tr_skip_balanced(s, en, j_lb, '{', '}');
+            let mc = mem_get_i64(mem_get_i64(vc, 6), tid);
+            let f_es = mem_alloc(128);
+            let f_ee = mem_alloc(128);
+            let mut fi = 0;
+            while fi < mc && fi < 16 { mem_set_i64(f_es, fi, -1); mem_set_i64(f_ee, fi, -1); fi = fi + 1; }
+            let mut fk = tr_skip_ws(s, bend_s - 1, j_lb + 1);
+            while fk < bend_s - 1 {
+              let fk1 = tr_read_id(s, bend_s - 1, fk, pbox, lbox);
+              let fnp = mem_get_i64(pbox, 0); let fnl = mem_get_i64(lbox, 0);
+              let fk2 = tr_skip_ws(s, bend_s - 1, fk1);
+              if fnl > 0 && fk2 < bend_s - 1 && mem_get_u8(s, fk2) == ':' {
+                let ves = tr_skip_ws(s, bend_s - 1, fk2 + 1);
+                let mut vee = ves;
+                let mut pd_f = 0; let mut bd_f = 0; let mut sd_f = 0;
+                while vee < bend_s - 1 && !(pd_f == 0 && bd_f == 0 && sd_f == 0 && mem_get_u8(s, vee) == ',') {
+                  let fc2 = mem_get_u8(s, vee);
+                  if fc2 == '(' { pd_f = pd_f + 1; } else if fc2 == ')' && pd_f > 0 { pd_f = pd_f - 1; }
+                  else if fc2 == '{' { bd_f = bd_f + 1; } else if fc2 == '}' && bd_f > 0 { bd_f = bd_f - 1; }
+                  else if fc2 == '[' { sd_f = sd_f + 1; } else if fc2 == ']' && sd_f > 0 { sd_f = sd_f - 1; }
+                  vee = vee + 1;
+                }
+                let fidx = vt_find_member(vc, s, tid, fnp, fnl);
+                if fidx >= 0 && fidx < 16 {
+                  mem_set_i64(f_es, fidx, ves);
+                  mem_set_i64(f_ee, fidx, vee);
+                }
+                fk = vee;
+                if fk < bend_s - 1 && mem_get_u8(s, fk) == ',' { fk = tr_skip_ws(s, bend_s - 1, fk + 1); }
+              } else {
+                fk = fk + 1;
+              }
+            }
+            op = b_append_cstr(out, op, "__sn_vmk_");
+            op = b_append_slice(out, op, s, id_s, id_l);
+            op = e_su(out, op, "(stack_alloc(", slots * 8);
+            op = b_ch(out, op, ')');
+            fi = 0;
+            while fi < mc && fi < 15 {
+              op = b_append_cstr(out, op, ", ");
+              if mem_get_i64(f_es, fi) >= 0 {
+                op = vt_rewrite_slice(vc, s, mem_get_i64(f_es, fi), mem_get_i64(f_ee, fi), out, op, -1);
+              } else {
+                op = b_ch(out, op, '0');
+              }
+              fi = fi + 1;
+            }
+            op = b_ch(out, op, ')');
+            mem_free(f_es); mem_free(f_ee);
+            i = bend_s;
+            continue;
+          }
+        }
+      }
+      // 3) 자유 sret 함수 호출 `foo(args)` 또는 수신자 타입 일치 점 메서드 sret 호출 `recv.m(args)` -> `..., stack_alloc(sz)`
+      let j_lp = tr_skip_ws(s, en, id_e);
+      if j_lp < en && mem_get_u8(s, j_lp) == '(' {
+        let mut pb = id_s - 1;
+        while pb >= st && (mem_get_u8(s, pb) == ' ' || mem_get_u8(s, pb) == '\t') { pb = pb - 1; }
+        let is_dot = pb >= st && mem_get_u8(s, pb) == '.';
+        let is_fn_decl = (pb >= st + 1 && mem_get_u8(s, pb - 1) == 'f' && mem_get_u8(s, pb) == 'n')
+          || (pb >= st && mem_get_u8(s, pb) == ':');
+        let mut sfi = -1;
+        if is_dot != 0 {
+          // `.` 직전 수신자 변수명 역추적 -> 정확한 타입의 sret 메서드만 매칭 (동명 비-sret 메서드 오탐 차단!)
+          let mut re_r = pb - 1;
+          while re_r >= st && (mem_get_u8(s, re_r) == ' ' || mem_get_u8(s, re_r) == '\t') { re_r = re_r - 1; }
+          let mut rs_r = re_r;
+          while rs_r >= st && tr_is_id_ch(mem_get_u8(s, rs_r)) != 0 { rs_r = rs_r - 1; }
+          rs_r = rs_r + 1;
+          if re_r >= rs_r {
+            let rtp_b = mem_alloc(16); let rtl_b = mem_alloc(16);
+            if vt_var_find(vc, s, rs_r, re_r - rs_r + 1, rtp_b, rtl_b) != 0 {
+              sfi = vt_find_sret_assoc(vc, s, mem_get_i64(rtp_b, 0), mem_get_i64(rtl_b, 0), id_s, id_l);
+            }
+            mem_free(rtp_b); mem_free(rtl_b);
+          }
+        } else if is_fn_decl == 0 {
+          sfi = vt_find_sret_fn(vc, s, id_s, id_l);
+        }
+        if sfi >= 0 {
+          let rtid = mem_get_i64(mem_get_i64(vc, 18), sfi);
+          let rslots = mem_get_i64(mem_get_i64(vc, 4), rtid);
+          let after_call = vt_split_args(s, en, j_lp, as_a, ae_a, 15, cnt_box);
+          let ac = mem_get_i64(cnt_box, 0);
+          op = b_append_slice(out, op, s, id_s, id_l);
+          op = b_ch(out, op, '(');
+          let mut ak = 0;
+          while ak < ac {
+            if ak > 0 { op = b_append_cstr(out, op, ", "); }
+            op = vt_rewrite_slice(vc, s, mem_get_i64(as_a, ak), mem_get_i64(ae_a, ak), out, op, -1);
+            ak = ak + 1;
+          }
+          if ac > 0 { op = b_append_cstr(out, op, ", "); }
+          op = e_su(out, op, "stack_alloc(", rslots * 8);
+          op = b_append_cstr(out, op, "))");
+          i = after_call;
+          continue;
+        }
+      }
+      op = b_append_slice(out, op, s, id_s, id_l);
+      i = id_e;
+      continue;
+    }
+    op = b_ch(out, op, ch);
+    i = i + 1;
+  }
+  mem_free(pbox); mem_free(lbox); mem_free(as_a); mem_free(ae_a); mem_free(cnt_box);
+  return op;
+}
+
+pub fn value_types_expand_source(c: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let n = cget(c, 1);
+  if vt_has_attr(s, n) == 0 { return 0; }
+  let vc = vt_ctx_new();
+  if vt_scan_decls(vc, s, n) == 0 {
+    vt_ctx_free(vc);
+    return 0;
+  }
+  vt_scan_sret_fns(vc, s, n);
+  let out = mem_alloc(8388608);
+  let mut op = vt_rewrite_slice(vc, s, 0, n, out, 0, -1);
+  if op < 8350000 {
+    op = vt_emit_helpers(vc, s, out, op);
+  }
+  let mut ci = 0;
+  while ci < op {
+    mem_set_u8(s, ci, mem_get_u8(out, ci));
+    ci = ci + 1;
+  }
+  mem_set_u8(s, op, 0);
+  cset(c, 1, op);
+  mem_free(out);
+  vt_ctx_free(vc);
+  return 0;
+}

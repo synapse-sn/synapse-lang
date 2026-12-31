@@ -100,12 +100,12 @@ pub fn vp_new(c: i64) -> i64 effects { mem } {
   mem_set_i64(vp, 47, 0);
   mem_set_i64(vp, 48, 0);
   mem_set_i64(vp, 49, 0);
-  mem_set_i64(vp, 50, mem_alloc(1024));
-  mem_set_i64(vp, 51, mem_alloc(1024));
-  mem_set_i64(vp, 52, mem_alloc(1024));
-  mem_set_i64(vp, 53, mem_alloc(4096));
-  mem_set_i64(vp, 54, mem_alloc(4096));
-  mem_set_i64(vp, 55, mem_alloc(4096));
+  mem_set_i64(vp, 50, mem_alloc(8192));
+  mem_set_i64(vp, 51, mem_alloc(8192));
+  mem_set_i64(vp, 52, mem_alloc(8192));
+  mem_set_i64(vp, 53, mem_alloc(524288));
+  mem_set_i64(vp, 54, mem_alloc(524288));
+  mem_set_i64(vp, 55, mem_alloc(524288));
   let fht = mem_alloc(131072);
   let mut hi = 0;
   while hi < 16384 { mem_set_i64(fht, hi, -1); hi = hi + 1; }
@@ -542,7 +542,7 @@ pub fn vp_parse_lambda(vp: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
   let lc = mem_get_i64(vp, 49);
   let fid = mem_get_i64(vp, 11);
-  if lc >= 126 || fid >= 4090 { vp_fail(vp, "lambda_limit"); return 0; }
+  if lc >= 1020 || fid >= 4090 { vp_fail(vp, "lambda_limit"); return 0; }
   let ltok = cget(c, 7);
 
   let lp_p = mem_alloc(128);
@@ -569,37 +569,35 @@ pub fn vp_parse_lambda(vp: i64) -> i64 effects { mem } {
   let body_end = cget(c, 7);
 
   let mut cap_cnt = 0;
-  let cap_lidx = mem_alloc(32);
+  let cap_lidx = mem_alloc(512);
   let mut ti = body_start;
-  while ti < body_end && cap_cnt < 4 {
+  while ti < body_end && cap_cnt < 64 {
     if tk_kind(c, ti) == 2 {
       let tp = tk_pos(c, ti);
       let tl = tk_len(c, ti);
       let prev_dot = ti > body_start && tk_kind(c, ti - 1) == 4 && tk_val(c, ti - 1) == '.';
       let next_call = ti + 1 < body_end && tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(';
-      if !prev_dot && !next_call {
-        let mut is_lpar = 0;
-        let mut pi = 0;
-        while pi < lpcnt {
-          if eq_slice(s, mem_get_i64(lp_p, pi), mem_get_i64(lp_l, pi), tp, tl) { is_lpar = 1; break; }
-          pi = pi + 1;
-        }
-        if is_lpar == 0 {
-          let olidx = vp_find_loc(vp, tp, tl);
-          if olidx >= 0 {
-            let mut dup = 0;
-            let mut ci = 0;
-            while ci < cap_cnt {
-              if mem_get_i64(cap_lidx, ci) == olidx { dup = 1; break; }
-              ci = ci + 1;
-            }
-            if dup == 0 {
-              mem_set_i64(cap_lidx, cap_cnt, olidx);
-              mem_set_i64(mem_get_i64(vp, 53), lc * 4 + cap_cnt, tp);
-              mem_set_i64(mem_get_i64(vp, 54), lc * 4 + cap_cnt, tl);
-              mem_set_i64(mem_get_i64(vp, 55), lc * 4 + cap_cnt, mem_get_i64(mem_get_i64(vp, 21), olidx));
-              cap_cnt = cap_cnt + 1;
-            }
+      let mut is_lpar = 0;
+      let mut pi = 0;
+      while pi < lpcnt {
+        if eq_slice(s, mem_get_i64(lp_p, pi), mem_get_i64(lp_l, pi), tp, tl) { is_lpar = 1; break; }
+        pi = pi + 1;
+      }
+      if !prev_dot && is_lpar == 0 {
+        let olidx = vp_find_loc(vp, tp, tl);
+        if olidx >= 0 && (!next_call || mem_get_i64(mem_get_i64(vp, 21), olidx) == 98) {
+          let mut dup = 0;
+          let mut ci = 0;
+          while ci < cap_cnt {
+            if mem_get_i64(cap_lidx, ci) == olidx { dup = 1; break; }
+            ci = ci + 1;
+          }
+          if dup == 0 {
+            mem_set_i64(cap_lidx, cap_cnt, olidx);
+            mem_set_i64(mem_get_i64(vp, 53), lc * 64 + cap_cnt, tp);
+            mem_set_i64(mem_get_i64(vp, 54), lc * 64 + cap_cnt, tl);
+            mem_set_i64(mem_get_i64(vp, 55), lc * 64 + cap_cnt, mem_get_i64(mem_get_i64(vp, 21), olidx));
+            cap_cnt = cap_cnt + 1;
           }
         }
       }
@@ -867,6 +865,28 @@ pub fn vp_parse_primary(vp: i64) -> i64 effects { mem } {
       }
       if bid == 63 || bid == 64 { // borrow(x) / borrow_mut(x)
         vp_parse_expr(vp); expect_sym(c, ')');
+        return 0;
+      }
+      if bid == 116 { // stack_alloc(const_bytes) -> 0-힙 프레임 로컬 슬롯 직접 할당 (OP_RET 자동 회수)
+        let mut sz_sa = 8;
+        if cur_k(c) == 1 { sz_sa = cur_v(c); adv(c); }
+        else { vp_fail(vp, "stack_alloc_non_const"); return 0; }
+        expect_sym(c, ')');
+        if sz_sa < 8 { sz_sa = 8; }
+        if sz_sa > 4096 { sz_sa = 4096; }
+        let nq_sa = shr(sz_sa + 7, 3);
+        let base_loc = vp_add_loc(vp, 0, 0, 0);
+        let mut qi_v = 1;
+        while qi_v < nq_sa { vp_add_loc(vp, 0, 0, 0); qi_v = qi_v + 1; }
+        mem_set_i64(vp, 24, 0);
+        return vp_emit(vp, 47, nq_sa, base_loc);
+      }
+      if bid == 117 { // __ptr_cast(TypeName, expr) -> 0-비용 정적 타입 태그 재해석
+        let cast_ty = parse_type_code(c);
+        expect_sym(c, ',');
+        vp_parse_expr(vp);
+        expect_sym(c, ')');
+        mem_set_i64(vp, 24, cast_ty);
         return 0;
       }
       // 로컬 클로저 호출인지 선판별 (cl(a0, a1, ...))
@@ -1294,12 +1314,23 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
       vp_emit(vp, 5, 0, rtmp);
     } else {
       // O(1) 스택 꼬리 호출 최적화 (TAIL_CALL = 54)
+      // 단, 현재 함수에 ADDR_LOC(47: &x 또는 stack_alloc)이 있으면 호출자 프레임 재사용 시 스택 별칭 손상이 발생하므로 일반 CALL+RET 유지!
       let last_pc = mem_get_i64(vp, 2) - 1;
       if last_pc >= bc_before {
         let lm = mem_get_i64(mem_get_i64(vp, 0), last_pc);
         if bit_and(lm, 255) == 40 {
-          mem_set_i64(mem_get_i64(vp, 0), last_pc, bit_or(54, bit_and(lm, -256)));
-          return last_pc;
+          let mut has_aloc = 0;
+          let fn_bc_s = mem_get_i64(vp, 23);
+          let mut pi_t = fn_bc_s;
+          let bc_m = mem_get_i64(vp, 0);
+          while pi_t < last_pc {
+            if bit_and(mem_get_i64(bc_m, pi_t), 255) == 47 { has_aloc = 1; break; }
+            pi_t = pi_t + 1;
+          }
+          if has_aloc == 0 {
+            mem_set_i64(bc_m, last_pc, bit_or(54, bit_and(lm, -256)));
+            return last_pc;
+          }
         }
       }
     }
@@ -1942,9 +1973,9 @@ pub fn vp_compile_ctx(c: i64) -> i64 effects { mem } {
     while ci3 < ccnt {
       vp_add_loc(
         vp,
-        mem_get_i64(mem_get_i64(vp, 53), li * 4 + ci3),
-        mem_get_i64(mem_get_i64(vp, 54), li * 4 + ci3),
-        mem_get_i64(mem_get_i64(vp, 55), li * 4 + ci3)
+        mem_get_i64(mem_get_i64(vp, 53), li * 64 + ci3),
+        mem_get_i64(mem_get_i64(vp, 54), li * 64 + ci3),
+        mem_get_i64(mem_get_i64(vp, 55), li * 64 + ci3)
       );
       ci3 = ci3 + 1;
     }
@@ -2291,7 +2322,7 @@ pub fn vp_load_snb(path: i64, expect_h1: i64, expect_h2: i64) -> i64 effects { f
     let f_tst = snb_get_i64(buf, p); p = p + 8;
     let f_rty = snb_get_i64(buf, p); p = p + 8;
     let f_cap = snb_get_i64(buf, p); p = p + 8;
-    if f_noff < 0 || f_nlen < 0 || f_noff + f_nlen > slen || f_ent < 0 || f_ent > bcnt || f_ar < 0 || f_ar > 20 || f_loc < 0 || f_loc > 4096 || f_cap < 0 || f_cap > 4 {
+    if f_noff < 0 || f_nlen < 0 || f_noff + f_nlen > slen || f_ent < 0 || f_ent > bcnt || f_ar < 0 || f_ar > 80 || f_loc < 0 || f_loc > 4096 || f_cap < 0 || f_cap > 64 {
       bad_snb = 1;
     }
     mem_set_i64(mem_get_i64(vp, 3), i, f_noff);
@@ -4124,10 +4155,13 @@ pub fn vm_exec_fn(vm: i64, entry_fid: i64, arg_cnt: i64, init_args: i64) -> i64 
             let val = mem_get_i64(st, sp + 1);
             if vm_heap_check_rw(vm, ptr, 0, 8, 1, shr(meta, 24), cur_fn) != 0 { break; }
             mem_set_i64(ptr, 0, val);
-          } else if op == 47 { // ADDR_LOC (&x)
+          } else if op == 47 { // ADDR_LOC (&x 또는 stack_alloc aux=nq 슬롯)
             if sp >= 32760 { trap_code = 101; break; }
             let aslot = bp + mem_get_i64(bc_imm, pc - 1);
-            vm_loc_bm_set(vm, aslot);
+            let mut scnt_a = bit_and(shr(meta, 8), 65535);
+            if scnt_a < 1 { scnt_a = 1; }
+            let mut sj_a = 0;
+            while sj_a < scnt_a { vm_loc_bm_set(vm, aslot + sj_a); sj_a = sj_a + 1; }
             mem_set_i64(st, sp, locs + aslot * 8); sp = sp + 1;
           } else if op == 43 { // ASSERT_REQ
             if sp < 1 { trap_code = 101; break; }
@@ -4372,7 +4406,7 @@ pub fn vm_exec_ctfe(vm: i64, entry_fid: i64) -> i64 effects { mem } {
     else if op == 44 { break; }
     else if op == 45 { if sp < 1 { trap_code = 101; break; } let p = mem_get_i64(st, sp - 1); if vm_heap_check(vm, p, 0, 8, ln, cur_fn) != 0 { break; } mem_set_i64(st, sp - 1, mem_get_i64(p, 0)); }
     else if op == 46 { if sp < 2 { trap_code = 101; break; } sp = sp - 2; let p = mem_get_i64(st, sp); if vm_heap_check_rw(vm, p, 0, 8, 1, ln, cur_fn) != 0 { break; } mem_set_i64(p, 0, mem_get_i64(st, sp + 1)); }
-    else if op == 47 { if sp >= 32760 { trap_code = 101; break; } let aslot_c = bp + imm; vm_loc_bm_set(vm, aslot_c); mem_set_i64(st, sp, locs + aslot_c * 8); sp = sp + 1; }
+    else if op == 47 { if sp >= 32760 { trap_code = 101; break; } let aslot_c = bp + imm; let mut scnt_c = aux; if scnt_c < 1 { scnt_c = 1; } let mut sj_c = 0; while sj_c < scnt_c { vm_loc_bm_set(vm, aslot_c + sj_c); sj_c = sj_c + 1; } mem_set_i64(st, sp, locs + aslot_c * 8); sp = sp + 1; }
     else if op == 52 { trap_code = 106; break; }
     else { trap_code = 105; break; }
   }

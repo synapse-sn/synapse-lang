@@ -104,7 +104,67 @@ pub fn vec_free(v: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// ===================== v8.0 제네릭 Vec<T> 타입 안전 래퍼 (RAII Drop · 0-박싱 · 미사용 시 0B) =====================
+// ===================== v9.0 인라인 스트라이드 연속 버퍼 헬퍼 & 제네릭 Vec<T> (스칼라 8B + Struct 인라인 AoS) =====================
+
+pub fn vec_copy_qwords(dst: i64, src: i64, n_qwords: i64) -> i64 effects { mem } {
+  if dst == 0 || src == 0 || n_qwords <= 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < n_qwords {
+    mem_set_i64(dst, i, mem_get_i64(src, i));
+    i = i + 1;
+  }
+  return n_qwords;
+}
+
+// 헤더 레이아웃(32B): [0]=data, [1]=len, [2]=cap, [3]=stride(바이트 단위 원소 크기, 8의 배수)
+pub fn vec_new_stride(init_cap: i64, elem_bytes: i64) -> i64 effects { mem } {
+  let mut c = init_cap;
+  if c < 4 { c = 4; }
+  if c > 67108864 { return 0; }
+  let mut st = elem_bytes;
+  if st < 8 { st = 8; }
+  let v = mem_alloc(32);
+  if v == 0 { return 0; }
+  let data = mem_alloc(c * st);
+  if data == 0 {
+    mem_free(v);
+    return 0;
+  }
+  mem_set_i64(v, 0, data);
+  mem_set_i64(v, 1, 0);
+  mem_set_i64(v, 2, c);
+  mem_set_i64(v, 3, st);
+  return v;
+}
+
+pub fn vec_stride(v: i64) -> i64 effects { mem } {
+  if v == 0 { return 8; }
+  let st = mem_get_i64(v, 3);
+  if st < 8 { return 8; }
+  return st;
+}
+
+pub fn vec_push_stride_slot(v: i64) -> i64 effects { mem } {
+  if v == 0 { return -1; }
+  let mut data = mem_get_i64(v, 0);
+  let len = mem_get_i64(v, 1);
+  let cap = mem_get_i64(v, 2);
+  let st = vec_stride(v);
+  if data == 0 || len < 0 || cap <= 0 { return -1; }
+  if len >= cap {
+    if cap > 33554432 { return -1; }
+    let ncap = cap * 2;
+    let ndata = mem_alloc(ncap * st);
+    if ndata == 0 { return -1; }
+    vec_copy_qwords(ndata, data, (len * st) / 8);
+    mem_free(data);
+    data = ndata;
+    mem_set_i64(v, 0, ndata);
+    mem_set_i64(v, 2, ncap);
+  }
+  mem_set_i64(v, 1, len + 1);
+  return len;
+}
 
 pub struct Vec<T> {
   raw: i64,
@@ -112,7 +172,7 @@ pub struct Vec<T> {
 
 impl<T> Vec<T> {
   pub fn new(init_cap: i64) -> Vec<T> effects { mem } {
-    return Vec<T> { raw: vec_new(init_cap) };
+    return Vec<T> { raw: vec_new_stride(init_cap, size_of::<T>()) };
   }
 
   pub fn len(self: Vec<T>) -> i64 effects { mem } {
@@ -123,11 +183,29 @@ impl<T> Vec<T> {
     return vec_cap(self.raw);
   }
 
+  pub fn stride(self: Vec<T>) -> i64 effects { mem } {
+    return size_of::<T>();
+  }
+
+  pub fn data_ptr(self: Vec<T>) -> i64 effects { mem } {
+    if self.raw == 0 { return 0; }
+    return mem_get_i64(self.raw, 0);
+  }
+
+  pub fn is_empty(self: Vec<T>) -> i64 effects { mem } {
+    return vec_len(self.raw) <= 0;
+  }
+
+  pub fn clear(self: Vec<T>) -> i64 effects { mem } {
+    if self.raw != 0 { mem_set_i64(self.raw, 1, 0); }
+    return 0;
+  }
+
   pub fn push(self: Vec<T>, val: T) -> i64 effects { mem } {
-    let idx = vec_push(self.raw, 0);
+    let idx = vec_push_stride_slot(self.raw);
     if idx < 0 { return -1; }
     let data = mem_get_i64(self.raw, 0);
-    slot_set::<T>(data, idx, val);
+    inline_write::<T>(data, idx, val);
     return idx;
   }
 
@@ -135,14 +213,19 @@ impl<T> Vec<T> {
     let n = vec_len(self.raw);
     if idx < 0 || idx >= n { return def; }
     let data = mem_get_i64(self.raw, 0);
-    return slot_get::<T>(data, idx);
+    return inline_read::<T>(data, idx);
+  }
+
+  pub fn get_ref(self: Vec<T>, idx: i64) -> T effects { mem } {
+    let data = mem_get_i64(self.raw, 0);
+    return inline_read::<T>(data, idx);
   }
 
   pub fn set(self: Vec<T>, idx: i64, val: T) -> i64 effects { mem } {
     let n = vec_len(self.raw);
     if idx < 0 || idx >= n { return -1; }
     let data = mem_get_i64(self.raw, 0);
-    slot_set::<T>(data, idx, val);
+    inline_write::<T>(data, idx, val);
     return 0;
   }
 
@@ -152,7 +235,7 @@ impl<T> Vec<T> {
     let nlen = n - 1;
     mem_set_i64(self.raw, 1, nlen);
     let data = mem_get_i64(self.raw, 0);
-    return slot_get::<T>(data, nlen);
+    return inline_read::<T>(data, nlen);
   }
 
   pub fn free(self: Vec<T>) -> i64 effects { mem } {

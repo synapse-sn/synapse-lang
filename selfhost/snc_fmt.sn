@@ -449,6 +449,135 @@ pub fn fmt_source(src: i64, n: i64, out: i64, out_cap: i64) -> i64 effects { mem
   }
   mem_set_u8(out, op, 0);
   mem_free(state);
+  // v9.0 AST-aware 최상위 연속 `use ...;` 블록 사전순 정렬 & 중복 제거 (엄격 멱등성 보장)
+  let op2 = fmt_sort_use_blocks(out, op, out_cap);
+  return op2;
+}
+
+fn fmt_is_pure_use_line(buf: i64, ls: i64, le: i64) -> i64 effects { mem } {
+  let len = le - ls;
+  if len < 6 { return 0; }
+  if !(mem_get_u8(buf, ls) == 'u' && mem_get_u8(buf, ls + 1) == 's' && mem_get_u8(buf, ls + 2) == 'e' && mem_get_u8(buf, ls + 3) == ' ') {
+    return 0;
+  }
+  if mem_get_u8(buf, le - 1) != ';' { return 0; }
+  let mut i = ls + 4;
+  while i < le - 1 {
+    let ch = mem_get_u8(buf, i);
+    if ch == '/' || ch == ';' || ch == '{' || ch == '}' { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn fmt_cmp_slice(buf: i64, s1: i64, l1: i64, s2: i64, l2: i64) -> i64 effects { mem } {
+  let mut mn = l1;
+  if l2 < mn { mn = l2; }
+  let mut i = 0;
+  while i < mn {
+    let a = mem_get_u8(buf, s1 + i);
+    let b = mem_get_u8(buf, s2 + i);
+    if a < b { return -1; }
+    if a > b { return 1; }
+    i = i + 1;
+  }
+  if l1 < l2 { return -1; }
+  if l1 > l2 { return 1; }
+  return 0;
+}
+
+fn fmt_sort_use_blocks(buf: i64, len: i64, cap: i64) -> i64 effects { mem } {
+  // 최상위 연속 `use ...;` 2줄 이상 존재 여부를 빠르게 스캔 (없으면 O(N) 0-복사 반환)
+  let mut has_run = 0;
+  let mut run = 0;
+  let mut p = 0;
+  while p < len {
+    let ls = p;
+    while p < len && mem_get_u8(buf, p) != '\n' { p = p + 1; }
+    let le = p;
+    if p < len { p = p + 1; }
+    if fmt_is_pure_use_line(buf, ls, le) != 0 {
+      run = run + 1;
+      if run >= 2 { has_run = 1; break; }
+    } else {
+      run = 0;
+    }
+  }
+  if has_run == 0 { return len; }
+
+  let tmp = mem_alloc(len + 64);
+  if tmp == 0 { return len; }
+  let mut k = 0;
+  while k < len { mem_set_u8(tmp, k, mem_get_u8(buf, k)); k = k + 1; }
+
+  let u_s = mem_alloc(2048);
+  let u_l = mem_alloc(2048);
+  let mut op = 0;
+  p = 0;
+  while p < len {
+    let ls = p;
+    while p < len && mem_get_u8(tmp, p) != '\n' { p = p + 1; }
+    let le = p;
+    if p < len { p = p + 1; }
+    if fmt_is_pure_use_line(tmp, ls, le) != 0 {
+      let mut uc = 0;
+      mem_set_i64(u_s, uc, ls);
+      mem_set_i64(u_l, uc, le - ls);
+      uc = uc + 1;
+      while p < len && uc < 250 {
+        let p_save = p;
+        let ns = p;
+        while p < len && mem_get_u8(tmp, p) != '\n' { p = p + 1; }
+        let ne = p;
+        if p < len { p = p + 1; }
+        if fmt_is_pure_use_line(tmp, ns, ne) != 0 {
+          mem_set_i64(u_s, uc, ns);
+          mem_set_i64(u_l, uc, ne - ns);
+          uc = uc + 1;
+        } else {
+          p = p_save;
+          break;
+        }
+      }
+      // 삽입 정렬 (사전순)
+      let mut a = 1;
+      while a < uc {
+        let ks = mem_get_i64(u_s, a);
+        let kl = mem_get_i64(u_l, a);
+        let mut b = a - 1;
+        while b >= 0 && fmt_cmp_slice(tmp, mem_get_i64(u_s, b), mem_get_i64(u_l, b), ks, kl) > 0 {
+          mem_set_i64(u_s, b + 1, mem_get_i64(u_s, b));
+          mem_set_i64(u_l, b + 1, mem_get_i64(u_l, b));
+          b = b - 1;
+        }
+        mem_set_i64(u_s, b + 1, ks);
+        mem_set_i64(u_l, b + 1, kl);
+        a = a + 1;
+      }
+      // 정렬 + 중복 제거 출력
+      let mut ui = 0;
+      while ui < uc {
+        let cs = mem_get_i64(u_s, ui);
+        let cl = mem_get_i64(u_l, ui);
+        let mut is_dup = 0;
+        if ui > 0 && fmt_cmp_slice(tmp, mem_get_i64(u_s, ui - 1), mem_get_i64(u_l, ui - 1), cs, cl) == 0 {
+          is_dup = 1;
+        }
+        if is_dup == 0 {
+          let mut ci = 0;
+          while ci < cl && op < cap { mem_set_u8(buf, op, mem_get_u8(tmp, cs + ci)); op = op + 1; ci = ci + 1; }
+          if op < cap { mem_set_u8(buf, op, '\n'); op = op + 1; }
+        }
+        ui = ui + 1;
+      }
+    } else {
+      let mut ci = ls;
+      while ci < le && op < cap { mem_set_u8(buf, op, mem_get_u8(tmp, ci)); op = op + 1; ci = ci + 1; }
+      if op < cap { mem_set_u8(buf, op, '\n'); op = op + 1; }
+    }
+  }
+  mem_set_u8(buf, op, 0);
+  mem_free(u_s); mem_free(u_l); mem_free(tmp);
   return op;
 }
 

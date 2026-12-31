@@ -1,0 +1,138 @@
+// Synapse Lang v9.0.0 Step 6 통합 HIR 정규화 스트레스 테스트:
+// async fn + eff fn/perform/handle + if-expr(제네릭 #[value] enum & f-string) + 다인자 중첩 f-string 호이스팅
+// + Pattern Matching 2.0(범위/OR/String 가드/f-string 암/#[value] 연산자 암) + if let + 튜플 + for x in Vec
+
+use std.option;
+use std.vec;
+use std.async_rt;
+use std.effects;
+
+#[value]
+struct Vec2 {
+  x: i64,
+  y: i64,
+}
+
+impl Add for Vec2 {
+  fn add(self: Vec2, rhs: Vec2) -> Vec2 effects { mem } {
+    return Vec2 { x: self.x + rhs.x, y: self.y + rhs.y };
+  }
+}
+
+impl Mul for Vec2 {
+  fn mul(self: Vec2, rhs: Vec2) -> Vec2 effects { mem } {
+    return Vec2 { x: self.x * rhs.x, y: self.y * rhs.y };
+  }
+}
+
+impl Display for Vec2 {
+  fn to_str(self: Vec2) -> str effects { mem } {
+    return f"({self.x},{self.y})";
+  }
+}
+
+fn join2(a: String, b: String) -> String effects { mem } {
+  return a + "|" + b;
+}
+
+// 1) async fn + .await
+async fn async_step(x: i64) -> i64 effects { mem } {
+  return x * 2 + 1;
+}
+
+async fn async_combo(n: i64) -> i64 effects { mem } {
+  let a = async_step(n).await;
+  let b = async_step(a).await;
+  return b;
+}
+
+// 2) 대수적 이펙트 (perform / handle / resume)
+effect Ask {
+  fn get(tag: i64) -> i64;
+}
+
+eff fn compute_with_eff(base: i64) -> i64 effects { mem, Ask } {
+  let bonus = perform Ask::get(base);
+  return base + bonus;
+}
+
+fn pair_sum(t: (i64, i64)) -> i64 effects { mem } {
+  return t.0 + t.1;
+}
+
+fn main() -> i64 effects { mem, io, ffi } {
+  let mut score = 0;
+
+  // --- Test 1: let x = if cond { ValOption<i64>::Some(...) } else { ValOption<i64>::None }; ---
+  let flag = 1;
+  let opt = if flag != 0 {
+    let tmp = 20 + 22;
+    ValOption<i64>::Some(tmp)
+  } else {
+    ValOption<i64>::None
+  };
+  if let ValOption<i64>::Some(v) = opt {
+    if v == 42 { score = score + 15; }
+  }
+
+  // --- Test 2: let own s = if cond { f"..." } else { f"..." }; ---
+  let n = 7;
+  let own s_if = if n > 5 { f"hi:{n}" } else { f"lo:{n}" };
+  if s_if == "hi:7" { score = score + 15; }
+
+  // --- Test 3: 다인자 호출 내 복수 중첩 f-string 호이스팅 (0-누수 검증!) ---
+  let p = Vec2 { x: 2, y: 3 };
+  let q = Vec2 { x: 4, y: 5 };
+  let own joined = join2(f"p={p}", f"sum={p + q}");
+  if joined == "p=(2,3)|sum=(6,8)" { score = score + 15; }
+
+  // --- Test 4: Pattern Matching 2.0 (범위 + OR + String 가드 + f-string 암) ---
+  let code = 2;
+  let label: String = "ok";
+  let own m1 = match code {
+    1..=3 if label == "ok" => f"pass:{code}",
+    4 | 5 => f"warn:{code}",
+    _ => f"err:{code}",
+  };
+  let code2 = 5;
+  let own m2 = match code2 {
+    1..=3 if label == "ok" => f"pass:{code2}",
+    4 | 5 => f"warn:{code2}",
+    _ => f"err:{code2}",
+  };
+  if m1 == "pass:2" && m2 == "warn:5" { score = score + 15; }
+
+  // --- Test 5: Pattern Matching 2.0 반환 타입이 #[value] Vec2 + 연산자 오버로딩 암 ---
+  let mode = 1;
+  let mv: Vec2 = match mode {
+    1 => p + q,
+    2 => p * q,
+    _ => Vec2 { x: 0, y: 0 },
+  };
+  let mv2: Vec2 = match 2 {
+    1 => p + q,
+    2 => p * q,
+    _ => Vec2 { x: 0, y: 0 },
+  };
+  if mv.x == 6 && mv.y == 8 && mv2.x == 8 && mv2.y == 15 { score = score + 15; }
+
+  // --- Test 6: async fn + .await + eff fn/perform/handle + 튜플 + for x in Vec ---
+  let ar = block_on(async_combo(5)); // step(5)=11, step(11)=23
+  let er = handle {
+    compute_with_eff(10)
+  } with {
+    Ask::get(t, k) => { resume(k, t * 3); }
+  }; // 10 + 30 = 40
+  let own v = Vec<(i64, i64)>::new(4);
+  v.push((ar, er));
+  v.push((3, 4));
+  let mut tot = 0;
+  for (a, b) in v {
+    tot = tot + pair_sum((a, b));
+  }
+  // (23 + 40) + (3 + 4) = 70
+  if ar == 23 && er == 40 && tot == 70 { score = score + 25; }
+
+  print_i64(score); // 기대: 100
+  return 0;
+}

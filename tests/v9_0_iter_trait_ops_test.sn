@@ -1,0 +1,270 @@
+// Synapse Lang v9.0.0 Step 4 종합 검증 테스트:
+// 1) 트레잇 기본 메서드 (자동 상속 + 선택적 오버라이드 + dyn Trait 동적 디스패치 + 제네릭 impl 상속)
+// 2) 연산자 오버로딩 (+, -, *, ==, !=, <, <=, >, >=) + Display f"{obj}" (to_str 및 0-할당 fmt)
+// 3) 이터레이터 프로토콜 (for x in Vec<T>, for p in Vec<Struct>, for (k, v) in Map<K, V>, raw map, 배열, 커스텀 Iterator, for (a, b) in Vec<Tuple>)
+
+use std.vec;
+use std.map;
+use std.option;
+
+// ===================== 1. 트레잇 기본 메서드 =====================
+
+trait Metric {
+  fn raw_val(self: Self) -> i64 effects { mem };
+  fn doubled(self: Self) -> i64 effects { mem } {
+    return self.raw_val() * 2;
+  }
+  fn scaled(self: Self, k: i64) -> i64 effects { mem } {
+    return self.doubled() + k;
+  }
+}
+
+struct MeterA { v: i64 }
+struct MeterB { v: i64 }
+
+impl Metric for MeterA {
+  fn raw_val(self: MeterA) -> i64 effects { mem } {
+    return self.v;
+  }
+  // doubled / scaled 모두 기본 메서드 자동 상속!
+}
+
+impl Metric for MeterB {
+  fn raw_val(self: MeterB) -> i64 effects { mem } {
+    return self.v;
+  }
+  // doubled만 커스텀 오버라이드, scaled는 기본 메서드 상속 (오버라이드된 doubled 호출)
+  fn doubled(self: MeterB) -> i64 effects { mem } {
+    return self.v * 3;
+  }
+}
+
+struct Wrap<T> { inner: T }
+
+impl<T> Metric for Wrap<T> {
+  fn raw_val(self: Wrap<T>) -> i64 effects { mem } {
+    return self.inner;
+  }
+}
+
+// ===================== 2. 연산자 오버로딩 + Display =====================
+
+#[value]
+struct Vec2 {
+  x: i64,
+  y: i64,
+}
+
+impl Add for Vec2 {
+  fn add(self: Vec2, rhs: Vec2) -> Vec2 effects { mem } {
+    return Vec2 { x: self.x + rhs.x, y: self.y + rhs.y };
+  }
+}
+
+impl Sub for Vec2 {
+  fn sub(self: Vec2, rhs: Vec2) -> Vec2 effects { mem } {
+    return Vec2 { x: self.x - rhs.x, y: self.y - rhs.y };
+  }
+}
+
+impl Mul for Vec2 {
+  fn mul(self: Vec2, rhs: Vec2) -> Vec2 effects { mem } {
+    return Vec2 { x: self.x * rhs.x, y: self.y * rhs.y };
+  }
+}
+
+impl Eq for Vec2 {
+  fn eq(self: Vec2, rhs: Vec2) -> i64 effects { mem } {
+    if self.x == rhs.x && self.y == rhs.y { return 1; }
+    return 0;
+  }
+}
+
+impl Ord for Vec2 {
+  fn cmp(self: Vec2, rhs: Vec2) -> i64 effects { mem } {
+    let a = self.x * self.x + self.y * self.y;
+    let b = rhs.x * rhs.x + rhs.y * rhs.y;
+    if a < b { return -1; }
+    if a > b { return 1; }
+    return 0;
+  }
+}
+
+impl Display for Vec2 {
+  fn to_str(self: Vec2) -> str effects { mem } {
+    return f"({self.x},{self.y})";
+  }
+}
+
+#[value]
+struct Tag {
+  id: i64,
+}
+
+impl Display for Tag {
+  fn fmt(self: Tag, fb: i64) -> i64 effects { mem } {
+    fmt_str(fb, "T#");
+    fmt_i64(fb, self.id);
+    return 0;
+  }
+}
+
+// ===================== 3. 커스텀 이터레이터 2종 =====================
+
+struct StepIter {
+  cur: i64,
+  lim: i64,
+  step: i64,
+}
+
+impl StepIter {
+  fn has_next(self: StepIter) -> i64 effects { mem } {
+    if self.cur < self.lim { return 1; }
+    return 0;
+  }
+  fn next(self: StepIter) -> i64 effects { mem } {
+    let v = self.cur;
+    mem_set_i64(self, 0, v + self.step);
+    return v;
+  }
+}
+
+struct OptIter {
+  cur: i64,
+  lim: i64,
+}
+
+impl OptIter {
+  fn next(self: OptIter) -> ValOption<i64> effects { mem } {
+    if self.cur < self.lim {
+      let v = self.cur;
+      mem_set_i64(self, 0, v + 1);
+      return ValOption<i64>::Some(v * 10);
+    }
+    return ValOption<i64>::None;
+  }
+}
+
+fn cstr_eq_chk(a: i64, b: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while 1 != 0 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn main() -> i64 effects { mem, io } {
+  let mut score = 0;
+
+  // --- Test 1: 트레잇 기본 메서드 (상속 + 오버라이드 + dyn + 제네릭) ---
+  let own ma = MeterA { v: 7 };
+  let own mb = MeterB { v: 7 };
+  if ma.doubled() == 14 && ma.scaled(5) == 19 { score = score + 10; }
+  if mb.doubled() == 21 && mb.scaled(5) == 26 { score = score + 10; }
+  let d1: dyn Metric = dyn_box::<Metric, MeterA>(ma);
+  let d2: dyn Metric = dyn_box::<Metric, MeterB>(mb);
+  if d1.doubled() == 14 && d1.scaled(1) == 15 && d2.doubled() == 21 && d2.scaled(1) == 22 {
+    score = score + 10;
+  }
+  dyn_free(d1);
+  dyn_free(d2);
+  let own wr = Wrap<i64> { inner: 9 };
+  if wr.doubled() == 18 && wr.scaled(2) == 20 { score = score + 10; }
+
+  // --- Test 2: 연산자 오버로딩 (+, -, *, ==, !=, <, <=, >, >=) + 우선순위 ---
+  let a = Vec2 { x: 2, y: 3 };
+  let b = Vec2 { x: 4, y: 5 };
+  let c = Vec2 { x: 1, y: 2 };
+  // a + b * c = (2,3) + (4,10) = (6, 13)
+  let r1 = a + b * c;
+  // (a + b) - c = (6,8) - (1,2) = (5, 6)
+  let r2 = (a + b) - c;
+  if r1.x == 6 && r1.y == 13 && r2.x == 5 && r2.y == 6 { score = score + 10; }
+  let eq_target = Vec2 { x: 6, y: 13 };
+  if r1 == eq_target && r1 != r2 && r2 < r1 && r1 > r2 && r1 <= eq_target && r1 >= r2 {
+    score = score + 10;
+  }
+
+  // --- Test 3: Display in f"..." (to_str + 0-alloc fmt + 연산자 조합) ---
+  let t = Tag { id: 42 };
+  let own msg = f"sum={a + c} tag={t}";
+  if cstr_eq_chk(msg, "sum=(3,5) tag=T#42") != 0 { score = score + 10; }
+
+  // --- Test 4: for x in Vec<i64> (continue/break 포함) & for p in Vec<Vec2> ---
+  let own vi = Vec<i64>::new(4);
+  vi.push(10); vi.push(20); vi.push(30); vi.push(40); vi.push(50);
+  let mut sum_vi = 0;
+  for x in vi {
+    if x == 20 { continue; }
+    if x == 50 { break; }
+    sum_vi = sum_vi + x;
+  }
+  if sum_vi == 80 { score = score + 10; }
+
+  let own vp = Vec<Vec2>::new(4);
+  vp.push(Vec2 { x: 1, y: 2 });
+  vp.push(Vec2 { x: 3, y: 4 });
+  vp.push(Vec2 { x: 5, y: 6 });
+  let mut acc = Vec2 { x: 0, y: 0 };
+  for p in vp {
+    acc = acc + p;
+  }
+  if acc.x == 9 && acc.y == 12 { score = score + 10; }
+
+  // --- Test 5: for (k, v) in Map<i64, i64> + raw map + 고정 배열 ---
+  let own mp = Map<i64, i64>::new(8);
+  mp.put(1, 100);
+  mp.put(2, 200);
+  mp.put(3, 300);
+  let mut ksum = 0;
+  let mut vsum = 0;
+  for (k, v) in mp {
+    if k == 2 { continue; }
+    ksum = ksum + k;
+    vsum = vsum + v;
+  }
+  let rm = map_new(8);
+  map_put(rm, 10, 1);
+  map_put(rm, 20, 2);
+  let mut rsum = 0;
+  for (rk, rv) in rm {
+    rsum = rsum + rk + rv;
+  }
+  map_free(rm);
+  let own arr = [5, 10, 15, 20];
+  let mut asum = 0;
+  for a_el in arr {
+    asum = asum + a_el;
+  }
+  if ksum == 4 && vsum == 400 && rsum == 33 && asum == 50 { score = score + 10; }
+
+  // --- Test 6: 커스텀 Iterator (has_next+next & next()->ValOption<i64>) ---
+  let own si = StepIter { cur: 1, lim: 10, step: 3 };
+  let mut ssum = 0;
+  for sv in si {
+    ssum = ssum + sv; // 1 + 4 + 7 = 12
+  }
+  let own oi = OptIter { cur: 1, lim: 5 };
+  let mut osum = 0;
+  for ov in oi {
+    osum = osum + ov; // 10 + 20 + 30 + 40 = 100
+  }
+  if ssum == 12 && osum == 100 { score = score + 10; }
+
+  // --- Test 7: for (a, b) in Vec<(i64, i64)> ---
+  let own vt = Vec<(i64, i64)>::new(4);
+  vt.push((3, 4));
+  vt.push((5, 6));
+  let mut tsum = 0;
+  for (tx, ty) in vt {
+    tsum = tsum + tx * ty; // 12 + 30 = 42
+  }
+  if tsum == 42 { score = score + 10; }
+
+  print_i64(score); // 기대: 120
+  return 0;
+}

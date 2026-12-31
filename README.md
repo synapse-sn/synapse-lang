@@ -1,13 +1,13 @@
-﻿# ⚡ Synapse Lang (`snc`) v8.0.0 Final LTS
+﻿# ⚡ Synapse Lang (`snc`) v9.0.0 (5 MiB Frontier)
 
-> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `Official snc fmt & snc box Container`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `Value Structs/Enums/Vec<T> & Pattern Matching 2.0`, `Trait Default Methods / Operator Overloading / Iterator`, `FnMut & First-Class String`, `Zero-Shell -j Parallel & b7 Cache`, `SMT 2.0 Octagon & Auto-Invariants`, `Native DWARF v5 / MSF 7.0 PDB`, `snc fmt / lint / box & Workspace LSP 3.0` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v8.0.0 Final LTS](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v9.0.0 (5 MiB Frontier)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!IMPORTANT]
-> **v8.0.0 Final LTS — Feature Complete / Maintenance Mode:** Synapse Lang `v8.0.0` marks the official feature-complete Long-Term Support (LTS) milestone. Language syntax, type system, stdlib (69 modules), and binary ABI are officially frozen; future `v8.0.x` releases are strictly limited to bug fixes, security patches, and OS compatibility updates.
+> **v9.0.0 (5 MiB Frontier):** Expanding the binary budget ceiling to `5 MiB` unlocked full systems-language ergonomics while keeping `snc.exe` at just **`2.18 MiB` (`2,289,152 B` — `2.82 MiB` headroom!)**, 3-Stage SHA-256 bit-identical, **`1,372 fns | smt=0 | 0 unsafe | 0 O3 fallbacks`**, and **10/10 Strict Security Audit PASS**.
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -42,23 +42,26 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/8.0.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\8.0.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/9.0.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\9.0.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`1,927,680 B`, 1.84 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `-251 KB` leaner than v7.0!), `snc-sse2.exe` (`1,924,096 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`1,926,506 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,240,240 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`) from [v8.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,289,152 B`, 2.18 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `2.82 MiB` under the 5 MiB ceiling!), `snc-sse2.exe` (`2,285,056 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,288,069 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,810,856 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,825,156 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,492 B`) / `sn-sec-linux-aarch64` (`73,968 B`) / `sn-sec-darwin-aarch64` (`82,308 B`) from [v9.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v8.0.0 Final LTS --release 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v9.0.0 5 MiB Frontier --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):        551E0511C444A9107E6D84FECD9C2C19A8C99BE639DE3FCC5A7A85FDF6C4A001
-# snc-sse2.exe (SSE2 0-VEX):  A6898B4133844AC32A0356677762EDE633276D76127F21E35F158A6E08DF33A2
-# snc-linux-x86_64 (ELF64):   1C2EFE914DC638945506D6645746FE6C39549B08F6661EBA54AAA48A47DD4B44
-# snc-linux-aarch64 (ARM64):  263623485316E94C1139422106F4C26293F78A427E40923C0075CF86C4DD2197
-# snc-darwin-aarch64 (macOS): CA04F5F1F47B3AC41D95B84D2DD9F03FD07EAC3BD5AAF454AACA96488F3154C2
-# sn-sec.exe (Win64 0-dep):   DB67FFFB731F0E3F3EA41C0344E8D24F4DDB689D951E45D3EECA0983409083BA
-# sn-sec-linux-x86_64:        1B1D139C2D51708AD4D446D482B50CF20E9C38AA8FB71E42B1DDB26ED50ED4FF
+# snc.exe (AVX2/FMA3):            8A18333B5C788E89AAAB054D1C1F9B24CD1B47F6FF92D4C61169081B24103C21
+# snc-sse2.exe (SSE2 0-VEX):      CE50FFF482890E961EFF5A7D024E8DD371732EE7E4E15F583C153D9079517113
+# snc-linux-x86_64 (ELF64):       860CD2B740A7B001857B06EE0C30642E9652337BB70C52FEBDE700DBC5A43C41
+# snc-linux-aarch64 (ARM64):      7694A1C234DF27992003C1C0DAAEEEB9CED7A72C1F25E84BB332AAD2A8BDE96F
+# snc-darwin-aarch64 (macOS):     818A94973D8587FC43AACD5CB05D4CADFB4E24485548C9BF5CEEF0502F2F2F31
+# sn-sec.exe (Win64 0-dep):       435C12F36732E11885EBD63780CAA474E0454B0B67FDE8A328DE374876780DD4
+# sn-sec-linux-x86_64:            0B0212D117E84BAA784046E02228ED335AEC4934A3A50C6BADEAE890C925D08D
+# sn-sec-linux-aarch64:           B6CA2879CFB441A0748ED541A95903DD082C843332F2C708FCDF53E01AF60B09
+# sn-sec-darwin-aarch64:          6000178F453625BE3C71C93E2CB26302830A2C3AE9BCDF43C2D25901A93631AF
+# sn_playground_wasm.wasm:        2413E3C9EE3805975B85F00BDB7A62EF33CE1133DE0E658FD3FF1AD0158F0A98
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
@@ -83,7 +86,16 @@ snc build src\main.sn --release --incremental --trace build_trace.json -o out\my
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
 
-### ✨ What's New in `v8.0.0 Final LTS` (Feature Complete — Official Formatter, Native Container `snc box`, `f"..."` & Generalized `if let`, Generic Std Collections, `-253 KB` Binary Relief, 0-Shell POSIX TLS)
+### ✨ What's New in `v9.0.0` (5 MiB Frontier — Value Semantics, Pattern 2.0, Traits/Ops/Iterator, `FnMut`/String, Unified HIR, `-j` Parallel + `b7` Cache, SMT 2.0, Native DWARF5/PDB, `snc lint` & Workspace LSP 3.0)
+- **Value Semantics, Zero-Heap Containers & 8× Capacity**: Expanded internal compiler tables 8×, added `stack_alloc` + `__ptr_cast`, multi-field value `struct`s, tagged-union value `enum`s, and contiguous value-stride `Vec<T>` / `ValOption<T>` / `ValResult<T, E>`.
+- **First-Class Tuples & Pattern Matching 2.0 (`selfhost/snc_pat_tup.sn`)**: Multi-element tuples `(T1, T2, ...)` with `.0`/`.1` indexing, destructuring `let (a, b) = ...`, OR-patterns `A | B`, inclusive/exclusive range patterns `1..=5`, match guards `if cond`, nested destructuring, and strict `E83` exhaustiveness checking.
+- **Default Trait Methods, Operator Overloading, `Display` & `Iterator` (`selfhost/snc_op_iter.sn`)**: Trait default implementations, `Add`/`Sub`/`Mul`/`Div`/`Eq`/`Ord`/`Display` overloading (`f"{obj}"`), and zero-overhead `Iterator` (`for x in iter` + `.map`/`.filter`/`.fold`/`.take`/`.sum`).
+- **64-Capture `FnMut` Closures & First-Class `String`/`str` (`selfhost/snc_clos_str.sn`)**: Unlimited closure captures (up to 64 bindings with mutable `FnMut` state) and ergonomic `String` methods (`push`, `concat`, `slice`, `split`, `trim`, `contains`, `replace`, `len`).
+- **Unified HIR & Multi-Arch Layout Optimization (`selfhost/snc_packed.sn`, `snc_ssa.sn`, `snc_arm64.sn`, `snc_wasm.sn`)**: Expression-valued `if`/`match` + nested `f"..."`, `#[packed]` structs, `size_of`/`align_of`/`packed_size_of`, and x64/ARM64/WASM layout optimizations.
+- **Zero-Shell Parallel CLI (`-j N`) & `b7` Function-Level SMT Cache (`selfhost/snc_inc_par.sn`)**: Native Windows `CreateProcessW` and POSIX `fork+execvp` worker pools (ZERO shell invocation) with deterministic `0..N-1` log replay + PID/ASLR-salted temp paths, plus function-granular SHA-256 verification cache (`snc verify --incremental`).
+- **SMT 2.0, Native DWARF v5 / MSF 7.0 PDB, `snc lint` & Workspace LSP 3.0 (`snc_verify_smt.sn`, `snc_dwarf_pdb.sn`, `snc_fmt.sn`, `snc_lint.sn`, `snc_lsp.sn`)**: 128-edge 5-hop Difference Graph + Octagon sum constraints (`x + y <= c`) + automatic 2-pass loop-invariant inference + proof-guided BCE; DWARF v5 (`DW_TAG_structure_type`/`DW_OP_fbreg`), MSF 7.0 PDB (`TPI`/`S_REGREL32`), and CodeView v2; `snc fmt` top-level `use` sorting/dedup & `snc lint` (`L01`–`L05`, `--fix`, `--json`, `--deny-warnings`); Workspace LSP 3.0 (`signatureHelp`, `semanticTokens/full`, 64-doc sibling `use` auto-indexer, executable `WorkspaceEdit` Quick Fixes) — all in **`2.18 MiB` (`2,289,152 B`)**, **`1,372 fns | smt=0`**, **10/10 Strict Security Audit PASS**.
+
+### ✨ Previous Highlights (`v8.0.0 Final LTS`)
 - **Track A — Final Gap Closure**:
   - **Binary Size Relief (`-251 KB` net even after all v8.0 features!)**: Linear-scan spill-slot coloring + caller-size/cold-path inline budget cut `snc.exe` from `2,179,072 B` to **`1,927,680 B` (`1.84 MiB`)** and ARM64 binaries by **`-406 KB`** with `0` O3 fallbacks.
   - **ARM64 & x64 SSA Non-Entry `let own` RAII (`E129` Eliminated)**: Entry-block NULL-hoisting + NULL-guarded custom `Drop` on all CFG exits (`return`/`break`/`continue`/block-end) across x64, ARM64 Linux/macOS, and VM (`--leak-fail` 0 leaks).
@@ -234,14 +246,17 @@ snc build app.sn --target bytecode -o app.snb
 | Command | Description |
 | :--- | :--- |
 | `snc init [dir]` | Scaffold `synapse.toml` and starter `src/main.sn` |
-| `snc build <in.sn> [--release] [--incremental] [--lto] [--trace <f.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target <t>] [--debug] [-o <out>]` | Build native PE32+ (with `.rsrc` icon embedding)/ELF64/ARM64/Mach-O/WASM/bytecode with `b4:` full-content SHA-256 incremental cache |
-| `snc check <in.sn> [--strict] [--json] [--no-cache]` | Fast incremental type, effect & Ownership v2 checker with AI Fix-It JSON |
-| `snc verify <in.sn> [--strict] [--forbid-unsafe]` | Strict Micro-TCB audit (0-unsafe enforcement, SMT relational contracts, effect isolation) |
+| `snc build <in.sn> [--release] [--incremental] [--lto] [--trace <f.json>] [--hardened] [--fuel <N>] [--icon <f.ico>] [--target <t>] [--debug] [-j N] [-o <out>]` | Build native PE32+/ELF64/ARM64/Mach-O/WASM/bytecode with `b6:`/`b7:` SHA-256 incremental cache & full DWARF v5 / MSF 7.0 PDB / CodeView v2 debug info |
+| `snc check <in.sn...> [--strict] [--json] [--no-cache] [-j N]` | Parallel zero-shell incremental type, effect & Ownership v2 checker with AI Fix-It JSON |
+| `snc verify <in.sn> [--strict] [--forbid-unsafe] [--incremental]` | Strict Micro-TCB audit (0-unsafe, SMT 2.0 Octagon + auto loop-invariant inference, `b7` per-function cache) |
+| `snc lint <in.sn...> [--fix] [--json] [--deny-warnings]` | Official static linter (`L01`–`L05`: unused var, unnecessary `mut`, unreachable code, dup import, empty block) with fail-closed `--fix` |
+| `snc fmt <in.sn...> [--check] [--write] [--stdout]` | Deterministic idempotent formatter with contiguous top-level `use` sorting & deduplication |
+| `snc box <check\|run> [file.sn] [--vm] [--mem N] [--cpu N] [--strict-isolate]` | Ultra-lightweight native container isolation (Linux namespaces/seccomp-bpf, Windows Job Objects, cross-OS VM sandbox) |
 | `snc run <in.sn> [--vm] [--sandbox] [--leak-fail] [--json]` | Run natively or inside the generational memory-guarded bytecode VM |
-| `snc test <test.sn> [--vm] [--sandbox] [--leak-fail]` | Auto-discover and run `pub fn test_*()` suites |
+| `snc test <test.sn...> [--vm] [--sandbox] [--leak-fail] [-j N]` | Auto-discover and run `pub fn test_*()` suites with zero-shell `-j N` parallel execution |
 | `snc eval "<expr>" [--json] [--sandbox]` / `snc repl` / `snc vm-rpc` | Immediate expression eval, interactive REPL, and persistent NDJSON AI/MCP worker |
 | `snc pkg <search\|publish\|install\|list\|add\|sync\|lock\|verify\|resolve\|keygen\|sign-pk\|verify-pk>` | Central Registry client + lockfiles + **0-Dep RFC 8032 Ed25519** signing (`advapi32` / `/dev/urandom` CSPRNG) |
-| `snc lsp` | 0-Dep stdio JSON-RPC 2.0 **LSP 3.0** server (diagnostics, hover, definition, references, **real `rename`**, **type-inferred `inlayHint`**, **diagnostic-aware `codeAction`**, completion) |
+| `snc lsp` | 0-Dep stdio JSON-RPC 2.0 **LSP 3.0** server (diagnostics, hover, definition, sibling-indexed cross-file `references`/`rename`, `signatureHelp`, `semanticTokens/full`, `inlayHint`, executable `WorkspaceEdit` Quick Fixes, `formatting`, completion) |
 | `snc dap` | 0-Dep stdio JSON-RPC **DAP** server backed by `snc_vm` (`launch` execution, `stackTrace`, `variables`, `next`/`stepIn`, live **`evaluate`**) |
 | `snc cimport` / `rsimport` / `cppimport` / `bindgen` | Zero-overhead C / Rust (`catch_unwind`) / C++ (`try/catch`) / Tauri v2 binding generators |
 | `snc evolve` / `snc snn` | Time-series self-evolution ledger & deterministic Q16.16 LIF+STDP SNN test predictor |

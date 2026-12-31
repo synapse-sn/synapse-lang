@@ -1,0 +1,788 @@
+// Synapse Lang v9.0.0 함수 단위 증분 캐시(b7) & 네이티브 OS 병렬 컴파일러 워커 풀 (selfhost/snc_inc_par.sn)
+// - b7: 모듈 불투명 인터페이스 SHA-256(mod_iface_sha) + 함수별 본문/속성 SHA-256 기반 Sound Fail-Closed SMT 증분 캐시
+// - -j N / --jobs N: 0-Shell 네이티브 OS 병렬 프로세스 풀 (Windows CreateProcessW / POSIX fork+execvp / static 안전 폴백)
+// - 결정적 출력: 워커 완료 순서와 무관하게 입력 파일 인덱스 0..N-1 순서로 로그 출력 및 종료 코드 집계
+
+// ===================== b7 함수 단위 증분 캐시 =====================
+// b7 객체 레이아웃 (16 * i64 = 128B):
+// [0]=old_cnt, [1]=old_buf, [2]=old_name_off, [3]=old_name_len,
+// [4]=old_sha_off, [5]=old_proved, [6]=new_buf, [7]=new_len,
+// [8]=hits, [9]=total, [10]=cache_path, [11]=old_htab (16384 * i64)
+
+fn b7_fnv_slice(buf: i64, off: i64, len: i64) -> i64 effects { mem } {
+  let mut h = 2166136261;
+  let mut i = 0;
+  while i < len {
+    h = bit_and(bit_xor(h, mem_get_u8(buf, off + i)) * 16777619, 4294967295);
+    i = i + 1;
+  }
+  return h;
+}
+
+fn b7_slice_eq(b1: i64, o1: i64, l1: i64, b2: i64, o2: i64, l2: i64) -> i64 effects { mem } {
+  if l1 != l2 { return 0; }
+  let mut i = 0;
+  while i < l1 {
+    if mem_get_u8(b1, o1 + i) != mem_get_u8(b2, o2 + i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
+// 함수 단위 정규화 SHA-256 계산: [attr_tag 1B] + 원문 slice [start_pos..end_pos]
+pub fn b7_hash_fn(src: i64, start_pos: i64, end_pos: i64, attr_flags: i64, out_hex: i64) -> i64 effects { mem } {
+  let mut flen = end_pos - start_pos;
+  if flen < 0 { flen = 0; }
+  if flen > 524288 { flen = 524288; }
+  let tmp = mem_alloc(flen + 16);
+  if tmp == 0 {
+    return sha256_hex_buf(src + start_pos, flen, out_hex);
+  }
+  mem_set_u8(tmp, 0, '0' + bit_and(attr_flags, 15));
+  mem_set_u8(tmp, 1, ':');
+  let mut i = 0;
+  while i < flen {
+    mem_set_u8(tmp, 2 + i, mem_get_u8(src, start_pos + i));
+    i = i + 1;
+  }
+  let rc = sha256_hex_buf(tmp, flen + 2, out_hex);
+  mem_free(tmp);
+  return rc;
+}
+
+pub fn b7_new(entry: i64, strict: i64, mod_iface_sha: i64) -> i64 effects { fs_read, fs_write, mem } {
+  let b7 = mem_alloc(128);
+  if b7 == 0 { return 0; }
+  let old_buf = mem_alloc(1048576);
+  let old_noff = mem_alloc(65536);
+  let old_nlen = mem_alloc(65536);
+  let old_soff = mem_alloc(65536);
+  let old_prv = mem_alloc(65536);
+  let new_buf = mem_alloc(1048576);
+  let cpath = mem_alloc(256);
+  let htab = mem_alloc(131072);
+
+  let mut hi = 0;
+  while hi < 16384 {
+    mem_set_i64(htab, hi, -1);
+    hi = hi + 1;
+  }
+
+  cli_b6_cache_path("fn_b7_", entry, cpath);
+
+  // 신규 캐시 헤더 구성: b7:fn:<strict>:<mod_iface_sha>\n
+  let mut np = b_append_cstr(new_buf, 0, "b7:fn:");
+  np = b_append_u64(new_buf, np, strict);
+  np = b_ch(new_buf, np, ':');
+  np = b_append_slice(new_buf, np, mod_iface_sha, 0, 64);
+  np = b_ch(new_buf, np, '\n');
+
+  let mut ocnt = 0;
+  let rn = fs_read_bytes(cpath, old_buf, 1040000);
+  // 헤더 일치 시에만 기존 함수 해시 테이블 로드 (모듈 인터페이스 불일치 시 100% Fail-Closed 무효화)
+  if rn >= np && b7_slice_eq(old_buf, 0, np, new_buf, 0, np) != 0 {
+    let mut pos = np;
+    while pos < rn && ocnt < 8190 {
+      let ns = pos;
+      while pos < rn && mem_get_u8(old_buf, pos) != '\t' && mem_get_u8(old_buf, pos) != '\n' {
+        pos = pos + 1;
+      }
+      let nl = pos - ns;
+      if pos >= rn || mem_get_u8(old_buf, pos) != '\t' {
+        while pos < rn && mem_get_u8(old_buf, pos) != '\n' { pos = pos + 1; }
+        pos = pos + 1;
+        continue;
+      }
+      pos = pos + 1;
+      let ss = pos;
+      while pos < rn && mem_get_u8(old_buf, pos) != '\t' && mem_get_u8(old_buf, pos) != '\n' {
+        pos = pos + 1;
+      }
+      let sl = pos - ss;
+      if pos >= rn || mem_get_u8(old_buf, pos) != '\t' || sl != 64 {
+        while pos < rn && mem_get_u8(old_buf, pos) != '\n' { pos = pos + 1; }
+        pos = pos + 1;
+        continue;
+      }
+      pos = pos + 1;
+      let mut pv = 0;
+      while pos < rn && mem_get_u8(old_buf, pos) >= '0' && mem_get_u8(old_buf, pos) <= '9' {
+        pv = pv * 10 + (mem_get_u8(old_buf, pos) - '0');
+        pos = pos + 1;
+      }
+      while pos < rn && mem_get_u8(old_buf, pos) != '\n' { pos = pos + 1; }
+      if pos < rn && mem_get_u8(old_buf, pos) == '\n' { pos = pos + 1; }
+      if nl > 0 {
+        mem_set_i64(old_noff, ocnt, ns);
+        mem_set_i64(old_nlen, ocnt, nl);
+        mem_set_i64(old_soff, ocnt, ss);
+        mem_set_i64(old_prv, ocnt, pv);
+        let mut slot = bit_and(b7_fnv_slice(old_buf, ns, nl), 16383);
+        let mut probes = 0;
+        while mem_get_i64(htab, slot) != -1 && probes < 64 {
+          slot = bit_and(slot + 1, 16383);
+          probes = probes + 1;
+        }
+        if mem_get_i64(htab, slot) == -1 {
+          mem_set_i64(htab, slot, ocnt);
+        }
+        ocnt = ocnt + 1;
+      }
+    }
+  }
+
+  mem_set_i64(b7, 0, ocnt);
+  mem_set_i64(b7, 1, old_buf);
+  mem_set_i64(b7, 2, old_noff);
+  mem_set_i64(b7, 3, old_nlen);
+  mem_set_i64(b7, 4, old_soff);
+  mem_set_i64(b7, 5, old_prv);
+  mem_set_i64(b7, 6, new_buf);
+  mem_set_i64(b7, 7, np);
+  mem_set_i64(b7, 8, 0);
+  mem_set_i64(b7, 9, 0);
+  mem_set_i64(b7, 10, cpath);
+  mem_set_i64(b7, 11, htab);
+  return b7;
+}
+
+pub fn b7_record(b7: i64, src: i64, fn_p: i64, fn_l: i64, fn_sha: i64, fn_proved: i64) -> i64 effects { mem } {
+  if b7 == 0 || fn_l <= 0 { return 0; }
+  let nbuf = mem_get_i64(b7, 6);
+  let mut np = mem_get_i64(b7, 7);
+  if np + fn_l + 96 >= 1048000 { return 0; }
+  np = b_append_slice(nbuf, np, src, fn_p, fn_l);
+  np = b_ch(nbuf, np, '\t');
+  np = b_append_slice(nbuf, np, fn_sha, 0, 64);
+  np = b_ch(nbuf, np, '\t');
+  np = b_append_u64(nbuf, np, fn_proved);
+  np = b_ch(nbuf, np, '\n');
+  mem_set_i64(b7, 7, np);
+  return 1;
+}
+
+pub fn b7_lookup(b7: i64, src: i64, fn_p: i64, fn_l: i64, fn_sha: i64, out_proved: i64) -> i64 effects { mem } {
+  if b7 == 0 { return 0; }
+  mem_set_i64(b7, 9, mem_get_i64(b7, 9) + 1);
+  let ocnt = mem_get_i64(b7, 0);
+  if ocnt <= 0 || fn_l <= 0 { return 0; }
+  let obuf = mem_get_i64(b7, 1);
+  let noff = mem_get_i64(b7, 2);
+  let nlen = mem_get_i64(b7, 3);
+  let soff = mem_get_i64(b7, 4);
+  let oprv = mem_get_i64(b7, 5);
+  let htab = mem_get_i64(b7, 11);
+
+  let mut slot = bit_and(b7_fnv_slice(src, fn_p, fn_l), 16383);
+  let mut probes = 0;
+  while probes < 64 {
+    let idx = mem_get_i64(htab, slot);
+    if idx < 0 { return 0; }
+    if b7_slice_eq(obuf, mem_get_i64(noff, idx), mem_get_i64(nlen, idx), src, fn_p, fn_l) != 0 {
+      if b7_slice_eq(obuf, mem_get_i64(soff, idx), 64, fn_sha, 0, 64) != 0 {
+        let pv = mem_get_i64(oprv, idx);
+        if out_proved != 0 { mem_set_i64(out_proved, 0, pv); }
+        mem_set_i64(b7, 8, mem_get_i64(b7, 8) + 1);
+        b7_record(b7, src, fn_p, fn_l, fn_sha, pv);
+        return 1;
+      }
+    }
+    slot = bit_and(slot + 1, 16383);
+    probes = probes + 1;
+  }
+  return 0;
+}
+
+pub fn b7_hits(b7: i64) -> i64 effects { mem } {
+  if b7 == 0 { return 0; }
+  return mem_get_i64(b7, 8);
+}
+
+pub fn b7_total(b7: i64) -> i64 effects { mem } {
+  if b7 == 0 { return 0; }
+  return mem_get_i64(b7, 9);
+}
+
+pub fn b7_save(b7: i64) -> i64 effects { fs_read, fs_write, mem } {
+  if b7 == 0 { return 0; }
+  let cpath = mem_get_i64(b7, 10);
+  let nbuf = mem_get_i64(b7, 6);
+  let nlen = mem_get_i64(b7, 7);
+  if nlen > 0 {
+    fs_write_bytes(cpath, nbuf, nlen);
+    cli_cache_record(cpath);
+  }
+  return 0;
+}
+
+pub fn b7_free(b7: i64) -> i64 effects { mem } {
+  if b7 == 0 { return 0; }
+  mem_free(mem_get_i64(b7, 1));
+  mem_free(mem_get_i64(b7, 2));
+  mem_free(mem_get_i64(b7, 3));
+  mem_free(mem_get_i64(b7, 4));
+  mem_free(mem_get_i64(b7, 5));
+  mem_free(mem_get_i64(b7, 6));
+  mem_free(mem_get_i64(b7, 10));
+  mem_free(mem_get_i64(b7, 11));
+  mem_free(b7);
+  return 0;
+}
+
+// ===================== -j N / --jobs N 인자 파서 & 경로 보안 검증 =====================
+
+pub fn par_clamp_jobs(n: i64) -> i64 effects { pure } {
+  if n < 1 { return 1; }
+  if n > 64 { return 64; }
+  return n;
+}
+
+// 반환: 0=미매치, 1=단일토큰(-j4 / --jobs=4), 2=다음토큰소비(-j 4 / --jobs 4)
+pub fn par_match_jobs_arg(arg: i64, al: i64, idx: i64, out_jobs: i64) -> i64 effects { io, mem } {
+  if al == 2 && eq_cstr(arg, 0, 2, "-j") {
+    let nxt = mem_alloc(64);
+    let nl = cli_arg_copy(idx + 1, nxt, 60);
+    let mut v = 1;
+    if nl > 0 { v = cli_parse_i64(nxt); }
+    mem_free(nxt);
+    mem_set_i64(out_jobs, 0, par_clamp_jobs(v));
+    return 2;
+  }
+  if al == 6 && eq_cstr(arg, 0, 6, "--jobs") {
+    let nxt = mem_alloc(64);
+    let nl = cli_arg_copy(idx + 1, nxt, 60);
+    let mut v = 1;
+    if nl > 0 { v = cli_parse_i64(nxt); }
+    mem_free(nxt);
+    mem_set_i64(out_jobs, 0, par_clamp_jobs(v));
+    return 2;
+  }
+  if al > 2 && eq_cstr(arg, 0, 2, "-j") && mem_get_u8(arg, 2) >= '0' && mem_get_u8(arg, 2) <= '9' {
+    let mut v = 0;
+    let mut k = 2;
+    while k < al && mem_get_u8(arg, k) >= '0' && mem_get_u8(arg, k) <= '9' {
+      v = v * 10 + (mem_get_u8(arg, k) - '0');
+      k = k + 1;
+    }
+    mem_set_i64(out_jobs, 0, par_clamp_jobs(v));
+    return 1;
+  }
+  if al > 7 && eq_cstr(arg, 0, 7, "--jobs=") {
+    let mut v = 0;
+    let mut k = 7;
+    while k < al && mem_get_u8(arg, k) >= '0' && mem_get_u8(arg, k) <= '9' {
+      v = v * 10 + (mem_get_u8(arg, k) - '0');
+      k = k + 1;
+    }
+    mem_set_i64(out_jobs, 0, par_clamp_jobs(v));
+    return 1;
+  }
+  return 0;
+}
+
+fn par_is_safe_arg(p: i64) -> i64 effects { mem } {
+  if p == 0 { return 0; }
+  let n = cstr_len(p);
+  if n <= 0 || n > 1000 { return 0; }
+  let mut i = 0;
+  while i < n {
+    let ch = mem_get_u8(p, i);
+    if ch < 32 || ch == '"' || ch == '\n' || ch == '\r' || ch == ';' || ch == '|' || ch == '&' || ch == '`' {
+      return 0;
+    }
+    i = i + 1;
+  }
+  return 1;
+}
+
+fn par_zero(buf: i64, bytes: i64) -> i64 effects { mem } {
+  let mut i = 0;
+  while i < bytes { mem_set_u8(buf, i, 0); i = i + 1; }
+  return 0;
+}
+
+fn par_put_u32(buf: i64, off: i64, v: i64) -> i64 effects { mem } {
+  mem_set_u8(buf, off, bit_and(v, 255));
+  mem_set_u8(buf, off + 1, bit_and(shr(v, 8), 255));
+  mem_set_u8(buf, off + 2, bit_and(shr(v, 16), 255));
+  mem_set_u8(buf, off + 3, bit_and(shr(v, 24), 255));
+  return 0;
+}
+
+fn par_to_utf16(ascii_ptr: i64) -> i64 effects { mem } {
+  let n = cstr_len(ascii_ptr);
+  let w = mem_alloc((n + 1) * 2);
+  if w == 0 { return 0; }
+  let mut i = 0;
+  while i < n {
+    mem_set_u8(w, i * 2, mem_get_u8(ascii_ptr, i));
+    mem_set_u8(w, i * 2 + 1, 0);
+    i = i + 1;
+  }
+  mem_set_u8(w, n * 2, 0);
+  mem_set_u8(w, n * 2 + 1, 0);
+  return w;
+}
+
+fn par_make_log_path(out_p: i64, ts: i64, job_idx: i64) -> i64 effects { mem } {
+  let mut p = b_append_cstr(out_p, 0, ".snc_cache/par_");
+  p = b_append_u64(out_p, p, ts);
+  p = b_ch(out_p, p, '_');
+  p = b_append_u64(out_p, p, job_idx);
+  p = b_append_cstr(out_p, p, ".log");
+  mem_set_u8(out_p, p, 0);
+  return p;
+}
+
+fn par_build_worker_cmd(cmd_buf: i64, exe_p: i64, subcmd: i64, flags_str: i64, file_p: i64, extra_out_p: i64) -> i64 effects { mem } {
+  let mut p = 0;
+  p = b_ch(cmd_buf, p, '"');
+  p = b_append_cstr(cmd_buf, p, exe_p);
+  p = b_ch(cmd_buf, p, '"');
+  p = b_ch(cmd_buf, p, ' ');
+  p = b_append_cstr(cmd_buf, p, subcmd);
+  if flags_str != 0 && mem_get_u8(flags_str, 0) != 0 {
+    p = b_ch(cmd_buf, p, ' ');
+    p = b_append_cstr(cmd_buf, p, flags_str);
+  }
+  if extra_out_p != 0 && mem_get_u8(extra_out_p, 0) != 0 {
+    p = b_append_cstr(cmd_buf, p, " -o \"");
+    p = b_append_cstr(cmd_buf, p, extra_out_p);
+    p = b_ch(cmd_buf, p, '"');
+  }
+  p = b_append_cstr(cmd_buf, p, " \"");
+  p = b_append_cstr(cmd_buf, p, file_p);
+  p = b_ch(cmd_buf, p, '"');
+  mem_set_u8(cmd_buf, p, 0);
+  return p;
+}
+
+fn par_build_out_path_for(out_dir: i64, file_p: i64, target_mode: i64, out_p: i64) -> i64 effects { mem } {
+  let base = mem_alloc(256);
+  path_basename(file_p, base);
+  let mut bl = cstr_len(base);
+  if bl > 3 && mem_get_u8(base, bl - 3) == '.' && mem_get_u8(base, bl - 2) == 's' && mem_get_u8(base, bl - 1) == 'n' {
+    bl = bl - 3;
+    mem_set_u8(base, bl, 0);
+  }
+  let mut p = b_append_cstr(out_p, 0, out_dir);
+  p = b_ch(out_p, p, '/');
+  p = b_append_slice(out_p, p, base, 0, bl);
+  if target_mode == 0 { p = b_append_cstr(out_p, p, ".exe"); }
+  else if target_mode == 1 { p = b_append_cstr(out_p, p, ".dll"); }
+  else if target_mode == 4 { p = b_append_cstr(out_p, p, ".wasm"); }
+  else if target_mode == 5 { p = b_append_cstr(out_p, p, ".snb"); }
+  else if target_mode == 6 { p = b_append_cstr(out_p, p, ".so"); }
+  mem_set_u8(out_p, p, 0);
+  mem_free(base);
+  return p;
+}
+
+// 파일 경로 해시 + OS PID 솔트 (병렬 test 임시 실행파일 이름 충돌 완전 방지)
+pub fn par_hash_cstr(s: i64) -> i64 effects { mem } {
+  let mut h = 2166136261;
+  let mut i = 0;
+  while mem_get_u8(s, i) != 0 && i < 1024 {
+    h = bit_and(bit_xor(h, mem_get_u8(s, i)) * 16777619, 4294967295);
+    i = i + 1;
+  }
+  return h;
+}
+
+pub fn par_pid_salt(ptr_salt: i64) -> i64 effects { ffi, mem } {
+  let mut pid = 0;
+  if host_default_target() == 0 {
+    let hk = dll_open("kernel32.dll");
+    let fp = dll_sym(hk, "GetCurrentProcessId");
+    if fp != 0 { pid = dll_call0(fp); }
+  } else {
+    let mut hl = dll_open("libc.so.6");
+    if hl == 0 { hl = dll_open("libSystem.B.dylib"); }
+    let fp = dll_sym(hl, "getpid");
+    if fp != 0 { pid = dll_call0(fp); }
+  }
+  return bit_xor(pid * 2654435761, bit_xor(ptr_salt, shr(ptr_salt, 12)));
+}
+
+fn par_cstr_contains(hay: i64, needle: i64) -> i64 effects { mem } {
+  let hl = cstr_len(hay);
+  let nl = cstr_len(needle);
+  if nl <= 0 || hl < nl { return 0; }
+  let mut i = 0;
+  while i + nl <= hl {
+    if eq_cstr(hay, i, nl, needle) { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+// ===================== OS별 병렬 워커 풀 실행기 =====================
+// files_buf: NUL 구분 파일 경로들, file_offs[i]: i번째 파일 경로 오프셋
+// out_dir != 0 이면 `build` 모드에서 각 파일에 `-o <out_dir>/<stem>.<ext>` 자동 부여
+
+pub fn par_run_multi(subcmd: i64, flags_str: i64, files_buf: i64, file_offs: i64, file_cnt: i64, jobs_in: i64, is_json: i64, out_dir: i64, target_mode: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
+  if file_cnt <= 0 { return 0; }
+  let t0 = sys_time_ms();
+  let mut jobs = par_clamp_jobs(jobs_in);
+  if jobs > file_cnt { jobs = file_cnt; }
+  let exe_p = mem_alloc(1024);
+  if cli_arg_copy(0, exe_p, 1020) <= 0 {
+    mem_free(exe_p);
+    return 1;
+  }
+  if par_is_safe_arg(exe_p) == 0 {
+    mem_free(exe_p);
+    return 1;
+  }
+  let mut vi = 0;
+  while vi < file_cnt {
+    if par_is_safe_arg(files_buf + mem_get_i64(file_offs, vi)) == 0 {
+      mem_free(exe_p);
+      return 1;
+    }
+    vi = vi + 1;
+  }
+  fs_mkdir(".snc_cache");
+  if out_dir != 0 && mem_get_u8(out_dir, 0) != 0 { fs_mkdir(out_dir); }
+
+  let codes = mem_alloc((file_cnt + 1) * 8);
+  let mut ci = 0;
+  while ci < file_cnt { mem_set_i64(codes, ci, 1); ci = ci + 1; }
+
+  let mut used_native_pool = 0;
+
+  // 1) Windows 네이티브 0-Shell 병렬 풀 (kernel32.dll CreateProcessW + STARTF_USESTDHANDLES, jobs >= 1)
+  if host_default_target() == 0 {
+    let hk = dll_open("kernel32.dll");
+    let f_cf = dll_sym(hk, "CreateFileA");
+    let f_cp = dll_sym(hk, "CreateProcessW");
+    let f_wf = dll_sym(hk, "WaitForSingleObject");
+    let f_ec = dll_sym(hk, "GetExitCodeProcess");
+    let f_cl = dll_sym(hk, "CloseHandle");
+    let f_sl = dll_sym(hk, "Sleep");
+    let f_gs = dll_sym(hk, "GetStdHandle");
+    if hk != 0 && f_cf != 0 && f_cp != 0 && f_wf != 0 && f_ec != 0 && f_cl != 0 && f_sl != 0 && f_gs != 0 {
+      used_native_pool = 1;
+      let h_stdin = dll_call1(f_gs, -10);
+      let sa = mem_alloc(32);
+      par_zero(sa, 32);
+      par_put_u32(sa, 0, 24);
+      par_put_u32(sa, 16, 1); // bInheritHandle = TRUE
+
+      let slot_h = mem_alloc(jobs * 8);
+      let slot_j = mem_alloc(jobs * 8);
+      let mut si0 = 0;
+      while si0 < jobs { mem_set_i64(slot_h, si0, 0); mem_set_i64(slot_j, si0, -1); si0 = si0 + 1; }
+
+      let log_p = mem_alloc(256);
+      let cmd_buf = mem_alloc(4096);
+      let out_p = mem_alloc(1024);
+      let si_buf = mem_alloc(104);
+      let pi_buf = mem_alloc(32);
+      let ebox = mem_alloc(8);
+      let mut next_j = 0;
+      let mut active = 0;
+
+      while next_j < file_cnt || active > 0 {
+        // 빈 슬롯에 새 워커 프로세스 투입
+        let mut s = 0;
+        while s < jobs && next_j < file_cnt {
+          if mem_get_i64(slot_h, s) == 0 {
+            let ji = next_j;
+            next_j = next_j + 1;
+            par_make_log_path(log_p, t0, ji);
+            // GENERIC_WRITE(0x40000000=1073741824), SHARE_R|W(3), CREATE_ALWAYS(2), NORMAL(128)
+            let h_log = dll_call7(f_cf, log_p, 1073741824, 3, sa, 2, 128, 0);
+            mem_set_u8(out_p, 0, 0);
+            if out_dir != 0 && mem_get_u8(out_dir, 0) != 0 {
+              par_build_out_path_for(out_dir, files_buf + mem_get_i64(file_offs, ji), target_mode, out_p);
+            }
+            par_build_worker_cmd(cmd_buf, exe_p, subcmd, flags_str, files_buf + mem_get_i64(file_offs, ji), out_p);
+            let w_cmd = par_to_utf16(cmd_buf);
+            par_zero(si_buf, 104);
+            par_zero(pi_buf, 32);
+            par_put_u32(si_buf, 0, 104);
+            if h_log != 0 && h_log != -1 {
+              par_put_u32(si_buf, 60, 256); // STARTF_USESTDHANDLES
+              mem_set_i64(si_buf, 10, h_stdin);
+              mem_set_i64(si_buf, 11, h_log);
+              mem_set_i64(si_buf, 12, h_log);
+            }
+            let ok = dll_call10(f_cp, 0, w_cmd, 0, 0, 1, 0, 0, 0, si_buf, pi_buf);
+            mem_free(w_cmd);
+            if h_log != 0 && h_log != -1 { dll_call1(f_cl, h_log); }
+            if ok != 0 {
+              let h_proc = mem_get_i64(pi_buf, 0);
+              let h_thr = mem_get_i64(pi_buf, 1);
+              dll_call1(f_cl, h_thr);
+              mem_set_i64(slot_h, s, h_proc);
+              mem_set_i64(slot_j, s, ji);
+              active = active + 1;
+            } else {
+              mem_set_i64(codes, ji, 1);
+            }
+          }
+          s = s + 1;
+        }
+        // 완료된 워커 회수
+        let mut reaped = 0;
+        let mut r = 0;
+        while r < jobs {
+          let hp = mem_get_i64(slot_h, r);
+          if hp != 0 {
+            let wr = dll_call2(f_wf, hp, 0);
+            if wr == 0 {
+              mem_set_i64(ebox, 0, 1);
+              dll_call2(f_ec, hp, ebox);
+              let rji = mem_get_i64(slot_j, r);
+              mem_set_i64(codes, rji, bit_and(mem_get_i64(ebox, 0), 4294967295));
+              dll_call1(f_cl, hp);
+              mem_set_i64(slot_h, r, 0);
+              mem_set_i64(slot_j, r, -1);
+              active = active - 1;
+              reaped = reaped + 1;
+            }
+          }
+          r = r + 1;
+        }
+        if active > 0 && reaped == 0 {
+          dll_call1(f_sl, 2);
+        }
+      }
+
+      // 결정적 순서(0..file_cnt-1)로 워커 출력 재생 및 임시 로그 정리
+      let rbuf = mem_alloc(65536);
+      let mut pi = 0;
+      while pi < file_cnt {
+        par_make_log_path(log_p, t0, pi);
+        let rn = fs_read_bytes(log_p, rbuf, 65000);
+        if rn > 0 { say_buf(rbuf, rn); }
+        fs_remove(log_p);
+        pi = pi + 1;
+      }
+      mem_free(rbuf);
+      mem_free(sa); mem_free(slot_h); mem_free(slot_j);
+      mem_free(log_p); mem_free(cmd_buf); mem_free(out_p);
+      mem_free(si_buf); mem_free(pi_buf); mem_free(ebox);
+    }
+  }
+
+  // 2) POSIX 네이티브 0-Shell 병렬 풀 (Linux dynamic libc.so.6 / macOS libSystem.B.dylib: fork+dup2+execvp+waitpid, jobs >= 1)
+  if used_native_pool == 0 && host_default_target() >= 2 {
+    let mut hl = dll_open("libc.so.6");
+    if hl == 0 { hl = dll_open("libSystem.B.dylib"); }
+    let f_fork = dll_sym(hl, "fork");
+    let f_open = dll_sym(hl, "open");
+    let f_dup2 = dll_sym(hl, "dup2");
+    let f_close = dll_sym(hl, "close");
+    let f_execv = dll_sym(hl, "execvp");
+    let f_wait = dll_sym(hl, "waitpid");
+    let f_exit = dll_sym(hl, "_exit");
+    let f_usleep = dll_sym(hl, "usleep");
+    if hl != 0 && f_fork != 0 && f_open != 0 && f_dup2 != 0 && f_close != 0 && f_execv != 0 && f_wait != 0 && f_exit != 0 {
+      used_native_pool = 1;
+      // Linux O_WRONLY|O_CREAT|O_TRUNC = 577 (0x241), macOS = 1537 (0x601)
+      let mut oflags = 577;
+      if host_default_target() == 8 { oflags = 1537; }
+      let slot_p = mem_alloc(jobs * 8);
+      let slot_j = mem_alloc(jobs * 8);
+      let mut si0 = 0;
+      while si0 < jobs { mem_set_i64(slot_p, si0, 0); mem_set_i64(slot_j, si0, -1); si0 = si0 + 1; }
+      let log_p = mem_alloc(256);
+      let out_p = mem_alloc(1024);
+      let argv_arr = mem_alloc(512);
+      let ftok_buf = mem_alloc(2048);
+      let ws = mem_alloc(16);
+      let mut next_j = 0;
+      let mut active = 0;
+
+      while next_j < file_cnt || active > 0 {
+        let mut s = 0;
+        while s < jobs && next_j < file_cnt {
+          if mem_get_i64(slot_p, s) == 0 {
+            let ji = next_j;
+            next_j = next_j + 1;
+            par_make_log_path(log_p, t0, ji);
+            mem_set_u8(out_p, 0, 0);
+            if out_dir != 0 && mem_get_u8(out_dir, 0) != 0 {
+              par_build_out_path_for(out_dir, files_buf + mem_get_i64(file_offs, ji), target_mode, out_p);
+            }
+            // argv 배열 조립 (0-Shell 직접 execvp)
+            let mut ac = 0;
+            mem_set_i64(argv_arr, ac, exe_p); ac = ac + 1;
+            mem_set_i64(argv_arr, ac, subcmd); ac = ac + 1;
+            if flags_str != 0 && mem_get_u8(flags_str, 0) != 0 {
+              let fl = cstr_len(flags_str);
+              let mut fi = 0;
+              let mut fwp = 0;
+              while fi < fl && ac < 48 {
+                while fi < fl && mem_get_u8(flags_str, fi) == ' ' { fi = fi + 1; }
+                if fi >= fl { break; }
+                let tok_s = fwp;
+                while fi < fl && mem_get_u8(flags_str, fi) != ' ' && fwp < 2000 {
+                  mem_set_u8(ftok_buf, fwp, mem_get_u8(flags_str, fi));
+                  fwp = fwp + 1;
+                  fi = fi + 1;
+                }
+                mem_set_u8(ftok_buf, fwp, 0);
+                fwp = fwp + 1;
+                mem_set_i64(argv_arr, ac, ftok_buf + tok_s);
+                ac = ac + 1;
+              }
+            }
+            if mem_get_u8(out_p, 0) != 0 && ac < 56 {
+              mem_set_i64(argv_arr, ac, "-o"); ac = ac + 1;
+              mem_set_i64(argv_arr, ac, out_p); ac = ac + 1;
+            }
+            mem_set_i64(argv_arr, ac, files_buf + mem_get_i64(file_offs, ji)); ac = ac + 1;
+            mem_set_i64(argv_arr, ac, 0);
+
+            let pid = dll_call0(f_fork);
+            if pid == 0 {
+              let fd = dll_call3(f_open, log_p, oflags, 420);
+              if fd >= 0 {
+                dll_call2(f_dup2, fd, 1);
+                dll_call2(f_dup2, fd, 2);
+                dll_call1(f_close, fd);
+              }
+              dll_call2(f_execv, exe_p, argv_arr);
+              dll_call1(f_exit, 127);
+            } else if pid > 0 {
+              mem_set_i64(slot_p, s, pid);
+              mem_set_i64(slot_j, s, ji);
+              active = active + 1;
+            } else {
+              mem_set_i64(codes, ji, 1);
+            }
+          }
+          s = s + 1;
+        }
+        let mut reaped = 0;
+        let mut r = 0;
+        while r < jobs {
+          let pid = mem_get_i64(slot_p, r);
+          if pid > 0 {
+            mem_set_i64(ws, 0, 0);
+            let wr = dll_call3(f_wait, pid, ws, 1); // WNOHANG=1
+            if wr == pid || wr < 0 {
+              let st = mem_get_i64(ws, 0);
+              let mut ec = bit_and(shr(st, 8), 255);
+              let sig = bit_and(st, 127);
+              if sig != 0 { ec = 128 + sig; }
+              let rji = mem_get_i64(slot_j, r);
+              mem_set_i64(codes, rji, ec);
+              mem_set_i64(slot_p, r, 0);
+              mem_set_i64(slot_j, r, -1);
+              active = active - 1;
+              reaped = reaped + 1;
+            }
+          }
+          r = r + 1;
+        }
+        if active > 0 && reaped == 0 && f_usleep != 0 {
+          dll_call1(f_usleep, 2000);
+        }
+      }
+
+      let rbuf = mem_alloc(65536);
+      let mut pi = 0;
+      while pi < file_cnt {
+        par_make_log_path(log_p, t0, pi);
+        let rn = fs_read_bytes(log_p, rbuf, 65000);
+        if rn > 0 { say_buf(rbuf, rn); }
+        fs_remove(log_p);
+        pi = pi + 1;
+      }
+      mem_free(rbuf);
+      mem_free(slot_p); mem_free(slot_j); mem_free(log_p);
+      mem_free(out_p); mem_free(argv_arr); mem_free(ftok_buf); mem_free(ws);
+    }
+  }
+
+  // 3) 정적 ELF64 (0-libc) 전용 0-Shell 인프로세스 순차 폴백 (proc_run 미사용 — 명령 인젝션 0%)
+  if used_native_pool == 0 {
+    let out_p = mem_alloc(1024);
+    let sz_b = mem_alloc(16);
+    let strict_f = flags_str != 0 && par_cstr_contains(flags_str, "--strict") != 0;
+    let forbid_f = flags_str != 0 && par_cstr_contains(flags_str, "--forbid-unsafe") != 0;
+    let rel_f = flags_str != 0 && par_cstr_contains(flags_str, "--release") != 0;
+    let is_bld = eq_cstr(subcmd, 0, cstr_len(subcmd), "build");
+    let is_ver = eq_cstr(subcmd, 0, cstr_len(subcmd), "verify");
+    let mut ji = 0;
+    while ji < file_cnt {
+      let fp = files_buf + mem_get_i64(file_offs, ji);
+      let c = ctx_new();
+      let mut rc = 0;
+      if is_bld != 0 {
+        mem_set_u8(out_p, 0, 0);
+        if out_dir != 0 && mem_get_u8(out_dir, 0) != 0 {
+          par_build_out_path_for(out_dir, fp, target_mode, out_p);
+        } else {
+          par_build_out_path_for("out", fp, target_mode, out_p);
+        }
+        if rel_f != 0 { cset(c, 170, 3); }
+        cset(c, 183, forbid_f);
+        rc = compile_file_ctx(c, fp, out_p, sz_b, target_mode);
+      } else {
+        cset(c, 56, host_default_target());
+        let n = fs_read_bytes(fp, cget(c, 0), 8380000);
+        if n <= 0 {
+          rc = 4;
+        } else {
+          cset(c, 1, n);
+          if load_uses(c, fp) != 0 || cget(c, 30) != 0 { rc = 5; }
+          else if forbid_f != 0 && cget(c, 182) > 0 { rc = 85; }
+          else if tokenize(c) != 0 { rc = 5; }
+          else if is_ver != 0 && verify_tokens_security(c) != 0 { rc = 1; }
+          else if own_check_tokens(c, strict_f, 0) != 0 { rc = 1; }
+          else if smt_verify_contracts_strict(c, 0, strict_f) != 0 { rc = 1; }
+          else {
+            init_rt_labels(c);
+            scan_functions(c);
+            emit_runtime_helpers(c);
+            if compile_all_functions(c) != 0 { rc = 7; }
+          }
+        }
+      }
+      ctx_free(c);
+      mem_set_i64(codes, ji, rc);
+      ji = ji + 1;
+    }
+    mem_free(out_p);
+    mem_free(sz_b);
+  }
+
+  let mut ok_cnt = 0;
+  let mut first_err = 0;
+  let mut k = 0;
+  while k < file_cnt {
+    let rc = mem_get_i64(codes, k);
+    if rc == 0 {
+      ok_cnt = ok_cnt + 1;
+    } else if first_err == 0 {
+      first_err = rc;
+    }
+    k = k + 1;
+  }
+  mem_free(codes);
+  mem_free(exe_p);
+
+  if is_json == 0 {
+    let dt = sys_time_ms() - t0;
+    let msg = mem_alloc(256);
+    let mut mp = b_append_cstr(msg, 0, "[snc ");
+    mp = b_append_cstr(msg, mp, subcmd);
+    mp = e_su(msg, mp, " -j ", jobs);
+    mp = b_append_cstr(msg, mp, "] ");
+    mp = b_append_u64(msg, mp, ok_cnt);
+    mp = b_ch(msg, mp, '/');
+    mp = b_append_u64(msg, mp, file_cnt);
+    if first_err == 0 { mp = b_append_cstr(msg, mp, " OK | "); }
+    else { mp = b_append_cstr(msg, mp, " FAIL | "); }
+    mp = b_append_u64(msg, mp, dt);
+    mp = b_append_cstr(msg, mp, "ms\n");
+    say_buf(msg, mp);
+    mem_free(msg);
+  }
+  return first_err;
+}

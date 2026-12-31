@@ -1,0 +1,110 @@
+// Synapse Lang v9.0.0 Step 5 종합 검증 테스트:
+// 1) 무제한급 클로저 캡처 (18개 변수 캡처 — 구 4개 한계 및 x64 disp8 128B 경계 돌파!) + 중첩 클로저 캡처
+// 2) FnMut 가변 캡처 (i64/f64 공유 셀, 복수 클로저 간 상태 공유, 외부 변수·f-string 동기화, RAII 0-누수)
+// 3) 1급 String/str 에르고노믹스 (==, !=, +, [a..b], [a..=b], [..b], [a..], .len, .contains, .starts_with, .ends_with, .find, .trim, .to_upper, .to_lower, .split)
+
+fn make_greeting(first: String, second: String) -> String effects { mem } {
+  return first + ", " + second + "!";
+}
+
+fn main() -> i64 effects { mem, io } {
+  let mut score = 0;
+
+  // --- Test 1: 18개 변수 동시 캡처 클로저 (disp32 offset = 152B 검증) ---
+  let v0 = 1; let v1 = 2; let v2 = 3; let v3 = 4; let v4 = 5; let v5 = 6;
+  let v6 = 7; let v7 = 8; let v8 = 9; let v9 = 10; let v10 = 11; let v11 = 12;
+  let v12 = 13; let v13 = 14; let v14 = 15; let v15 = 16; let v16 = 17; let v17 = 18;
+  let own sum18 = |extra: i64| {
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9
+      + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + extra;
+  };
+  // 1..18 합 = 171, + 29 = 200
+  if sum18(29) == 200 && sum18(0) == 171 { score = score + 20; }
+
+  // --- Test 2: 중첩 클로저가 외부 클로저를 캡처·호출 ---
+  let k = 7;
+  let own inner = |x: i64| x * 3 + k;
+  let m = 5;
+  let own outer = |y: i64| inner(y) + m;
+  if outer(10) == 42 { score = score + 10; }
+
+  // --- Test 3: FnMut 가변 캡처 (복수 클로저 간 상태 공유 + 외부 변수/f-string 동기화) ---
+  let mut total = 0;
+  let mut calls = 0;
+  let own add_to = |delta: i64| {
+    total = total + delta;
+    calls = calls + 1;
+    return total;
+  };
+  let own double_it = || {
+    total = total * 2;
+    calls = calls + 1;
+    return total;
+  };
+  let r1 = add_to(10);   // total=10, calls=1
+  let r2 = add_to(15);   // total=25, calls=2
+  let r3 = double_it();  // total=50, calls=3
+  total = total + 7;     // 외부 직접 변경도 동일 공유 셀에 반영 -> total=57
+  let r4 = add_to(3);    // total=60, calls=4
+  let own fmsg = f"tot={total},n={calls}";
+  if r1 == 10 && r2 == 25 && r3 == 50 && r4 == 60 && total == 60 && calls == 4 && fmsg == "tot=60,n=4" {
+    score = score + 20;
+  }
+
+  // --- Test 4: FnMut f64 가변 캡처 ---
+  let mut fsum: f64 = 1.5;
+  let own fadd = |dx: f64| {
+    fsum = f64_add(fsum, dx);
+    return f64_to_i64(f64_mul(fsum, f64_from_i64(10)));
+  };
+  let fr1 = fadd(2.5); // 4.0 -> 40
+  let fr2 = fadd(0.5); // 4.5 -> 45
+  if fr1 == 40 && fr2 == 45 && f64_to_i64(f64_mul(fsum, f64_from_i64(10))) == 45 {
+    score = score + 10;
+  }
+
+  // --- Test 5: 1급 String/str 비교(==, !=), 연결(+), NULL 체크 ---
+  let own g: String = make_greeting("Hello", "Synapse");
+  if g != 0 && g == "Hello, Synapse!" && g != "Hello, Rust!" && g.len() == 15 && g.is_empty() == 0 {
+    score = score + 10;
+  }
+  let empty_s: str = "";
+  if empty_s.is_empty() != 0 && "".len() == 0 { score = score + 10; }
+
+  // --- Test 6: 문자열 슬라이싱 ([a..b], [a..=b], [..b], [a..]) ---
+  let own s1 = g[0..5];
+  let own s2 = g[7..=13];
+  let own s3 = g[..5];
+  let own s4 = g[7..];
+  if s1 == "Hello" && s2 == "Synapse" && s3 == "Hello" && s4 == "Synapse!" {
+    score = score + 10;
+  }
+
+  // --- Test 7: 문자열 내장 메서드 (contains/starts_with/ends_with/find/byte_at/trim/upper/lower/split) ---
+  if g.contains("Syn") != 0 && g.contains("XYZ") == 0
+    && g.starts_with("Hello") != 0 && g.ends_with("se!") != 0
+    && g.find("Synapse") == 7 && g.byte_at(0) == 'H' && g.byte_at(99) == -1
+  {
+    score = score + 10;
+  }
+  let raw_ws: str = "  SyNaPsE \t\n";
+  let own tr = raw_ws.trim();
+  let own up = tr.to_upper();
+  let own lo = tr.to_lower();
+  if tr == "SyNaPsE" && up == "SYNAPSE" && lo == "synapse" {
+    score = score + 10;
+  }
+  let csv: str = "alpha,beta,gamma";
+  let own p1 = csv.split_at(",", 1);
+  let sp = csv.split(",");
+  let sp_len = mem_get_i64(sp, 1);
+  let sp_data = mem_get_i64(sp, 0);
+  let sp0: str = mem_get_i64(sp_data, 0);
+  let sp2: str = mem_get_i64(sp_data, 2);
+  let sp_ok = csv.split_count(",") == 3 && p1 == "beta" && sp_len == 3 && sp0 == "alpha" && sp2 == "gamma";
+  str_split_free(sp);
+  if sp_ok { score = score + 10; }
+
+  print_i64(score); // 기대: 120
+  return 0;
+}
