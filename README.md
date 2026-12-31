@@ -47,16 +47,16 @@ winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`1,925,632 B`, 1.84 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `-253 KB` leaner than v7.0!), `snc-sse2.exe` (`1,922,048 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`1,924,346 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,236,716 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`) from [v8.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,927,680 B`, 1.84 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `-251 KB` leaner than v7.0!), `snc-sse2.exe` (`1,924,096 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`1,926,506 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,240,240 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`) from [v8.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
 # Verify SHA-256 checksums (v8.0.0 Final LTS --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):        40833B9A41D46890DA5E9267D5B0D445A917C2D3B5BE801ACEED690D873C650A
-# snc-sse2.exe (SSE2 0-VEX):  7E4FA63C83D15D498093CFA0FFD02BED134564183296EFBF01A65F594DB4B800
-# snc-linux-x86_64 (ELF64):   ABF1BDBF90661EB50D6DC02B93D6679DA2222AABFBD5819C5A82BE945F023621
-# snc-linux-aarch64 (ARM64):  721DD41B5070BCA06BB09AE04E52D917C01A56D19E2F3599683CE6582871A697
-# snc-darwin-aarch64 (macOS): FB3A5D1167390700CD32F11CE1915762FC6B89F6B08E2ED6C4E84D679C903E73
+# snc.exe (AVX2/FMA3):        551E0511C444A9107E6D84FECD9C2C19A8C99BE639DE3FCC5A7A85FDF6C4A001
+# snc-sse2.exe (SSE2 0-VEX):  A6898B4133844AC32A0356677762EDE633276D76127F21E35F158A6E08DF33A2
+# snc-linux-x86_64 (ELF64):   1C2EFE914DC638945506D6645746FE6C39549B08F6661EBA54AAA48A47DD4B44
+# snc-linux-aarch64 (ARM64):  263623485316E94C1139422106F4C26293F78A427E40923C0075CF86C4DD2197
+# snc-darwin-aarch64 (macOS): CA04F5F1F47B3AC41D95B84D2DD9F03FD07EAC3BD5AAF454AACA96488F3154C2
 # sn-sec.exe (Win64 0-dep):   DB67FFFB731F0E3F3EA41C0344E8D24F4DDB689D951E45D3EECA0983409083BA
 # sn-sec-linux-x86_64:        1B1D139C2D51708AD4D446D482B50CF20E9C38AA8FB71E42B1DDB26ED50ED4FF
 
@@ -85,7 +85,7 @@ snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 
 ### ✨ What's New in `v8.0.0 Final LTS` (Feature Complete — Official Formatter, Native Container `snc box`, `f"..."` & Generalized `if let`, Generic Std Collections, `-253 KB` Binary Relief, 0-Shell POSIX TLS)
 - **Track A — Final Gap Closure**:
-  - **Binary Size Relief (`-253 KB` net even after all v8.0 features!)**: Linear-scan spill-slot coloring + caller-size/cold-path inline budget cut `snc.exe` from `2,179,072 B` to **`1,925,632 B` (`1.84 MiB`)** and ARM64 binaries by **`-410 KB`** with `0` O3 fallbacks.
+  - **Binary Size Relief (`-251 KB` net even after all v8.0 features!)**: Linear-scan spill-slot coloring + caller-size/cold-path inline budget cut `snc.exe` from `2,179,072 B` to **`1,927,680 B` (`1.84 MiB`)** and ARM64 binaries by **`-406 KB`** with `0` O3 fallbacks.
   - **ARM64 & x64 SSA Non-Entry `let own` RAII (`E129` Eliminated)**: Entry-block NULL-hoisting + NULL-guarded custom `Drop` on all CFG exits (`return`/`break`/`continue`/block-end) across x64, ARM64 Linux/macOS, and VM (`--leak-fail` 0 leaks).
   - **Zero-Shell Native POSIX HTTPS (`std/https_posix.sn`)**: Eliminated `proc_run("curl ...")` and `/tmp` scratch files — pure in-memory `libcurl` + POSIX `fmemopen` FFI (`effects { ffi, mem }`), fail-closed TLS 1.2+, HTTPS-only redirect pinning.
   - **Browser WASM Playground `v8.0` Parity (`458,608 B`, 0 external crates)**: Full `E102`/`E103`/`E104`, `f"..."` interpolation (`E82`/`E81` Secret/Tainted enforced), and generalized `if let`/`while let` parity.

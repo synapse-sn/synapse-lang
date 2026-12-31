@@ -5,7 +5,7 @@ All notable changes to the `synapse-lang` npm distribution package are documente
 ## [8.0.0] - 2026-12-31 (Final LTS — Feature Complete)
 
 ### Added
-- Bundled `snc v8.0.0 Final LTS` binaries (`1.84 MiB` / `1,925,632 B` 3-Stage Fixed Point — **`-253 KB` leaner than `v7.0.0`**, `1,212 fns | smt=0 | 0 unsafe | 0 O3 fallbacks`), completing the final LTS feature set:
+- Bundled `snc v8.0.0 Final LTS` binaries (`1.84 MiB` / `1,927,680 B` 3-Stage Fixed Point — **`-251 KB` leaner than `v7.0.0`**, `1,214 fns | smt=0 | 0 unsafe | 0 O3 fallbacks`), completing the final LTS feature set:
   - **DX & Generic Collections**: Type-aware `f"..."` string interpolation (`Secret<T>` blocked via `E82`, `Tainted<T>` propagated via `E81`), generalized `if let`/`while let` for arbitrary & generic enums, and zero-bloat generic standard collections (`Vec<T>`, `Map<K, V>`, `Option<T>`, `Result<T, E>`).
   - **Official Formatter (`snc fmt` + LSP `textDocument/formatting`)**: Deterministic, idempotent (`fmt(fmt(x)) == fmt(x)`), comment/generic/lifetime-preserving fail-closed formatter (`--check`, `--write`, `--stdout`).
   - **Ultra-Lightweight Native Container (`std.container` + `snc box`)**: Zero-Docker process isolation over Linux namespaces/`seccomp-bpf`/`setrlimit`/`execve` (0-shell), Windows Job Objects (`JOB_MEMORY`, `ACTIVE_PROCESS`, `PROCESS_TIME`, `KILL_ON_CLOSE`, atomic timeout termination), and cross-OS deterministic VM sandbox (`snc box run --vm`) with fail-closed `--strict-isolate`.

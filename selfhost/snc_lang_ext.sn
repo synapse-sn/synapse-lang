@@ -744,6 +744,62 @@ pub fn scan_impl_decl(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
+// 블록/루프 탈출 시 [stop_idx, dcnt) 범위의 `let own` RAII만 LIFO 해제하고 슬롯을 0으로 클리어
+pub fn emit_own_defers_to(c: i64, stop_idx: i64) -> i64 effects { mem } {
+  let dcnt = cget(c, 120);
+  if dcnt <= stop_idx { return 0; }
+  let mut di = dcnt - 1;
+  while di >= stop_idx {
+    let dtok = mem_get_i64(cget(c, 117), di);
+    if dtok < 0 {
+      let lidx = mem_get_i64(cget(c, 118), di);
+      let dlbl = mem_get_i64(cget(c, 119), di);
+      if dlbl != -2 && mem_get_i64(cget(c, 121), lidx) == 0 {
+        let lskip = new_lbl(c);
+        load_loc(c, 1, lidx);
+        e_test_rr(c, 1, 1);
+        e_jcc(c, 0x4, lskip);
+        if dlbl >= 0 { e_call(c, dlbl); }
+        else { e_call(c, cget(c, 70)); }
+        e_xor_rr(c, 0, 0);
+        store_loc(c, lidx, 0);
+        bind_lbl(c, lskip);
+      }
+    }
+    di = di - 1;
+  }
+  return 0;
+}
+
+// `let own mut` 변수 재대입 시 자기 대입을 방어하며 이전 소유 값을 안전 해제 (rax = 새 값 보존)
+pub fn emit_own_reassign_drop(c: i64, lidx: i64) -> i64 effects { mem } {
+  let dcnt = cget(c, 120);
+  let mut di = dcnt - 1;
+  while di >= 0 {
+    if mem_get_i64(cget(c, 117), di) < 0 && mem_get_i64(cget(c, 118), di) == lidx {
+      let dlbl = mem_get_i64(cget(c, 119), di);
+      if dlbl != -2 && mem_get_i64(cget(c, 121), lidx) == 0 {
+        let d_new = push_tmp(c, 0);
+        let lskip = new_lbl(c);
+        load_loc(c, 1, lidx);
+        e_test_rr(c, 1, 1);
+        e_jcc(c, 0x4, lskip);
+        e_mov_rm_rbp(c, 0, d_new);
+        e_cmp_rr(c, 1, 0);
+        e_jcc(c, 0x4, lskip);
+        if dlbl >= 0 { e_call(c, dlbl); }
+        else { e_call(c, cget(c, 70)); }
+        bind_lbl(c, lskip);
+        e_mov_rm_rbp(c, 0, d_new);
+        cset(c, 28, cget(c, 28) - 1);
+      }
+      return 0;
+    }
+    di = di - 1;
+  }
+  return 0;
+}
+
 // RAII / defer 정리 코드 방출 (return 직전 및 함수 종료 직전 LIFO 순서)
 pub fn emit_defers(c: i64) -> i64 effects { mem } {
   let dcnt = cget(c, 120);
@@ -784,6 +840,8 @@ pub fn emit_defers(c: i64) -> i64 effects { mem } {
         } else {
           e_call(c, cget(c, 70)); // rt_mem_free
         }
+        e_xor_rr(c, 0, 0);
+        store_loc(c, lidx, 0);
         bind_lbl(c, lskip);
       }
     }
@@ -1261,6 +1319,7 @@ pub fn parse_for_stmt(c: i64) -> i64 effects { mem } {
   let ld = cget(c, 89);
   mem_set_i64(cget(c, 87), ld, lexit);
   mem_set_i64(cget(c, 88), ld, lstep);
+  if ld < 16 { mem_set_i64(cget(c, 87), 16 + ld, cget(c, 120)); }
   cset(c, 89, ld + 1);
 
   bind_lbl(c, lcond);

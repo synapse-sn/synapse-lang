@@ -3348,6 +3348,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     expect_sym(c, ';');
     let ld = cget(c, 89);
     if ld <= 0 { fail_err(c, 42); return 0; }
+    if ld <= 16 { emit_own_defers_to(c, mem_get_i64(cget(c, 87), 16 + ld - 1)); }
     return e_jmp(c, mem_get_i64(cget(c, 87), ld - 1));
   }
   if cur_k(c) == 2 && cur_l(c) == 8 && eq_cstr(cget(c, 0), cur_p(c), 4, "cont") && eq_cstr(cget(c, 0), cur_p(c) + 4, 4, "inue") {
@@ -3355,6 +3356,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     expect_sym(c, ';');
     let ld = cget(c, 89);
     if ld <= 0 { fail_err(c, 42); return 0; }
+    if ld <= 16 { emit_own_defers_to(c, mem_get_i64(cget(c, 87), 16 + ld - 1)); }
     return e_jmp(c, mem_get_i64(cget(c, 88), ld - 1));
   }
   if is_kw(c, "for") {
@@ -3587,6 +3589,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     let ld_w = cget(c, 89);
     mem_set_i64(cget(c, 87), ld_w, lexit_w);
     mem_set_i64(cget(c, 88), ld_w, lcond);
+    if ld_w < 16 { mem_set_i64(cget(c, 87), 16 + ld_w, cget(c, 120)); }
     cset(c, 89, ld_w + 1);
     let hard_fuel = cget(c, 200);
     let mut fuel_d = 0;
@@ -3805,6 +3808,7 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
     let msec_a = merge_sec(mem_get_i64(cget(c, 133), lidx), cget(c, 134));
     mem_set_i64(cget(c, 133), lidx, msec_a);
     expect_sym(c, ';');
+    emit_own_reassign_drop(c, lidx);
     return store_loc(c, lidx, 0);
   }
   parse_expr(c);
@@ -3813,11 +3817,30 @@ fn parse_stmt(c: i64) -> i64 effects { mem } {
 }
 
 fn parse_block(c: i64) -> i64 effects { mem } {
+  let saved_dcnt = cget(c, 120);
   expect_sym(c, '{');
   while !is_sym(c, '}') && cur_k(c) != 5 && cget(c, 30) == 0 {
     parse_stmt(c);
   }
-  return expect_sym(c, '}');
+  let rc = expect_sym(c, '}');
+  emit_own_defers_to(c, saved_dcnt);
+  let cur_dcnt = cget(c, 120);
+  let mut w = saved_dcnt;
+  let mut r = saved_dcnt;
+  while r < cur_dcnt {
+    let dt = mem_get_i64(cget(c, 117), r);
+    if dt >= 0 {
+      if w != r {
+        mem_set_i64(cget(c, 117), w, dt);
+        mem_set_i64(cget(c, 118), w, mem_get_i64(cget(c, 118), r));
+        mem_set_i64(cget(c, 119), w, mem_get_i64(cget(c, 119), r));
+      }
+      w = w + 1;
+    }
+    r = r + 1;
+  }
+  cset(c, 120, w);
+  return rc;
 }
 
 // ===================== 2-패스 컴파일러 (전방 호출·재귀 완전 지원) =====================

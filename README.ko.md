@@ -47,16 +47,16 @@ winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v8.0.0 Final LTS 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0)에서 `snc.exe` (`1,925,632 B`, 1.84 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`1,922,048 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`1,924,346 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`3,236,716 B`, ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`)를 바로 내려받아 사용할 수 있습니다.
+[v8.0.0 Final LTS 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0)에서 `snc.exe` (`1,927,680 B`, 1.84 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`1,924,096 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`1,926,506 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`3,240,240 B`, ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
 # SHA-256 무결성 검증 (v8.0.0 Final LTS --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):        40833B9A41D46890DA5E9267D5B0D445A917C2D3B5BE801ACEED690D873C650A
-# snc-sse2.exe (SSE2 0-VEX):  7E4FA63C83D15D498093CFA0FFD02BED134564183296EFBF01A65F594DB4B800
-# snc-linux-x86_64 (ELF64):   ABF1BDBF90661EB50D6DC02B93D6679DA2222AABFBD5819C5A82BE945F023621
-# snc-linux-aarch64 (ARM64):  721DD41B5070BCA06BB09AE04E52D917C01A56D19E2F3599683CE6582871A697
-# snc-darwin-aarch64 (macOS): FB3A5D1167390700CD32F11CE1915762FC6B89F6B08E2ED6C4E84D679C903E73
+# snc.exe (AVX2/FMA3):        551E0511C444A9107E6D84FECD9C2C19A8C99BE639DE3FCC5A7A85FDF6C4A001
+# snc-sse2.exe (SSE2 0-VEX):  A6898B4133844AC32A0356677762EDE633276D76127F21E35F158A6E08DF33A2
+# snc-linux-x86_64 (ELF64):   1C2EFE914DC638945506D6645746FE6C39549B08F6661EBA54AAA48A47DD4B44
+# snc-linux-aarch64 (ARM64):  263623485316E94C1139422106F4C26293F78A427E40923C0075CF86C4DD2197
+# snc-darwin-aarch64 (macOS): CA04F5F1F47B3AC41D95B84D2DD9F03FD07EAC3BD5AAF454AACA96488F3154C2
 # sn-sec.exe (Win64 0-dep):   DB67FFFB731F0E3F3EA41C0344E8D24F4DDB689D951E45D3EECA0983409083BA
 # sn-sec-linux-x86_64:        1B1D139C2D51708AD4D446D482B50CF20E9C38AA8FB71E42B1DDB26ED50ED4FF
 
