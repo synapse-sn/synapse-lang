@@ -645,7 +645,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         // initialize
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"7.0.0\"}}}");
+          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"8.0.0\"}}}");
           lsp_send_frame(out, p);
         }
       } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
@@ -1104,6 +1104,56 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           }
           p = b_append_cstr(out, p, "]}");
           lsp_send_frame(out, p);
+        }
+      } else if ml == 23 && mem_get_u8(method, 13) == 'f' && mem_get_u8(method, 14) == 'o' {
+        // LSP 3.0: textDocument/formatting (snc_fmt 공식 포매터 호출, Fail-Closed)
+        if il > 0 {
+          let req_uri = mem_alloc(1024);
+          let mut q_doc = doc;
+          let mut q_len = dlen;
+          if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
+            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            if sidx >= 0 {
+              q_doc = mem_get_i64(buf_tbl, sidx);
+              q_len = mem_get_i64(len_tbl, sidx);
+            }
+          }
+          mem_free(req_uri);
+          let fcap = q_len * 2 + 65536;
+          let fbuf = mem_alloc(fcap);
+          let flen = fmt_source(q_doc, q_len, fbuf, fcap - 16);
+          let mut same_f = 1;
+          if flen >= 0 {
+            if flen != q_len {
+              same_f = 0;
+            } else {
+              let mut fi_c = 0;
+              while fi_c < flen {
+                if mem_get_u8(q_doc, fi_c) != mem_get_u8(fbuf, fi_c) { same_f = 0; break; }
+                fi_c = fi_c + 1;
+              }
+            }
+          }
+          if flen < 0 || same_f != 0 {
+            let mut p = lsp_append_prefix(out, id_buf);
+            p = b_append_cstr(out, p, "[]}");
+            lsp_send_frame(out, p);
+          } else {
+            let eln = lsp_offset_to_line_col(q_doc, q_len, col_box);
+            let ecol = mem_get_i64(col_box, 0);
+            let rcap = flen * 2 + 1024;
+            let rbuf = mem_alloc(rcap);
+            let mut rp = lsp_append_prefix(rbuf, id_buf);
+            rp = b_append_cstr(rbuf, rp, "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":");
+            rp = b_append_u64(rbuf, rp, eln);
+            rp = e_su(rbuf, rp, ",\"character\":", ecol);
+            rp = b_append_cstr(rbuf, rp, "}},\"newText\":\"");
+            rp = b_append_json_esc(rbuf, rp, fbuf, 0, flen);
+            rp = b_append_cstr(rbuf, rp, "\"}]}");
+            lsp_send_frame(rbuf, rp);
+            mem_free(rbuf);
+          }
+          mem_free(fbuf);
         }
       }
     }

@@ -1,0 +1,102 @@
+// Synapse Lang v8.0.0 — ARM64/x86-64 SSA 비-진입블록 `let own` RAII & 커스텀 Drop & 재대입 검증 테스트
+
+struct Guard {
+  counter: i64,
+  tag: i64,
+}
+
+impl Guard {
+  pub fn drop(self: Guard) -> i64 effects { mem } {
+    let cur = mem_get_i64(self.counter, 0);
+    mem_set_i64(self.counter, 0, cur + self.tag);
+    return 0;
+  }
+}
+
+fn branch_own(flag: i64) -> i64 effects { mem } {
+  let mut acc = 0;
+  if flag != 0 {
+    let own a = mem_alloc(32);
+    mem_set_i64(a, 0, 17);
+    if flag == 2 {
+      let own b = mem_alloc(32);
+      mem_set_i64(b, 0, 25);
+      return mem_get_i64(a, 0) + mem_get_i64(b, 0); // 조기 return: b -> a LIFO 해제
+    }
+    acc = mem_get_i64(a, 0);
+  } else {
+    let own c = mem_alloc(32);
+    mem_set_i64(c, 0, 99);
+    acc = mem_get_i64(c, 0);
+  }
+  return acc;
+}
+
+fn loop_own(limit: i64) -> i64 effects { mem } {
+  let mut total = 0;
+  let mut i = 0;
+  while i < limit {
+    let own tmp = mem_alloc(24);
+    mem_set_i64(tmp, 0, i + 1);
+    i = i + 1;
+    if i == 3 {
+      continue; // tmp 자동 해제 후 다음 반복
+    }
+    total = total + mem_get_i64(tmp, 0);
+    if i == 6 {
+      break; // tmp 자동 해제 후 탈출
+    }
+  }
+  for k in 0..4 {
+    let own fbuf = mem_alloc(16);
+    mem_set_i64(fbuf, 0, k * 10);
+    total = total + mem_get_i64(fbuf, 0);
+  }
+  return total;
+}
+
+fn reassign_own() -> i64 effects { mem } {
+  let own mut buf = mem_alloc(16);
+  mem_set_i64(buf, 0, 100);
+  buf = buf; // 자기 대입 방어 (이중 해제 금지)
+  let first = mem_get_i64(buf, 0);
+  buf = mem_alloc(16); // 이전 buf 안전 해제 후 새 할당 바인딩
+  mem_set_i64(buf, 0, 234);
+  return first + mem_get_i64(buf, 0);
+}
+
+fn custom_drop_own(cnt_ptr: i64) -> i64 effects { mem } {
+  if 1 != 0 {
+    let own g1 = Guard { counter: cnt_ptr, tag: 10 };
+    let own g2 = Guard { counter: cnt_ptr, tag: 20 };
+    let _ = g1.tag + g2.tag;
+  }
+  let mut i = 0;
+  while i < 3 {
+    let own g_lp = Guard { counter: cnt_ptr, tag: 5 };
+    let _ = g_lp.tag;
+    i = i + 1;
+    if i == 2 { continue; }
+  }
+  let own mut g_mut = Guard { counter: cnt_ptr, tag: 7 };
+  g_mut = Guard { counter: cnt_ptr, tag: 13 };
+  return g_mut.tag;
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  let r1 = branch_own(0); // 99
+  let r2 = branch_own(1); // 17
+  let r3 = branch_own(2); // 42
+  let r4 = loop_own(10);  // (1+2+4+5+6) + (0+10+20+30) = 18 + 60 = 78
+  let r5 = reassign_own(); // 334
+
+  let own cnt = mem_alloc(8);
+  mem_set_i64(cnt, 0, 0);
+  let r6 = custom_drop_own(cnt); // 반환 13, drop 합 = 10 + 20 + 5*3 + 7 + 13 = 65
+  let drops = mem_get_i64(cnt, 0);
+
+  let ok = r1 == 99 && r2 == 17 && r3 == 42 && r4 == 78 && r5 == 334 && r6 == 13 && drops == 65;
+  print_i64(r1 + r2 + r3 + r4 + r5 + r6 + drops); // 648
+  if ok { return 0; }
+  return 1;
+}

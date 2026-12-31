@@ -1,10 +1,13 @@
-﻿# ⚡ Synapse Lang (`snc`) v6.3.0
+﻿# ⚡ Synapse Lang (`snc`) v8.0.0 Final LTS
 
-> **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `OWN-ISLAND 5계층 하이브리드 메모리`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz 뉴로모픽 SNN 오디오 DSP`, `Zero-WebView HTML/CSS UI`, `#[cfg(vm|aot)]` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
+> **100% 순수 `.sn` 자가 호스팅 시스템 프로그래밍 언어 — 듀얼 엔진(`AOT 네이티브 컴파일러` + `프로덕션 바이트코드 VM 인터프리터`), `OWN-ISLAND 5계층 하이브리드 메모리`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `공식 포매터(snc fmt) & 초경량 네이티브 컨테이너(snc box)`, `48kHz 뉴로모픽 SNN 오디오 DSP`, `Zero-WebView HTML/CSS UI`, `#[cfg(vm|aot)]` — Cargo / Rust / LLVM / MSVC 의존성 0%**  
 > 🌐 **공식 사이트 & 문서 포털**: [**sn.minseok.online**](https://sn.minseok.online) ([웹 Playground (WASM)](https://sn.minseok.online/playground) · [공식 문서](https://sn.minseok.online/docs/overview) · [설치](https://sn.minseok.online/install) · [벤치마크](https://sn.minseok.online/benchmarks) · [실전 예제](https://sn.minseok.online/examples))  
 > ☁️ **무설치 클라우드 IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **언어 / Language**: **한국어 (Korean)** | [English (Global)](./README.md)  
-> **최신 릴리즈**: [v6.3.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.3.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+> **최신 릴리즈**: [v8.0.0 Final LTS](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
+
+> [!IMPORTANT]
+> **v8.0.0 Final LTS — 공식 기능 동결 및 장기 유지보수 모드 전환:** Synapse Lang `v8.0.0`은 언어 문법·타입 시스템·69개 표준 라이브러리·툴체인(`snc fmt`, `snc box`, LSP/DAP, Dual-Verifier)을 완결한 최종 장기 지원(LTS) 릴리즈입니다. 이후 `v8.0.x` 패치는 버그 수정, 보안 패치, OS 호환성 유지에 한정됩니다.
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -39,21 +42,23 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/6.3.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\6.3.0
+# WinGet (검증된 v1.6.0 매니페스트: packaging/winget/manifests/s/SynapseSN/SynapseLang/8.0.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\8.0.0
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v6.3.0 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v6.3.0)에서 `snc.exe` (`2,176,512 B`, AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`2,171,904 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,174,664 B`, 정적 PIE ELF64), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`51,712 B`) / `sn-sec-linux-x86_64` (`49,875 B`)를 바로 내려받아 사용할 수 있습니다.
+[v8.0.0 Final LTS 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0)에서 `snc.exe` (`1,925,632 B`, 1.84 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`1,922,048 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`1,924,346 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`3,236,716 B`, ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
-# SHA-256 무결성 검증 (v6.3.0 --release 3-Stage 고정점)
+# SHA-256 무결성 검증 (v8.0.0 Final LTS --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):      B29458E921519379A552243097E0860AAD8468C08C4AEDB0DECFF45767B867C2
-# snc-sse2.exe (SSE2 0-VEX): 8A44804C6BA99A9A6259288CEF19D01686FF1222BF2731069557F63D62D4D4D8
-# snc-linux-x86_64 (ELF64): A050F26D4CAB94A5A67086D17CF105697F38FF1538E5612C6300DD1BB779D332
-# sn-sec.exe (Win64 0-dep): 304BAA4C0A3B08D5C546E4357814454A4E331653B83C5B11EE9637F5E2A1B9BC
-# sn-sec-linux-x86_64:      44FA4BD4B17DC9F352EB821EBBC008EA7C2C5FA0284F6B19A802B51BDE4AEB7B
+# snc.exe (AVX2/FMA3):        40833B9A41D46890DA5E9267D5B0D445A917C2D3B5BE801ACEED690D873C650A
+# snc-sse2.exe (SSE2 0-VEX):  7E4FA63C83D15D498093CFA0FFD02BED134564183296EFBF01A65F594DB4B800
+# snc-linux-x86_64 (ELF64):   ABF1BDBF90661EB50D6DC02B93D6679DA2222AABFBD5819C5A82BE945F023621
+# snc-linux-aarch64 (ARM64):  721DD41B5070BCA06BB09AE04E52D917C01A56D19E2F3599683CE6582871A697
+# snc-darwin-aarch64 (macOS): FB3A5D1167390700CD32F11CE1915762FC6B89F6B08E2ED6C4E84D679C903E73
+# sn-sec.exe (Win64 0-dep):   DB67FFFB731F0E3F3EA41C0344E8D24F4DDB689D951E45D3EECA0983409083BA
+# sn-sec-linux-x86_64:        1B1D139C2D51708AD4D446D482B50CF20E9C38AA8FB71E42B1DDB26ED50ED4FF
 
 # VS Code 공식 마켓플레이스에서 설치
 code --install-extension synapse-sn.synapse-snc

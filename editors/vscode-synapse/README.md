@@ -20,7 +20,7 @@
 
 - **Zero-Dependency Native LSP 3.0 (`snc lsp`)**
   - Connects directly to the `snc` compiler binary over stdio JSON-RPC 2.0 (zero npm runtime dependencies).
-  - Real-time diagnostics, hover type/contract info, go-to-definition, workspace cross-file references & rename, completion, type-inferred inlay hints, and diagnostic-aware Quick Fixes.
+  - Real-time diagnostics, hover type/contract info, go-to-definition, workspace cross-file references & rename, completion, type-inferred inlay hints, diagnostic-aware Quick Fixes, and official `snc fmt` formatting (`textDocument/formatting` / `Shift+Alt+F`).
 - **Live Breakpoint DAP Debugger (`snc dap`)**
   - Line-level breakpoints, `next` / `stepIn` / `continue` stepping, call stack trace, live local variable inspection, and expression evaluation backed by `snc_vm`.
 - **Syntax Highlighting & Snippets (`.sn`)**
@@ -55,6 +55,8 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and run:
 | `synapse.verifyStrict` | Run strict Micro-TCB verification (`snc verify <file> --strict --forbid-unsafe`) |
 | `synapse.buildRelease` | Build optimized native release binary (`snc build <file> --release`) |
 | `synapse.runVm` | Run instantly in sandboxed bytecode VM (`snc run <file> --vm --sandbox --leak-fail`) |
+| `synapse.formatFile` | Format `.sn` source canonically with `snc fmt` (fail-closed) |
+| `synapse.boxRunVm` | Run in ultra-lightweight isolated VM container (`snc box run --vm --leak-fail`) |
 | `synapse.restartLsp` | Restart the embedded `snc lsp` language server |
 
 ---

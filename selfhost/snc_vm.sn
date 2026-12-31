@@ -348,6 +348,8 @@ pub fn vp_emit_defers(vp: i64, from_idx: i64) -> i64 effects { mem } {
     let kind = mem_get_i64(mem_get_i64(vp, 27), i);
     if kind == 1 {
       if mem_get_i64(mem_get_i64(vp, 32), lidx) == 0 {
+        vp_emit(vp, 5, 0, lidx);   // LOAD_LOC
+        let jskip = vp_emit(vp, 38, 0, 0); // JZ skip (NULL no-op)
         let lty = mem_get_i64(mem_get_i64(vp, 21), lidx);
         if lty >= 100 && lty < 200 {
           let dfid = vp_find_struct_drop_fid(vp, lty - 100);
@@ -360,6 +362,9 @@ pub fn vp_emit_defers(vp: i64, from_idx: i64) -> i64 effects { mem } {
         vp_emit(vp, 5, 0, lidx);   // LOAD_LOC
         vp_emit(vp, 42, 1, 34);    // CALL_INT mem_free
         vp_emit(vp, 3, 0, 0);      // POP
+        vp_emit(vp, 1, 0, 0);      // PUSH 0 (소유권 클리어: 이중 해제 원천 차단)
+        vp_emit(vp, 6, 0, lidx);   // STORE_LOC
+        vp_patch_imm(vp, jskip, mem_get_i64(vp, 2));
       }
     } else if kind == 2 {
       vp_emit(vp, 5, 0, lidx);     // LOAD_LOC region_hdr
@@ -947,12 +952,21 @@ pub fn vp_parse_postfix(vp: i64) -> i64 effects { mem } {
         vp_emit(vp, 42, 2, 65); // region_alloc(r, sz)
         mem_set_i64(vp, 24, 0);
       } else {
-        let sid = bty - 100;
-        if sid < 0 || sid >= cget(c, 97) { vp_fail(vp, "postfix_non_struct"); return 0; }
         if is_sym(c, '(') {
           adv(c);
-          let tp = mem_get_i64(cget(c, 93), sid);
-          let tl = mem_get_i64(cget(c, 94), sid);
+          let mut tp = 0;
+          let mut tl = 0;
+          if bty >= 200 {
+            let eid = bty - 200;
+            if eid < 0 || eid >= cget(c, 106) { vp_fail(vp, "postfix_non_struct"); return 0; }
+            tp = mem_get_i64(cget(c, 102), eid);
+            tl = mem_get_i64(cget(c, 103), eid);
+          } else {
+            let sid = bty - 100;
+            if sid < 0 || sid >= cget(c, 97) { vp_fail(vp, "postfix_non_struct"); return 0; }
+            tp = mem_get_i64(cget(c, 93), sid);
+            tl = mem_get_i64(cget(c, 94), sid);
+          }
           let mfidx = find_impl_method(c, tp, tl, fp, fl);
           if mfidx < 0 { vp_fail(vp, "unknown_impl_method"); return 0; }
           let vfid = mem_get_i64(mem_get_i64(vp, 35), mfidx);
@@ -965,6 +979,8 @@ pub fn vp_parse_postfix(vp: i64) -> i64 effects { mem } {
           vp_emit(vp, 40, argc, vfid);
           mem_set_i64(vp, 24, mem_get_i64(mem_get_i64(vp, 10), vfid));
         } else {
+          let sid = bty - 100;
+          if sid < 0 || sid >= cget(c, 97) { vp_fail(vp, "postfix_non_struct"); return 0; }
           let fidx = find_struct_field(c, sid, fp, fl);
           if fidx < 0 { vp_fail(vp, "unknown_field_read"); return 0; }
           vp_emit(vp, 1, 0, fidx);
@@ -1565,12 +1581,50 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
       return expect_sym(c, ';');
     }
   }
-  // ident = expr;
+  // ident = expr; (let own mut 재대입 시 자기대입 방어 + 기존 소유권 자동 해제)
   if cur_k(c) == 2 && tk_kind(c, cget(c, 7) + 1) == 4 && tk_val(c, cget(c, 7) + 1) == '=' {
     let lidx = vp_find_loc(vp, cur_p(c), cur_l(c));
     if lidx < 0 { vp_fail(vp, "undef_assign_lhs"); return 0; }
     adv(c); adv(c);
     vp_parse_expr(vp);
+    let mut is_own_lhs = 0;
+    let oc_a = mem_get_i64(vp, 25);
+    let mut oi_a = 0;
+    while oi_a < oc_a {
+      if mem_get_i64(mem_get_i64(vp, 26), oi_a) == lidx && mem_get_i64(mem_get_i64(vp, 27), oi_a) == 1 {
+        is_own_lhs = 1;
+        break;
+      }
+      oi_a = oi_a + 1;
+    }
+    if is_own_lhs != 0 {
+      let ntmp = vp_add_loc(vp, 0, 0, 0);
+      vp_emit(vp, 6, 0, ntmp);     // ntmp = rhs
+      vp_emit(vp, 5, 0, lidx);     // old
+      let jnull = vp_emit(vp, 38, 0, 0); // old == 0 -> skip drop
+      vp_emit(vp, 5, 0, lidx);
+      vp_emit(vp, 5, 0, ntmp);
+      vp_emit(vp, 31, 0, 0);       // old != new
+      let jsame = vp_emit(vp, 38, 0, 0); // old == new -> skip drop (자기 대입 방어)
+      let lty_a = mem_get_i64(mem_get_i64(vp, 21), lidx);
+      if lty_a >= 100 && lty_a < 200 {
+        let dfid_a = vp_find_struct_drop_fid(vp, lty_a - 100);
+        if dfid_a >= 0 {
+          vp_emit(vp, 5, 0, lidx);
+          vp_emit(vp, 40, 1, dfid_a);
+          vp_emit(vp, 3, 0, 0);
+        }
+      }
+      vp_emit(vp, 5, 0, lidx);
+      vp_emit(vp, 42, 1, 34);      // mem_free(old)
+      vp_emit(vp, 3, 0, 0);
+      let dafter = mem_get_i64(vp, 2);
+      vp_patch_imm(vp, jnull, dafter);
+      vp_patch_imm(vp, jsame, dafter);
+      vp_emit(vp, 5, 0, ntmp);
+      vp_emit(vp, 6, 0, lidx);
+      return expect_sym(c, ';');
+    }
     vp_emit(vp, 6, 0, lidx);
     return expect_sym(c, ';');
   }
@@ -1582,11 +1636,56 @@ pub fn vp_parse_stmt(vp: i64) -> i64 effects { mem } {
 
 pub fn vp_parse_block(vp: i64) -> i64 effects { mem } {
   let c = mem_get_i64(vp, 18);
+  let own_mark = mem_get_i64(vp, 25);
   expect_sym(c, '{');
   while !is_sym(c, '}') && cur_k(c) != 5 && mem_get_i64(vp, 17) == 0 {
     vp_parse_stmt(vp);
   }
-  return expect_sym(c, '}');
+  let rc = expect_sym(c, '}');
+  // 블록 스코프 종료 시 블록 내부 let own(kind=1) LIFO 자동 해제 (defer kind=3은 함수 종료까지 보존)
+  let oc_now = mem_get_i64(vp, 25);
+  if mem_get_i64(vp, 17) == 0 && oc_now > own_mark {
+    let mut k = oc_now - 1;
+    while k >= own_mark {
+      if mem_get_i64(mem_get_i64(vp, 27), k) == 1 {
+        let lidx = mem_get_i64(mem_get_i64(vp, 26), k);
+        if mem_get_i64(mem_get_i64(vp, 32), lidx) == 0 {
+          vp_emit(vp, 5, 0, lidx);
+          let jskip = vp_emit(vp, 38, 0, 0);
+          let lty = mem_get_i64(mem_get_i64(vp, 21), lidx);
+          if lty >= 100 && lty < 200 {
+            let dfid = vp_find_struct_drop_fid(vp, lty - 100);
+            if dfid >= 0 {
+              vp_emit(vp, 5, 0, lidx);
+              vp_emit(vp, 40, 1, dfid);
+              vp_emit(vp, 3, 0, 0);
+            }
+          }
+          vp_emit(vp, 5, 0, lidx);
+          vp_emit(vp, 42, 1, 34);
+          vp_emit(vp, 3, 0, 0);
+          vp_emit(vp, 1, 0, 0);
+          vp_emit(vp, 6, 0, lidx);
+          vp_patch_imm(vp, jskip, mem_get_i64(vp, 2));
+        }
+      }
+      k = k - 1;
+    }
+    // kind != 1(defer/region) 항목만 압축 보존
+    let mut w = own_mark;
+    let mut r = own_mark;
+    while r < oc_now {
+      let rk = mem_get_i64(mem_get_i64(vp, 27), r);
+      if rk != 1 {
+        mem_set_i64(mem_get_i64(vp, 26), w, mem_get_i64(mem_get_i64(vp, 26), r));
+        mem_set_i64(mem_get_i64(vp, 27), w, rk);
+        w = w + 1;
+      }
+      r = r + 1;
+    }
+    mem_set_i64(vp, 25, w);
+  }
+  return rc;
 }
 
 // 2-패스 바이트코드 컴파일러: Pass 1 (함수/struct/enum 등록) -> Pass 2 (바이트코드 방출)
@@ -4864,6 +4963,7 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
             let kp = tk_pos(c, k); let kl = tk_len(c, k);
             let mut sk_m = match_id_tbl(s, kp, kl, "print_i64=1|print_i32=1|sys_write_buf=1|panic=1|fs_write_bytes=3|proc_run=3");
             if sk_m == 0 && kl >= 8 && eq_cstr(s, kp, 8, "dll_call") { sk_m = 3; }
+            if sk_m == 0 && kl >= 7 && eq_cstr(s, kp, 7, "__sn_f_") { sk_m = 3; }
             if sk_m != 0 {
               let mut q = k + 2;
               let mut pd_s = 0;

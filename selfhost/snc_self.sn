@@ -44,6 +44,9 @@ use snc_ed25519;
 use snc_pe_elf;
 use snc_lexer;
 use snc_runtime_x64;
+use snc_fmt;
+use std.container;
+use snc_box;
 use snc_cli;
 
 // ===================== 컨텍스트 & 버퍼 관리 =====================
@@ -3820,6 +3823,15 @@ fn parse_block(c: i64) -> i64 effects { mem } {
 // ===================== 2-패스 컴파일러 (전방 호출·재귀 완전 지원) =====================
 
 fn scan_functions(c: i64) -> i64 effects { mem } {
+  // Pass 0: 전방 참조·제네릭 단형화 struct/enum 선등록 (fn/impl 시그니처가 하단 타입을 참조해도 정확한 타입 코드 해석)
+  cset(c, 7, 0);
+  while cur_k(c) != 5 {
+    if is_kw(c, "pub") { adv(c); }
+    if is_kw(c, "struct") { scan_struct_decl(c); }
+    else if is_kw(c, "enum") { scan_enum_decl(c); }
+    else if is_sym(c, '{') { skip_braces(c); }
+    else { adv(c); }
+  }
   cset(c, 7, 0);
   let op_arr_s = '-' * 256 + '>';
   while cur_k(c) != 5 {
@@ -3942,10 +3954,10 @@ fn scan_functions(c: i64) -> i64 effects { mem } {
       scan_const_decl(c);
     } else if is_kw(c, "trait") {
       scan_trait_decl(c);
-    } else if is_kw(c, "struct") {
-      scan_struct_decl(c);
-    } else if is_kw(c, "enum") {
-      scan_enum_decl(c);
+    } else if is_kw(c, "struct") || is_kw(c, "enum") {
+      adv(c);
+      while !is_sym(c, '{') && cur_k(c) != 5 { adv(c); }
+      if is_sym(c, '{') { skip_braces(c); }
     } else if is_kw(c, "impl") {
       scan_impl_decl(c);
     } else if is_kw(c, "extern") {
@@ -4765,7 +4777,7 @@ fn say_err_ctx(c: i64, tag: i64, stage_rc: i64) -> i64 effects { io, mem } {
 
 fn say_cli_version() -> i64 effects { io, mem } {
   let b = mem_alloc(256);
-  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v7.0.0 (self-hosting, 0-dep, GenV2+Lifetimes+Dyn0Leak+DualTCB+Std68+OWN-ISLAND)\n");
+  let p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v8.0.0 (Final LTS, self-hosting, 0-dep, GenV2+Fmt+Box+Std69+OWN-ISLAND)\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -4773,8 +4785,8 @@ fn say_cli_version() -> i64 effects { io, mem } {
 
 fn say_cli_help() -> i64 effects { io, mem } {
   let b = mem_alloc(2048);
-  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v7.0.0 (self-hosting, 0-dep, GenV2+Lifetimes+Dyn0Leak+DualTCB+Std68+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--forbid-unsafe] [--emit-snmir <p>] [--emit-verdict <p>] [--json] Micro-TCB SMT & Dual-TCB\n");
-  p = b_append_cstr(b, p, "  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/ctfe/effects/async/gen/qspec expanded source\n  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n  evolve | snn                            Time-series regression engine / Q16.16 SNN\n  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n  -h, --help | -V, --version              Show help or compiler version\n");
+  let mut p = b_append_cstr(b, 0, "Synapse Lang Compiler snc v8.0.0 (Final LTS, self-hosting, 0-dep, GenV2+Fmt+Box+Std69+OWN-ISLAND)\nUsage: snc <command> [options]\n\nCommands:\n  init [dir]                              Initialize a new Synapse project\n  build <in.sn> [--release|-O3] [--notes] [--cpu sse2|avx2] [--lto] [--hardened] [--fuel N] [--trace f.json] [--icon f.ico] [--target T] [-o] [--debug]\n        Targets: native, native-dll, elf64, elf64-dyn, elf64-so, arm64-linux, arm64-macos, wasm, bytecode\n  run <in.sn> [--release|-O3] [--vm] [--sandbox] [--seed N] [--trace-tail] [--check-ct] [--leak-fail] [--json]\n  check <in.sn> [--strict] [--no-cache]   b6 length-framed opaque-interface early-cutoff check\n  verify <in.sn> [--strict] [--forbid-unsafe] [--emit-snmir <p>] [--emit-verdict <p>] [--json] Micro-TCB SMT & Dual-TCB\n");
+  p = b_append_cstr(b, p, "  fmt [--check] [--stdout] <files...>     Format Synapse source files canonically (fail-closed)\n  box <check|run> [options] <target>      Run in ultra-lightweight native container / VM sandbox\n  test <in.sn> [--vm] [--leak-fail] [--seed N] [--cases N] [--replay N] [--incremental] [--no-cache]\n  inspect [--expanded] [--with-uses] <in.sn> Print macro/derive/island/ctfe/effects/async/gen/qspec expanded source\n  cache prune [--dry-run]                 Prune b6/VM caches tracked in .snc_cache/manifest.txt\n  eval \"<expr>\" [--json]                  Evaluate expression immediately in VM\n  repl | vm-rpc | lsp                     Interactive REPL, NDJSON RPC worker, or LSP 2.0 server\n  evolve | snn                            Time-series regression engine / Q16.16 SNN\n  cimport | rsimport | cppimport          Auto-generate FFI bindings & safety shims\n  bindgen | pkg | hash | trace            Tauri bindgen, lockfile pkg, SHA-256, RVA trace\n  bootstrap | clean                       3-stage fixed-point bootstrap / clean artifacts\n  -h, --help | -V, --version              Show help or compiler version\n");
   say_buf(b, p);
   mem_free(b);
   return 0;
@@ -5295,6 +5307,12 @@ pub fn main() -> i32
   }
   if eq_cstr(a1, 0, n1, "verify") {
     return cmd_verify();
+  }
+  if eq_cstr(a1, 0, n1, "fmt") {
+    return cmd_fmt();
+  }
+  if eq_cstr(a1, 0, n1, "box") {
+    return cmd_box();
   }
   if eq_cstr(a1, 0, n1, "bindgen") {
     return cmd_bindgen();

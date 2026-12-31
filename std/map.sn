@@ -179,3 +179,60 @@ pub fn map_free(m: i64) -> i64 effects { mem } {
   mem_free(m);
   return 0;
 }
+
+// ===================== v8.0 제네릭 Map<K, V> 타입 안전 래퍼 (RAII Drop · 0-박싱 · 미사용 시 0B) =====================
+
+pub struct Map<K, V> {
+  raw: i64,
+}
+
+impl<K, V> Map<K, V> {
+  pub fn new(init_cap: i64) -> Map<K, V> effects { mem } {
+    return Map<K, V> { raw: map_new(init_cap) };
+  }
+
+  pub fn len(self: Map<K, V>) -> i64 effects { mem } {
+    return map_len(self.raw);
+  }
+
+  pub fn has(self: Map<K, V>, key: K) -> i64 effects { mem } {
+    return map_has(self.raw, key);
+  }
+
+  pub fn put(self: Map<K, V>, key: K, val: V) -> i64 effects { mem } {
+    let rc = map_put(self.raw, key, 0);
+    if rc < 0 { return -1; }
+    let idx = map_find_idx(self.raw, key);
+    if idx < 0 { return -1; }
+    let ent = mem_get_i64(self.raw, 0);
+    slot_set::<V>(ent, idx * 3 + 2, val);
+    return 0;
+  }
+
+  pub fn get_or(self: Map<K, V>, key: K, def: V) -> V effects { mem } {
+    let idx = map_find_idx(self.raw, key);
+    if idx < 0 { return def; }
+    let ent = mem_get_i64(self.raw, 0);
+    return slot_get::<V>(ent, idx * 3 + 2);
+  }
+
+  pub fn del(self: Map<K, V>, key: K) -> i64 effects { mem } {
+    return map_del(self.raw, key);
+  }
+
+  pub fn free(self: Map<K, V>) -> i64 effects { mem } {
+    if self.raw != 0 {
+      map_free(self.raw);
+      mem_set_i64(self, 0, 0);
+    }
+    return 0;
+  }
+
+  pub fn drop(self: Map<K, V>) -> i64 effects { mem } {
+    if self.raw != 0 {
+      map_free(self.raw);
+      mem_set_i64(self, 0, 0);
+    }
+    return 0;
+  }
+}

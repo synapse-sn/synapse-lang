@@ -167,75 +167,11 @@ fn strip_call<'a>(s: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn split_args(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let mut start = 0usize;
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b',' if depth == 0 => {
-                    parts.push(s[start..i].trim());
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    if start <= s.len() {
-        let tail = s[start..].trim();
-        if !tail.is_empty() {
-            parts.push(tail);
-        }
-    }
-    parts
+    crate::v8_compat::split_csv(s)
 }
 
 fn skip_balanced(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
-    let mut i = start;
-    let mut depth = 0i32;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'"' {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
-        }
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i + 1);
-            }
-        }
-        i += 1;
-    }
-    None
+    crate::v8_compat::skip_pair(bytes, start, open, close)
 }
 
 fn skip_item(source: &str, bytes: &[u8], start: usize) -> usize {
@@ -440,19 +376,8 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn read_ident<'a>(source: &'a str, bytes: &[u8], mut i: usize) -> Option<(&'a str, usize)> {
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    let start = i;
-    while i < bytes.len() && is_ident_byte(bytes[i]) {
-        i += 1;
-    }
-    if i > start {
-        Some((&source[start..i], i))
-    } else {
-        None
-    }
+fn read_ident<'a>(source: &'a str, bytes: &[u8], i: usize) -> Option<(&'a str, usize)> {
+    crate::v8_compat::read_id(source, bytes, i)
 }
 
 fn try_expand_scope(

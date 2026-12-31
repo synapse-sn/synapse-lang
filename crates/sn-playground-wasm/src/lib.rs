@@ -9,6 +9,7 @@ pub mod json;
 pub mod lexer;
 pub mod parser;
 pub mod preprocess;
+pub mod v8_compat;
 pub mod verify;
 pub mod vm;
 
@@ -51,10 +52,16 @@ pub fn execute_source(source: &str, mode: u32, flags: u32, max_steps: u64) -> St
             return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
         }
     };
-    let expanded = match preprocess::expand_v55_sugar(&expanded_cfg) {
+    let expanded_v55 = match preprocess::expand_v55_sugar(&expanded_cfg) {
         Ok(s) => s,
         Err(diag) => {
             return serialize_response(false, mode_label, 6, 0, "", &[diag], None, None, None, 0);
+        }
+    };
+    let expanded = match v8_compat::check_and_expand_v8(&expanded_v55) {
+        Ok(s) => s,
+        Err(diags) => {
+            return serialize_response(false, mode_label, 7, 0, "", &diags, None, None, None, 0);
         }
     };
     let tokens = match tokenize(&expanded) {

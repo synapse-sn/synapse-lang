@@ -1,0 +1,105 @@
+// Synapse Lang v8.0.0 — 문자열 보간 `f"..."` & 일반화 `if let` / `while let` 종합 검증 테스트
+
+enum Shape {
+  Empty,
+  Circle(i64),
+  Rect(i64, i64),
+}
+
+enum Maybe<T> {
+  Nothing,
+  Just(T),
+}
+
+fn cstr_eq_lit(a: i64, b: i64) -> i64 effects { mem } {
+  if a == 0 || b == 0 { return 0; }
+  let mut i = 0;
+  while 1 != 0 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn build_banner(tag: str, ver: i64) -> i64 effects { mem } {
+  return f"[{tag}:v{ver}]";
+}
+
+fn check_call_arg(s: i64) -> i64 effects { mem } {
+  return cstr_eq_lit(s, "arg=255(ff)");
+}
+
+fn area_of(sh: Shape) -> i64 effects { mem } {
+  let mut out = 0;
+  if let Shape::Circle(r) = sh {
+    out = r * r * 3;
+  } else if let Shape::Rect(w, h) = sh {
+    out = w * h;
+  } else {
+    out = -1;
+  }
+  return out;
+}
+
+fn next_maybe(st: i64) -> Maybe<i64> effects { mem } {
+  let cur = mem_get_i64(st, 0);
+  if cur >= 4 {
+    return Maybe<i64>::Nothing;
+  }
+  mem_set_i64(st, 0, cur + 1);
+  return Maybe<i64>::Just((cur + 1) * 10);
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  let name: str = "Synapse";
+  let score = 42;
+  let neg_v = -7;
+  let flag: bool = true;
+  let pi: f64 = 3.14159;
+  let neg_f: f64 = -2.999;
+
+  // 1) 다중 타입 자동 추론 + 포맷 지정자 + 중괄호 이스케이프 + let own 0-누수
+  let own s1 = f"lang={name}, score={score + 8}, hex={255:x}, pi={pi:.2}, nf={neg_f:.2}, ok={flag}, neg={neg_v}, {{br}}";
+  let ok1 = cstr_eq_lit(s1, "lang=Synapse, score=50, hex=ff, pi=3.14, nf=-3.00, ok=true, neg=-7, {br}");
+
+  // 2) return f"..." + 재대입 f"..."
+  let own mut s2 = build_banner("LTS", 8);
+  let ok2 = cstr_eq_lit(s2, "[LTS:v8]");
+  s2 = f"zero={0}, small={0.05:.2}, cond={score > 10}";
+  let ok3 = cstr_eq_lit(s2, "zero=0, small=0.05, cond=true");
+
+  // 3) 단독 호출 인자 f"..." (자동 해제 0-누수)
+  let ok4 = 1;
+  check_call_arg(f"arg={255}({255:x})");
+
+  // 4) 일반 enum `if let` / `else if let` / `else`
+  let own sh1 = Shape::Circle(4);
+  let own sh2 = Shape::Rect(5, 6);
+  let own sh3 = Shape::Empty;
+  let a1 = area_of(sh1);  // 48
+  let a2 = area_of(sh2); // 30
+  let a3 = area_of(sh3);      // -1
+
+  // 5) 제네릭 enum `if let` + `while let`
+  let own m1 = Maybe<i64>::Just(77);
+  let mut g1 = 0;
+  if let Maybe<i64>::Just(v) = m1 {
+    g1 = v;
+  } else {
+    g1 = -1;
+  }
+  let own st = mem_alloc(8);
+  mem_set_i64(st, 0, 0);
+  let mut wsum = 0;
+  while let Maybe<i64>::Just(v) = next_maybe(st) {
+    wsum = wsum + v; // 10 + 20 + 30 + 40 = 100
+  }
+
+  let ok = ok1 == 1 && ok2 == 1 && ok3 == 1 && ok4 == 1 && a1 == 48 && a2 == 30 && a3 == -1 && g1 == 77 && wsum == 100;
+  print_i64(a1 + a2 + g1 + wsum); // 255
+  if ok { return 0; }
+  return 1;
+}

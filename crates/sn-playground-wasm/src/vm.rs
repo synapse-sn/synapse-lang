@@ -2373,6 +2373,44 @@ impl<'a> SandboxVm<'a> {
                 }
                 Ok(Value::Int(0))
             }
+            "__sn_fmt_cat" => {
+                let s0 = match args.first() {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let s1 = match args.get(1) {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let mut out = String::with_capacity(s0.len() + s1.len());
+                out.push_str(s0);
+                out.push_str(s1);
+                Ok(Value::Str(out))
+            }
+            "__sn_fmt_val" => {
+                let spec = match args.get(1) {
+                    Some(Value::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                let rendered = match args.first() {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(Value::Bool(v)) => String::from(if *v { "true" } else { "false" }),
+                    Some(Value::Float(f)) => crate::v8_compat::fmt_f64_compact(*f, spec),
+                    Some(Value::Int(v)) => {
+                        if spec == "x" {
+                            crate::v8_compat::fmt_hex_compact(*v as u64)
+                        } else if spec == "b" {
+                            String::from(if *v != 0 { "true" } else { "false" })
+                        } else if spec.starts_with('.') {
+                            crate::v8_compat::fmt_f64_compact(*v as f64, spec)
+                        } else {
+                            v.to_string()
+                        }
+                    }
+                    _ => String::from("0"),
+                };
+                Ok(Value::Str(rendered))
+            }
             "assert" => {
                 let ok = args.first().map(Value::as_bool).unwrap_or(false);
                 if !ok {

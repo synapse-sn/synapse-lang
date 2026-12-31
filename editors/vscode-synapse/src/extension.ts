@@ -370,6 +370,22 @@ export function activate(context: any): void {
       }
     }),
 
+    vscode.languages.registerDocumentFormattingEditProvider(sel, {
+      async provideDocumentFormattingEdits(doc: any, options: any) {
+        const res = await lspClient?.sendRequest('textDocument/formatting', {
+          textDocument: { uri: doc.uri.toString() },
+          options: {
+            tabSize: options?.tabSize ?? 2,
+            insertSpaces: options?.insertSpaces ?? true
+          }
+        });
+        if (!Array.isArray(res)) return [];
+        return res
+          .filter((ed: any) => ed?.range && typeof ed.newText === 'string')
+          .map((ed: any) => vscode.TextEdit.replace(toVscodeRange(ed.range), ed.newText));
+      }
+    }),
+
     vscode.debug.registerDebugAdapterDescriptorFactory('synapse', {
       createDebugAdapterDescriptor(session: any) {
         const cmd = session?.configuration?.sncPath || resolveSncPath();
@@ -382,6 +398,8 @@ export function activate(context: any): void {
     vscode.commands.registerCommand('synapse.buildTrace', () => runSncInTerminal(['build', '${file}', '--release', '--trace', 'snc_trace.json'], 'Trace Build')),
     vscode.commands.registerCommand('synapse.buildHardened', () => runSncInTerminal(['build', '${file}', '--hardened', '--fuel', '10000000'], 'Hardened Build')),
     vscode.commands.registerCommand('synapse.runVm', () => runSncInTerminal(['run', '${file}', '--vm', '--sandbox', '--leak-fail'], 'VM Run')),
+    vscode.commands.registerCommand('synapse.formatFile', () => runSncInTerminal(['fmt', '${file}'], 'Format')),
+    vscode.commands.registerCommand('synapse.boxRunVm', () => runSncInTerminal(['box', 'run', '--vm', '--leak-fail', '${file}'], 'Box VM')),
     vscode.commands.registerCommand('synapse.restartLsp', () => {
       const freshPath = resolveSncPath();
       lspClient?.stop();

@@ -1,0 +1,362 @@
+// Synapse Lang v8.0.0 초경량 컨테이너 CLI (`snc box`, selfhost/snc_box.sn)
+// - `snc box check [--json]`: 호스트 커널 격리 역량 진단 (Linux userns/seccomp/setrlimit/cgroup v2 vs Windows Job Object vs VM 샌드박스)
+// - `snc box run [옵션] <file.sn | -- <exe> [args...]>`:
+//   * `--vm`: 전 OS 공통 결정론적 VM 샌드박스 (FS/네트워크/셸/FFI 0%)
+//   * 네이티브: Windows Job Object / Linux `unshare`+`setrlimit`+`seccomp-bpf`+`execve` (0-Shell, Fail-Closed)
+
+fn box_cli_ends_with_sn(p: i64) -> i64 effects { mem } {
+  let n = cstr_len(p);
+  if n < 4 { return 0; }
+  return mem_get_u8(p, n - 3) == '.' && mem_get_u8(p, n - 2) == 's' && mem_get_u8(p, n - 1) == 'n';
+}
+
+fn box_cli_usage() -> i64 effects { io, mem } {
+  let b = mem_alloc(1024);
+  let mut p = b_append_cstr(b, 0, "Usage: snc box <check|run> [options] <file.sn | -- <exe> [args...]>\n");
+  p = b_append_cstr(b, p, "  snc box check [--json]                  Probe OS kernel isolation & VM sandbox capabilities\n");
+  p = b_append_cstr(b, p, "  snc box run [--vm] [--mem MB] [--cpu S] [--timeout-ms MS] [--pids N] [--nofile N]\n");
+  p = b_append_cstr(b, p, "              [--no-net|--allow-net] [--ro] [--rootfs DIR] [--strict-isolate]\n");
+  p = b_append_cstr(b, p, "              [--max-steps N] [--leak-fail] [--json] <file.sn | -- <exe> [args...]>\n");
+  say_buf(b, p);
+  mem_free(b);
+  return 0;
+}
+
+fn box_cmd_check(json_out: i64) -> i64 effects { io, fs_read, ffi, mem } {
+  let tgt = host_default_target();
+  let caps = mem_alloc(64);
+  let out = mem_alloc(1024);
+  let mut p = 0;
+
+  if tgt == 0 {
+    let ok = box_win_probe(caps);
+    let job = mem_get_i64(caps, 0);
+    if json_out != 0 {
+      p = b_append_cstr(out, p, "{\"os\":\"windows\",\"vm_sandbox\":true,\"job_object\":");
+      if job != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"mem_limit\":");
+      if job != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"active_process_limit\":");
+      if job != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"kill_on_close\":");
+      if job != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"net_namespace\":false,\"strict_policy\":\"fail-closed\"}\n");
+    } else {
+      p = b_append_cstr(out, p, "[snc box check] os=windows | policy=fail-closed\n");
+      p = b_append_cstr(out, p, "  - vm_sandbox (--vm):        READY (0-FS, 0-net, 0-shell, 0-FFI)\n");
+      if ok != 0 {
+        p = b_append_cstr(out, p, "  - win32_job_object:         READY (JOB_MEMORY, ACTIVE_PROCESS, PROCESS_TIME, KILL_ON_CLOSE)\n");
+      } else {
+        p = b_append_cstr(out, p, "  - win32_job_object:         UNAVAILABLE\n");
+      }
+      p = b_append_cstr(out, p, "  - kernel_net_mount_ns:      UNAVAILABLE (use --vm for 0-net/0-FS; --strict-isolate refuses downgrade)\n");
+    }
+  } else if tgt == 2 || tgt == 7 {
+    box_linux_probe(caps);
+    let libc_ok = mem_get_i64(caps, 0);
+    let uns_ok = mem_get_i64(caps, 1);
+    let sec_ok = mem_get_i64(caps, 2);
+    let rlim_ok = mem_get_i64(caps, 3);
+    let cg_ok = mem_get_i64(caps, 4);
+    if json_out != 0 {
+      p = b_append_cstr(out, p, "{\"os\":\"linux\",\"vm_sandbox\":true,\"libc_ffi\":");
+      if libc_ok != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"userns\":");
+      if uns_ok != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"seccomp_bpf\":");
+      if sec_ok != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"setrlimit\":");
+      if rlim_ok != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"cgroup_v2\":");
+      if cg_ok != 0 { p = b_append_cstr(out, p, "true"); } else { p = b_append_cstr(out, p, "false"); }
+      p = b_append_cstr(out, p, ",\"strict_policy\":\"fail-closed\"}\n");
+    } else {
+      p = b_append_cstr(out, p, "[snc box check] os=linux | policy=fail-closed\n");
+      p = b_append_cstr(out, p, "  - vm_sandbox (--vm):        READY (0-FS, 0-net, 0-shell, 0-FFI)\n");
+      p = b_append_cstr(out, p, "  - seccomp_bpf:              ");
+      if sec_ok != 0 { p = b_append_cstr(out, p, "READY\n"); } else { p = b_append_cstr(out, p, "UNAVAILABLE\n"); }
+      p = b_append_cstr(out, p, "  - setrlimit:                ");
+      if rlim_ok != 0 { p = b_append_cstr(out, p, "READY\n"); } else { p = b_append_cstr(out, p, "UNAVAILABLE\n"); }
+      p = b_append_cstr(out, p, "  - unprivileged_userns:      ");
+      if uns_ok != 0 { p = b_append_cstr(out, p, "READY\n"); } else { p = b_append_cstr(out, p, "RESTRICTED (--strict-isolate will fail closed)\n"); }
+      p = b_append_cstr(out, p, "  - cgroup_v2:                ");
+      if cg_ok != 0 { p = b_append_cstr(out, p, "DETECTED\n"); } else { p = b_append_cstr(out, p, "UNAVAILABLE\n"); }
+      p = b_append_cstr(out, p, "  - native_libc_ffi:          ");
+      if libc_ok != 0 { p = b_append_cstr(out, p, "IN-PROCESS\n"); } else { p = b_append_cstr(out, p, "VIA elf64-dyn (std.container)\n"); }
+    }
+  } else {
+    if json_out != 0 {
+      p = b_append_cstr(out, p, "{\"os\":\"macos\",\"vm_sandbox\":true,\"kernel_ns\":false,\"strict_policy\":\"fail-closed\"}\n");
+    } else {
+      p = b_append_cstr(out, p, "[snc box check] os=macos | policy=fail-closed\n");
+      p = b_append_cstr(out, p, "  - vm_sandbox (--vm):        READY (0-FS, 0-net, 0-shell, 0-FFI)\n");
+      p = b_append_cstr(out, p, "  - linux_kernel_ns:          UNAVAILABLE (use --vm)\n");
+    }
+  }
+
+  say_buf(out, p);
+  mem_free(caps);
+  mem_free(out);
+  return 0;
+}
+
+fn box_append_quoted_win(dst: i64, pos0: i64, cap: i64, arg: i64) -> i64 effects { mem } {
+  let mut p = pos0;
+  if p > 0 && p + 2 < cap { p = b_ch(dst, p, ' '); }
+  let al = cstr_len(arg);
+  let mut need_q = 0;
+  let mut i = 0;
+  while i < al {
+    let ch = mem_get_u8(arg, i);
+    if ch == ' ' || ch == '\t' { need_q = 1; break; }
+    i = i + 1;
+  }
+  if need_q != 0 && p + 1 < cap { p = b_ch(dst, p, '"'); }
+  i = 0;
+  while i < al && p + 2 < cap {
+    p = b_ch(dst, p, mem_get_u8(arg, i));
+    i = i + 1;
+  }
+  if need_q != 0 && p + 1 < cap { p = b_ch(dst, p, '"'); }
+  mem_set_u8(dst, p, 0);
+  return p;
+}
+
+fn box_cmd_run_vm(entry: i64, mem_mb: i64, max_steps: i64, leak_fail: i64, json_out: i64) -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
+  let opt = mem_alloc(256);
+  let mut i = 0;
+  while i < 20 { mem_set_i64(opt, i, 0); i = i + 1; }
+  let e_copy = mem_alloc(1024);
+  cstr_copy(e_copy, entry);
+  mem_set_i64(opt, 0, 1);                  // vm on
+  mem_set_i64(opt, 1, 1);                  // sandbox on
+  mem_set_i64(opt, 2, 195);                // pure | io | mem | gc ONLY (0 FS/net/shell/FFI)
+  mem_set_i64(opt, 3, max_steps);          // step limit
+  mem_set_i64(opt, 4, mem_mb * 1048576);   // memory cap
+  mem_set_i64(opt, 6, leak_fail);
+  mem_set_i64(opt, 7, json_out);
+  mem_set_i64(opt, 8, 1);                  // no-cache (deterministic fresh verify)
+  mem_set_i64(opt, 10, e_copy);
+  mem_set_i64(opt, 12, 100);
+  let rc = cmd_run_vm(opt);
+  mem_free(e_copy);
+  mem_free(opt);
+  return rc;
+}
+
+pub fn cmd_box() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
+  let sub = mem_alloc(128);
+  let sl = cli_arg_copy(2, sub, 120);
+  if sl <= 0 || eq_cstr(sub, 0, sl, "-h") || eq_cstr(sub, 0, sl, "--help") {
+    mem_free(sub);
+    box_cli_usage();
+    return 0;
+  }
+
+  let arg = mem_alloc(1024);
+  if eq_cstr(sub, 0, sl, "check") {
+    mem_free(sub);
+    let mut json_c = 0;
+    let mut ci = 3;
+    while ci < 10 {
+      let al = cli_arg_copy(ci, arg, 1020);
+      if al <= 0 { break; }
+      if eq_cstr(arg, 0, al, "--json") { json_c = 1; }
+      ci = ci + 1;
+    }
+    mem_free(arg);
+    return box_cmd_check(json_c);
+  }
+
+  if !eq_cstr(sub, 0, sl, "run") {
+    mem_free(sub);
+    mem_free(arg);
+    box_cli_usage();
+    return 2;
+  }
+  mem_free(sub);
+
+  let cfg = box_cfg_new();
+  let mut use_vm = 0;
+  let mut leak_fail = 0;
+  let mut json_out = 0;
+  let mut max_steps = 20000000;
+  let mut has_custom_tms = 0;
+  let mut custom_tms = 10000;
+  let rootfs_buf = mem_alloc(1024);
+  mem_set_u8(rootfs_buf, 0, 0);
+
+  let argv_ptrs = mem_alloc(512); // 최대 60개 argv
+  let mut argc = 0;
+  let mut after_dd = 0;
+  let mut idx = 3;
+  while idx < 64 {
+    let al = cli_arg_copy(idx, arg, 1020);
+    if al <= 0 { break; }
+    if after_dd == 0 && eq_cstr(arg, 0, al, "--") {
+      after_dd = 1;
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--vm") {
+      use_vm = 1;
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--no-net") {
+      box_cfg_set_no_net(cfg, 1);
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--allow-net") {
+      box_cfg_set_no_net(cfg, 0);
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--ro") {
+      box_cfg_set_ro(cfg, 1);
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--strict-isolate") {
+      box_cfg_set_strict(cfg, 1);
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--leak-fail") {
+      leak_fail = 1;
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--json") {
+      json_out = 1;
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--mem") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, arg, 1020) > 0 { box_cfg_set_mem_mb(cfg, cli_parse_i64(arg)); }
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--cpu") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, arg, 1020) > 0 { box_cfg_set_cpu_sec(cfg, cli_parse_i64(arg)); }
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--timeout-ms") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, arg, 1020) > 0 { has_custom_tms = 1; custom_tms = cli_parse_i64(arg); }
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--pids") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, arg, 1020) > 0 { box_cfg_set_pids(cfg, cli_parse_i64(arg)); }
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--nofile") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, arg, 1020) > 0 { box_cfg_set_nofile(cfg, cli_parse_i64(arg)); }
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--max-steps") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, arg, 1020) > 0 { max_steps = cli_parse_i64(arg); }
+    } else if after_dd == 0 && eq_cstr(arg, 0, al, "--rootfs") {
+      idx = idx + 1;
+      if cli_arg_copy(idx, rootfs_buf, 1020) > 0 { box_cfg_set_rootfs(cfg, rootfs_buf); }
+    } else if after_dd == 0 && mem_get_u8(arg, 0) == '-' && argc == 0 {
+      let em = mem_alloc(256);
+      let mut ep = b_append_cstr(em, 0, "[snc box] 알 수 없는 옵션: ");
+      ep = b_append_cstr(em, ep, arg);
+      ep = b_ch(em, ep, '\n');
+      say_buf(em, ep);
+      mem_free(em);
+      mem_free(arg); mem_free(rootfs_buf); mem_free(argv_ptrs); box_cfg_free(cfg);
+      return 2;
+    } else if argc < 60 {
+      let s_cp = mem_alloc(1024);
+      cstr_copy(s_cp, arg);
+      mem_set_i64(argv_ptrs, argc, s_cp);
+      argc = argc + 1;
+    }
+    idx = idx + 1;
+  }
+  mem_free(arg);
+  if has_custom_tms != 0 { box_cfg_set_timeout_ms(cfg, custom_tms); }
+  mem_set_i64(argv_ptrs, argc, 0);
+
+  if argc == 0 {
+    mem_free(rootfs_buf); mem_free(argv_ptrs); box_cfg_free(cfg);
+    box_cli_usage();
+    return 2;
+  }
+
+  let vrc = box_cfg_validate(cfg);
+  if vrc != 0 {
+    let em = mem_alloc(256);
+    let mut ep = e_su(em, 0, "[snc box] 잘못된 컨테이너 설정값 (code=", 0 - vrc);
+    ep = b_append_cstr(em, ep, ")\n");
+    say_buf(em, ep);
+    mem_free(em);
+    let mut fi = 0;
+    while fi < argc { mem_free(mem_get_i64(argv_ptrs, fi)); fi = fi + 1; }
+    mem_free(rootfs_buf); mem_free(argv_ptrs); box_cfg_free(cfg);
+    return 2;
+  }
+
+  let target = mem_get_i64(argv_ptrs, 0);
+
+  // 경로 1: 전 OS 공통 결정론적 VM 샌드박스 (`snc box run --vm <file.sn>`)
+  if use_vm != 0 {
+    let rc_vm = box_cmd_run_vm(target, mem_get_i64(cfg, 0), max_steps, leak_fail, json_out);
+    let mut fi = 0;
+    while fi < argc { mem_free(mem_get_i64(argv_ptrs, fi)); fi = fi + 1; }
+    mem_free(rootfs_buf); mem_free(argv_ptrs); box_cfg_free(cfg);
+    return rc_vm;
+  }
+
+  // 경로 2: 네이티브 격리 실행 (`.sn` 소스인 경우 임시 바이너리 컴파일 후 격리 실행)
+  let tgt = host_default_target();
+  let mut tmp_bin = 0;
+  if after_dd == 0 && box_cli_ends_with_sn(target) != 0 {
+    tmp_bin = mem_alloc(256);
+    let ts = sys_time_ms();
+    fill_tmp_name(tmp_bin, 0, ts);
+    let c = ctx_new();
+    cset(c, 56, tgt);
+    cset(c, 170, 3); // --release (slot 170 = opt_lvl)
+    let crc = compile_file_ctx(c, target, tmp_bin, 0, tgt);
+    ctx_free(c);
+    if crc != 0 {
+      mem_free(tmp_bin);
+      let mut fi = 0;
+      while fi < argc { mem_free(mem_get_i64(argv_ptrs, fi)); fi = fi + 1; }
+      mem_free(rootfs_buf); mem_free(argv_ptrs); box_cfg_free(cfg);
+      return crc;
+    }
+    mem_set_i64(argv_ptrs, 0, tmp_bin);
+  }
+
+  let status_box = mem_alloc(16);
+  mem_set_i64(status_box, 0, 0);
+  let mut erc = -10;
+
+  if tgt == 0 {
+    let cmdline = mem_alloc(4096);
+    mem_set_u8(cmdline, 0, 0);
+    let mut cp = 0;
+    let mut ai = 0;
+    while ai < argc {
+      cp = box_append_quoted_win(cmdline, cp, 4090, mem_get_i64(argv_ptrs, ai));
+      ai = ai + 1;
+    }
+    erc = box_win_exec(cfg, cmdline, status_box);
+    mem_free(cmdline);
+  } else if tgt == 2 || tgt == 7 {
+    erc = box_linux_exec(cfg, mem_get_i64(argv_ptrs, 0), argv_ptrs, 0, status_box);
+  } else {
+    erc = -10;
+  }
+
+  if tmp_bin != 0 {
+    fs_remove(tmp_bin);
+    mem_free(tmp_bin);
+    mem_set_i64(argv_ptrs, 0, target);
+  }
+
+  let child_rc = mem_get_i64(status_box, 0);
+  mem_free(status_box);
+  let mut fi = 0;
+  while fi < argc { mem_free(mem_get_i64(argv_ptrs, fi)); fi = fi + 1; }
+  mem_free(rootfs_buf); mem_free(argv_ptrs); box_cfg_free(cfg);
+
+  if erc == -124 {
+    let m = mem_alloc(128);
+    let ml = b_append_cstr(m, 0, "[snc box] 타임아웃 초과로 컨테이너 프로세스를 강제 종료했습니다 (exit=124)\n");
+    say_buf(m, ml);
+    mem_free(m);
+    return 124;
+  }
+  if erc == -125 {
+    let m = mem_alloc(256);
+    let ml = b_append_cstr(m, 0, "[snc box] --strict-isolate Fail-Closed: 요청한 커널 격리(네트워크/네임스페이스)를 현재 OS가 지원하지 않습니다. --vm 모드를 사용하세요 (exit=125)\n");
+    say_buf(m, ml);
+    mem_free(m);
+    return 125;
+  }
+  if erc != 0 {
+    let m = mem_alloc(256);
+    let mut mp = e_su(m, 0, "[snc box] 네이티브 격리 실행 실패 (code=", 0 - erc);
+    mp = b_append_cstr(m, mp, ") — 정적 PIE/미지원 OS에서는 --vm 또는 --target elf64-dyn을 사용하세요\n");
+    say_buf(m, mp);
+    mem_free(m);
+    return 125;
+  }
+  return child_rc;
+}

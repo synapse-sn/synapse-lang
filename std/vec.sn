@@ -103,3 +103,71 @@ pub fn vec_free(v: i64) -> i64 effects { mem } {
   mem_free(v);
   return 0;
 }
+
+// ===================== v8.0 제네릭 Vec<T> 타입 안전 래퍼 (RAII Drop · 0-박싱 · 미사용 시 0B) =====================
+
+pub struct Vec<T> {
+  raw: i64,
+}
+
+impl<T> Vec<T> {
+  pub fn new(init_cap: i64) -> Vec<T> effects { mem } {
+    return Vec<T> { raw: vec_new(init_cap) };
+  }
+
+  pub fn len(self: Vec<T>) -> i64 effects { mem } {
+    return vec_len(self.raw);
+  }
+
+  pub fn cap(self: Vec<T>) -> i64 effects { mem } {
+    return vec_cap(self.raw);
+  }
+
+  pub fn push(self: Vec<T>, val: T) -> i64 effects { mem } {
+    let idx = vec_push(self.raw, 0);
+    if idx < 0 { return -1; }
+    let data = mem_get_i64(self.raw, 0);
+    slot_set::<T>(data, idx, val);
+    return idx;
+  }
+
+  pub fn get_or(self: Vec<T>, idx: i64, def: T) -> T effects { mem } {
+    let n = vec_len(self.raw);
+    if idx < 0 || idx >= n { return def; }
+    let data = mem_get_i64(self.raw, 0);
+    return slot_get::<T>(data, idx);
+  }
+
+  pub fn set(self: Vec<T>, idx: i64, val: T) -> i64 effects { mem } {
+    let n = vec_len(self.raw);
+    if idx < 0 || idx >= n { return -1; }
+    let data = mem_get_i64(self.raw, 0);
+    slot_set::<T>(data, idx, val);
+    return 0;
+  }
+
+  pub fn pop_or(self: Vec<T>, def: T) -> T effects { mem } {
+    let n = vec_len(self.raw);
+    if n <= 0 { return def; }
+    let nlen = n - 1;
+    mem_set_i64(self.raw, 1, nlen);
+    let data = mem_get_i64(self.raw, 0);
+    return slot_get::<T>(data, nlen);
+  }
+
+  pub fn free(self: Vec<T>) -> i64 effects { mem } {
+    if self.raw != 0 {
+      vec_free(self.raw);
+      mem_set_i64(self, 0, 0);
+    }
+    return 0;
+  }
+
+  pub fn drop(self: Vec<T>) -> i64 effects { mem } {
+    if self.raw != 0 {
+      vec_free(self.raw);
+      mem_set_i64(self, 0, 0);
+    }
+    return 0;
+  }
+}

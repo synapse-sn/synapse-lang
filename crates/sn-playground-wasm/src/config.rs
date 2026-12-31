@@ -50,6 +50,9 @@ pub const ERR_CONSTANT_TIME: &str = "E88";
 pub const ERR_DEADLOCK: &str = "E89";
 pub const ERR_FROZEN_MUTATE: &str = "E91";
 pub const ERR_GC_EFFECT_MISSING: &str = "E92";
+pub const ERR_TRAIT_BOUND: &str = "E102";
+pub const ERR_LIFETIME: &str = "E103";
+pub const ERR_TRAIT_IMPL: &str = "E104";
 
 // VM 샌드박스 트랩 종료 코드 (snc_vm.sn 공식 규격 일치)
 pub const TRAP_STACK_OVERFLOW: i32 = 101;

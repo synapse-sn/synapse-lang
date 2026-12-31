@@ -1,10 +1,13 @@
-﻿# ⚡ Synapse Lang (`snc`) v7.0.0
+﻿# ⚡ Synapse Lang (`snc`) v8.0.0 Final LTS
 
-> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `OWN-ISLAND 5-Tier Hybrid Memory`, `Pure-VEX/FMA3 & 0-VEX SSE2`, `Official snc fmt & snc box Container`, `48kHz Neuromorphic SNN DSP`, `Zero-WebView HTML/CSS UI`, and `#[cfg(vm|aot)]` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v7.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v7.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v8.0.0 Final LTS](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+
+> [!IMPORTANT]
+> **v8.0.0 Final LTS — Feature Complete / Maintenance Mode:** Synapse Lang `v8.0.0` marks the official feature-complete Long-Term Support (LTS) milestone. Language syntax, type system, stdlib (69 modules), and binary ABI are officially frozen; future `v8.0.x` releases are strictly limited to bug fixes, security patches, and OS compatibility updates.
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -39,23 +42,23 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/7.0.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\7.0.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/8.0.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\8.0.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,179,072 B`, Windows AVX2/FMA3 3-Stage Fixed Point), `snc-sse2.exe` (`2,175,488 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,177,016 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,646,784 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,660,996 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`55,808 B`) / `sn-sec-linux-x86_64` (`54,058 B`) from [v7.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v7.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`1,925,632 B`, 1.84 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `-253 KB` leaner than v7.0!), `snc-sse2.exe` (`1,922,048 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`1,924,346 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,236,716 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,250,596 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,196 B`) from [v8.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v8.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v7.0.0 --release 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v8.0.0 Final LTS --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):        DA80402C7E76F1AE4A3A506A16EDB415703A07E1C11F3A587CB5F22E8B0FBB8E
-# snc-sse2.exe (SSE2 0-VEX):  975679E5CCFF5737B4291767F1CE7334F06ABFCFD8029EE1EBA09C20563C7A64
-# snc-linux-x86_64 (ELF64):   243A288F586C1A3E2E8DA826C8311412EB04A7B2A762436F6DA43BE6394D44E4
-# snc-linux-aarch64 (ARM64):  8E77D53010BB820CE18AC32392AB8A4E536A1B66BD3B17B1648A16DAB09A7972
-# snc-darwin-aarch64 (macOS): BE4591378A934CB713F5917415C57EF395134FB55137D6D7A20A2F0D1D1F71A0
-# sn-sec.exe (Win64 0-dep):   6DB42B1ECE26CF0EFBD7CBB6431933C04D6D4D388ECDCBB5E4FFC0BFA1E3DA20
-# sn-sec-linux-x86_64:        32DC8FCF911FEE3D36334F142C38808BDBD73FB97E1F4F3C432C5D23B7FC5E0D
+# snc.exe (AVX2/FMA3):        40833B9A41D46890DA5E9267D5B0D445A917C2D3B5BE801ACEED690D873C650A
+# snc-sse2.exe (SSE2 0-VEX):  7E4FA63C83D15D498093CFA0FFD02BED134564183296EFBF01A65F594DB4B800
+# snc-linux-x86_64 (ELF64):   ABF1BDBF90661EB50D6DC02B93D6679DA2222AABFBD5819C5A82BE945F023621
+# snc-linux-aarch64 (ARM64):  721DD41B5070BCA06BB09AE04E52D917C01A56D19E2F3599683CE6582871A697
+# snc-darwin-aarch64 (macOS): FB3A5D1167390700CD32F11CE1915762FC6B89F6B08E2ED6C4E84D679C903E73
+# sn-sec.exe (Win64 0-dep):   DB67FFFB731F0E3F3EA41C0344E8D24F4DDB689D951E45D3EECA0983409083BA
+# sn-sec-linux-x86_64:        1B1D139C2D51708AD4D446D482B50CF20E9C38AA8FB71E42B1DDB26ED50ED4FF
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
@@ -80,7 +83,19 @@ snc build src\main.sn --release --incremental --trace build_trace.json -o out\my
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
 
-### ✨ What's New in `v7.0.0` (Generics v2, Explicit Lifetimes `'a`, 0-Leak Static `dyn Trait`, 68 Stdlib Modules, Cross-Platform Audio & GUI, Dual-Implementation TCB Verification)
+### ✨ What's New in `v8.0.0 Final LTS` (Feature Complete — Official Formatter, Native Container `snc box`, `f"..."` & Generalized `if let`, Generic Std Collections, `-253 KB` Binary Relief, 0-Shell POSIX TLS)
+- **Track A — Final Gap Closure**:
+  - **Binary Size Relief (`-253 KB` net even after all v8.0 features!)**: Linear-scan spill-slot coloring + caller-size/cold-path inline budget cut `snc.exe` from `2,179,072 B` to **`1,925,632 B` (`1.84 MiB`)** and ARM64 binaries by **`-410 KB`** with `0` O3 fallbacks.
+  - **ARM64 & x64 SSA Non-Entry `let own` RAII (`E129` Eliminated)**: Entry-block NULL-hoisting + NULL-guarded custom `Drop` on all CFG exits (`return`/`break`/`continue`/block-end) across x64, ARM64 Linux/macOS, and VM (`--leak-fail` 0 leaks).
+  - **Zero-Shell Native POSIX HTTPS (`std/https_posix.sn`)**: Eliminated `proc_run("curl ...")` and `/tmp` scratch files — pure in-memory `libcurl` + POSIX `fmemopen` FFI (`effects { ffi, mem }`), fail-closed TLS 1.2+, HTTPS-only redirect pinning.
+  - **Browser WASM Playground `v8.0` Parity (`458,608 B`, 0 external crates)**: Full `E102`/`E103`/`E104`, `f"..."` interpolation (`E82`/`E81` Secret/Tainted enforced), and generalized `if let`/`while let` parity.
+- **Track B — Final 4 High-Impact Features**:
+  - **`f"..."` String Interpolation & Generalized `if let`/`while let`**: Type-aware `{expr}` with `:s`/`:d`/`:x`/`:b`/`:f`/`:.N` + `{{`/`}}`, 0-leak RAII, `Secret<T>` blocked via `E82` across AOT/VM/WASM, plus arbitrary/generic `Enum::Variant(...)` `if let`/`else if let`/`while let`.
+  - **Generic Standard Collections (`Vec<T>`, `Map<K, V>`, `Option<T>`, `Result<T, E>`)**: Zero-boxing `slot_get::<T>`/`slot_set::<T>`, `impl Enum` dot methods, 100% backward compatible with `vec_*`/`map_*`/`opt_*`/`res_*` and `0 B` unused bloat.
+  - **Official Code Formatter (`snc fmt` + LSP `textDocument/formatting`)**: Deterministic, idempotent (`fmt(fmt(x)) == fmt(x)`), comment/generic/lifetime-preserving fail-closed formatter (`--check`, `--write`, `--stdout`) wired into VS Code / Open VSX (`Shift+Alt+F`).
+  - **Ultra-Lightweight Native Container (`std.container` + `snc box`)**: Zero-Docker native isolation — Linux `fork`+`unshare`+`setrlimit`+`PR_SET_NO_NEW_PRIVS`+`seccomp-bpf`+`execve` (0-shell), Windows `CreateJobObjectW` (`JOB_MEMORY`, `ACTIVE_PROCESS`, `PROCESS_TIME`, `KILL_ON_CLOSE`, atomic `TerminateJobObject` timeout kill), and cross-OS deterministic VM sandbox (`snc box run --vm`) with strict fail-closed `--strict-isolate`.
+
+### ✨ Previous Highlights (`v7.0.0` Track C)
 - **Track C-1 — Language & Type System Completeness**: Multi-pass Generics v2 with transitive monomorphization, call-site type inference, generic `struct`/`enum`/`impl` + `where` bounds (`E102`), explicit lifetime `'a` outlives/borrow checker (`E103`), strict trait signature/effect contract validation (`E84`/`E104`/`E47`), and **0-Leak Static Type-Tag `dyn Trait`** (`[data_ptr, tag_id]`, 0B heap vtable, up to 8 mixed `i64`/`f64`/struct args, RAII `let own` + `dyn_free` 0B leak across Win64/Linux/ARM64/macOS/WASM/VM).
 - **Track C-2 — 68 Stdlib Modules, Cross-Platform Real-Time Audio & Native GUI/SVG**: 4 new zero-bloat stdlib modules — `std.regex` (0-dep Thompson/Pike NFA $O(nm)$ ReDoS-proof with captures & `regex_replace_all`), `std.time` (monotonic/UTC/Hinnant Gregorian/ISO-8601), `std.fs_ext` (traversal-safe `fs_safe_join`, `stat`/`mkdir_all`/`list_dir`/`copy_file`/`remove_all`), `std.sqlite` (dynamic Win32/Linux/macOS SQLite3 + `Tainted` SQLi guard + `#[derive(SqlRow)]`); unified lock-free `std.audio` stream I/O (WASAPI / CoreAudio / ALSA + headless ring); Linux Wayland/X11 + FreeType, macOS Cocoa + CoreText, CSS `rgb()`/`rgba()`/`hsl()`/`hsla()`, inline `<svg>` (`<rect>`/`<circle>`/`<line>`/`<path>` Bézier), and mouse-wheel routing.
 - **Track C-3 — Rust Reference Micro-TCB v7.0 Sync & Dual-Verifier CI**: All 0-dep Rust reference crates (`sn-syntax`, `sn-mir` v2, `sn-typeck` + `SN-SECRET-002`, `sn-verify` `prove`/`#[total]`/`decreases`/`unsafe`, `sn-core` 352 lines `<= 500`, `sn-cli`, `sn-native`, `sn-wasm`) synchronized to v7.0, bridged directly via `snc verify --emit-snmir <out.snmir>` SHA-256 integrity seal and enforced by `scripts/dual_verify.py` (35 cases + tamper check + 4 stdlib modules, 0 divergences).

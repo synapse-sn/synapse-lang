@@ -1212,6 +1212,48 @@ pub fn ra_analyze_and_alloc(sc: i64, out_info: i64) -> i64 effects { mem } {
     rmi = rmi + 1;
   }
 
+  // v8.0 스필 슬롯 컬러링(비중첩 생존 구간 재사용): 스택 프레임 압축 + [rbp+disp8](4B) 최대화
+  if spill_cnt > 1 {
+    let slot_end = mem_alloc(spill_cnt * 8 + 64);
+    let mut new_spill = 0;
+    let mut sci = 0;
+    while sci < wcnt {
+      let sv = mem_get_i64(work, sci);
+      if mem_get_i64(reg_of, sv) == -1 && mem_get_i64(spill_of, sv) >= 0 {
+        let scs = mem_get_i64(li_start, sv);
+        let sce = mem_get_i64(li_end, sv);
+        let mut pick_sl = -1;
+        let mut si = 0;
+        while si < new_spill {
+          if mem_get_i64(slot_end, si) < scs {
+            pick_sl = si;
+            break;
+          }
+          si = si + 1;
+        }
+        if pick_sl >= 0 {
+          mem_set_i64(spill_of, sv, pick_sl);
+          mem_set_i64(slot_end, pick_sl, sce);
+        } else {
+          mem_set_i64(spill_of, sv, new_spill);
+          mem_set_i64(slot_end, new_spill, sce);
+          new_spill = new_spill + 1;
+        }
+      }
+      sci = sci + 1;
+    }
+    spill_cnt = new_spill;
+    mem_free(slot_end);
+    i = 0;
+    while i < ninst {
+      let cp_sl = mem_get_i64(coal_into, i);
+      if cp_sl >= 0 {
+        mem_set_i64(spill_of, i, mem_get_i64(spill_of, cp_sl));
+      }
+      i = i + 1;
+    }
+  }
+
   // Rattle형 레지스터 할당 사후 검증기 (Translation Validation: 간섭·호출규약·DIV/SHIFT·스필 정합성)
   let ra_verr = ra_validate_alloc(sc, work, wcnt, used_callee_gpr, used_callee_xmm, spill_cnt);
 
@@ -1264,12 +1306,13 @@ pub fn ra_validate_alloc(sc: i64, work: i64, wcnt: i64, cgpr_mask: i64, cxmm_mas
     }
     wi = wi + 1;
   }
-  // 동시 생존 구간 물리 레지스터 충돌 검사 (O(wcnt * active), RPO 순이므로 조기 종료)
+  // 동시 생존 구간 물리 레지스터 및 스필 슬롯 충돌 검사 (O(wcnt * active), RPO 순이므로 조기 종료)
   wi = 0;
   while wi < wcnt {
     let u = mem_get_i64(work, wi);
     let ru = mem_get_i64(reg_of, u);
-    if ru >= 0 {
+    let slu = mem_get_i64(spill_of, u);
+    if ru >= 0 || (ru == -1 && slu >= 0) {
       let us = mem_get_i64(li_start, u);
       let ue = mem_get_i64(li_end, u);
       let mut wj = wi + 1;
@@ -1277,9 +1320,14 @@ pub fn ra_validate_alloc(sc: i64, work: i64, wcnt: i64, cgpr_mask: i64, cxmm_mas
         let v = mem_get_i64(work, wj);
         let vs = mem_get_i64(li_start, v);
         if vs >= ue { break; }
-        if mem_get_i64(reg_of, v) == ru {
-          let ve = mem_get_i64(li_end, v);
-          if us < ve && vs < ue { return 7; }
+        if ru >= 0 {
+          if mem_get_i64(reg_of, v) == ru {
+            let ve = mem_get_i64(li_end, v);
+            if us < ve && vs < ue { return 7; }
+          }
+        } else if mem_get_i64(reg_of, v) == -1 && mem_get_i64(spill_of, v) == slu {
+          let ve2 = mem_get_i64(li_end, v);
+          if us < ve2 && vs < ue { return 8; }
         }
         wj = wj + 1;
       }

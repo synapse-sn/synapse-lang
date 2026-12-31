@@ -1530,10 +1530,10 @@ fn check_expr(
                 });
             }
 
-            // 2) Secret<T> 출력 유출 차단 (E82)
+            // 2) Secret<T> 출력/문자열보간 유출 차단 (E82)
             if matches!(
                 callee.as_str(),
-                "print_i64" | "print_i32" | "print_f64" | "print_str" | "println" | "sys_write_buf"
+                "print_i64" | "print_i32" | "print_f64" | "print_str" | "println" | "sys_write_buf" | "__sn_fmt_val"
             ) && arg_secs.contains(&SecurityTag::Secret)
             {
                 diags.push(Diagnostic {
@@ -1550,7 +1550,7 @@ fn check_expr(
             }
 
             // 3) Tainted<T> 싱크 차단 (E81)
-            if matches!(callee.as_str(), "dll_open" | "dll_sym" | "mem_alloc")
+            if matches!(callee.as_str(), "dll_open" | "dll_sym" | "mem_alloc" | "__sn_fmt_val")
                 && arg_secs.contains(&SecurityTag::Tainted)
             {
                 diags.push(Diagnostic {

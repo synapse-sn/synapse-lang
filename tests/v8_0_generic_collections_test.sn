@@ -1,0 +1,70 @@
+// Synapse Lang v8.0.0 — 제네릭 표준 컬렉션 Vec<T>, Map<K, V>, Option<T>, Result<T, E> 종합 검증 테스트
+use std.option;
+use std.result;
+use std.vec;
+use std.map;
+
+fn safe_div(a: f64, b: f64) -> Result<f64, i64> effects { mem } {
+  if f64_eq(b, f64_from_i64(0)) != 0 {
+    return Result<f64, i64>::Err(400);
+  }
+  return Result<f64, i64>::Ok(f64_div(a, b));
+}
+
+pub fn main() -> i32 effects { io, mem } {
+  // 1) Vec<i64> + Vec<f64> (let own RAII 자동 해제, 0-박싱)
+  let own vi: Vec<i64> = Vec<i64>::new(4);
+  vi.push(10);
+  vi.push(20);
+  vi.push(30);
+  vi.set(1, 25);
+  let v_pop = vi.pop_or(-1); // 30
+  let v_sum = vi.get_or(0, 0) + vi.get_or(1, 0) + v_pop + vi.get_or(99, 5); // 10+25+30+5 = 70
+
+  let own vf: Vec<f64> = Vec<f64>::new(4);
+  vf.push(1.25);
+  vf.push(2.75);
+  vf.push(4.50);
+  let fsum = f64_add(vf.get_or(0, 0.0), f64_add(vf.get_or(1, 0.0), vf.pop_or(0.0))); // 8.50
+  let fsum_i = f64_to_i64(f64_mul(fsum, 100.0)); // 850
+
+  // 2) Map<i64, f64> + Map<i64, i64> (let own RAII 자동 해제)
+  let own mf: Map<i64, f64> = Map<i64, f64>::new(8);
+  mf.put(101, 3.5);
+  mf.put(202, 6.25);
+  let m_hit = mf.has(101);
+  let m_val = f64_to_i64(f64_mul(f64_add(mf.get_or(101, 0.0), mf.get_or(202, 0.0)), 100.0)); // 975
+  let m_def = f64_to_i64(f64_mul(mf.get_or(999, 1.5), 100.0)); // 150
+  mf.del(101);
+  let m_after_del = mf.has(101);
+
+  // 3) Option<f64> + if let
+  let own o1: Option<f64> = Option<f64>::Some(4.25);
+  let own o2: Option<f64> = Option<f64>::None;
+  let mut o_got = 0;
+  if let Option<f64>::Some(x) = o1 {
+    o_got = f64_to_i64(f64_mul(x, 100.0)); // 425
+  }
+  let o_def = f64_to_i64(f64_mul(o2.unwrap_or(2.5), 100.0)); // 250
+
+  // 4) Result<f64, i64> + if let / else if let
+  let own r1: Result<f64, i64> = safe_div(9.0, 2.0);
+  let own r2: Result<f64, i64> = safe_div(9.0, 0.0);
+  let mut r_ok_v = 0;
+  if let Result<f64, i64>::Ok(q) = r1 {
+    r_ok_v = f64_to_i64(f64_mul(q, 100.0)); // 450
+  }
+  let r_err_v = r2.unwrap_err_or(0); // 400
+
+  // 5) 기존 하위 호환 API (`vec_*`, `map_*`, `opt_*`, `res_*`) 동시 동작 확인
+  let raw_v = vec_new(4);
+  vec_push(raw_v, 11);
+  let raw_v0 = vec_get(raw_v, 0);
+  vec_free(raw_v);
+
+  let ok = v_sum == 70 && fsum_i == 850 && m_hit == 1 && m_val == 975 && m_def == 150
+    && m_after_del == 0 && o_got == 425 && o_def == 250 && r_ok_v == 450 && r_err_v == 400 && raw_v0 == 11;
+  print_i64(v_sum + fsum_i + m_val + o_got + r_ok_v + r_err_v); // 3170
+  if ok { return 0; }
+  return 1;
+}
