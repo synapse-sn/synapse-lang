@@ -1,10 +1,10 @@
-﻿# ⚡ Synapse Lang (`snc`) v9.0.0 (5 MiB Frontier)
+﻿# ⚡ Synapse Lang (`snc`) v9.0.1 (5 MiB Frontier)
 
 > **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `Value Structs/Enums/Vec<T> & Pattern Matching 2.0`, `Trait Default Methods / Operator Overloading / Iterator`, `FnMut & First-Class String`, `Zero-Shell -j Parallel & b7 Cache`, `SMT 2.0 Octagon & Auto-Invariants`, `Native DWARF v5 / MSF 7.0 PDB`, `snc fmt / lint / box & Workspace LSP 3.0` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v9.0.0 (5 MiB Frontier)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v9.0.1 (5 MiB Frontier)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!IMPORTANT]
 > **v9.0.0 (5 MiB Frontier):** Expanding the binary budget ceiling to `5 MiB` unlocked full systems-language ergonomics while keeping `snc.exe` at just **`2.18 MiB` (`2,289,152 B` — `2.82 MiB` headroom!)**, 3-Stage SHA-256 bit-identical, **`1,372 fns | smt=0 | 0 unsafe | 0 O3 fallbacks`**, and **10/10 Strict Security Audit PASS**.
@@ -42,25 +42,25 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/9.0.0)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\9.0.0
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/9.0.1)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\9.0.1
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,289,152 B`, 2.18 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `2.82 MiB` under the 5 MiB ceiling!), `snc-sse2.exe` (`2,284,544 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,287,797 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,810,456 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,825,156 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,492 B`) / `sn-sec-linux-aarch64` (`73,968 B`) / `sn-sec-darwin-aarch64` (`82,308 B`) from [v9.0.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,289,664 B`, 2.18 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `2.82 MiB` under the 5 MiB ceiling!), `snc-sse2.exe` (`2,285,568 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,288,581 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,812,664 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,825,156 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,492 B`) / `sn-sec-linux-aarch64` (`73,968 B`) / `sn-sec-darwin-aarch64` (`82,308 B`) from [v9.0.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.1). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v9.0.0 5 MiB Frontier --release 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v9.0.1 5 MiB Frontier --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):            6B5A5AFE3A22E5995B88BF177ADCB2249A93F9FC800059608DB49D47AC5046C7
-# snc-sse2.exe (SSE2 0-VEX):      4D1F69C6260FE19268521C088B15C0BBC2E988A4CC99E333CBE345FD5FD42CBB
-# snc-linux-x86_64 (ELF64):       78F967FB368E4056B9B29930DDD7F8C4ECE0E10737EC30E9660488ACD7CE772C
-# snc-linux-aarch64 (ARM64):      F4FBB42FDC0506BF18CE58B6328A93486A4EB140A0F6B0D840DCC8F7D47B1C31
-# snc-darwin-aarch64 (macOS):     388114657C4CFDC680D3FBE5C991740164C5767B424E716B6A04E32C2EC896FC
-# sn-sec.exe (Win64 0-dep):       435C12F36732E11885EBD63780CAA474E0454B0B67FDE8A328DE374876780DD4
-# sn-sec-linux-x86_64:            0B0212D117E84BAA784046E02228ED335AEC4934A3A50C6BADEAE890C925D08D
-# sn-sec-linux-aarch64:           B6CA2879CFB441A0748ED541A95903DD082C843332F2C708FCDF53E01AF60B09
-# sn-sec-darwin-aarch64:          6000178F453625BE3C71C93E2CB26302830A2C3AE9BCDF43C2D25901A93631AF
+# snc.exe (AVX2/FMA3):            D89EA5E2112A240319C962697001831D0664DC2FD8AF258DA123A0D31549CA78
+# snc-sse2.exe (SSE2 0-VEX):      AF95314C1A3AD67404AB22F7301ABCF9A5C7E2810AB9394B31F605E5B0D905D8
+# snc-linux-x86_64 (ELF64):       1751338E81563B4AEBDA514DAB48FEA9A9F884B050314B42131A6F06CEBB7A29
+# snc-linux-aarch64 (ARM64):      3E539439B267FCBA44496D1D13771965B085FD4D8CB54174202D4D9C59CAAEE8
+# snc-darwin-aarch64 (macOS):     928731EC7191A115F8D3EA507A6F575ACA0B0CFF8264E67EFC6941E834C7D1EC
+# sn-sec.exe (Win64 0-dep):       31E409DF6480A28A4503357EB51FC0C71BE9C20EE16371F6A0C6024264C57815
+# sn-sec-linux-x86_64:            89073F73B2B8C0122D9AFA77D7218CC5CB3467913E1FE40699FB71637543D521
+# sn-sec-linux-aarch64:           2F8241AF0300958CB32D640AA5C601316539C7E009793EC41D333C755882D82D
+# sn-sec-darwin-aarch64:          5B4506A13F0B5C2D771E3BA6EFEDA9247B5E9231A603CDF68D7124000EF6E233
 # sn_playground_wasm.wasm:        2413E3C9EE3805975B85F00BDB7A62EF33CE1133DE0E658FD3FF1AD0158F0A98
 
 # Install from Visual Studio Code Marketplace

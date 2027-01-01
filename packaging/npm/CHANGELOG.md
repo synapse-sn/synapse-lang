@@ -2,6 +2,15 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [9.0.1] - 2027-01-01 (Bugfix Patch — Compiler `clos_str` & Zero-WebView UI)
+
+### Fixed
+- **BUG-01 (`selfhost/snc_clos_str.sn`)**: Replaced fixed 4096B/2048B heap buffers with dynamic slice-proportional allocation + auto-grow, eliminating `STATUS_HEAP_CORRUPTION (0xC0000374)` when compiling `>4096B` string literals alongside `str` parameters/methods.
+- **BUG-02 (`std/ui_dom.sn`, `std/ui_layout.sn`)**: Removed root/overflow-hidden wheel fallback; mouse wheel now scrolls only `overflow: scroll|auto` ancestors clamped to real content height (`max(content_h - inner_h, 0)`) with scroll bubbling and no flex-shrink squashing inside scrollable containers.
+- **BUG-03 (`std/ui_layout.sn`)**: Prevented percentage children (`w-full`/`100%`) from inflating `auto`/`flex-1` parent intrinsic size in Pass 1 and re-resolved percentage dimensions in Pass 2 against the final parent box.
+- **BUG-04 (`std/ui_css.sn`)**: Tracked parenthesis depth when parsing `border` shorthand so functional colors with spaces (e.g. `border: 1px solid rgba(255, 255, 255, 0.10)`) parse accurately.
+- **BUG-05 (`std/ui_dom.sn`, `std/ui_input.sn`)**: Added full UTF-8 caret editing for built-in `<input type="text">` (`←`/`→`/`Home`/`End`/`Delete`/`Ctrl+A`, click hit-testing, horizontal scroll sync, caret & select-all rendering).
+
 ## [9.0.0] - 2027-01-01 (5 MiB Frontier — Full Language, SMT 2.0, Parallel CLI & Native Debug)
 
 ### Added
