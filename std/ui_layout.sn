@@ -466,8 +466,17 @@ fn layout_measure_slot(tr: i64, slot: i64, avail_w: i64, avail_h: i64) -> i64 ef
       if p_get(pr, ch_slot, 5) != 3 {
         layout_measure_slot(tr, ch_slot, inner_aw, inner_ah);
         if p_get(pr, ch_slot, 11) == 0 {
-          let cmw = o_get(outs, ch_slot, 4) + p_get(pr, ch_slot, 30) + p_get(pr, ch_slot, 32);
-          let cmh = o_get(outs, ch_slot, 5) + p_get(pr, ch_slot, 29) + p_get(pr, ch_slot, 31);
+          // 퍼센트 크기(w-full/h-full) 자식이 auto/flex-1 부모의 고유 폭·높이를 과대 팽창시키지 않도록 보정
+          let mut ch_w_eff = o_get(outs, ch_slot, 4);
+          let mut ch_h_eff = o_get(outs, ch_slot, 5);
+          if w_mode == 0 && p_get(pr, ch_slot, 15) == 2 {
+            ch_w_eff = p_get(pr, ch_slot, 19);
+          }
+          if h_mode == 0 && p_get(pr, ch_slot, 17) == 2 {
+            ch_h_eff = p_get(pr, ch_slot, 21);
+          }
+          let cmw = ch_w_eff + p_get(pr, ch_slot, 30) + p_get(pr, ch_slot, 32);
+          let cmh = ch_h_eff + p_get(pr, ch_slot, 29) + p_get(pr, ch_slot, 31);
           sum_w = sum_w + cmw;
           sum_h = sum_h + cmh;
           if cmw > max_w { max_w = cmw; }
@@ -531,9 +540,15 @@ fn arrange_flex_line(
     let mut mar_main = 0;
     if is_row != 0 {
       bsz = o_get(outs, cs, 4);
+      if p_get(pr, cs, 15) == 2 {
+        bsz = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 16), inner_main, bsz), p_get(pr, cs, 19), p_get(pr, cs, 20));
+      }
       mar_main = p_get(pr, cs, 30) + p_get(pr, cs, 32);
     } else {
       bsz = o_get(outs, cs, 5);
+      if p_get(pr, cs, 17) == 2 {
+        bsz = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 18), inner_main, bsz), p_get(pr, cs, 21), p_get(pr, cs, 22));
+      }
       mar_main = p_get(pr, cs, 29) + p_get(pr, cs, 31);
     }
     base_sum = base_sum + bsz + mar_main;
@@ -558,9 +573,14 @@ fn arrange_flex_line(
     let mut mar_m = p_get(pr, cs, 29) + p_get(pr, cs, 31);
     if is_row != 0 {
       bsz = o_get(outs, cs, 4);
+      if p_get(pr, cs, 15) == 2 {
+        bsz = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 16), inner_main, bsz), p_get(pr, cs, 19), p_get(pr, cs, 20));
+      }
       min_m = p_get(pr, cs, 19);
       max_m = p_get(pr, cs, 20);
       mar_m = p_get(pr, cs, 30) + p_get(pr, cs, 32);
+    } else if p_get(pr, cs, 17) == 2 {
+      bsz = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 18), inner_main, bsz), p_get(pr, cs, 21), p_get(pr, cs, 22));
     }
     let mut sz = bsz;
     if rem > 0 && total_grow > 0 {
@@ -569,7 +589,7 @@ fn arrange_flex_line(
         sz = bsz + (rem * g) / total_grow;
         last_grow_idx = i;
       }
-    } else if rem < 0 && total_shrink > 0 {
+    } else if rem < 0 && total_shrink > 0 && p_get(pr, parent_slot, 12) != 2 {
       let sh = p_get(pr, cs, 14);
       if sh > 0 {
         sz = bsz + (rem * sh) / total_shrink;
@@ -635,7 +655,9 @@ fn arrange_flex_line(
       cw = msz;
       let h_mode = p_get(pr, cs, 17);
       ch = o_get(outs, cs, 5);
-      if al == 0 && h_mode == 0 {
+      if h_mode == 2 {
+        ch = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 18), line_cross_sz, ch), p_get(pr, cs, 21), p_get(pr, cs, 22));
+      } else if al == 0 && h_mode == 0 {
         ch = ui_clamp_i64(line_cross_sz - mt - mb, p_get(pr, cs, 21), p_get(pr, cs, 22));
       }
       cx = ix + cursor + ml - sx;
@@ -648,7 +670,9 @@ fn arrange_flex_line(
       ch = msz;
       let w_mode = p_get(pr, cs, 15);
       cw = o_get(outs, cs, 4);
-      if al == 0 && w_mode == 0 {
+      if w_mode == 2 {
+        cw = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 16), line_cross_sz, cw), p_get(pr, cs, 19), p_get(pr, cs, 20));
+      } else if al == 0 && w_mode == 0 {
         cw = ui_clamp_i64(line_cross_sz - ml - mr, p_get(pr, cs, 19), p_get(pr, cs, 20));
       }
       cy = iy + cursor + mt - sy;
@@ -662,7 +686,7 @@ fn arrange_flex_line(
     i = i + 1;
   }
   mem_free(sizes);
-  return 0;
+  return used_main + gaps_total;
 }
 
 // Pass 2: 탑다운 절대 좌표 및 최종 크기 확정
@@ -781,8 +805,11 @@ fn layout_arrange_slot(tr: i64, slot: i64, abs_x: i64, abs_y: i64, final_w: i64,
       let mt = p_get(pr, cs, 29); let mr = p_get(pr, cs, 30);
       let mb = p_get(pr, cs, 31); let ml = p_get(pr, cs, 32);
       let mut cw = o_get(outs, cs, 4);
-      if p_get(pr, cs, 15) == 0 {
+      let w_mode_b = p_get(pr, cs, 15);
+      if w_mode_b == 0 {
         cw = ui_clamp_i64(iw - ml - mr, p_get(pr, cs, 19), p_get(pr, cs, 20));
+      } else if w_mode_b == 2 {
+        cw = ui_clamp_i64(resolve_dim(2, p_get(pr, cs, 16), iw, cw), p_get(pr, cs, 19), p_get(pr, cs, 20));
       }
       let ch_h = o_get(outs, cs, 5);
       layout_arrange_slot(tr, cs, ix + ml - sx, iy + cur_y + mt - sy, cw, ch_h);
@@ -800,9 +827,22 @@ fn layout_arrange_slot(tr: i64, slot: i64, abs_x: i64, abs_y: i64, final_w: i64,
     if wrap == 0 {
       let mut l_cross = iw;
       if is_row != 0 { l_cross = ih; }
-      arrange_flex_line(tr, slot, flow, 0, fcnt, ix, iy, iw, ih, 0, l_cross, is_row, is_rev);
-      o_set(outs, slot, 6, iw);
-      o_set(outs, slot, 7, ih);
+      let line_used = arrange_flex_line(tr, slot, flow, 0, fcnt, ix, iy, iw, ih, 0, l_cross, is_row, is_rev);
+      if is_row != 0 {
+        let mut max_ch = 0;
+        let mut mi = 0;
+        while mi < fcnt {
+          let cs_m = mem_get_i64(flow, mi);
+          let ch_t = o_get(outs, cs_m, 3) + p_get(pr, cs_m, 29) + p_get(pr, cs_m, 31);
+          if ch_t > max_ch { max_ch = ch_t; }
+          mi = mi + 1;
+        }
+        o_set(outs, slot, 6, ui_max_i64(line_used, 0));
+        o_set(outs, slot, 7, max_ch);
+      } else {
+        o_set(outs, slot, 6, iw);
+        o_set(outs, slot, 7, ui_max_i64(line_used, 0));
+      }
     } else {
       // 멀티라인 Flex Wrap
       let mut main_cap = ih;
@@ -918,4 +958,12 @@ pub fn ui_layout_get_w(tr: i64, h: i64) -> i64 effects { mem } {
 pub fn ui_layout_get_h(tr: i64, h: i64) -> i64 effects { mem } {
   let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
   return o_get(mem_get_i64(tr, 3), s, 3);
+}
+pub fn ui_layout_get_content_w(tr: i64, h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
+  return o_get(mem_get_i64(tr, 3), s, 6);
+}
+pub fn ui_layout_get_content_h(tr: i64, h: i64) -> i64 effects { mem } {
+  let s = ui_layout_resolve(tr, h); if s < 0 { return 0; }
+  return o_get(mem_get_i64(tr, 3), s, 7);
 }

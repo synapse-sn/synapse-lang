@@ -447,7 +447,11 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
   }
   if pos_eq >= 0 {
     mem_free(plus_pos);
-    let lb = mem_alloc(4096); let rb = mem_alloc(4096);
+    let mut lcap = (pos_eq - a) * 2 + 4096;
+    if lcap < 4096 { lcap = 4096; }
+    let mut rcap = (b - pos_eq) * 2 + 4096;
+    if rcap < 4096 { rcap = 4096; }
+    let lb = mem_alloc(lcap); let rb = mem_alloc(rcap);
     let ls = mem_alloc(16); let rs = mem_alloc(16);
     let ll = cs_rewrite_expr(cs, s, a, pos_eq, lb, 0, ls, depth + 1);
     let rl = cs_rewrite_expr(cs, s, pos_eq + 2, b, rb, 0, rs, depth + 1);
@@ -472,7 +476,9 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
 
   // 문자열 연결 `a + b [+ c [+ d]]` -> 단일 할당 `__sn_strcat2/3/4` (0-누수!)
   if plus_cnt >= 1 && plus_cnt <= 3 {
-    let seg_buf = mem_alloc(16384);
+    let mut seg_cap = (b - a) * 2 + 16384;
+    if seg_cap < 16384 { seg_cap = 16384; }
+    let seg_buf = mem_alloc(seg_cap);
     let seg_off = mem_alloc(64); let seg_len = mem_alloc(64);
     let mut sp_cur = 0;
     let mut any_str = 0;
@@ -553,7 +559,9 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
 
   // 기본/후위 표현식: 문자열 리터럴, 변수(FnMut 셀 포함), 호출, `.method(...)`, `[a..b]`
   let pbox = mem_alloc(16); let lbox = mem_alloc(16);
-  let cur_buf = mem_alloc(4096);
+  let mut cur_cap = (b - a) * 4 + 4096;
+  if cur_cap < 4096 { cur_cap = 4096; }
+  let mut cur_buf = mem_alloc(cur_cap);
   let mut cur_len = 0;
   let mut cur_is_str = 0;
   let mut pk = a;
@@ -657,7 +665,9 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
       }
       if dot2 >= 0 {
         mem_set_i64(cs, 11, 1);
-        let nb = mem_alloc(4096);
+        let mut nb_cap = cur_len * 2 + (rb - pk) * 4 + 4096;
+        if nb_cap < 4096 { nb_cap = 4096; }
+        let nb = mem_alloc(nb_cap);
         let sub_s = mem_alloc(16);
         let mut nl = b_append_cstr(nb, 0, "__sn_strslice(");
         nl = b_append_slice(nb, nl, cur_buf, 0, cur_len);
@@ -679,6 +689,11 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
           nl = b_ch(nb, nl, ')');
         }
         nl = b_ch(nb, nl, ')');
+        if nl + 64 > cur_cap {
+          mem_free(cur_buf);
+          cur_cap = nl * 2 + 4096;
+          cur_buf = mem_alloc(cur_cap);
+        }
         cur_len = b_append_slice(cur_buf, 0, nb, 0, nl);
         cur_is_str = 1;
         mem_free(nb); mem_free(sub_s);
@@ -699,7 +714,9 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
       if cur_is_str != 0 && sm != 0 && f_nx < b && mem_get_u8(s, f_nx) == '(' {
         let rp = tr_skip_balanced(s, b, f_nx, '(', ')');
         mem_set_i64(cs, 11, 1);
-        let nb = mem_alloc(4096);
+        let mut nb_cap = cur_len + (rp - f_nx) * 4 + 4096;
+        if nb_cap < 4096 { nb_cap = 4096; }
+        let nb = mem_alloc(nb_cap);
         let mut nl = 0;
         let mut next_is_str = 0;
         if sm == 1 { nl = b_append_cstr(nb, nl, "__sn_strlen("); }
@@ -719,7 +736,9 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
         nl = b_append_slice(nb, nl, cur_buf, 0, cur_len);
         if tr_skip_ws(s, rp - 1, f_nx + 1) < rp - 1 {
           nl = b_append_cstr(nb, nl, ", ");
-          let abuf = mem_alloc(2048);
+          let mut acap = (rp - f_nx) * 4 + 2048;
+          if acap < 2048 { acap = 2048; }
+          let abuf = mem_alloc(acap);
           let al = cs_rewrite_arg_list(cs, s, f_nx, rp, abuf, 0, depth + 1);
           // 괄호 `(`와 `)` 제거 후 인자 삽입
           if al >= 2 { nl = b_append_slice(nb, nl, abuf, 1, al - 2); }
@@ -727,6 +746,11 @@ fn cs_rewrite_expr(cs: i64, s: i64, st0: i64, en0: i64, out: i64, op0: i64, out_
         }
         if sm == 2 { nl = b_append_cstr(nb, nl, ") == 0)"); }
         else { nl = b_ch(nb, nl, ')'); }
+        if nl + 64 > cur_cap {
+          mem_free(cur_buf);
+          cur_cap = nl * 2 + 4096;
+          cur_buf = mem_alloc(cur_cap);
+        }
         cur_len = b_append_slice(cur_buf, 0, nb, 0, nl);
         cur_is_str = next_is_str;
         mem_free(nb);
