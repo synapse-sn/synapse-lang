@@ -652,7 +652,7 @@ pub fn ssa_fn_eligible(c: i64, bt: i64, pidx: i64, p_ty_arr: i64, p_sec_arr: i64
           // 54=f32_from_f64, 55=f32_to_f64, 75=mem_get_f32, 76=mem_set_f32, 86=f64_fma
           let mut ok_b = (bid >= 1 && bid <= 25) || bid == 26 || bid == 27 || bid == 28 || (bid >= 34 && bid <= 44) || bid == 54 || bid == 55 || bid == 57 || bid == 63 || bid == 64 || bid == 75 || bid == 76 || bid == 86 || bid == 90 || bid == 91 || bid == 98 || bid == 103 || bid == 104 || bid == 105 || (bid >= 110 && bid <= 117);
           if cget(c, 214) == 1 && (bid == 86 || bid == 103) { ok_b = 0; }
-          if is_a64 && ((bid >= 29 && bid <= 33) || (bid >= 45 && bid <= 53) || (bid >= 58 && bid <= 61) || (bid >= 70 && bid <= 74) || bid == 87 || bid == 88 || bid == 89 || (bid >= 92 && bid <= 97) || (bid >= 99 && bid <= 102) || bid == bid_simd_i8_dot()) { ok_b = 1; }
+          if is_a64 && ((bid >= 29 && bid <= 33) || (bid >= 45 && bid <= 53) || (bid >= 58 && bid <= 61) || (bid >= 70 && bid <= 74) || bid == 87 || bid == 88 || bid == 89 || (bid >= 92 && bid <= 97) || (bid >= 99 && bid <= 102) || bid == bid_simd_i8_dot() || bid == 118 || bid == 119) { ok_b = 1; }
           if !ok_b { return 0; }
         } else {
           // 메서드/연관함수 호출(`obj.meth(...)` 또는 `Type::assoc(...)`): impl 테이블에 등록된 안전 메서드면 SSA 허용
@@ -1083,12 +1083,14 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
   }
   // ARM64 전용 간접호출/NEON SNN 내장 (29..33, 45..53, 58..61, 70..74, 87..89, 92..97, 99..102, 109)
   if cget(c, 56) == 7 || cget(c, 56) == 8 {
-    if (bid >= 29 && bid <= 33) || (bid >= 45 && bid <= 52) || (bid >= 92 && bid <= 95) {
-      // 간접 함수 포인터 호출: dll_call0..12 (a=-1) / dll_call_f64_1..4 (a=-2)
+    if (bid >= 29 && bid <= 33) || (bid >= 45 && bid <= 52) || (bid >= 92 && bid <= 95) || bid == 118 || bid == 119 {
+      // 간접 함수 포인터 호출: dll_call0..12 (a=-1) / dll_call_f64_1..4 (a=-2) / dll_call_i2f1 (a=-3) / dll_call_i2f64 (a=-4)
       require_eff(c, 32);
       let is_f64_ic = bid >= 49 && bid <= 52;
       let mut n_args = bid - 29;
       if is_f64_ic { n_args = bid - 48; }
+      else if bid == 118 { n_args = 3; }
+      else if bid == 119 { n_args = 2; }
       else if bid >= 45 && bid <= 48 { n_args = bid - 40; }
       else if bid >= 92 { n_args = bid - 83; }
       let fn_v = ssa_lower_expr(sc);
@@ -1114,6 +1116,8 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
       mem_free(ic_vals);
       mem_set_i64(sc, 32, cs + tot_c);
       if n_args > mem_get_i64(sc, 62) { mem_set_i64(sc, 62, n_args); }
+      if bid == 118 { return ssa_emit(sc, 51, 0, -3, cs, tot_c, -1); }
+      if bid == 119 { return ssa_emit(sc, 51, 1, -4, cs, tot_c, -1); }
       if is_f64_ic { return ssa_emit(sc, 51, 1, -2, cs, tot_c, -1); }
       return ssa_emit(sc, 51, 0, -1, cs, tot_c, -1);
     }
@@ -1785,12 +1789,28 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         return cur_mval;
       }
       if vty >= 100 && vty < 200 {
-        // SROA 스칼라 필드 직결 읽기 (메모리 접근 0회!)
+        // SROA 스칼라 필드 직결 읽기 (중첩 `.a.b` 체인 포함)
         let sid = vty - 100;
         let fidx = find_struct_field(c, sid, fnp, fnl);
         if fidx < 0 { return ssa_fail(sc, 113); }
         let sbase = mem_get_i64(mem_get_i64(sc, 23), vid);
-        return ssa_read_var(sc, mem_get_i64(sc, 18), sbase + fidx);
+        let mut cur_fv = ssa_read_var(sc, mem_get_i64(sc, 18), sbase + fidx);
+        let mut cur_fty = struct_field_ty(c, sid, fidx);
+        while is_sym(c, '.') && cur_fty >= 100 && cur_fty < 200 {
+          adv(c);
+          let cfp = cur_p(c); let cfl = cur_l(c); adv(c);
+          let csid = cur_fty - 100;
+          let cfidx = find_struct_field(c, csid, cfp, cfl);
+          if cfidx < 0 { return ssa_fail(sc, 113); }
+          let cfty = struct_field_ty(c, csid, cfidx);
+          let mut ssa_cfty = 0;
+          if cfty == 1 { ssa_cfty = 1; }
+          cur_fv = ssa_emit(sc, 46, ssa_cfty, cur_fv, 0, 0, cfidx * 8);
+          cur_fty = cfty;
+        }
+        if cur_fty >= 100 && cur_fty < 200 { mem_set_i64(sc, 80, cur_fty - 100); }
+        else if cur_fty >= 200 { mem_set_i64(sc, 80, 1000 + (cur_fty - 200)); }
+        return cur_fv;
       }
       let hsid = mem_get_i64(mem_get_i64(sc, 67), vid);
       if hsid >= 0 {
@@ -1800,9 +1820,22 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         let mut rty_f = 0;
         if fty == 1 { rty_f = 1; }
         let ptr = ssa_read_var(sc, mem_get_i64(sc, 18), vid);
-        let fv_res = ssa_emit(sc, 46, rty_f, ptr, 0, 0, fidx * 8);
-        if fty >= 100 && fty < 200 { mem_set_i64(sc, 80, fty - 100); }
-        else if fty >= 200 { mem_set_i64(sc, 80, 1000 + (fty - 200)); }
+        let mut fv_res = ssa_emit(sc, 46, rty_f, ptr, 0, 0, fidx * 8);
+        let mut cur_fty = fty;
+        while is_sym(c, '.') && cur_fty >= 100 && cur_fty < 200 {
+          adv(c);
+          let cfp = cur_p(c); let cfl = cur_l(c); adv(c);
+          let csid = cur_fty - 100;
+          let cfidx = find_struct_field(c, csid, cfp, cfl);
+          if cfidx < 0 { return ssa_fail(sc, 113); }
+          let cfty = struct_field_ty(c, csid, cfidx);
+          let mut ssa_cfty = 0;
+          if cfty == 1 { ssa_cfty = 1; }
+          fv_res = ssa_emit(sc, 46, ssa_cfty, fv_res, 0, 0, cfidx * 8);
+          cur_fty = cfty;
+        }
+        if cur_fty >= 100 && cur_fty < 200 { mem_set_i64(sc, 80, cur_fty - 100); }
+        else if cur_fty >= 200 { mem_set_i64(sc, 80, 1000 + (cur_fty - 200)); }
         return fv_res;
       }
       return ssa_fail(sc, 114);
@@ -1859,7 +1892,13 @@ pub fn ssa_lower_mul(sc: i64) -> i64 effects { mem } {
     if ssa_val_ty(sc, lhs) == 1 || ssa_val_ty(sc, rhs) == 1 {
       if op == '*' { lhs = ssa_emit(sc, 23, 1, lhs, rhs, 0, 0); }
       else if op == '/' { lhs = ssa_emit(sc, 24, 1, lhs, rhs, 0, 0); }
-      else { return ssa_fail(sc, 117); }
+      else {
+        let q_f = ssa_emit(sc, 24, 1, lhs, rhs, 0, 0);
+        let q_i = ssa_emit(sc, 27, 0, q_f, 0, 0, 0);
+        let q_t = ssa_emit(sc, 26, 1, q_i, 0, 0, 0);
+        let q_p = ssa_emit(sc, 23, 1, q_t, rhs, 0, 0);
+        lhs = ssa_emit(sc, 22, 1, lhs, q_p, 0, 0);
+      }
     } else {
       if op == '*' { lhs = ssa_emit(sc, 12, 0, lhs, rhs, 0, 0); }
       else if op == '/' {
@@ -2354,6 +2393,8 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
             let mut ssa_bty = 0;
             if bty == 1 { ssa_bty = 1; }
             let bvid = ssa_add_var(sc, bp, bl, ssa_bty);
+            if bty >= 100 && bty < 200 { mem_set_i64(mem_get_i64(sc, 67), bvid, bty - 100); }
+            else if bty >= 200 { mem_set_i64(mem_get_i64(sc, 67), bvid, 1000 + (bty - 200)); }
             let mut pv_load = -1;
             if sroa_evid >= 0 {
               if ssa_bty == 1 { pv_load = ssa_read_var(sc, arm_bb, sroa_ebase + 1 + sroa_emax + bi); }

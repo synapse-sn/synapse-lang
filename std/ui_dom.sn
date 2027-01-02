@@ -1549,15 +1549,19 @@ pub fn ui_dom_handle_event(dom: i64, ev: i64) -> i64 effects { ffi, mem } {
         let e = dom_find_or_add_state(dom, kh);
         if e != 0 {
           if mem_get_i64(e, 3) == 0 {
-            mem_set_i64(e, 3, mem_alloc(256));
-            mem_set_i64(e, 5, 256);
-            mem_set_i64(e, 4, 0);
-            mem_set_i64(e, 1, 1);
+            let nb0 = mem_alloc(256);
+            if nb0 != 0 {
+              mem_set_u8(nb0, 0, 0);
+              mem_set_i64(e, 3, nb0);
+              mem_set_i64(e, 5, 256);
+              mem_set_i64(e, 4, 0);
+              mem_set_i64(e, 1, 1);
+            }
           }
           let ic = mem_get_i64(dom, 30) + foc * 24;
-          let sb = mem_get_i64(e, 3);
+          let mut sb = mem_get_i64(e, 3);
           let mut sl = mem_get_i64(e, 4);
-          let cap = mem_get_i64(e, 5);
+          let mut cap = mem_get_i64(e, 5);
           let mut cur_c = dom_input_get_caret_clamped(ic, sl);
           if mem_get_i64(ic, 2) != 0 {
             sl = 0; cur_c = 0;
@@ -1565,26 +1569,46 @@ pub fn ui_dom_handle_event(dom: i64, ev: i64) -> i64 effects { ffi, mem } {
             mem_set_i64(ic, 2, 0);
           }
           let tmp = mem_alloc(8);
-          let added = utf8_encode_cp(a, tmp, 0, 4);
-          if added > 0 && sl + added < cap {
-            let mut mi = sl;
-            while mi > cur_c {
-              mi = mi - 1;
-              mem_set_u8(sb, mi + added, mem_get_u8(sb, mi));
+          if sb != 0 && tmp != 0 {
+            let added = utf8_encode_cp(a, tmp, 0, 4);
+            if added > 0 && sl + added >= cap && cap < 65536 {
+              let mut ncap = cap * 2;
+              if ncap < sl + added + 16 { ncap = sl + added + 16; }
+              if ncap > 65536 { ncap = 65536; }
+              if sl + added < ncap {
+                let nsb = mem_alloc(ncap);
+                if nsb != 0 {
+                  let mut cp_i = 0;
+                  while cp_i < sl { mem_set_u8(nsb, cp_i, mem_get_u8(sb, cp_i)); cp_i = cp_i + 1; }
+                  mem_set_u8(nsb, sl, 0);
+                  mem_free(sb);
+                  sb = nsb;
+                  cap = ncap;
+                  mem_set_i64(e, 3, sb);
+                  mem_set_i64(e, 5, cap);
+                }
+              }
             }
-            let mut ci = 0;
-            while ci < added {
-              mem_set_u8(sb, cur_c + ci, mem_get_u8(tmp, ci));
-              ci = ci + 1;
+            if added > 0 && sl + added < cap {
+              let mut mi = sl;
+              while mi > cur_c {
+                mi = mi - 1;
+                mem_set_u8(sb, mi + added, mem_get_u8(sb, mi));
+              }
+              let mut ci = 0;
+              while ci < added {
+                mem_set_u8(sb, cur_c + ci, mem_get_u8(tmp, ci));
+                ci = ci + 1;
+              }
+              sl = sl + added;
+              cur_c = cur_c + added;
+              mem_set_u8(sb, sl, 0);
+              mem_set_i64(e, 4, sl);
+              mem_set_i64(ic, 0, cur_c);
+              dirty = 1;
             }
-            sl = sl + added;
-            cur_c = cur_c + added;
-            mem_set_u8(sb, sl, 0);
-            mem_set_i64(e, 4, sl);
-            mem_set_i64(ic, 0, cur_c);
-            dirty = 1;
           }
-          mem_free(tmp);
+          if tmp != 0 { mem_free(tmp); }
         }
       }
     }

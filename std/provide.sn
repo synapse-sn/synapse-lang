@@ -520,6 +520,7 @@ pub fn svc_fs_exists(p: i64, path: i64) -> i64 effects { fs_read, mem } {
   if fs != 0 { return memfs_exists(fs, path); }
   if prov_is_strict_sandbox(p) != 0 { return 0; }
   let probe = mem_alloc(16);
+  if probe == 0 { return 0; }
   let r = fs_read_bytes(path, probe, 8);
   mem_free(probe);
   if r >= 0 { return 1; }
@@ -532,6 +533,7 @@ pub fn svc_time_ms(p: i64) -> i64 effects { io, mem } {
     if p != 0 { mem_set_i64(p, 6, mem_get_i64(p, 6) + 1); }
     return clock_mock_now(clk);
   }
+  if prov_is_strict_sandbox(p) != 0 { return -403; }
   return sys_time_ms();
 }
 
@@ -560,6 +562,7 @@ pub fn svc_http_get(p: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effect
     }
     return -404;
   }
+  if prov_is_strict_sandbox(p) != 0 { return -403; }
   let live = prov_get_custom(p, 3);
   if live != 0 && path != 0 && out_buf != 0 && out_cap > 0 {
     let lr = dll_call3(live, path, out_buf, out_cap);
@@ -572,7 +575,11 @@ pub fn svc_http_get(p: i64, path: i64, out_buf: i64, out_cap: i64) -> i64 effect
 // POST 요청 루프백 (핸들러 시그니처: fn(body: i64, out_buf: i64, out_cap: i64) -> i64)
 pub fn svc_http_post(p: i64, path: i64, body: i64, out_buf: i64, out_cap: i64) -> i64 effects { mem, ffi } {
   let lb = prov_get_http(p);
-  if lb == 0 || path == 0 || out_buf == 0 || out_cap <= 0 { return -503; }
+  if lb == 0 {
+    if prov_is_strict_sandbox(p) != 0 { return -403; }
+    return -503;
+  }
+  if path == 0 || out_buf == 0 || out_cap <= 0 { return -503; }
   if p != 0 { mem_set_i64(p, 7, mem_get_i64(p, 7) + 1); }
   let pl = prov_cstr_len(path);
   if pl <= 0 || pl + 6 > prov_max_path_bytes() { return -1; }

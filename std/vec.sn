@@ -116,13 +116,29 @@ pub fn vec_copy_qwords(dst: i64, src: i64, n_qwords: i64) -> i64 effects { mem }
   return n_qwords;
 }
 
-// 헤더 레이아웃(32B): [0]=data, [1]=len, [2]=cap, [3]=stride(바이트 단위 원소 크기, 8의 배수)
+pub fn vec_copy_bytes(dst: i64, src: i64, n_bytes: i64) -> i64 effects { mem } {
+  if dst == 0 || src == 0 || n_bytes <= 0 { return 0; }
+  let q = shr(n_bytes, 3);
+  let mut i: i64 = 0;
+  while i < q {
+    mem_set_i64(dst, i, mem_get_i64(src, i));
+    i = i + 1;
+  }
+  let mut b = shl(q, 3);
+  while b < n_bytes {
+    mem_set_u8(dst, b, mem_get_u8(src, b));
+    b = b + 1;
+  }
+  return n_bytes;
+}
+
+// 헤더 레이아웃(32B): [0]=data, [1]=len, [2]=cap, [3]=stride(바이트 단위 원소 크기)
 pub fn vec_new_stride(init_cap: i64, elem_bytes: i64) -> i64 effects { mem } {
   let mut c = init_cap;
   if c < 4 { c = 4; }
-  if c > 67108864 { return 0; }
   let mut st = elem_bytes;
   if st < 8 { st = 8; }
+  if st > 1048576 || c > 536870912 / st { return 0; }
   let v = mem_alloc(32);
   if v == 0 { return 0; }
   let data = mem_alloc(c * st);
@@ -150,13 +166,13 @@ pub fn vec_push_stride_slot(v: i64) -> i64 effects { mem } {
   let len = mem_get_i64(v, 1);
   let cap = mem_get_i64(v, 2);
   let st = vec_stride(v);
-  if data == 0 || len < 0 || cap <= 0 { return -1; }
+  if data == 0 || len < 0 || cap <= 0 || st <= 0 || st > 1048576 { return -1; }
   if len >= cap {
-    if cap > 33554432 { return -1; }
+    if st > 0 && cap > 268435456 / st { return -1; }
     let ncap = cap * 2;
     let ndata = mem_alloc(ncap * st);
     if ndata == 0 { return -1; }
-    vec_copy_qwords(ndata, data, (len * st) / 8);
+    vec_copy_bytes(ndata, data, len * st);
     mem_free(data);
     data = ndata;
     mem_set_i64(v, 0, ndata);
@@ -217,7 +233,11 @@ impl<T> Vec<T> {
   }
 
   pub fn get_ref(self: Vec<T>, idx: i64) -> T effects { mem } {
+    if self.raw == 0 { panic("Vec::get_ref: null vector"); }
+    let n = vec_len(self.raw);
+    if idx < 0 || idx >= n { panic("Vec::get_ref: index out of bounds"); }
     let data = mem_get_i64(self.raw, 0);
+    if data == 0 { panic("Vec::get_ref: null data buffer"); }
     return inline_read::<T>(data, idx);
   }
 

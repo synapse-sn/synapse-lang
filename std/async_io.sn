@@ -1,6 +1,7 @@
 // Synapse Lang v5.2 크로스플랫폼 논블로킹 비동기 I/O · 소켓 폴러(WSAPoll / POSIX poll) · 타임아웃 · 채널 폴러 (std/async_io.sn)
 use std.async_rt;
 use std.sync;
+use std.ffi;
 
 #[cfg(target_os = "windows")]
 extern "C" from "ws2_32.dll" {
@@ -119,6 +120,42 @@ fn __poll_sock_ready(f: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
+// macOS: libSystem.B.dylib poll() (struct pollfd 8B: [0..3]=int fd, [4..5]=short events, [6..7]=short revents)
+#[cfg(target_os = "macos")]
+fn __poll_sock_ready(f: i64) -> i64 effects { ffi, mem } {
+  let pfd = mem_get_i64(f, 4);
+  mem_set_u8(pfd, 6, 0); mem_set_u8(pfd, 7, 0);
+  let h = ffi_open_cached("/usr/lib/libSystem.B.dylib");
+  let fp = dll_sym(h, "poll");
+  if fp == 0 {
+    mem_set_i64(f, 1, -1);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  let rc = ffi_sext_i32(dll_call3(fp, pfd, 1, 0));
+  if rc > 0 {
+    let rev = mem_get_u8(pfd, 6) + shl(mem_get_u8(pfd, 7), 8);
+    mem_set_i64(f, 1, rev);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  if rc < 0 {
+    mem_set_i64(f, 1, -1);
+    mem_set_i64(f, 2, 1);
+    mem_set_i64(f, 0, -1);
+    mem_free(pfd);
+    mem_set_i64(f, 4, 0);
+    return 1;
+  }
+  return 0;
+}
+
 #[cfg(target_os = "windows")]
 pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   let f = mem_alloc(40);
@@ -138,7 +175,7 @@ pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   return f;
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   let f = mem_alloc(40);
   let pfd = mem_alloc(16);
@@ -161,7 +198,7 @@ pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   return f;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn fut_sock_readable(sock_fd: i64) -> i64 effects { mem } {
   return fut_ready(-1);
 }

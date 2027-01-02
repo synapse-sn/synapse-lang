@@ -100,36 +100,86 @@ fn gl_try_init_win32(r: i64, win: i64) -> i64 effects { ffi, mem } {
   let p_cs = wglGetProcAddress("glCreateShader");
   let p_ss = wglGetProcAddress("glShaderSource");
   let p_cm = wglGetProcAddress("glCompileShader");
+  let p_gs = wglGetProcAddress("glGetShaderiv");
+  let p_ds = wglGetProcAddress("glDeleteShader");
   let p_cp = wglGetProcAddress("glCreateProgram");
   let p_as = wglGetProcAddress("glAttachShader");
   let p_lp = wglGetProcAddress("glLinkProgram");
+  let p_gp = wglGetProcAddress("glGetProgramiv");
+  let p_dp = wglGetProcAddress("glDeleteProgram");
   let p_up = wglGetProcAddress("glUseProgram");
   let p_gv = wglGetProcAddress("glGenVertexArrays");
   let p_bv = wglGetProcAddress("glBindVertexArray");
+  let p_dv = wglGetProcAddress("glDeleteVertexArrays");
   if p_cs == 0 || p_ss == 0 || p_cm == 0 || p_cp == 0 || p_as == 0 || p_lp == 0 || p_up == 0 || p_gv == 0 || p_bv == 0 {
     wglMakeCurrent(0, 0);
     wglDeleteContext(hglrc);
     return 0;
   }
 
-  // GLSL 330 셰이더 컴파일 (GL_VERTEX_SHADER=0x8B31, GL_FRAGMENT_SHADER=0x8B30)
+  // GLSL 330 셰이더 컴파일 + 컴파일/링크 상태 검증 (실패 시 SW 폴백)
   let vs = dll_call1(p_cs, 0x8B31);
   let fs = dll_call1(p_cs, 0x8B30);
   let sbox = mem_alloc(16);
+  let st_box = mem_alloc(16);
+  if sbox == 0 || st_box == 0 {
+    if sbox != 0 { mem_free(sbox); }
+    if st_box != 0 { mem_free(st_box); }
+    if p_ds != 0 { dll_call1(p_ds, vs); dll_call1(p_ds, fs); }
+    wglMakeCurrent(0, 0); wglDeleteContext(hglrc);
+    return 0;
+  }
   mem_set_i64(sbox, 0, gl_vertex_shader_src());
   dll_call4(p_ss, vs, 1, sbox, 0);
   dll_call1(p_cm, vs);
+  let mut ok_vs = 1;
+  if p_gs != 0 {
+    ffi_zero(st_box, 16);
+    dll_call3(p_gs, vs, 0x8B81, st_box); // GL_COMPILE_STATUS
+    ok_vs = ffi_get_i32(st_box, 0);
+  }
   mem_set_i64(sbox, 0, gl_fragment_shader_src());
   dll_call4(p_ss, fs, 1, sbox, 0);
   dll_call1(p_cm, fs);
+  let mut ok_fs = 1;
+  if p_gs != 0 {
+    ffi_zero(st_box, 16);
+    dll_call3(p_gs, fs, 0x8B81, st_box);
+    ok_fs = ffi_get_i32(st_box, 0);
+  }
   mem_free(sbox);
+
+  if ok_vs == 0 || ok_fs == 0 {
+    mem_free(st_box);
+    if p_ds != 0 { dll_call1(p_ds, vs); dll_call1(p_ds, fs); }
+    wglMakeCurrent(0, 0); wglDeleteContext(hglrc);
+    return 0;
+  }
 
   let prog = dll_call0(p_cp);
   dll_call2(p_as, prog, vs);
   dll_call2(p_as, prog, fs);
   dll_call1(p_lp, prog);
+  if p_ds != 0 { dll_call1(p_ds, vs); dll_call1(p_ds, fs); }
+  let mut ok_lp = 1;
+  if p_gp != 0 {
+    ffi_zero(st_box, 16);
+    dll_call3(p_gp, prog, 0x8B82, st_box); // GL_LINK_STATUS
+    ok_lp = ffi_get_i32(st_box, 0);
+  }
+  mem_free(st_box);
+  if ok_lp == 0 {
+    if p_dp != 0 && prog != 0 { dll_call1(p_dp, prog); }
+    wglMakeCurrent(0, 0); wglDeleteContext(hglrc);
+    return 0;
+  }
 
   let id_box = mem_alloc(16);
+  if id_box == 0 {
+    if p_dp != 0 && prog != 0 { dll_call1(p_dp, prog); }
+    wglMakeCurrent(0, 0); wglDeleteContext(hglrc);
+    return 0;
+  }
   ffi_zero(id_box, 16);
   dll_call2(p_gv, 1, id_box);
   let vao = ffi_get_u32(id_box, 0);
@@ -152,6 +202,8 @@ fn gl_try_init_win32(r: i64, win: i64) -> i64 effects { ffi, mem } {
   mem_set_i64(r, 3, tex);
   mem_set_i64(r, 4, prog);
   mem_set_i64(r, 5, vao);
+  mem_set_i64(r, 12, p_dp);
+  mem_set_i64(r, 13, p_dv);
   mem_set_i64(r, 14, p_up);
   return 1;
 }
@@ -191,12 +243,23 @@ fn gl_free_win32(r: i64) -> i64 effects { ffi, mem } {
   let hglrc = mem_get_i64(r, 2);
   if hglrc != 0 {
     let tex = mem_get_i64(r, 3);
-    if tex != 0 {
-      let id_box = mem_alloc(8);
-      ffi_put_u32(id_box, 0, tex);
-      glDeleteTextures(1, id_box);
+    let prog = mem_get_i64(r, 4);
+    let vao = mem_get_i64(r, 5);
+    let p_dp = mem_get_i64(r, 12);
+    let p_dv = mem_get_i64(r, 13);
+    let id_box = mem_alloc(8);
+    if id_box != 0 {
+      if tex != 0 {
+        ffi_put_u32(id_box, 0, tex);
+        glDeleteTextures(1, id_box);
+      }
+      if vao != 0 && p_dv != 0 {
+        ffi_put_u32(id_box, 0, vao);
+        dll_call2(p_dv, 1, id_box);
+      }
       mem_free(id_box);
     }
+    if prog != 0 && p_dp != 0 { dll_call1(p_dp, prog); }
     wglMakeCurrent(0, 0);
     wglDeleteContext(hglrc);
   }

@@ -161,14 +161,9 @@ fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-extern "C" from "libc.so.6" {
-  fn ft_posix_dlopen(name: i64, flags: i32) -> i64 as "dlopen";
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
   if use_os_font == 0 { return 0; }
-  let hft = ft_posix_dlopen("libfreetype.so.6", 1);
+  let hft = ffi_open_cached("libfreetype.so.6");
   if hft == 0 { return 0; }
   let f_init = dll_sym(hft, "FT_Init_FreeType");
   let f_face = dll_sym(hft, "FT_New_Face");
@@ -198,11 +193,13 @@ fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
 #[cfg(target_os = "macos")]
 fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { ffi, mem } {
   if use_os_font == 0 { return 0; }
-  let hct = dll_open("/System/Library/Frameworks/CoreText.framework/CoreText");
-  let hcg = dll_open("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
-  if hct != 0 && hcg != 0 {
+  let hct = ffi_open_cached("/System/Library/Frameworks/CoreText.framework/CoreText");
+  let hcg = ffi_open_cached("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
+  let hcf = ffi_open_cached("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+  if hct != 0 && hcg != 0 && hcf != 0 {
     mem_set_i64(fa, 8, hct);
     mem_set_i64(fa, 9, hcg);
+    mem_set_i64(fa, 11, hcf);
   }
   return 0;
 }
@@ -216,6 +213,8 @@ fn os_font_init_dc(fa: i64, use_os_font: i64) -> i64 effects { pure } {
 fn os_font_free_dc(fa: i64) -> i64 effects { ffi, mem } {
   let hf = mem_get_i64(fa, 9);
   let hdc = mem_get_i64(fa, 8);
+  let orig = mem_get_i64(fa, 12);
+  if hdc != 0 && orig != 0 { SelectObject(hdc, orig); }
   if hf != 0 { DeleteObject(hf); }
   if hdc != 0 { DeleteDC(hdc); }
   return 0;
@@ -235,13 +234,25 @@ fn os_font_free_dc(fa: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+fn os_font_free_dc(fa: i64) -> i64 effects { ffi, mem } {
+  let hcf = mem_get_i64(fa, 11);
+  let ct_font = mem_get_i64(fa, 14);
+  if hcf != 0 && ct_font != 0 {
+    let f_rel = dll_sym(hcf, "CFRelease");
+    if f_rel != 0 { dll_call1(f_rel, ct_font); }
+    mem_set_i64(fa, 14, 0);
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 fn os_font_free_dc(fa: i64) -> i64 effects { pure } {
   return 0;
 }
 
 pub fn ui_font_atlas_new(use_os_font: i64) -> i64 effects { ffi, mem } {
-  let fa = mem_alloc(96);
+  let fa = mem_alloc(128);
   if fa == 0 { return 0; }
   let px = mem_alloc(1048576); // 1024 x 1024 8-bit 알파 아틀라스
   let ents = mem_alloc(2048 * 8 * 8); // 2048 슬롯 해시 테이블
@@ -251,6 +262,7 @@ pub fn ui_font_atlas_new(use_os_font: i64) -> i64 effects { ffi, mem } {
     mem_free(fa);
     return 0;
   }
+  ffi_zero(fa, 128);
   ffi_zero(px, 1048576);
   ffi_zero(ents, 2048 * 8 * 8);
   mem_set_i64(fa, 0, px);
@@ -261,10 +273,6 @@ pub fn ui_font_atlas_new(use_os_font: i64) -> i64 effects { ffi, mem } {
   mem_set_i64(fa, 5, 0);
   mem_set_i64(fa, 6, ents);
   mem_set_i64(fa, 7, use_os_font);
-  mem_set_i64(fa, 8, 0);
-  mem_set_i64(fa, 9, 0);
-  mem_set_i64(fa, 10, 0);
-  mem_set_i64(fa, 11, 0);
   os_font_init_dc(fa, use_os_font);
   return fa;
 }
@@ -294,6 +302,7 @@ fn atlas_pack_rect(fa: i64, gw: i64, gh: i64, out_xy: i64) -> i64 effects { mem 
     // 아틀라스 가득 참 -> 안전 리셋
     ffi_zero(mem_get_i64(fa, 0), aw * ah);
     ffi_zero(mem_get_i64(fa, 6), 2048 * 8 * 8);
+    mem_set_i64(fa, 13, 0);
     sx = 2; sy = 2; sh = 0;
   }
   mem_set_i64(out_xy, 0, sx);
@@ -330,7 +339,8 @@ fn gdi_ensure_font(fa: i64, font_size: i64, bold: i64) -> i64 effects { ffi, mem
   let hfont = CreateFontIndirectA(lf);
   mem_free(lf);
   if hfont == 0 { return 0; }
-  let _old = SelectObject(hdc, hfont);
+  let old_hf = SelectObject(hdc, hfont);
+  if mem_get_i64(fa, 12) == 0 && old_hf != 0 { mem_set_i64(fa, 12, old_hf); }
   let prev = mem_get_i64(fa, 9);
   if prev != 0 { DeleteObject(prev); }
   mem_set_i64(fa, 9, hfont);
@@ -418,17 +428,29 @@ fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) ->
   if hft == 0 || face == 0 { return 0; }
   let f_sz = dll_sym(hft, "FT_Set_Pixel_Sizes");
   let f_lc = dll_sym(hft, "FT_Load_Char");
+  let f_emb = dll_sym(hft, "FT_GlyphSlot_Embolden");
+  let f_ren = dll_sym(hft, "FT_Render_Glyph");
   if f_sz == 0 || f_lc == 0 { return 0; }
   if mem_get_i64(fa, 10) != fsz {
     dll_call3(f_sz, face, 0, fsz);
     mem_set_i64(fa, 10, fsz);
   }
-  // FT_LOAD_RENDER = 4
-  if bit_and(dll_call3(f_lc, face, cp, 4), 0xFFFFFFFF) != 0 { return 0; }
+  let mut synth_bold = 0;
+  if bold != 0 && f_emb != 0 && f_ren != 0 {
+    if bit_and(dll_call3(f_lc, face, cp, 0), 0xFFFFFFFF) != 0 { return 0; }
+    let slot0 = mem_get_i64(face, 19);
+    if slot0 == 0 { return 0; }
+    dll_call1(f_emb, slot0);
+    if bit_and(dll_call2(f_ren, slot0, 0), 0xFFFFFFFF) != 0 { return 0; }
+  } else {
+    // FT_LOAD_RENDER = 4
+    if bit_and(dll_call3(f_lc, face, cp, 4), 0xFFFFFFFF) != 0 { return 0; }
+    if bold != 0 { synth_bold = 1; }
+  }
   // FT_FaceRec.glyph (LP64 offset = 152), FT_GlyphSlotRec: advance.x(+128, 26.6), bitmap(+152: rows,width,pitch,buffer), bitmap_left(+192), bitmap_top(+196)
   let slot = mem_get_i64(face, 19); // 19 * 8 = 152
   if slot == 0 { return 0; }
-  let adv = shr(mem_get_i64(slot, 16), 6); // 128/8=16, 26.6 fixed -> px
+  let adv = shr(mem_get_i64(slot, 16), 6) + synth_bold; // 128/8=16, 26.6 fixed -> px
   let gh = ffi_get_u32(slot, 152);
   let gw = ffi_get_u32(slot, 156);
   let pitch = ffi_get_i32(slot, 160);
@@ -448,9 +470,14 @@ fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) ->
     if p_abs < 0 { p_abs = 0 - p_abs; }
     let mut gy = 0;
     while gy < gh {
+      let src_row = if pitch < 0 { gh - 1 - gy } else { gy };
+      let mut prev_v = 0;
       let mut gx = 0;
       while gx < gw {
-        mem_set_u8(apx, (ay + gy) * aw + (ax + gx), mem_get_u8(gbuf, gy * p_abs + gx));
+        let mut v = mem_get_u8(gbuf, src_row * p_abs + gx);
+        if synth_bold != 0 && prev_v > v { v = prev_v; }
+        prev_v = mem_get_u8(gbuf, src_row * p_abs + gx);
+        mem_set_u8(apx, (ay + gy) * aw + (ax + gx), v);
         gx = gx + 1;
       }
       gy = gy + 1;
@@ -465,10 +492,99 @@ fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) ->
   return 1;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(aot, target_os = "macos"))]
 fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { ffi, mem } {
-  // CoreText / CoreGraphics 동적 프로브 확인 (실기기 래스터화 준비 완료; 미지원 코드포인트는 계층 1 결정적 폴백)
-  if mem_get_i64(fa, 7) == 0 || mem_get_i64(fa, 8) == 0 || mem_get_i64(fa, 9) == 0 { return 0; }
+  if mem_get_i64(fa, 7) == 0 || cp < 32 || cp > 0xFFFF { return 0; }
+  let hct = mem_get_i64(fa, 8);
+  let hcg = mem_get_i64(fa, 9);
+  let hcf = mem_get_i64(fa, 11);
+  if hct == 0 || hcg == 0 || hcf == 0 { return 0; }
+  let f_cfstr = dll_sym(hcf, "CFStringCreateWithCString");
+  let f_cfrel = dll_sym(hcf, "CFRelease");
+  let f_ctnew = dll_sym(hct, "CTFontCreateWithName");
+  let f_ctgl = dll_sym(hct, "CTFontGetGlyphsForCharacters");
+  let f_ctdr = dll_sym(hct, "CTFontDrawGlyphs");
+  let f_cgcs = dll_sym(hcg, "CGColorSpaceCreateDeviceGray");
+  let f_cgbmp = dll_sym(hcg, "CGBitmapContextCreate");
+  let f_cggray = dll_sym(hcg, "CGContextSetGrayFillColor");
+  if f_cfstr == 0 || f_cfrel == 0 || f_ctnew == 0 || f_ctgl == 0 || f_ctdr == 0 || f_cgcs == 0 || f_cgbmp == 0 { return 0; }
+  let fkey = shl(fsz, 1) + bit_and(bold, 1);
+  let mut ct_font = mem_get_i64(fa, 14);
+  if ct_font == 0 || mem_get_i64(fa, 15) != fkey {
+    if ct_font != 0 { dll_call1(f_cfrel, ct_font); }
+    let fname = if bold != 0 { "Helvetica-Bold" } else { "Helvetica" };
+    // kCFStringEncodingUTF8 = 0x08000100
+    let cf_name = dll_call3(f_cfstr, 0, fname, 0x08000100);
+    if cf_name == 0 { return 0; }
+    // AAPCS64: X0=name, X1=matrix(0), D0=size -> dll_call_i2f1
+    ct_font = dll_call_i2f1(f_ctnew, cf_name, 0, f64_from_i64(fsz));
+    dll_call1(f_cfrel, cf_name);
+    if ct_font == 0 { return 0; }
+    mem_set_i64(fa, 14, ct_font);
+    mem_set_i64(fa, 15, fkey);
+  }
+  let u16_b = mem_alloc(8);
+  let gl_b = mem_alloc(8);
+  let pt_b = mem_alloc(16);
+  if u16_b == 0 || gl_b == 0 || pt_b == 0 {
+    if u16_b != 0 { mem_free(u16_b); }
+    if gl_b != 0 { mem_free(gl_b); }
+    if pt_b != 0 { mem_free(pt_b); }
+    return 0;
+  }
+  ffi_put_u16(u16_b, 0, cp);
+  ffi_put_u16(gl_b, 0, 0);
+  let has_gl = bit_and(dll_call4(f_ctgl, ct_font, u16_b, gl_b, 1), 255);
+  mem_free(u16_b);
+  if has_gl == 0 { mem_free(gl_b); mem_free(pt_b); return 0; }
+  let gw = ui_clamp_i64(fsz + 4, 8, 96);
+  let gh = ui_clamp_i64(fsz + 6, 8, 96);
+  let gbuf = mem_alloc(gw * gh);
+  if gbuf == 0 { mem_free(gl_b); mem_free(pt_b); return 0; }
+  ffi_zero(gbuf, gw * gh);
+  let cs = dll_call0(f_cgcs);
+  if cs == 0 { mem_free(gbuf); mem_free(gl_b); mem_free(pt_b); return 0; }
+  let ctx = dll_call7(f_cgbmp, gbuf, gw, gh, 8, gw, cs, 0);
+  dll_call1(f_cfrel, cs);
+  if ctx == 0 { mem_free(gbuf); mem_free(gl_b); mem_free(pt_b); return 0; }
+  if f_cggray != 0 {
+    // CGContextSetGrayFillColor(ctx, 1.0, 1.0) -> 기본 흰색 대신 비트맵 역전/그리기
+    dll_call_i2f1(f_cggray, ctx, 0, 1.0);
+  }
+  mem_set_f64(pt_b, 0, 1.0);
+  mem_set_f64(pt_b, 1, f64_from_i64(gh / 4));
+  dll_call5(f_ctdr, ct_font, gl_b, pt_b, 1, ctx);
+  dll_call1(f_cfrel, ctx);
+  mem_free(gl_b);
+  mem_free(pt_b);
+  let xy = mem_alloc(16);
+  if xy == 0 { mem_free(gbuf); return 0; }
+  atlas_pack_rect(fa, gw, gh, xy);
+  let ax = mem_get_i64(xy, 0);
+  let ay = mem_get_i64(xy, 1);
+  mem_free(xy);
+  let apx = mem_get_i64(fa, 0);
+  let aw = mem_get_i64(fa, 1);
+  let mut gy = 0;
+  while gy < gh {
+    let mut gx = 0;
+    while gx < gw {
+      mem_set_u8(apx, (ay + gy) * aw + (ax + gx), mem_get_u8(gbuf, gy * gw + gx));
+      gx = gx + 1;
+    }
+    gy = gy + 1;
+  }
+  mem_free(gbuf);
+  let adv = if cp >= 0xAC00 && cp <= 0xD7A3 { fsz } else { (fsz * 6) / 10 };
+  mem_set_i64(out_g, 0, ax); mem_set_i64(out_g, 1, ay);
+  mem_set_i64(out_g, 2, gw); mem_set_i64(out_g, 3, gh);
+  mem_set_i64(out_g, 4, 0);  mem_set_i64(out_g, 5, (gh * 3) / 4);
+  mem_set_i64(out_g, 6, adv);
+  return 1;
+}
+
+#[cfg(all(vm, target_os = "macos"))]
+fn os_font_rasterize_glyph(fa: i64, cp: i64, fsz: i64, bold: i64, out_g: i64) -> i64 effects { pure } {
   return 0;
 }
 
@@ -502,6 +618,17 @@ pub fn ui_font_get_glyph(fa: i64, cp: i64, font_size: i64, bold: i64, out_g: i64
     if ek == 0 { break; }
     slot = bit_and(slot + 1, mask);
     probe = probe + 1;
+  }
+
+  // 캐시 포화(적재율 > 75% 또는 프로브 초과) 시 라이브 엔트리 덮어쓰기 대신 클린 리셋
+  if probe >= 32 || mem_get_i64(fa, 13) >= 1536 {
+    ffi_zero(mem_get_i64(fa, 0), mem_get_i64(fa, 1) * mem_get_i64(fa, 2));
+    ffi_zero(ents, 2048 * 8 * 8);
+    mem_set_i64(fa, 3, 2);
+    mem_set_i64(fa, 4, 2);
+    mem_set_i64(fa, 5, 0);
+    mem_set_i64(fa, 13, 0);
+    slot = bit_and(key * 11400714819323198485, mask);
   }
 
   // 캐시 미스 -> OS GDI 한글/유니코드 래스터화 시도
@@ -562,8 +689,15 @@ pub fn ui_font_get_glyph(fa: i64, cp: i64, font_size: i64, bold: i64, out_g: i64
     }
   }
 
-  // 해시 캐시 저장
-  let e = ents + slot * 64;
+  // 해시 캐시 저장 (atlas_pack_rect가 리셋했을 수 있으므로 빈 슬롯 재탐색)
+  let mut wslot = bit_and(key * 11400714819323198485, mask);
+  let mut wp = 0;
+  while wp < 32 && mem_get_i64(ents + wslot * 64, 0) != 0 {
+    wslot = bit_and(wslot + 1, mask);
+    wp = wp + 1;
+  }
+  let e = ents + wslot * 64;
+  if mem_get_i64(e, 0) == 0 { mem_set_i64(fa, 13, mem_get_i64(fa, 13) + 1); }
   mem_set_i64(e, 0, key);
   mem_set_i64(e, 1, ax); mem_set_i64(e, 2, ay);
   mem_set_i64(e, 3, gw); mem_set_i64(e, 4, gh);

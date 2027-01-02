@@ -368,17 +368,43 @@ pub fn ui_css_apply_decl(
     mem_set_i64(st, 39, parse_int_slice(val_buf, vp, vl, 0));
   } else if sl_eq_cstr(prop_buf, pp, pl, "min-height") != 0 {
     mem_set_i64(st, 40, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "max-width") != 0 {
+    mem_set_i64(st, 41, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "max-height") != 0 {
+    mem_set_i64(st, 42, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "opacity") != 0 {
+    mem_set_i64(st, 34, parse_css_alpha_255(val_buf, vp, vl));
   } else if sl_eq_cstr(prop_buf, pp, pl, "flex") != 0 || sl_eq_cstr(prop_buf, pp, pl, "flex-grow") != 0 {
     mem_set_i64(st, 10, parse_int_slice(val_buf, vp, vl, 0) * 1000);
   } else if sl_eq_cstr(prop_buf, pp, pl, "gap") != 0 {
     let g = parse_int_slice(val_buf, vp, vl, 0);
     mem_set_i64(st, 11, g); mem_set_i64(st, 12, g);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "column-gap") != 0 {
+    mem_set_i64(st, 11, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "row-gap") != 0 {
+    mem_set_i64(st, 12, parse_int_slice(val_buf, vp, vl, 0));
   } else if sl_eq_cstr(prop_buf, pp, pl, "padding") != 0 {
     let pv = parse_int_slice(val_buf, vp, vl, 0);
     mem_set_i64(st, 13, pv); mem_set_i64(st, 14, pv); mem_set_i64(st, 15, pv); mem_set_i64(st, 16, pv);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "padding-top") != 0 {
+    mem_set_i64(st, 13, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "padding-right") != 0 {
+    mem_set_i64(st, 14, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "padding-bottom") != 0 {
+    mem_set_i64(st, 15, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "padding-left") != 0 {
+    mem_set_i64(st, 16, parse_int_slice(val_buf, vp, vl, 0));
   } else if sl_eq_cstr(prop_buf, pp, pl, "margin") != 0 {
     let mv = parse_int_slice(val_buf, vp, vl, 0);
     mem_set_i64(st, 17, mv); mem_set_i64(st, 18, mv); mem_set_i64(st, 19, mv); mem_set_i64(st, 20, mv);
+  } else if sl_eq_cstr(prop_buf, pp, pl, "margin-top") != 0 {
+    mem_set_i64(st, 17, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "margin-right") != 0 {
+    mem_set_i64(st, 18, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "margin-bottom") != 0 {
+    mem_set_i64(st, 19, parse_int_slice(val_buf, vp, vl, 0));
+  } else if sl_eq_cstr(prop_buf, pp, pl, "margin-left") != 0 {
+    mem_set_i64(st, 20, parse_int_slice(val_buf, vp, vl, 0));
   } else if sl_eq_cstr(prop_buf, pp, pl, "background") != 0 || sl_eq_cstr(prop_buf, pp, pl, "background-color") != 0 {
     let c = ui_css_parse_color(theme, val_buf, vp, vl);
     if c >= 0 { mem_set_i64(st, 24, c); }
@@ -710,13 +736,34 @@ pub fn ui_stylesheet_parse(ss: i64, theme: i64, css_buf: i64, css_len: i64) -> i
       continue;
     }
     let ss_pos = i;
-    while i < css_len && mem_get_u8(cp, i) != '{' { i = i + 1; }
+    while i < css_len && mem_get_u8(cp, i) != '{' && mem_get_u8(cp, i) != ';' { i = i + 1; }
     if i >= css_len { break; }
+    if mem_get_u8(cp, i) == ';' { i = i + 1; continue; } // @import/@charset 등 스킵
     let mut se_pos = i;
     while se_pos > ss_pos && is_ws(mem_get_u8(cp, se_pos - 1)) != 0 { se_pos = se_pos - 1; }
     i = i + 1; // skip '{'
+    // @media / @supports / @keyframes 등 중첩 브레이스 블록 안전 건너뛰기
+    if ss_pos < se_pos && mem_get_u8(cp, ss_pos) == '@' {
+      let mut depth = 1;
+      while i < css_len && depth > 0 {
+        let ch_b = mem_get_u8(cp, i);
+        if ch_b == '{' { depth = depth + 1; }
+        else if ch_b == '}' { depth = depth - 1; }
+        i = i + 1;
+      }
+      continue;
+    }
     let bs_pos = i;
-    while i < css_len && mem_get_u8(cp, i) != '}' { i = i + 1; }
+    let mut bdepth = 1;
+    while i < css_len && bdepth > 0 {
+      let ch_d = mem_get_u8(cp, i);
+      if ch_d == '{' { bdepth = bdepth + 1; }
+      else if ch_d == '}' {
+        bdepth = bdepth - 1;
+        if bdepth == 0 { break; }
+      }
+      i = i + 1;
+    }
     let be_pos = i;
     if i < css_len { i = i + 1; } // skip '}'
 

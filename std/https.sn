@@ -1,9 +1,14 @@
-// Synapse Lang 표준 라이브러리 — 네이티브 TLS 1.2/1.3 HTTPS 클라이언트 (std/https.sn)
-// Windows 내장 `winhttp.dll` 직결 (외부 OpenSSL DLL 불필요)
-// v1.7.0: 타임아웃(WinHttpSetTimeouts), 커스텀 헤더, HTTP 상태 코드 조회(https_request_ex / https_get_status) 추가
+// Synapse Lang v9.1 표준 라이브러리 — 크로스플랫폼 네이티브 TLS 1.2/1.3 HTTPS 클라이언트 (std/https.sn)
+// - Windows: 내장 `winhttp.dll` 직결 + 정식 UTF-8->UTF-16 + TLS 1.2/1.3 강제 + 읽기 오류 전파
+// - Linux/macOS: `libcurl` + POSIX `fmemopen` 인메모리 0-Shell 직결 (`ffi_open_cached`) + HEAD NOBODY + 쿼리 '&' 지원
+// - static/WASM 환경: 안전한 -2 폴백 (링커 오류 0)
 
+use std.ffi;
+
+#[cfg(target_os = "windows")]
 extern "C" from "winhttp.dll" {
   pub fn wh_open(agent_w: i64, access: i32, proxy_w: i64, bypass_w: i64, flags: i32) -> i64 as "WinHttpOpen";
+  pub fn wh_set_option(handle: i64, opt: i32, buf: i64, len: i32) -> i32 as "WinHttpSetOption";
   pub fn wh_set_timeouts(handle: i64, resolve_ms: i32, connect_ms: i32, send_ms: i32, recv_ms: i32) -> i32 as "WinHttpSetTimeouts";
   pub fn wh_connect(h_sess: i64, host_w: i64, port: i32, reserved: i32) -> i64 as "WinHttpConnect";
   pub fn wh_open_req(h_conn: i64, verb_w: i64, path_w: i64, ver_w: i64, ref_w: i64, acc_w: i64, flags: i32) -> i64 as "WinHttpOpenRequest";
@@ -14,38 +19,35 @@ extern "C" from "winhttp.dll" {
   pub fn wh_close(handle: i64) -> i32 as "WinHttpCloseHandle";
 }
 
-// ASCII C 문자열을 WinHTTP용 UTF-16LE 버퍼로 변환
-pub fn https_to_utf16(ascii_ptr: i64) -> i64 effects { mem } {
-  if ascii_ptr == 0 { return 0; }
-  let mut n = 0;
-  while mem_get_u8(ascii_ptr, n) != 0 { n = n + 1; }
-  let w = mem_alloc((n + 1) * 2);
-  if w == 0 { return 0; }
-  let mut i = 0;
-  while i < n {
-    mem_set_u8(w, i * 2, mem_get_u8(ascii_ptr, i));
-    mem_set_u8(w, i * 2 + 1, 0);
-    i = i + 1;
-  }
-  mem_set_u8(w, n * 2, 0);
-  mem_set_u8(w, n * 2 + 1, 0);
-  return w;
+// UTF-8 C 문자열을 WinHTTP용 UTF-16LE 버퍼로 정식 변환 (비-ASCII / 한글 / 대리쌍 무손실)
+pub fn https_to_utf16(utf8_ptr: i64) -> i64 effects { mem } {
+  return ffi_utf8_to_utf16_alloc(utf8_ptr);
 }
 
-// 확장 HTTPS 요청 (커스텀 헤더 + 타임아웃 + HTTP 상태 코드 출력)
+#[cfg(target_os = "windows")]
+pub fn https_available() -> i64 effects { ffi, mem } {
+  if ffi_open_cached("winhttp.dll") != 0 { return 1; }
+  return 0;
+}
+
+// 확장 HTTPS 요청 (커스텀 헤더 + 타임아웃 + TLS 1.2/1.3 강제 + HTTP 상태 코드 출력 + 읽기 오류 전파)
+#[cfg(target_os = "windows")]
 pub fn https_request_ex(method_ascii: i64, host_ascii: i64, port: i64, path_ascii: i64, headers_ascii: i64, body_ptr: i64, body_len: i64, timeout_ms: i64, out_status_ptr: i64, out_buf: i64, max_bytes: i64) -> i64 effects { ffi, mem } {
   if method_ascii == 0 || host_ascii == 0 || path_ascii == 0 || out_buf == 0 || max_bytes < 2 || port < 1 || port > 65535 {
     return -10;
   }
   if out_status_ptr != 0 { mem_set_i64(out_status_ptr, 0, 0); }
-  let w_agent = https_to_utf16("SynapseLang/1.7");
+  let w_agent = https_to_utf16("SynapseLang/9.1");
   let w_host = https_to_utf16(host_ascii);
   let w_verb = https_to_utf16(method_ascii);
   let w_path = https_to_utf16(path_ascii);
   let mut w_hdrs = 0;
   if headers_ascii != 0 { w_hdrs = https_to_utf16(headers_ascii); }
   if w_agent == 0 || w_host == 0 || w_verb == 0 || w_path == 0 {
-    mem_free(w_agent); mem_free(w_host); mem_free(w_verb); mem_free(w_path);
+    if w_agent != 0 { mem_free(w_agent); }
+    if w_host != 0 { mem_free(w_host); }
+    if w_verb != 0 { mem_free(w_verb); }
+    if w_path != 0 { mem_free(w_path); }
     if w_hdrs != 0 { mem_free(w_hdrs); }
     return -11;
   }
@@ -60,6 +62,16 @@ pub fn https_request_ex(method_ascii: i64, host_ascii: i64, port: i64, path_asci
   if h_sess == 0 {
     rc = -1;
   } else {
+    // TLS 1.2 / 1.3 강제 (WINHTTP_OPTION_SECURE_PROTOCOLS=84, TLS1_2=0x0800 | TLS1_3=0x2000)
+    let opt_box = mem_alloc(8);
+    if opt_box != 0 {
+      mem_set_i64(opt_box, 0, 0x2800);
+      if wh_set_option(h_sess, 84, opt_box, 4) == 0 {
+        mem_set_i64(opt_box, 0, 0x0800);
+        wh_set_option(h_sess, 84, opt_box, 4);
+      }
+      mem_free(opt_box);
+    }
     wh_set_timeouts(h_sess, 10000, 10000, tms, tms);
     h_conn = wh_connect(h_sess, w_host, port, 0);
     if h_conn == 0 {
@@ -101,17 +113,24 @@ pub fn https_request_ex(method_ascii: i64, host_ascii: i64, port: i64, path_asci
             let cap = max_bytes - 1;
             let mut total = 0;
             let mut more = 1;
+            let mut read_err = 0;
             while more != 0 && total < cap {
               mem_set_i64(rbox, 0, 0);
               let ok = wh_read_data(h_req, out_buf + total, cap - total, rbox);
-              let got = mem_get_i64(rbox, 0);
-              if ok == 0 || got <= 0 { more = 0; }
-              else if total + got > cap { total = cap; more = 0; }
-              else { total = total + got; }
+              if ok == 0 {
+                read_err = 1;
+                more = 0;
+              } else {
+                let got = bit_and(mem_get_i64(rbox, 0), 0xFFFFFFFF);
+                if got <= 0 { more = 0; }
+                else if total + got > cap { total = cap; more = 0; }
+                else { total = total + got; }
+              }
             }
             mem_set_u8(out_buf, total, 0);
             mem_free(rbox);
-            rc = total;
+            if read_err != 0 { rc = -7; }
+            else { rc = total; }
           }
         }
       }
@@ -123,6 +142,257 @@ pub fn https_request_ex(method_ascii: i64, host_ascii: i64, port: i64, path_asci
   mem_free(w_agent); mem_free(w_host); mem_free(w_verb); mem_free(w_path);
   if w_hdrs != 0 { mem_free(w_hdrs); }
   return rc;
+}
+
+// ===================== POSIX(Linux/macOS) libcurl + fmemopen 직결 구현 =====================
+
+#[cfg(not(target_os = "windows"))]
+fn https_is_head_method(m: i64) -> i64 effects { mem } {
+  if m == 0 { return 0; }
+  if mem_get_u8(m, 0) == 'H' && mem_get_u8(m, 1) == 'E' && mem_get_u8(m, 2) == 'A' && mem_get_u8(m, 3) == 'D' && mem_get_u8(m, 4) == 0 {
+    return 1;
+  }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_safe_host_ch(ch: i64) -> i64 effects { pure } {
+  if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') { return 1; }
+  if ch == '.' || ch == '-' || ch == '_' || ch == ':' { return 1; }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_safe_path_ch(ch: i64) -> i64 effects { pure } {
+  if ch <= 32 || ch >= 127 { return 0; }
+  // 0-Shell 인메모리 직결이므로 URL 쿼리 구분자 '&' 허용; 제어문자·따옴표·역슬래시·셸 치환문자 차단
+  if ch == 39 || ch == '"' || ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '<' || ch == '>' || ch == '\\' || ch == '[' || ch == ']' || ch == '{' || ch == '}' { return 0; }
+  return 1;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_safe_method(m: i64) -> i64 effects { mem } {
+  if m == 0 { return 0; }
+  let mut i = 0;
+  while mem_get_u8(m, i) != 0 {
+    let ch = mem_get_u8(m, i);
+    if !(ch >= 'A' && ch <= 'Z') { return 0; }
+    i = i + 1;
+    if i > 12 { return 0; }
+  }
+  if i == 0 { return 0; }
+  return 1;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_build_url(host: i64, port: i64, path: i64, out_url: i64, cap: i64) -> i64 effects { mem } {
+  if host == 0 || out_url == 0 || cap < 16 || port < 0 || port > 65535 { return -1; }
+  let mut p = 0;
+  let pref = "https://";
+  let mut i = 0;
+  while mem_get_u8(pref, i) != 0 {
+    if p + 1 >= cap { return -1; }
+    mem_set_u8(out_url, p, mem_get_u8(pref, i)); p = p + 1; i = i + 1;
+  }
+  i = 0;
+  let mut hlen = 0;
+  while mem_get_u8(host, i) != 0 {
+    if p + 1 >= cap { return -1; }
+    let ch = mem_get_u8(host, i);
+    if https_p_safe_host_ch(ch) == 0 { return -1; }
+    mem_set_u8(out_url, p, ch); p = p + 1; i = i + 1; hlen = hlen + 1;
+  }
+  if hlen == 0 { return -1; }
+  if port > 0 && port != 443 {
+    if p + 1 >= cap { return -1; }
+    mem_set_u8(out_url, p, ':'); p = p + 1;
+    let tmp = mem_alloc(24);
+    if tmp == 0 { return -1; }
+    let mut k = 0; let mut v = port;
+    while v > 0 && k < 16 { mem_set_u8(tmp, k, '0' + (v % 10)); v = v / 10; k = k + 1; }
+    while k > 0 {
+      if p + 1 >= cap { mem_free(tmp); return -1; }
+      k = k - 1; mem_set_u8(out_url, p, mem_get_u8(tmp, k)); p = p + 1;
+    }
+    mem_free(tmp);
+  }
+  if path != 0 && mem_get_u8(path, 0) != '/' {
+    if p + 1 >= cap { return -1; }
+    mem_set_u8(out_url, p, '/'); p = p + 1;
+  }
+  if path != 0 {
+    i = 0;
+    while mem_get_u8(path, i) != 0 {
+      if p + 1 >= cap { return -1; }
+      let ch = mem_get_u8(path, i);
+      if https_p_safe_path_ch(ch) == 0 { return -1; }
+      mem_set_u8(out_url, p, ch); p = p + 1; i = i + 1;
+    }
+  }
+  mem_set_u8(out_url, p, 0);
+  return p;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_curl_lib() -> i64 effects { ffi, mem } {
+  let mut h = ffi_open_cached("libcurl.so.4");
+  if h == 0 { h = ffi_open_cached("/usr/lib/libcurl.4.dylib"); }
+  if h == 0 { h = ffi_open_cached("libcurl.4.dylib"); }
+  if h == 0 { h = ffi_open_cached("libcurl.so"); }
+  return h;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_libc() -> i64 effects { ffi, mem } {
+  let mut h = ffi_open_cached("libc.so.6");
+  if h == 0 { h = ffi_open_cached("/usr/lib/libSystem.B.dylib"); }
+  if h == 0 { h = ffi_open_cached("libc.so"); }
+  return h;
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn https_available() -> i64 effects { ffi, mem } {
+  let hc = https_p_curl_lib();
+  if hc == 0 { return 0; }
+  let hl = https_p_libc();
+  if hl == 0 { return 0; }
+  if dll_sym(hc, "curl_easy_init") != 0 && dll_sym(hc, "curl_easy_setopt") != 0
+    && dll_sym(hc, "curl_easy_perform") != 0 && dll_sym(hc, "curl_easy_cleanup") != 0
+    && dll_sym(hl, "fmemopen") != 0 && dll_sym(hl, "ftell") != 0 && dll_sym(hl, "fclose") != 0
+  {
+    return 1;
+  }
+  return 0;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn https_p_build_slist(f_append: i64, headers_ascii: i64) -> i64 effects { ffi, mem } {
+  if f_append == 0 || headers_ascii == 0 { return 0; }
+  let line_buf = mem_alloc(1024);
+  if line_buf == 0 { return 0; }
+  let mut slist = 0;
+  let mut i = 0;
+  while mem_get_u8(headers_ascii, i) != 0 {
+    let mut lp = 0;
+    let mut bad = 0;
+    while mem_get_u8(headers_ascii, i) != 0 && mem_get_u8(headers_ascii, i) != '\n' {
+      let ch = mem_get_u8(headers_ascii, i);
+      if ch != '\r' {
+        if ch < 32 || ch >= 127 { bad = 1; }
+        else if lp < 1020 { mem_set_u8(line_buf, lp, ch); lp = lp + 1; }
+      }
+      i = i + 1;
+    }
+    if mem_get_u8(headers_ascii, i) == '\n' { i = i + 1; }
+    if lp > 0 && bad == 0 {
+      mem_set_u8(line_buf, lp, 0);
+      slist = dll_call2(f_append, slist, line_buf);
+    }
+  }
+  mem_free(line_buf);
+  return slist;
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn https_request_ex(method_ascii: i64, host_ascii: i64, port: i64, path_ascii: i64, headers_ascii: i64, body_ptr: i64, body_len: i64, timeout_ms: i64, out_status_ptr: i64, out_buf: i64, max_bytes: i64) -> i64 effects { ffi, mem } {
+  if method_ascii == 0 || host_ascii == 0 || out_buf == 0 || max_bytes < 2 || port < 0 || port > 65535 {
+    return -10;
+  }
+  if https_p_safe_method(method_ascii) == 0 { return -10; }
+  if out_status_ptr != 0 { mem_set_i64(out_status_ptr, 0, 0); }
+
+  let url = mem_alloc(2048);
+  if url == 0 { return -11; }
+  let ulen = https_p_build_url(host_ascii, port, path_ascii, url, 2040);
+  if ulen <= 8 { mem_free(url); return -1; }
+
+  let hc = https_p_curl_lib();
+  let hl = https_p_libc();
+  if hc == 0 || hl == 0 { mem_free(url); return -2; }
+
+  let f_init = dll_sym(hc, "curl_easy_init");
+  let f_setopt = dll_sym(hc, "curl_easy_setopt");
+  let f_perf = dll_sym(hc, "curl_easy_perform");
+  let f_getinfo = dll_sym(hc, "curl_easy_getinfo");
+  let f_clean = dll_sym(hc, "curl_easy_cleanup");
+  let f_slist_add = dll_sym(hc, "curl_slist_append");
+  let f_slist_free = dll_sym(hc, "curl_slist_free_all");
+  let f_fmem = dll_sym(hl, "fmemopen");
+  let f_fflush = dll_sym(hl, "fflush");
+  let f_ftell = dll_sym(hl, "ftell");
+  let f_fclose = dll_sym(hl, "fclose");
+  if f_init == 0 || f_setopt == 0 || f_perf == 0 || f_clean == 0 || f_fmem == 0 || f_ftell == 0 || f_fclose == 0 {
+    mem_free(url);
+    return -2;
+  }
+
+  let curl = dll_call0(f_init);
+  if curl == 0 { mem_free(url); return -3; }
+
+  let fp = dll_call3(f_fmem, out_buf, max_bytes - 1, "wb");
+  if fp == 0 {
+    dll_call1(f_clean, curl);
+    mem_free(url);
+    return -4;
+  }
+
+  let mut tms = timeout_ms;
+  if tms <= 0 { tms = 30000; }
+  if tms > 300000 { tms = 300000; }
+
+  dll_call3(f_setopt, curl, 10002, url);
+  dll_call3(f_setopt, curl, 10001, fp);
+  dll_call3(f_setopt, curl, 10018, "SynapseLang/9.1");
+  if https_is_head_method(method_ascii) != 0 {
+    dll_call3(f_setopt, curl, 44, 1); // CURLOPT_NOBODY
+  } else {
+    dll_call3(f_setopt, curl, 10036, method_ascii); // CURLOPT_CUSTOMREQUEST
+  }
+  dll_call3(f_setopt, curl, 32, 6);    // CURLOPT_SSLVERSION = TLSv1_2
+  dll_call3(f_setopt, curl, 64, 1);    // CURLOPT_SSL_VERIFYPEER
+  dll_call3(f_setopt, curl, 81, 2);    // CURLOPT_SSL_VERIFYHOST
+  dll_call3(f_setopt, curl, 181, 2);   // CURLOPT_PROTOCOLS = HTTPS
+  dll_call3(f_setopt, curl, 182, 2);   // CURLOPT_REDIR_PROTOCOLS = HTTPS
+  dll_call3(f_setopt, curl, 52, 1);    // CURLOPT_FOLLOWLOCATION
+  dll_call3(f_setopt, curl, 68, 5);    // CURLOPT_MAXREDIRS
+  dll_call3(f_setopt, curl, 99, 1);    // CURLOPT_NOSIGNAL
+  dll_call3(f_setopt, curl, 155, tms); // CURLOPT_TIMEOUT_MS
+  dll_call3(f_setopt, curl, 156, 10000);
+
+  let mut slist = 0;
+  if headers_ascii != 0 && f_slist_add != 0 {
+    slist = https_p_build_slist(f_slist_add, headers_ascii);
+    if slist != 0 { dll_call3(f_setopt, curl, 10023, slist); }
+  }
+  if body_ptr != 0 && body_len > 0 {
+    dll_call3(f_setopt, curl, 10015, body_ptr);
+    dll_call3(f_setopt, curl, 60, body_len);
+  }
+
+  let perf_rc = bit_and(dll_call1(f_perf, curl), 0xFFFFFFFF);
+  if f_fflush != 0 { dll_call1(f_fflush, fp); }
+  let mut got = dll_call1(f_ftell, fp);
+  dll_call1(f_fclose, fp);
+
+  if out_status_ptr != 0 && f_getinfo != 0 {
+    let sbox = mem_alloc(8);
+    if sbox != 0 {
+      mem_set_i64(sbox, 0, 0);
+      dll_call3(f_getinfo, curl, 2097154, sbox);
+      mem_set_i64(out_status_ptr, 0, mem_get_i64(sbox, 0));
+      mem_free(sbox);
+    }
+  }
+
+  if slist != 0 && f_slist_free != 0 { dll_call1(f_slist_free, slist); }
+  dll_call1(f_clean, curl);
+  mem_free(url);
+
+  if perf_rc != 0 { return -5; }
+  if got < 0 { return -6; }
+  if got >= max_bytes { got = max_bytes - 1; }
+  mem_set_u8(out_buf, got, 0);
+  return got;
 }
 
 // 범용 HTTPS 요청 (기존 호환 래퍼)

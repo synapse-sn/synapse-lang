@@ -3,6 +3,8 @@
 // - 0-Shell 실행: Linux `fork`+`execve` 직접 argv 전달, Windows `CreateProcessW(CREATE_SUSPENDED)`+Job Object 원자적 할당
 // - Fail-Closed 원칙: `--strict-isolate` 요청 시 커널 격리가 거부되면 무음 폴백 없이 즉시 비정상 종료 코드 반환
 
+use std.ffi;
+
 // ===================== Linux 커널 격리 상수 =====================
 const BOX_CLONE_NEWNS: i64 = 131072;       // 0x00020000
 const BOX_CLONE_NEWUTS: i64 = 67108864;    // 0x04000000
@@ -25,30 +27,78 @@ const BOX_WNOHANG: i64 = 1;
 const BOX_SIGKILL: i64 = 9;
 const BOX_O_WRONLY: i64 = 1;
 
-// ===================== Linux x86-64 Seccomp-BPF 상수 =====================
+// ===================== Linux x86-64 / ARM64 Seccomp-BPF 상수 =====================
 const BOX_BPF_LD_W_ABS: i64 = 32;          // 0x20
 const BOX_BPF_JMP_JEQ_K: i64 = 21;         // 0x15
 const BOX_BPF_RET_K: i64 = 6;              // 0x06
-const BOX_AUDIT_ARCH_X86_64: i64 = 3221225534; // 0xC000003E
+const BOX_AUDIT_ARCH_X86_64: i64 = 3221225534;   // 0xC000003E
+const BOX_AUDIT_ARCH_AARCH64: i64 = 3221225655;  // 0xC00000B7
 const BOX_SECCOMP_RET_KILL: i64 = 0;
-const BOX_SECCOMP_RET_EPERM: i64 = 327681;     // 0x00050001 (SECCOMP_RET_ERRNO | EPERM)
-const BOX_SECCOMP_RET_ALLOW: i64 = 2147418112; // 0x7FFF0000
+const BOX_SECCOMP_RET_EPERM: i64 = 327681;       // 0x00050001 (SECCOMP_RET_ERRNO | EPERM)
+const BOX_SECCOMP_RET_ALLOW: i64 = 2147418112;   // 0x7FFF0000
 
-// 차단 대상 고위험 Linux x86-64 시스콜 번호
-const BOX_SYS_SOCKET: i64 = 41;
-const BOX_SYS_CONNECT: i64 = 42;
-const BOX_SYS_PTRACE: i64 = 101;
-const BOX_SYS_MOUNT: i64 = 165;
-const BOX_SYS_UMOUNT2: i64 = 166;
-const BOX_SYS_REBOOT: i64 = 169;
-const BOX_SYS_INIT_MODULE: i64 = 175;
-const BOX_SYS_KEXEC_LOAD: i64 = 246;
-const BOX_SYS_KEYCTL: i64 = 250;
-const BOX_SYS_SETNS: i64 = 308;
-const BOX_SYS_FINIT_MODULE: i64 = 313;
-const BOX_SYS_BPF: i64 = 321;
-const BOX_SYS_USERFAULTFD: i64 = 323;
-const BOX_SYS_IO_URING_SETUP: i64 = 425;
+#[cfg(target_arch = "aarch64")]
+fn box_target_audit_arch() -> i64 effects { pure } { return BOX_AUDIT_ARCH_AARCH64; }
+
+#[cfg(not(target_arch = "aarch64"))]
+fn box_target_audit_arch() -> i64 effects { pure } { return BOX_AUDIT_ARCH_X86_64; }
+
+// 아키텍처별 차단 대상 고위험 Linux 시스콜 테이블 작성 (반환: 등록 개수)
+#[cfg(target_arch = "aarch64")]
+fn box_fill_deny_syscalls(deny: i64, no_net: i64) -> i64 effects { mem } {
+  mem_set_i64(deny, 0, 117);  // ptrace
+  mem_set_i64(deny, 1, 40);   // mount
+  mem_set_i64(deny, 2, 39);   // umount2
+  mem_set_i64(deny, 3, 142);  // reboot
+  mem_set_i64(deny, 4, 105);  // init_module
+  mem_set_i64(deny, 5, 106);  // delete_module
+  mem_set_i64(deny, 6, 104);  // kexec_load
+  mem_set_i64(deny, 7, 219);  // keyctl
+  mem_set_i64(deny, 8, 97);   // unshare
+  mem_set_i64(deny, 9, 268);  // setns
+  mem_set_i64(deny, 10, 273); // finit_module
+  mem_set_i64(deny, 11, 280); // bpf
+  mem_set_i64(deny, 12, 282); // userfaultfd
+  mem_set_i64(deny, 13, 51);  // chroot
+  mem_set_i64(deny, 14, 41);  // pivot_root
+  mem_set_i64(deny, 15, 281); // execveat
+  mem_set_i64(deny, 16, 425); // io_uring_setup
+  mem_set_i64(deny, 17, 435); // clone3
+  if no_net != 0 {
+    mem_set_i64(deny, 18, 198); // socket
+    mem_set_i64(deny, 19, 203); // connect
+    return 20;
+  }
+  return 18;
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn box_fill_deny_syscalls(deny: i64, no_net: i64) -> i64 effects { mem } {
+  mem_set_i64(deny, 0, 101);  // ptrace
+  mem_set_i64(deny, 1, 165);  // mount
+  mem_set_i64(deny, 2, 166);  // umount2
+  mem_set_i64(deny, 3, 169);  // reboot
+  mem_set_i64(deny, 4, 175);  // init_module
+  mem_set_i64(deny, 5, 176);  // delete_module
+  mem_set_i64(deny, 6, 246);  // kexec_load
+  mem_set_i64(deny, 7, 250);  // keyctl
+  mem_set_i64(deny, 8, 272);  // unshare
+  mem_set_i64(deny, 9, 308);  // setns
+  mem_set_i64(deny, 10, 313); // finit_module
+  mem_set_i64(deny, 11, 321); // bpf
+  mem_set_i64(deny, 12, 323); // userfaultfd
+  mem_set_i64(deny, 13, 161); // chroot
+  mem_set_i64(deny, 14, 155); // pivot_root
+  mem_set_i64(deny, 15, 322); // execveat
+  mem_set_i64(deny, 16, 425); // io_uring_setup
+  mem_set_i64(deny, 17, 435); // clone3
+  if no_net != 0 {
+    mem_set_i64(deny, 18, 41); // socket
+    mem_set_i64(deny, 19, 42); // connect
+    return 20;
+  }
+  return 18;
+}
 
 // ===================== Windows Job Object 상수 =====================
 const BOX_WIN_JOB_EXT_INFO: i64 = 9;
@@ -117,20 +167,8 @@ fn box_strlen(s: i64) -> i64 effects { mem } {
   return n;
 }
 
-fn box_to_utf16(ascii_ptr: i64) -> i64 effects { mem } {
-  if ascii_ptr == 0 { return 0; }
-  let n = box_strlen(ascii_ptr);
-  let w = mem_alloc((n + 1) * 2);
-  if w == 0 { return 0; }
-  let mut i = 0;
-  while i < n {
-    mem_set_u8(w, i * 2, mem_get_u8(ascii_ptr, i));
-    mem_set_u8(w, i * 2 + 1, 0);
-    i = i + 1;
-  }
-  mem_set_u8(w, n * 2, 0);
-  mem_set_u8(w, n * 2 + 1, 0);
-  return w;
+fn box_to_utf16(utf8_ptr: i64) -> i64 effects { mem } {
+  return ffi_utf8_to_utf16_alloc(utf8_ptr);
 }
 
 fn box_write_u64_dec(buf: i64, pos: i64, v0: i64) -> i64 effects { mem } {
@@ -258,36 +296,22 @@ fn box_bpf_emit(buf: i64, idx: i64, code: i64, jt: i64, jf: i64, k: i64) -> i64 
   return idx + 1;
 }
 
-// x86-64 seccomp-bpf 명령어 배열 생성 (반환값: 생성된 sock_filter 개수, 실패 시 -1)
+// 타깃 아키텍처(x86-64 / ARM64) seccomp-bpf 명령어 배열 생성 (반환값: 생성된 sock_filter 개수, 실패 시 -1)
 pub fn box_seccomp_build_bpf(no_net: i64, out_insns: i64, max_insns: i64) -> i64 effects { mem } {
-  let mut n_deny = 12;
-  if no_net != 0 { n_deny = 14; }
+  let deny = mem_alloc(256);
+  if deny == 0 { return -1; }
+  let n_deny = box_fill_deny_syscalls(deny, no_net);
   let total = 6 + n_deny;
-  if out_insns == 0 || max_insns < total { return -1; }
-
-  let deny = mem_alloc(128);
-  mem_set_i64(deny, 0, BOX_SYS_PTRACE);
-  mem_set_i64(deny, 1, BOX_SYS_MOUNT);
-  mem_set_i64(deny, 2, BOX_SYS_UMOUNT2);
-  mem_set_i64(deny, 3, BOX_SYS_REBOOT);
-  mem_set_i64(deny, 4, BOX_SYS_INIT_MODULE);
-  mem_set_i64(deny, 5, BOX_SYS_KEXEC_LOAD);
-  mem_set_i64(deny, 6, BOX_SYS_KEYCTL);
-  mem_set_i64(deny, 7, BOX_SYS_SETNS);
-  mem_set_i64(deny, 8, BOX_SYS_FINIT_MODULE);
-  mem_set_i64(deny, 9, BOX_SYS_BPF);
-  mem_set_i64(deny, 10, BOX_SYS_USERFAULTFD);
-  mem_set_i64(deny, 11, BOX_SYS_IO_URING_SETUP);
-  if no_net != 0 {
-    mem_set_i64(deny, 12, BOX_SYS_SOCKET);
-    mem_set_i64(deny, 13, BOX_SYS_CONNECT);
+  if out_insns == 0 || max_insns < total {
+    mem_free(deny);
+    return -1;
   }
 
   let mut idx = 0;
   // 0: load seccomp_data.arch (offset 4)
   idx = box_bpf_emit(out_insns, idx, BOX_BPF_LD_W_ABS, 0, 0, 4);
-  // 1: if arch == AUDIT_ARCH_X86_64 -> skip kill (jt=1)
-  idx = box_bpf_emit(out_insns, idx, BOX_BPF_JMP_JEQ_K, 1, 0, BOX_AUDIT_ARCH_X86_64);
+  // 1: if arch == target AUDIT_ARCH -> skip kill (jt=1)
+  idx = box_bpf_emit(out_insns, idx, BOX_BPF_JMP_JEQ_K, 1, 0, box_target_audit_arch());
   // 2: kill wrong arch
   idx = box_bpf_emit(out_insns, idx, BOX_BPF_RET_K, 0, 0, BOX_SECCOMP_RET_KILL);
   // 3: load seccomp_data.nr (offset 0)
@@ -308,11 +332,11 @@ pub fn box_seccomp_build_bpf(no_net: i64, out_insns: i64, max_insns: i64) -> i64
   return idx;
 }
 
-// 생성된 BPF 바이트코드 무결성 정적 검증 (전 OS에서 테스트 가능, 0=정상)
+// 생성된 BPF 바이트코드 무결성 정적 검증 (전 OS·아키텍처 테스트 가능, 0=정상)
 pub fn box_seccomp_verify_bpf(insns: i64, cnt: i64) -> i64 effects { mem } {
   if insns == 0 || cnt < 8 || cnt > 64 { return -1; }
   if box_get_u16(insns, 0) != BOX_BPF_LD_W_ABS || box_get_u32(insns, 4) != 4 { return -2; }
-  if box_get_u16(insns, 8) != BOX_BPF_JMP_JEQ_K || box_get_u32(insns, 12) != BOX_AUDIT_ARCH_X86_64 { return -3; }
+  if box_get_u16(insns, 8) != BOX_BPF_JMP_JEQ_K || box_get_u32(insns, 12) != box_target_audit_arch() { return -3; }
   if box_get_u16(insns, 16) != BOX_BPF_RET_K || box_get_u32(insns, 20) != BOX_SECCOMP_RET_KILL { return -4; }
   if box_get_u16(insns, 24) != BOX_BPF_LD_W_ABS || box_get_u32(insns, 28) != 0 { return -5; }
   let allow_idx = cnt - 2;
@@ -369,7 +393,7 @@ pub fn box_linux_probe(out_caps: i64) -> i64 effects { fs_read, ffi, mem } {
   }
   mem_free(pbuf);
 
-  let hl = dll_open("libc.so.6");
+  let hl = ffi_open_cached("libc.so.6");
   if hl != 0 {
     let f_fork = dll_sym(hl, "fork");
     let f_unshare = dll_sym(hl, "unshare");
@@ -382,13 +406,13 @@ pub fn box_linux_probe(out_caps: i64) -> i64 effects { fs_read, ffi, mem } {
     if f_fork != 0 && f_unshare != 0 && f_prctl != 0 && f_rlim != 0 && f_exec != 0 && f_wait != 0 && f_kill != 0 && f_exit != 0 {
       mem_set_i64(out_caps, 0, 1);
       mem_set_i64(out_caps, 3, 1);
-      if dll_call5(f_prctl, BOX_PR_GET_SECCOMP, 0, 0, 0, 0) >= 0 {
+      if ffi_sext_i32(dll_call5(f_prctl, BOX_PR_GET_SECCOMP, 0, 0, 0, 0)) >= 0 {
         mem_set_i64(out_caps, 2, 1);
       }
       // 실제 unshare(CLONE_NEWUSER) 커널 허용 여부 실측 프로브
-      let pid = dll_call0(f_fork);
+      let pid = ffi_sext_i32(dll_call0(f_fork));
       if pid == 0 {
-        let urc = dll_call1(f_unshare, BOX_CLONE_NEWUSER);
+        let urc = ffi_sext_i32(dll_call1(f_unshare, BOX_CLONE_NEWUSER));
         if urc == 0 { dll_call1(f_exit, 0); }
         dll_call1(f_exit, 1);
       } else if pid > 0 {
@@ -410,7 +434,7 @@ pub fn box_linux_probe(out_caps: i64) -> i64 effects { fs_read, ffi, mem } {
 pub fn box_linux_exec(cfg: i64, exe_path: i64, argv_ptr: i64, envp_ptr: i64, out_status: i64) -> i64 effects { ffi, mem } {
   if out_status != 0 { mem_set_i64(out_status, 0, -1); }
   if box_cfg_validate(cfg) != 0 || exe_path == 0 || argv_ptr == 0 { return BOX_ERR_INVALID_CFG; }
-  let hl = dll_open("libc.so.6");
+  let hl = ffi_open_cached("libc.so.6");
   if hl == 0 { return BOX_ERR_UNSUPPORTED; }
 
   let f_fork = dll_sym(hl, "fork");
@@ -433,10 +457,11 @@ pub fn box_linux_exec(cfg: i64, exe_path: i64, argv_ptr: i64, envp_ptr: i64, out
     return BOX_ERR_UNSUPPORTED;
   }
 
-  let uid = dll_call0(f_uid);
-  let gid = dll_call0(f_gid);
+  let uid = bit_and(dll_call0(f_uid), 0xFFFFFFFF);
+  let gid = bit_and(dll_call0(f_gid), 0xFFFFFFFF);
   let mem_bytes = mem_get_i64(cfg, 0) * 1048576;
   let cpu_sec = mem_get_i64(cfg, 1);
+  let pids = mem_get_i64(cfg, 2);
   let nofile = mem_get_i64(cfg, 3);
   let mut fsize_bytes = mem_get_i64(cfg, 4) * 1048576;
   let no_net = mem_get_i64(cfg, 5);
@@ -466,7 +491,7 @@ pub fn box_linux_exec(cfg: i64, exe_path: i64, argv_ptr: i64, envp_ptr: i64, out
   let map_buf = mem_alloc(64);
   let rl = mem_alloc(16);
 
-  let pid = dll_call0(f_fork);
+  let pid = ffi_sext_i32(dll_call0(f_fork));
   if pid < 0 {
     mem_free(insns); mem_free(fprog); mem_free(empty_env); mem_free(map_buf); mem_free(rl);
     return BOX_ERR_SPAWN;
@@ -476,7 +501,7 @@ pub fn box_linux_exec(cfg: i64, exe_path: i64, argv_ptr: i64, envp_ptr: i64, out
     // === 자식 프로세스: 커널 격리 계층 순차 적용 ===
     let mut ns_flags = BOX_CLONE_NEWUSER + BOX_CLONE_NEWUTS + BOX_CLONE_NEWIPC + BOX_CLONE_NEWNS;
     if no_net != 0 { ns_flags = ns_flags + BOX_CLONE_NEWNET; }
-    let urc = dll_call1(f_unshare, ns_flags);
+    let urc = ffi_sext_i32(dll_call1(f_unshare, ns_flags));
     if urc != 0 {
       if strict != 0 { dll_call1(f_exit, 125); }
     } else if f_open != 0 && f_write != 0 && f_close != 0 {
@@ -495,23 +520,25 @@ pub fn box_linux_exec(cfg: i64, exe_path: i64, argv_ptr: i64, envp_ptr: i64, out
 
     if rootfs != 0 {
       if f_chroot == 0 || f_chdir == 0 { dll_call1(f_exit, 121); }
-      if dll_call1(f_chroot, rootfs) != 0 { dll_call1(f_exit, 121); }
-      if dll_call1(f_chdir, "/") != 0 { dll_call1(f_exit, 121); }
+      if ffi_sext_i32(dll_call1(f_chroot, rootfs)) != 0 { dll_call1(f_exit, 121); }
+      if ffi_sext_i32(dll_call1(f_chdir, "/")) != 0 { dll_call1(f_exit, 121); }
     }
 
-    // setrlimit: CPU / FSIZE / NOFILE / AS
+    // setrlimit: CPU / FSIZE / NPROC(포크폭탄 차단) / NOFILE / AS
     mem_set_i64(rl, 0, cpu_sec); mem_set_i64(rl, 1, cpu_sec);
     dll_call2(f_rlim, BOX_RLIMIT_CPU, rl);
     mem_set_i64(rl, 0, fsize_bytes); mem_set_i64(rl, 1, fsize_bytes);
     dll_call2(f_rlim, BOX_RLIMIT_FSIZE, rl);
+    mem_set_i64(rl, 0, pids); mem_set_i64(rl, 1, pids);
+    dll_call2(f_rlim, BOX_RLIMIT_NPROC, rl);
     mem_set_i64(rl, 0, nofile); mem_set_i64(rl, 1, nofile);
     dll_call2(f_rlim, BOX_RLIMIT_NOFILE, rl);
     mem_set_i64(rl, 0, mem_bytes); mem_set_i64(rl, 1, mem_bytes);
     dll_call2(f_rlim, BOX_RLIMIT_AS, rl);
 
     // NO_NEW_PRIVS + Seccomp-BPF 시스콜 방화벽
-    if dll_call5(f_prctl, BOX_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 { dll_call1(f_exit, 122); }
-    if dll_call5(f_prctl, BOX_PR_SET_SECCOMP, BOX_SECCOMP_MODE_FILTER, fprog, 0, 0) != 0 { dll_call1(f_exit, 123); }
+    if ffi_sext_i32(dll_call5(f_prctl, BOX_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != 0 { dll_call1(f_exit, 122); }
+    if ffi_sext_i32(dll_call5(f_prctl, BOX_PR_SET_SECCOMP, BOX_SECCOMP_MODE_FILTER, fprog, 0, 0)) != 0 { dll_call1(f_exit, 123); }
 
     // 0-Shell 직접 execve
     dll_call3(f_exec, exe_path, argv_ptr, eff_env);
@@ -525,7 +552,7 @@ pub fn box_linux_exec(cfg: i64, exe_path: i64, argv_ptr: i64, envp_ptr: i64, out
   let mut done = 0;
   let mut timed_out = 0;
   while done == 0 {
-    let wrc = dll_call3(f_wait, pid, ws, BOX_WNOHANG);
+    let wrc = ffi_sext_i32(dll_call3(f_wait, pid, ws, BOX_WNOHANG));
     if wrc == pid {
       done = 1;
     } else if wrc < 0 {
@@ -563,7 +590,7 @@ pub fn box_win_probe(out_caps: i64) -> i64 effects { ffi, mem } {
   if out_caps == 0 { return 0; }
   let mut ci = 0;
   while ci < 8 { mem_set_i64(out_caps, ci, 0); ci = ci + 1; }
-  let hk = dll_open("kernel32.dll");
+  let hk = ffi_open_cached("kernel32.dll");
   if hk == 0 { return 0; }
   let f1 = dll_sym(hk, "CreateJobObjectW");
   let f2 = dll_sym(hk, "SetInformationJobObject");
@@ -602,12 +629,13 @@ pub fn box_win_exec(cfg: i64, cmdline_ascii: i64, out_status: i64) -> i64 effect
     return BOX_ERR_STRICT_DENIED;
   }
 
-  let hk = dll_open("kernel32.dll");
+  let hk = ffi_open_cached("kernel32.dll");
   if hk == 0 { return BOX_ERR_UNSUPPORTED; }
   let f_create_job = dll_sym(hk, "CreateJobObjectW");
   let f_set_job = dll_sym(hk, "SetInformationJobObject");
   let f_assign = dll_sym(hk, "AssignProcessToJobObject");
   let f_term = dll_sym(hk, "TerminateJobObject");
+  let f_term_proc = dll_sym(hk, "TerminateProcess");
   let f_create_proc = dll_sym(hk, "CreateProcessW");
   let f_resume = dll_sym(hk, "ResumeThread");
   let f_wait = dll_sym(hk, "WaitForSingleObject");
@@ -632,7 +660,7 @@ pub fn box_win_exec(cfg: i64, cmdline_ascii: i64, out_status: i64) -> i64 effect
   box_put_u32(info, 40, pids);              // ActiveProcessLimit (offset 40)
   mem_set_i64(info, 15, mem_bytes);         // JobMemoryLimit (offset 120 = 15 * 8)
 
-  let ok_job = dll_call4(f_set_job, h_job, BOX_WIN_JOB_EXT_INFO, info, BOX_WIN_JOB_INFO_SZ);
+  let ok_job = bit_and(dll_call4(f_set_job, h_job, BOX_WIN_JOB_EXT_INFO, info, BOX_WIN_JOB_INFO_SZ), 0xFFFFFFFF);
   mem_free(info);
   if ok_job == 0 {
     dll_call1(f_close, h_job);
@@ -642,11 +670,19 @@ pub fn box_win_exec(cfg: i64, cmdline_ascii: i64, out_status: i64) -> i64 effect
   let w_cmd = box_to_utf16(cmdline_ascii);
   let si = mem_alloc(BOX_WIN_STARTUPINFO_SZ);
   let pi = mem_alloc(32);
+  if w_cmd == 0 || si == 0 || pi == 0 {
+    if w_cmd != 0 { mem_free(w_cmd); }
+    if si != 0 { mem_free(si); }
+    if pi != 0 { mem_free(pi); }
+    dll_call1(f_close, h_job);
+    return BOX_ERR_SPAWN;
+  }
   box_zero(si, BOX_WIN_STARTUPINFO_SZ);
   box_zero(pi, 32);
   box_put_u32(si, 0, BOX_WIN_STARTUPINFO_SZ);
 
-  let ok_proc = dll_call10(f_create_proc, 0, w_cmd, 0, 0, 1, BOX_WIN_CREATE_SUSPENDED, 0, 0, si, pi);
+  // bInheritHandles = 0 (부모 파일/소켓 핸들 자식 상속 원천 차단!)
+  let ok_proc = bit_and(dll_call10(f_create_proc, 0, w_cmd, 0, 0, 0, BOX_WIN_CREATE_SUSPENDED, 0, 0, si, pi), 0xFFFFFFFF);
   mem_free(w_cmd);
   mem_free(si);
   if ok_proc == 0 {
@@ -659,8 +695,10 @@ pub fn box_win_exec(cfg: i64, cmdline_ascii: i64, out_status: i64) -> i64 effect
   let h_thr = mem_get_i64(pi, 1);
   mem_free(pi);
 
-  let ok_asg = dll_call2(f_assign, h_job, h_proc);
+  let ok_asg = bit_and(dll_call2(f_assign, h_job, h_proc), 0xFFFFFFFF);
   if ok_asg == 0 {
+    // Assign 실패 시 정지된 자식 프로세스를 즉시 TerminateProcess하여 좀비 누수 원천 차단
+    if f_term_proc != 0 { dll_call2(f_term_proc, h_proc, 1); }
     dll_call2(f_term, h_job, 1);
     dll_call1(f_close, h_thr);
     dll_call1(f_close, h_proc);
@@ -670,7 +708,7 @@ pub fn box_win_exec(cfg: i64, cmdline_ascii: i64, out_status: i64) -> i64 effect
 
   dll_call1(f_resume, h_thr);
   let tms = mem_get_i64(cfg, 9);
-  let wres = dll_call2(f_wait, h_proc, tms);
+  let wres = bit_and(dll_call2(f_wait, h_proc, tms), 0xFFFFFFFF);
   let mut rc = 0;
   if wres == BOX_WIN_WAIT_TIMEOUT {
     dll_call2(f_term, h_job, 124);
@@ -678,10 +716,12 @@ pub fn box_win_exec(cfg: i64, cmdline_ascii: i64, out_status: i64) -> i64 effect
     rc = BOX_ERR_TIMEOUT;
   } else {
     let ebox = mem_alloc(8);
-    mem_set_i64(ebox, 0, 0);
-    dll_call2(f_exit_code, h_proc, ebox);
-    if out_status != 0 { mem_set_i64(out_status, 0, mem_get_i64(ebox, 0)); }
-    mem_free(ebox);
+    if ebox != 0 {
+      mem_set_i64(ebox, 0, 0);
+      dll_call2(f_exit_code, h_proc, ebox);
+      if out_status != 0 { mem_set_i64(out_status, 0, bit_and(mem_get_i64(ebox, 0), 0xFFFFFFFF)); }
+      mem_free(ebox);
+    }
   }
 
   dll_call1(f_close, h_thr);

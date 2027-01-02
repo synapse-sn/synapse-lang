@@ -365,6 +365,37 @@ pub fn cslab_free(s: i64) -> i64 effects { mem } {
   return 0;
 }
 
+// 중첩 자식 섬 재귀 소멸자 실행 (최대 깊이 16 제한으로 스택 안전 + 누수 0B)
+fn island_drop_nested(res: i64, depth: i64) -> i64 effects { mem } {
+  if res == 0 || depth > 16 { return 0; }
+  let cnt = mem_get_i64(res, 10);
+  if cnt > 0 {
+    let arr = mem_get_i64(res, 9);
+    let mut i = cnt - 1;
+    while i >= 0 {
+      let kind = mem_get_i64(arr, i * 2);
+      let child = mem_get_i64(arr, i * 2 + 1);
+      if child != 0 {
+        if kind == island_fin_kind_mem_free() { mem_free(child); }
+        else if kind == island_fin_kind_cslab() { cslab_free(child); }
+        else if kind == island_fin_kind_island() { island_drop_nested(child, depth + 1); }
+      }
+      i = i - 1;
+    }
+    mem_set_i64(res, 10, 0);
+  }
+  let mut cch = mem_get_i64(res, 0);
+  while cch != 0 {
+    let cnxt = mem_get_i64(cch, 0);
+    mem_free(cch);
+    cch = cnxt;
+  }
+  let cfarr = mem_get_i64(res, 9);
+  if cfarr != 0 { mem_free(cfarr); }
+  mem_free(res);
+  return 1;
+}
+
 // Island 내부 등록된 소멸자 LIFO 실행기 (cslab_free 이후 정의)
 fn island_run_finalizers(isl: i64) -> i64 effects { mem } {
   let cnt = mem_get_i64(isl, 10);
@@ -383,16 +414,7 @@ fn island_run_finalizers(isl: i64) -> i64 effects { mem } {
         cslab_free(res);
         ran = ran + 1;
       } else if kind == island_fin_kind_island() {
-        // 중첩 자식 섬 해제 (재귀 방지를 위해 청크 직접 해제)
-        let mut cch = mem_get_i64(res, 0);
-        while cch != 0 {
-          let cnxt = mem_get_i64(cch, 0);
-          mem_free(cch);
-          cch = cnxt;
-        }
-        let cfarr = mem_get_i64(res, 9);
-        if cfarr != 0 { mem_free(cfarr); }
-        mem_free(res);
+        island_drop_nested(res, 0);
         ran = ran + 1;
       }
     }
@@ -630,10 +652,9 @@ pub fn cslab_pin(s: i64, h: i64) -> i64 effects { mem } {
 }
 
 pub fn cslab_unpin(s: i64, h: i64) -> i64 effects { mem } {
-  if s == 0 || h < 0 { return 0; }
-  if cslab_handle_slab(h) != mem_get_i64(s, 29) { return 0; }
+  // 세대(gen)·슬랩ID·생존비트 검증 필수 (Dangling 핸들로 재사용 슬롯의 핀을 해제하는 UAF 차단!)
+  if cslab_get_ptr(s, h) == 0 { return 0; }
   let idx = cslab_handle_idx(h);
-  if idx < 0 || idx >= mem_get_i64(s, 0) { return 0; }
   let pc_arr = mem_get_i64(s, 20);
   let prev = mem_get_i64(pc_arr, idx);
   if prev <= 0 { return 0; }
@@ -1359,6 +1380,22 @@ pub fn gcdom_set_edge(dom: i64, parent_h: i64, field_i64_idx: i64, child_h: i64)
     }
   }
   mem_set_i64(ptr, field_i64_idx, child_h);
+  return 1;
+}
+
+// 이종 도메인 가변 자식 배열(Vec<Gc<T>>) 원소 설정 + SATB/Dijkstra 점진 쓰기 가드
+pub fn gcdom_set_dyn_edge(dom: i64, arr_ptr: i64, elem_idx: i64, child_h: i64) -> i64 effects { mem } {
+  if dom == 0 || arr_ptr == 0 || elem_idx < 0 { return 0; }
+  if mem_get_i64(dom, 7) == 1 {
+    let old_h = mem_get_i64(arr_ptr, elem_idx);
+    if old_h >= 0 && gcdom_mark_handle(dom, old_h) != 0 {
+      mem_set_i64(dom, 12, mem_get_i64(dom, 12) + 1);
+    }
+    if child_h >= 0 && gcdom_mark_handle(dom, child_h) != 0 {
+      mem_set_i64(dom, 12, mem_get_i64(dom, 12) + 1);
+    }
+  }
+  mem_set_i64(arr_ptr, elem_idx, child_h);
   return 1;
 }
 

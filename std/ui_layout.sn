@@ -146,6 +146,40 @@ pub fn ui_layout_node_new(tr: i64) -> i64 effects { mem } {
 pub fn ui_layout_node_free(tr: i64, h: i64) -> i64 effects { mem } {
   let slot = ui_layout_resolve(tr, h);
   if slot < 0 { return 0; }
+  let pr = mem_get_i64(tr, 2);
+  // 1) 부모의 자식 연결 리스트에서 안전 분리 (dangling slot UAF 차단)
+  let ps = p_get(pr, slot, 0);
+  if ps >= 0 {
+    let mut prev = -1;
+    let mut cur = p_get(pr, ps, 1);
+    while cur >= 0 {
+      let nxt = p_get(pr, cur, 3);
+      if cur == slot {
+        if prev < 0 { p_set(pr, ps, 1, nxt); }
+        else { p_set(pr, prev, 3, nxt); }
+        if p_get(pr, ps, 2) == slot { p_set(pr, ps, 2, prev); }
+        let ccnt = p_get(pr, ps, 4);
+        if ccnt > 0 { p_set(pr, ps, 4, ccnt - 1); }
+        p_set(pr, ps, 45, 1);
+        break;
+      }
+      prev = cur;
+      cur = nxt;
+    }
+  }
+  // 2) 직속 자식들의 부모/형제 포인터 분리
+  let mut ch = p_get(pr, slot, 1);
+  while ch >= 0 {
+    let nxt_ch = p_get(pr, ch, 3);
+    p_set(pr, ch, 0, -1);
+    p_set(pr, ch, 3, -1);
+    ch = nxt_ch;
+  }
+  p_set(pr, slot, 0, -1);
+  p_set(pr, slot, 1, -1);
+  p_set(pr, slot, 2, -1);
+  p_set(pr, slot, 3, -1);
+  p_set(pr, slot, 4, 0);
   return slot_pool_free(mem_get_i64(tr, 1), h);
 }
 

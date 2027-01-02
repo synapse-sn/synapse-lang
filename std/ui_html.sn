@@ -87,12 +87,114 @@ fn html_add_node(doc: i64, kind: i64, parent: i64) -> i64 effects { mem } {
   return cnt;
 }
 
+fn h_lower(c: i64) -> i64 effects { pure } {
+  if c >= 'A' && c <= 'Z' { return c + 32; }
+  return c;
+}
+
+fn h_eq_ci(buf: i64, p: i64, l: i64, lit: i64) -> i64 effects { mem } {
+  let mut n = 0;
+  while mem_get_u8(lit, n) != 0 { n = n + 1; }
+  if l != n { return 0; }
+  let mut i = 0;
+  while i < n {
+    if h_lower(mem_get_u8(buf, p + i)) != mem_get_u8(lit, i) { return 0; }
+    i = i + 1;
+  }
+  return 1;
+}
+
 fn is_void_tag(buf: i64, p: i64, l: i64) -> i64 effects { mem } {
-  if l == 5 && mem_get_u8(buf, p) == 'i' && mem_get_u8(buf, p + 1) == 'n' && mem_get_u8(buf, p + 2) == 'p' && mem_get_u8(buf, p + 3) == 'u' && mem_get_u8(buf, p + 4) == 't' { return 1; }
-  if l == 2 && mem_get_u8(buf, p) == 'b' && mem_get_u8(buf, p + 1) == 'r' { return 1; }
-  if l == 2 && mem_get_u8(buf, p) == 'h' && mem_get_u8(buf, p + 1) == 'r' { return 1; }
-  if l == 3 && mem_get_u8(buf, p) == 'i' && mem_get_u8(buf, p + 1) == 'm' && mem_get_u8(buf, p + 2) == 'g' { return 1; }
+  if l < 2 || l > 6 { return 0; }
+  if h_eq_ci(buf, p, l, "br") != 0 || h_eq_ci(buf, p, l, "hr") != 0 { return 1; }
+  if h_eq_ci(buf, p, l, "img") != 0 || h_eq_ci(buf, p, l, "col") != 0 || h_eq_ci(buf, p, l, "wbr") != 0 { return 1; }
+  if h_eq_ci(buf, p, l, "meta") != 0 || h_eq_ci(buf, p, l, "link") != 0 || h_eq_ci(buf, p, l, "area") != 0 || h_eq_ci(buf, p, l, "base") != 0 { return 1; }
+  if h_eq_ci(buf, p, l, "input") != 0 || h_eq_ci(buf, p, l, "embed") != 0 || h_eq_ci(buf, p, l, "param") != 0 || h_eq_ci(buf, p, l, "track") != 0 { return 1; }
+  if h_eq_ci(buf, p, l, "source") != 0 { return 1; }
   return 0;
+}
+
+// HTML 엔티티 디코더 (&amp; &lt; &gt; &quot; &apos; &#39; &#NNN; &#xHHH;) -> UTF-8 출력 바이트 수 반환
+pub fn ui_html_decode_entities(src: i64, pos: i64, len: i64, out: i64, out_cap: i64) -> i64 effects { mem } {
+  if src == 0 || out == 0 || out_cap <= 0 { return 0; }
+  let mut i = 0;
+  let mut op = 0;
+  let lim = out_cap - 1;
+  while i < len && op < lim {
+    let ch = mem_get_u8(src, pos + i);
+    if ch == '&' {
+      let mut semi = -1;
+      let mut j = i + 1;
+      while j < len && j < i + 12 {
+        let cj = mem_get_u8(src, pos + j);
+        if cj == ';' { semi = j; break; }
+        if cj == '&' || cj == '<' || h_ws(cj) != 0 { break; }
+        j = j + 1;
+      }
+      if semi > i + 1 {
+        let ep = pos + i + 1;
+        let el = semi - (i + 1);
+        let mut cp = -1;
+        if h_eq_ci(src, ep, el, "amp") != 0 { cp = '&'; }
+        else if h_eq_ci(src, ep, el, "lt") != 0 { cp = '<'; }
+        else if h_eq_ci(src, ep, el, "gt") != 0 { cp = '>'; }
+        else if h_eq_ci(src, ep, el, "quot") != 0 { cp = '"'; }
+        else if h_eq_ci(src, ep, el, "apos") != 0 { cp = 39; }
+        else if h_eq_ci(src, ep, el, "nbsp") != 0 { cp = 160; }
+        else if el >= 2 && mem_get_u8(src, ep) == '#' {
+          let mut v = 0;
+          let mut ok = 0;
+          if el >= 3 && (mem_get_u8(src, ep + 1) == 'x' || mem_get_u8(src, ep + 1) == 'X') {
+            let mut k = 2;
+            while k < el {
+              let hc = mem_get_u8(src, ep + k);
+              let mut d = -1;
+              if hc >= '0' && hc <= '9' { d = hc - '0'; }
+              else if hc >= 'a' && hc <= 'f' { d = 10 + (hc - 'a'); }
+              else if hc >= 'A' && hc <= 'F' { d = 10 + (hc - 'A'); }
+              if d < 0 { ok = 0; break; }
+              v = v * 16 + d; ok = 1; k = k + 1;
+            }
+          } else {
+            let mut k = 1;
+            while k < el {
+              let dc = mem_get_u8(src, ep + k);
+              if dc < '0' || dc > '9' { ok = 0; break; }
+              v = v * 10 + (dc - '0'); ok = 1; k = k + 1;
+            }
+          }
+          if ok != 0 && v > 0 && v <= 0x10FFFF { cp = v; }
+        }
+        if cp >= 0 {
+          if cp < 128 {
+            mem_set_u8(out, op, cp); op = op + 1;
+          } else if cp < 2048 && op + 1 < lim {
+            mem_set_u8(out, op, 0xC0 + shr(cp, 6));
+            mem_set_u8(out, op + 1, 0x80 + bit_and(cp, 63));
+            op = op + 2;
+          } else if cp < 65536 && op + 2 < lim {
+            mem_set_u8(out, op, 0xE0 + shr(cp, 12));
+            mem_set_u8(out, op + 1, 0x80 + bit_and(shr(cp, 6), 63));
+            mem_set_u8(out, op + 2, 0x80 + bit_and(cp, 63));
+            op = op + 3;
+          } else if cp <= 0x10FFFF && op + 3 < lim {
+            mem_set_u8(out, op, 0xF0 + shr(cp, 18));
+            mem_set_u8(out, op + 1, 0x80 + bit_and(shr(cp, 12), 63));
+            mem_set_u8(out, op + 2, 0x80 + bit_and(shr(cp, 6), 63));
+            mem_set_u8(out, op + 3, 0x80 + bit_and(cp, 63));
+            op = op + 4;
+          }
+          i = semi + 1;
+          continue;
+        }
+      }
+    }
+    mem_set_u8(out, op, ch);
+    op = op + 1;
+    i = i + 1;
+  }
+  mem_set_u8(out, op, 0);
+  return op;
 }
 
 // HTML 문서 파싱 -> 루트 노드 인덱스(0) 반환 (오류 시 -1)

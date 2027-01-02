@@ -3,6 +3,8 @@
 // - 64비트 전 비트 SplitMix64 믹싱으로 상위 비트 포인터/해시 충돌 해소
 // - 단일 인터리브드 엔트리 버퍼로 할당 4회 -> 2회, 조회 시 L1/L2 캐시 미스 1회로 축소
 
+use std.vec;
+
 pub fn map_slot(k: i64, cap: i64) -> i64
   requires { cap > 0 }
   effects { pure }
@@ -203,7 +205,194 @@ pub fn map_slot_val(m: i64, slot: i64) -> i64 effects { mem } {
   return mem_get_i64(mem_get_i64(m, 0), slot * 3 + 2);
 }
 
-// ===================== v8.0/v9.0 제네릭 Map<K, V> 타입 안전 래퍼 (RAII Drop · 0-박싱 · for (k, v) in map 지원) =====================
+// ===================== 문자열 키 내용 해시/비교 헬퍼 (Map<str, V> 전용) =====================
+
+fn map_str_eq(a: i64, b: i64) -> i64 effects { mem } {
+  if a == b { return 1; }
+  if a == 0 || b == 0 { return 0; }
+  let mut i: i64 = 0;
+  while 1 == 1 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn map_str_dup(s: i64) -> i64 effects { mem } {
+  if s == 0 { return 0; }
+  let mut n: i64 = 0;
+  while mem_get_u8(s, n) != 0 { n = n + 1; }
+  let out = mem_alloc(n + 1);
+  if out == 0 { return 0; }
+  let mut i: i64 = 0;
+  while i < n {
+    mem_set_u8(out, i, mem_get_u8(s, i));
+    i = i + 1;
+  }
+  mem_set_u8(out, n, 0);
+  return out;
+}
+
+fn map_str_slot(s: i64, cap: i64) -> i64
+  requires { cap > 0 }
+  effects { mem }
+{
+  let mut h: i64 = 0xCBF29CE484222325;
+  if s != 0 {
+    let mut i: i64 = 0;
+    while 1 == 1 {
+      let ch = mem_get_u8(s, i);
+      if ch == 0 { break; }
+      h = bit_xor(h, ch) * 1099511628211;
+      i = i + 1;
+    }
+  }
+  return bit_and(h, 9223372036854775807) % cap;
+}
+
+fn map_str_insert_raw(ent: i64, cap: i64, k: i64, v: i64, dup_key: i64) -> i64
+  requires { cap > 0 }
+  effects { mem }
+{
+  if ent == 0 || cap <= 0 || k == 0 { return -1; }
+  let mut idx = map_str_slot(k, cap);
+  let mut first_tomb = -1;
+  let mut step: i64 = 0;
+  while step < cap {
+    let base = idx * 3;
+    let st = mem_get_i64(ent, base);
+    if st == 0 {
+      let mut dst = idx;
+      if first_tomb >= 0 { dst = first_tomb; }
+      let mut stored_k = k;
+      if dup_key != 0 {
+        stored_k = map_str_dup(k);
+        if stored_k == 0 { return -1; }
+      }
+      let db = dst * 3;
+      mem_set_i64(ent, db, 1);
+      mem_set_i64(ent, db + 1, stored_k);
+      mem_set_i64(ent, db + 2, v);
+      if first_tomb >= 0 { return 1; }
+      return 2;
+    }
+    if st == 1 && map_str_eq(mem_get_i64(ent, base + 1), k) != 0 {
+      mem_set_i64(ent, base + 2, v);
+      return 0;
+    }
+    if st == 2 && first_tomb < 0 { first_tomb = idx; }
+    idx = idx + 1;
+    if idx >= cap { idx = 0; }
+    step = step + 1;
+  }
+  return -1;
+}
+
+fn map_str_rehash(m: i64, ncap: i64) -> i64
+  requires { ncap > 0 }
+  effects { mem }
+{
+  if m == 0 || ncap <= 0 || ncap > 16777216 { return -1; }
+  let oent = mem_get_i64(m, 0);
+  let ocap = mem_get_i64(m, 1);
+  let nent = mem_alloc(ncap * 24);
+  if nent == 0 { return -1; }
+  let mut i: i64 = 0;
+  let mut nlen: i64 = 0;
+  while i < ocap {
+    let ob = i * 3;
+    if mem_get_i64(oent, ob) == 1 {
+      map_str_insert_raw(nent, ncap, mem_get_i64(oent, ob + 1), mem_get_i64(oent, ob + 2), 0);
+      nlen = nlen + 1;
+    }
+    i = i + 1;
+  }
+  mem_free(oent);
+  mem_set_i64(m, 0, nent);
+  mem_set_i64(m, 1, ncap);
+  mem_set_i64(m, 2, nlen);
+  mem_set_i64(m, 3, nlen);
+  return 0;
+}
+
+fn map_str_find_idx(m: i64, k: i64) -> i64 effects { mem } {
+  if m == 0 || k == 0 { return -1; }
+  let ent = mem_get_i64(m, 0);
+  let cap = mem_get_i64(m, 1);
+  if ent == 0 || cap <= 0 { return -1; }
+  let mut idx = map_str_slot(k, cap);
+  let mut step: i64 = 0;
+  while step < cap {
+    let base = idx * 3;
+    let st = mem_get_i64(ent, base);
+    if st == 0 { return -1; }
+    if st == 1 && map_str_eq(mem_get_i64(ent, base + 1), k) != 0 { return idx; }
+    idx = idx + 1;
+    if idx >= cap { idx = 0; }
+    step = step + 1;
+  }
+  return -1;
+}
+
+fn map_str_put_slot(m: i64, k: i64) -> i64 effects { mem } {
+  if m == 0 || k == 0 { return -1; }
+  let cap = mem_get_i64(m, 1);
+  let len = mem_get_i64(m, 2);
+  let filled = mem_get_i64(m, 3);
+  if cap <= 0 { return -1; }
+  if filled * 10 >= cap * 7 {
+    let mut ncap = cap;
+    if len * 10 >= cap * 5 {
+      if cap > 8388608 { return -1; }
+      ncap = cap * 2;
+    }
+    if map_str_rehash(m, ncap) != 0 { return -1; }
+  }
+  let cur_cap = mem_get_i64(m, 1);
+  if cur_cap <= 0 { return -1; }
+  let ex = map_str_find_idx(m, k);
+  if ex >= 0 { return ex; }
+  let res = map_str_insert_raw(mem_get_i64(m, 0), cur_cap, k, 0, 1);
+  if res < 0 { return -1; }
+  if res == 1 {
+    mem_set_i64(m, 2, mem_get_i64(m, 2) + 1);
+  } else if res == 2 {
+    mem_set_i64(m, 2, mem_get_i64(m, 2) + 1);
+    mem_set_i64(m, 3, mem_get_i64(m, 3) + 1);
+  }
+  return map_str_find_idx(m, k);
+}
+
+fn map_free_entries_aux(m: i64, free_keys: i64, free_vals: i64) -> i64 effects { mem } {
+  if m == 0 { return 0; }
+  if free_keys != 0 || free_vals != 0 {
+    let ent = mem_get_i64(m, 0);
+    let cap = mem_get_i64(m, 1);
+    if ent != 0 && cap > 0 {
+      let mut i: i64 = 0;
+      while i < cap {
+        let base = i * 3;
+        if mem_get_i64(ent, base) == 1 {
+          if free_keys != 0 {
+            let kp = mem_get_i64(ent, base + 1);
+            if kp != 0 { mem_free(kp); }
+          }
+          if free_vals != 0 {
+            let vp = mem_get_i64(ent, base + 2);
+            if vp != 0 { mem_free(vp); }
+          }
+        }
+        i = i + 1;
+      }
+    }
+  }
+  return map_free(m);
+}
+
+// ===================== v8.0/v9.1 제네릭 Map<K, V> 타입 안전 래퍼 (RAII Drop · >8B 구조체/값-타입 안전 · Map<str, V> 내용 해싱 · for (k, v) in map 지원) =====================
 
 pub struct Map<K, V> {
   raw: i64,
@@ -233,37 +422,91 @@ impl<K, V> Map<K, V> {
 
   pub fn iter_val(self: Map<K, V>, slot: i64) -> V effects { mem } {
     let ent = mem_get_i64(self.raw, 0);
+    if is_struct_ty::<V>() != 0 {
+      let vbox = mem_get_i64(ent, slot * 3 + 2);
+      return inline_read::<V>(vbox, 0);
+    }
     return slot_get::<V>(ent, slot * 3 + 2);
   }
 
   pub fn has(self: Map<K, V>, key: K) -> i64 effects { mem } {
+    if is_str_ty::<K>() != 0 {
+      if map_str_find_idx(self.raw, key) >= 0 { return 1; }
+      return 0;
+    }
     return map_has(self.raw, key);
   }
 
   pub fn put(self: Map<K, V>, key: K, val: V) -> i64 effects { mem } {
-    let rc = map_put(self.raw, key, 0);
-    if rc < 0 { return -1; }
-    let idx = map_find_idx(self.raw, key);
+    if self.raw == 0 { return -1; }
+    let mut idx: i64 = -1;
+    if is_str_ty::<K>() != 0 {
+      idx = map_str_put_slot(self.raw, key);
+    } else {
+      let ex = map_find_idx(self.raw, key);
+      if ex >= 0 {
+        idx = ex;
+      } else {
+        let rc = map_put(self.raw, key, 0);
+        if rc < 0 { return -1; }
+        idx = map_find_idx(self.raw, key);
+      }
+    }
     if idx < 0 { return -1; }
     let ent = mem_get_i64(self.raw, 0);
-    slot_set::<V>(ent, idx * 3 + 2, val);
+    if is_struct_ty::<V>() != 0 {
+      let mut vbox = mem_get_i64(ent, idx * 3 + 2);
+      if vbox == 0 {
+        vbox = mem_alloc(size_of::<V>());
+        if vbox == 0 { return -1; }
+        mem_set_i64(ent, idx * 3 + 2, vbox);
+      }
+      inline_write::<V>(vbox, 0, val);
+    } else {
+      slot_set::<V>(ent, idx * 3 + 2, val);
+    }
     return 0;
   }
 
   pub fn get_or(self: Map<K, V>, key: K, def: V) -> V effects { mem } {
-    let idx = map_find_idx(self.raw, key);
+    let mut idx: i64 = -1;
+    if is_str_ty::<K>() != 0 { idx = map_str_find_idx(self.raw, key); }
+    else { idx = map_find_idx(self.raw, key); }
     if idx < 0 { return def; }
     let ent = mem_get_i64(self.raw, 0);
+    if is_struct_ty::<V>() != 0 {
+      let vbox = mem_get_i64(ent, idx * 3 + 2);
+      if vbox == 0 { return def; }
+      return inline_read::<V>(vbox, 0);
+    }
     return slot_get::<V>(ent, idx * 3 + 2);
   }
 
   pub fn del(self: Map<K, V>, key: K) -> i64 effects { mem } {
-    return map_del(self.raw, key);
+    if self.raw == 0 { return 0; }
+    let mut idx: i64 = -1;
+    if is_str_ty::<K>() != 0 { idx = map_str_find_idx(self.raw, key); }
+    else { idx = map_find_idx(self.raw, key); }
+    if idx < 0 { return 0; }
+    let ent = mem_get_i64(self.raw, 0);
+    if is_str_ty::<K>() != 0 {
+      let kp = mem_get_i64(ent, idx * 3 + 1);
+      if kp != 0 { mem_free(kp); }
+      mem_set_i64(ent, idx * 3 + 1, 0);
+    }
+    if is_struct_ty::<V>() != 0 {
+      let vp = mem_get_i64(ent, idx * 3 + 2);
+      if vp != 0 { mem_free(vp); }
+      mem_set_i64(ent, idx * 3 + 2, 0);
+    }
+    mem_set_i64(ent, idx * 3, 2);
+    mem_set_i64(self.raw, 2, mem_get_i64(self.raw, 2) - 1);
+    return 1;
   }
 
   pub fn free(self: Map<K, V>) -> i64 effects { mem } {
     if self.raw != 0 {
-      map_free(self.raw);
+      map_free_entries_aux(self.raw, is_str_ty::<K>(), is_struct_ty::<V>());
       mem_set_i64(self, 0, 0);
     }
     return 0;
@@ -271,7 +514,7 @@ impl<K, V> Map<K, V> {
 
   pub fn drop(self: Map<K, V>) -> i64 effects { mem } {
     if self.raw != 0 {
-      map_free(self.raw);
+      map_free_entries_aux(self.raw, is_str_ty::<K>(), is_struct_ty::<V>());
       mem_set_i64(self, 0, 0);
     }
     return 0;

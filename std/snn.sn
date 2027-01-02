@@ -58,8 +58,18 @@ pub fn snn_get_i64(buf: i64, pos: i64) -> i64 effects { mem } {
   return r;
 }
 
-// 표준 64비트 FNV-1a 체크섬 (구 SNS2 호환용 32비트 상수 버전 별도 유지)
+// 표준 64비트 FNV-1a 체크섬 (0xCBF29CE484222325, 구 SNS3/SNS2 호환 로드 병행 지원)
 pub fn snn_fnv64(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  let mut h = 0xCBF29CE484222325;
+  let mut i = 0;
+  while i < len {
+    h = bit_xor(h, mem_get_u8(buf, start + i)) * 1099511628211;
+    i = i + 1;
+  }
+  return h;
+}
+
+fn snn_fnv64_compat(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
   let mut h = 1469598103934665603;
   let mut i = 0;
   while i < len {
@@ -908,7 +918,9 @@ pub fn snn_save(net: i64, path: i64) -> i64 effects { fs_write, mem } {
   let n_out = mem_get_i64(net, 2);
   let w1_n = n_in * n_hid;
   let w2_n = n_hid * n_out;
+  if w1_n > 2097152 || w2_n > 2097152 { return -4; }
   let total = 96 + (w1_n + w2_n + n_hid + n_out) * 8;
+  if total <= 96 || total > 16777216 { return -4; }
   let buf = mem_alloc(total);
   if buf == 0 { return -2; }
   mem_set_u8(buf, 0, 'S'); mem_set_u8(buf, 1, 'N'); mem_set_u8(buf, 2, 'S'); mem_set_u8(buf, 3, '3');
@@ -993,10 +1005,15 @@ pub fn snn_load(path: i64) -> i64 effects { fs_read, mem } {
   if buf == 0 { return 0; }
   let n = fs_read_bytes(path, buf, total);
   if n != total { mem_free(buf); return 0; }
-  let mut calc_ck = 0;
-  if is_v3 != 0 { calc_ck = bit_xor(snn_fnv64(buf, 0, 88), snn_fnv64(buf, hdr_sz, total - hdr_sz)); }
-  else { calc_ck = snn_fnv_legacy(buf, hdr_sz, total - hdr_sz); }
-  if calc_ck != saved_ck { mem_free(buf); return 0; }
+  let mut ck_ok = 0;
+  if is_v3 != 0 {
+    let c_std = bit_xor(snn_fnv64(buf, 0, 88), snn_fnv64(buf, hdr_sz, total - hdr_sz));
+    let c_old = bit_xor(snn_fnv64_compat(buf, 0, 88), snn_fnv64_compat(buf, hdr_sz, total - hdr_sz));
+    if c_std == saved_ck || c_old == saved_ck { ck_ok = 1; }
+  } else {
+    if snn_fnv_legacy(buf, hdr_sz, total - hdr_sz) == saved_ck { ck_ok = 1; }
+  }
+  if ck_ok == 0 { mem_free(buf); return 0; }
 
   let net = snn_new(n_in, n_hid, n_out, 1);
   if net == 0 { mem_free(buf); return 0; }

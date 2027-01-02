@@ -6,6 +6,8 @@
 //   [3] = poll_fn_ptr (`fn(fut: i64) -> i64`, 0이면 즉시 Ready)
 //   [4..] = 캡처된 상태 머신 변수 및 자식 Future 포인터
 
+use std.ffi;
+
 pub fn fut_ready(val: i64) -> i64 effects { mem } {
   let f = mem_alloc(40);
   if f == 0 { return 0; }
@@ -123,7 +125,7 @@ extern "C" from "libc.so.6" {
 #[cfg(target_os = "windows")]
 fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   if idle_ticks < 64 { return 0; }
-  let k32 = dll_open("kernel32.dll");
+  let k32 = ffi_open_cached("kernel32.dll");
   if k32 != 0 {
     if idle_ticks < 256 {
       let sw = dll_sym(k32, "SwitchToThread");
@@ -144,7 +146,23 @@ fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
+  if idle_ticks < 64 { return 0; }
+  let h = ffi_open_cached("/usr/lib/libSystem.B.dylib");
+  if h != 0 {
+    if idle_ticks < 256 {
+      let sy = dll_sym(h, "sched_yield");
+      if sy != 0 { dll_call0(sy); }
+    } else {
+      let us = dll_sym(h, "usleep");
+      if us != 0 { dll_call1(us, 1000); }
+    }
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 fn rt_park_backoff(idle_ticks: i64) -> i64 effects { ffi, mem } {
   if idle_ticks < 64 { return 0; }
   let mut spin = 0;
@@ -291,7 +309,21 @@ pub fn rt_total_polls(rt: i64) -> i64 effects { mem } {
 
 pub fn rt_free(rt: i64) -> i64 effects { mem } {
   if rt == 0 { return 0; }
-  mem_free(mem_get_i64(rt, 0));
+  let arr = mem_get_i64(rt, 0);
+  let cnt = mem_get_i64(rt, 1);
+  if arr != 0 {
+    // 미완료 상태로 남아있는 스폰 Future까지 전량 취소 해제 (0B 누수 보장)
+    let mut i = 0;
+    while i < cnt {
+      let f = mem_get_i64(arr, i);
+      if f != 0 {
+        fut_free(f);
+        mem_set_i64(arr, i, 0);
+      }
+      i = i + 1;
+    }
+    mem_free(arr);
+  }
   mem_free(rt);
   return 0;
 }
@@ -494,14 +526,16 @@ fn fut_scope_cancel_all(sc: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// 스코프 내 모든 태스크를 결정론적 라운드-로빈으로 완료까지 실행 후 합계 반환 (종료 시 전부 해제)
+// 스코프 내 모든 태스크를 결정론적 라운드-로빈으로 완료까지 실행 후 합계 반환 (유휴 시 OS 백오프 + 종료 시 전부 해제)
 pub fn fut_scope_wait_all(sc: i64) -> i64 effects { mem, ffi } {
   if sc == 0 { return 0; }
   let arr = mem_get_i64(sc, 0);
   let cnt = mem_get_i64(sc, 1);
   let mut polls = mem_get_i64(sc, 3);
   let mut rem = cnt;
+  let mut idle_rounds = 0;
   while rem > 0 {
+    let prev_rem = rem;
     rem = 0;
     let mut i = 0;
     while i < cnt {
@@ -511,6 +545,12 @@ pub fn fut_scope_wait_all(sc: i64) -> i64 effects { mem, ffi } {
         if fut_poll(f) == 0 { rem = rem + 1; }
       }
       i = i + 1;
+    }
+    if rem > 0 && rem == prev_rem {
+      idle_rounds = idle_rounds + 1;
+      rt_park_backoff(idle_rounds);
+    } else {
+      idle_rounds = 0;
     }
   }
   mem_set_i64(sc, 3, polls);
@@ -529,7 +569,7 @@ pub fn fut_scope_wait_all(sc: i64) -> i64 effects { mem, ffi } {
   return sum;
 }
 
-// 스코프 내 최초 완료 태스크의 결과를 반환하고 나머지 미완료 태스크 전부 즉시 취소(0-leak)
+// 스코프 내 최초 완료 태스크의 결과를 반환하고 나머지 미완료 태스크 전부 즉시 취소(유휴 시 OS 백오프 + 0-leak)
 pub fn fut_scope_race(sc: i64) -> i64 effects { mem, ffi } {
   if sc == 0 { return 0; }
   let arr = mem_get_i64(sc, 0);
@@ -538,6 +578,7 @@ pub fn fut_scope_race(sc: i64) -> i64 effects { mem, ffi } {
   let mut polls = mem_get_i64(sc, 3);
   let mut winner = -1;
   let mut win_val = 0;
+  let mut idle_rounds = 0;
   while winner < 0 {
     let mut i = 0;
     while i < cnt && winner < 0 {
@@ -550,6 +591,10 @@ pub fn fut_scope_race(sc: i64) -> i64 effects { mem, ffi } {
         }
       }
       i = i + 1;
+    }
+    if winner < 0 {
+      idle_rounds = idle_rounds + 1;
+      rt_park_backoff(idle_rounds);
     }
   }
   mem_set_i64(sc, 3, polls);

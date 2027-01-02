@@ -5,7 +5,7 @@
 // - 128-bit FMA3(86..87): f64_fma(a,b,c) / simd_biquad_stereo_dd128(slot, pcm, frames) (106-bit 가수, -638 dB)
 // - CPUID(88..89): cpu_features() [bit0=SSE2, bit1=AVX, bit2=FMA3, bit3=AVX2] / cpu_set_features(mask)
 
-// 프로세스당 1회 CPUID + XGETBV 프로브 런타임 헬퍼 (rax만 변경, 모든 레지스터 보존)
+// 프로세스당 1회 CPUID + XGETBV 프로브 런타임 헬퍼 (rax만 변경, 모든 레지스터 보존; Win64=.idata, Linux=.bss[+88])
 pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
   bind_lbl(c, cget(c, 128));
   let l_ret = new_lbl(c);
@@ -13,6 +13,13 @@ pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
     e_iat_mem_rax(c, 0, -1); // mov rax, [rip + cpu_feat_cache]
     e_test_rr(c, 0, 0);
     e_jcc(c, 0x5, l_ret);    // 캐시 히트 시 즉시 반환 (~1ns)
+  } else {
+    e_push(c, 11);
+    e_lea_r11_slab_meta(c);
+    e4(c, 0x49, 0x8B, 0x43, 88); // mov rax, [r11 + 88] (Linux .bss cpu_feat_cache)
+    e_pop(c, 11);
+    e_test_rr(c, 0, 0);
+    e_jcc(c, 0x5, l_ret);
   }
   e3(c, 0x53, 0x51, 0x52); // push rbx, rcx, rdx
   e4(c, 0x41, 0x50, 0x41, 0x51);  // push r8, r9
@@ -49,8 +56,13 @@ pub fn emit_rt_cpu_features(c: i64, use_pe_cache: i64) -> i64 effects { mem } {
   e3(c, 0x5A, 0x59, 0x5B); // pop rdx, rcx, rbx
   if use_pe_cache != 0 {
     e_iat_mem_rax(c, 1, -1);             // mov [rip + cpu_feat_cache], rax
-    bind_lbl(c, l_ret);
+  } else {
+    e_push(c, 11);
+    e_lea_r11_slab_meta(c);
+    e4(c, 0x49, 0x89, 0x43, 88);         // mov [r11 + 88], rax
+    e_pop(c, 11);
   }
+  bind_lbl(c, l_ret);
   return e1(c, 0xC3);
 }
 
@@ -1185,13 +1197,16 @@ fn emit_simd_part2(c: i64, bid: i64) -> i64 effects { mem } {
     cset(c, 134, 0);
     return 0;
   }
-  // 89: cpu_set_features(mask) -> 테스트·폴백 검증용 런타임 기능 캐시 덮어쓰기 (0=재탐지)
+  // 89: cpu_set_features(mask) -> 테스트·폴백 검증용 런타임 기능 캐시 덮어쓰기 (0=재탐지, Win64+Linux 공용)
   if bid == 89 {
     parse_expr(c);
     if cget(c, 134) == 2 { fail_err(c, 88); return 0; }
     expect_sym(c, ')');
     if cget(c, 56) == 0 || cget(c, 56) == 1 {
       e_iat_mem_rax(c, 1, -1);
+    } else if cget(c, 56) == 2 || cget(c, 56) == 3 || cget(c, 56) == 6 {
+      e_lea_r11_slab_meta(c);
+      e4(c, 0x49, 0x89, 0x43, 88); // mov [r11 + 88], rax
     }
     cset(c, 92, 0);
     cset(c, 134, 0);

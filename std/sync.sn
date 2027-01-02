@@ -2,6 +2,8 @@
 // - 0-Dep 하드웨어 atomic_cas/atomic_load/atomic_store/atomic_add/atomic_fence 기반
 // - Mutex<i64>, RwLock<i64>, Lock-Free Bounded Channel<i64>
 
+use std.ffi;
+
 // ===================== 지수 백오프 스핀 헬퍼 (캐시 라인 바운싱 억제) =====================
 
 fn sync_spin_pause(iters: i64) -> i64 effects { pure } {
@@ -151,9 +153,14 @@ pub fn chan_new(min_cap: i64) -> i64 effects { mem } {
 
 pub fn chan_send(ch: i64, val: i64) -> i64 effects { mem } {
   if ch == 0 { return -1; }
-  while atomic_cas(ch, 0, 1) == 0 { let _s = 0; }
-  let head = mem_get_i64(ch, 4);
-  let tail = mem_get_i64(ch, 5);
+  let mut backoff = 1;
+  while atomic_cas(ch, 0, 1) == 0 {
+    sync_spin_pause(backoff);
+    if backoff < 128 { backoff = backoff * 2; }
+  }
+  atomic_fence();
+  let head = atomic_load(ch + 32);
+  let tail = atomic_load(ch + 40);
   let cap = mem_get_i64(ch, 2);
   let mut rc = 0;
   if tail - head >= cap {
@@ -161,7 +168,7 @@ pub fn chan_send(ch: i64, val: i64) -> i64 effects { mem } {
   } else {
     let idx = bit_and(tail, mem_get_i64(ch, 3));
     mem_set_i64(mem_get_i64(ch, 1), idx, val);
-    mem_set_i64(ch, 5, tail + 1);
+    atomic_store(ch + 40, tail + 1);
     rc = 1;
   }
   atomic_fence();
@@ -171,14 +178,19 @@ pub fn chan_send(ch: i64, val: i64) -> i64 effects { mem } {
 
 pub fn chan_try_recv(ch: i64, out_ptr: i64) -> i64 effects { mem } {
   if ch == 0 || out_ptr == 0 { return 0; }
-  while atomic_cas(ch, 0, 1) == 0 { let _s = 0; }
-  let head = mem_get_i64(ch, 4);
-  let tail = mem_get_i64(ch, 5);
+  let mut backoff = 1;
+  while atomic_cas(ch, 0, 1) == 0 {
+    sync_spin_pause(backoff);
+    if backoff < 128 { backoff = backoff * 2; }
+  }
+  atomic_fence();
+  let head = atomic_load(ch + 32);
+  let tail = atomic_load(ch + 40);
   let mut ok = 0;
   if head < tail {
     let idx = bit_and(head, mem_get_i64(ch, 3));
     mem_set_i64(out_ptr, 0, mem_get_i64(mem_get_i64(ch, 1), idx));
-    mem_set_i64(ch, 4, head + 1);
+    atomic_store(ch + 32, head + 1);
     ok = 1;
   }
   atomic_fence();
@@ -188,7 +200,12 @@ pub fn chan_try_recv(ch: i64, out_ptr: i64) -> i64 effects { mem } {
 
 pub fn chan_len(ch: i64) -> i64 effects { mem } {
   if ch == 0 { return 0; }
-  return mem_get_i64(ch, 5) - mem_get_i64(ch, 4);
+  atomic_fence();
+  let tail = atomic_load(ch + 40);
+  let head = atomic_load(ch + 32);
+  let diff = tail - head;
+  if diff < 0 { return 0; }
+  return diff;
 }
 
 pub fn chan_free(ch: i64) -> i64 effects { mem } {
@@ -198,17 +215,29 @@ pub fn chan_free(ch: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// ===================== 크로스플랫폼 Thread ID, OS Yield & WaitOnAddress/Futex (v6.4.0) =====================
+// ===================== 크로스플랫폼 Thread ID, OS Yield & WaitOnAddress/Futex (v9.1) =====================
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" from "libc.so.6" {
   fn sync_lc_usleep(usec: i64) -> i32 as "usleep";
   fn sync_lc_pthread_self() -> i64 as "pthread_self";
   fn sync_lc_sched_yield() -> i32 as "sched_yield";
+  fn sync_lc_syscall(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 as "syscall";
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+fn sync_linux_sys_futex() -> i64 effects { pure } { return 98; }
+
+#[cfg(all(target_os = "linux", target_env = "gnu", not(target_arch = "aarch64")))]
+fn sync_linux_sys_futex() -> i64 effects { pure } { return 202; }
+
+#[cfg(target_os = "macos")]
+fn sync_mac_sys() -> i64 effects { ffi, mem } {
+  return ffi_open_cached("/usr/lib/libSystem.B.dylib");
 }
 
 #[cfg(target_os = "windows")]
 pub fn sync_yield() -> i64 effects { ffi, mem } {
-  let k32 = dll_open("kernel32.dll");
+  let k32 = ffi_open_cached("kernel32.dll");
   if k32 == 0 { return 0; }
   let fp = dll_sym(k32, "SwitchToThread");
   if fp != 0 { return dll_call0(fp); }
@@ -223,17 +252,25 @@ pub fn sync_yield() -> i64 effects { ffi, mem } {
   return 1;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn sync_yield() -> i64 effects { ffi, mem } {
+  let fp = dll_sym(sync_mac_sys(), "sched_yield");
+  if fp != 0 { dll_call0(fp); return 1; }
+  sync_spin_pause(64);
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_yield() -> i64 effects { ffi, mem } {
   sync_spin_pause(64);
   return 0;
 }
 
-// OS 커널 주소 대기(Windows WaitOnAddress / POSIX sched_yield 백오프)
+// OS 커널 주소 대기(Windows WaitOnAddress / Linux FUTEX_WAIT_PRIVATE / macOS sched_yield 백오프)
 #[cfg(target_os = "windows")]
 pub fn sync_wait_on_addr(addr: i64, expected: i64, timeout_ms: i64) -> i64 effects { ffi, mem } {
   if addr == 0 { return 0; }
-  let h = dll_open("api-ms-win-core-synch-l1-2-0.dll");
+  let h = ffi_open_cached("api-ms-win-core-synch-l1-2-0.dll");
   if h != 0 {
     let fp = dll_sym(h, "WaitOnAddress");
     if fp != 0 {
@@ -250,7 +287,26 @@ pub fn sync_wait_on_addr(addr: i64, expected: i64, timeout_ms: i64) -> i64 effec
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn sync_wait_on_addr(addr: i64, expected: i64, timeout_ms: i64) -> i64 effects { ffi, mem } {
+  if addr == 0 { return 0; }
+  if atomic_load(addr) != expected { return 1; }
+  let mut tms = timeout_ms;
+  if tms <= 0 { tms = 2; }
+  let ts = mem_alloc(16);
+  if ts != 0 {
+    mem_set_i64(ts, 0, tms / 1000);
+    mem_set_i64(ts, 1, (tms % 1000) * 1000000);
+    // FUTEX_WAIT_PRIVATE = 128
+    sync_lc_syscall(sync_linux_sys_futex(), addr, 128, bit_and(expected, 0xFFFFFFFF), ts, 0);
+    mem_free(ts);
+    return 1;
+  }
+  sync_yield();
+  return 1;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_wait_on_addr(addr: i64, expected: i64, timeout_ms: i64) -> i64 effects { ffi, mem } {
   if addr == 0 { return 0; }
   if atomic_load(addr) == expected {
@@ -262,7 +318,7 @@ pub fn sync_wait_on_addr(addr: i64, expected: i64, timeout_ms: i64) -> i64 effec
 #[cfg(target_os = "windows")]
 pub fn sync_wake_one(addr: i64) -> i64 effects { ffi, mem } {
   if addr == 0 { return 0; }
-  let h = dll_open("api-ms-win-core-synch-l1-2-0.dll");
+  let h = ffi_open_cached("api-ms-win-core-synch-l1-2-0.dll");
   if h != 0 {
     let fp = dll_sym(h, "WakeByAddressSingle");
     if fp != 0 {
@@ -273,7 +329,15 @@ pub fn sync_wake_one(addr: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn sync_wake_one(addr: i64) -> i64 effects { ffi, mem } {
+  if addr == 0 { return 0; }
+  // FUTEX_WAKE_PRIVATE = 129, wake 1 waiter
+  sync_lc_syscall(sync_linux_sys_futex(), addr, 129, 1, 0, 0);
+  return 1;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_wake_one(addr: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
@@ -306,11 +370,11 @@ pub fn mutex_unlock_wake(m: i64) -> i64 effects { ffi, mem } {
 
 #[cfg(target_os = "windows")]
 pub fn sync_thread_id() -> i64 effects { ffi, mem } {
-  let k32 = dll_open("kernel32.dll");
+  let k32 = ffi_open_cached("kernel32.dll");
   if k32 == 0 { return 0; }
   let fp = dll_sym(k32, "GetCurrentThreadId");
   if fp == 0 { return 0; }
-  return dll_call0(fp);
+  return bit_and(dll_call0(fp), 0xFFFFFFFF);
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -318,14 +382,22 @@ pub fn sync_thread_id() -> i64 effects { ffi, mem } {
   return sync_lc_pthread_self();
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn sync_thread_id() -> i64 effects { ffi, mem } {
+  let fp = dll_sym(sync_mac_sys(), "pthread_self");
+  if fp == 0 { return 1; }
+  return dll_call0(fp);
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_thread_id() -> i64 effects { ffi, mem } {
   return 1;
 }
 
 #[cfg(target_os = "windows")]
 pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
-  let k32 = dll_open("kernel32.dll");
+  if ms <= 0 { return 0; }
+  let k32 = ffi_open_cached("kernel32.dll");
   if k32 == 0 { return -1; }
   let fp = dll_sym(k32, "Sleep");
   if fp == 0 { return -1; }
@@ -336,11 +408,33 @@ pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
   if ms <= 0 { return 0; }
-  sync_lc_usleep(ms * 1000);
+  // POSIX usleep(>=1,000,000us) EINVAL 방지: 500ms 청킹
+  let mut rem = ms;
+  while rem > 0 {
+    let mut chunk = rem;
+    if chunk > 500 { chunk = 500; }
+    sync_lc_usleep(chunk * 1000);
+    rem = rem - chunk;
+  }
   return 0;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
+  if ms <= 0 { return 0; }
+  let fp = dll_sym(sync_mac_sys(), "usleep");
+  if fp == 0 { return 0; }
+  let mut rem = ms;
+  while rem > 0 {
+    let mut chunk = rem;
+    if chunk > 500 { chunk = 500; }
+    dll_call1(fp, chunk * 1000);
+    rem = rem - chunk;
+  }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn sync_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
   if ms <= 0 { return 0; }
   let mut i = 0;

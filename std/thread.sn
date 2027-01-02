@@ -1,5 +1,7 @@
-// Synapse Lang 표준 라이브러리 — 크로스플랫폼 네이티브 OS 멀티스레드 & 뮤텍스 (std/thread.sn)
-// v5.1: #[cfg] 단일 모듈 통합 (Win32 KERNEL32.dll / Linux dynamic libc.so.6 pthread / static·WASM 안전 폴백)
+// Synapse Lang v9.1 표준 라이브러리 — 크로스플랫폼 네이티브 OS 멀티스레드 & 뮤텍스 (std/thread.sn)
+// Windows KERNEL32.dll / Linux dynamic libc.so.6 pthread / macOS libSystem.B.dylib pthread / static·WASM 안전 폴백
+
+use std.ffi;
 
 #[cfg(target_os = "windows")]
 extern "C" from "KERNEL32.dll" {
@@ -22,6 +24,11 @@ extern "C" from "libc.so.6" {
   fn th_pthread_mutex_destroy(mtx: i64) -> i32 as "pthread_mutex_destroy";
 }
 
+#[cfg(target_os = "macos")]
+fn th_mac_sys() -> i64 effects { ffi, mem } {
+  return ffi_open_cached("/usr/lib/libSystem.B.dylib");
+}
+
 #[cfg(target_os = "windows")]
 pub fn thread_spawn(entry_fn_ptr: i64, arg_ptr: i64) -> i64 effects { ffi, mem } {
   return win_create_thread(0, 0, entry_fn_ptr, arg_ptr, 0, 0);
@@ -39,7 +46,23 @@ pub fn thread_spawn(entry_fn_ptr: i64, arg_ptr: i64) -> i64 effects { ffi, mem }
   return tid;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn thread_spawn(entry_fn_ptr: i64, arg_ptr: i64) -> i64 effects { ffi, mem } {
+  let h = th_mac_sys();
+  if h == 0 { return 0; }
+  let fp = dll_sym(h, "pthread_create");
+  if fp == 0 { return 0; }
+  let tbox = mem_alloc(8);
+  if tbox == 0 { return 0; }
+  mem_set_i64(tbox, 0, 0);
+  let rc = ffi_sext_i32(dll_call4(fp, tbox, 0, entry_fn_ptr, arg_ptr));
+  let tid = mem_get_i64(tbox, 0);
+  mem_free(tbox);
+  if rc != 0 { return 0; }
+  return tid;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn thread_spawn(entry_fn_ptr: i64, arg_ptr: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
@@ -58,7 +81,17 @@ pub fn thread_join(handle: i64) -> i64 effects { ffi } {
   return th_pthread_join(handle, 0);
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn thread_join(handle: i64) -> i64 effects { ffi, mem } {
+  if handle == 0 { return -1; }
+  let h = th_mac_sys();
+  if h == 0 { return -1; }
+  let fp = dll_sym(h, "pthread_join");
+  if fp == 0 { return -1; }
+  return ffi_sext_i32(dll_call2(fp, handle, 0));
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn thread_join(handle: i64) -> i64 effects { ffi } {
   return -1;
 }
@@ -80,7 +113,19 @@ pub fn os_mutex_new() -> i64 effects { ffi, mem } {
   return mtx;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn os_mutex_new() -> i64 effects { ffi, mem } {
+  let h = th_mac_sys();
+  if h == 0 { return 0; }
+  let fp = dll_sym(h, "pthread_mutex_init");
+  if fp == 0 { return 0; }
+  let mtx = mem_alloc(64);
+  if mtx == 0 { return 0; }
+  if ffi_sext_i32(dll_call2(fp, mtx, 0)) != 0 { mem_free(mtx); return 0; }
+  return mtx;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn os_mutex_new() -> i64 effects { ffi, mem } {
   return 0;
 }
@@ -97,7 +142,15 @@ pub fn os_mutex_lock(m: i64) -> i64 effects { ffi } {
   return th_pthread_mutex_lock(m);
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn os_mutex_lock(m: i64) -> i64 effects { ffi, mem } {
+  if m == 0 { return -1; }
+  let fp = dll_sym(th_mac_sys(), "pthread_mutex_lock");
+  if fp == 0 { return -1; }
+  return ffi_sext_i32(dll_call1(fp, m));
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn os_mutex_lock(m: i64) -> i64 effects { ffi } {
   return -1;
 }
@@ -114,7 +167,15 @@ pub fn os_mutex_unlock(m: i64) -> i64 effects { ffi } {
   return th_pthread_mutex_unlock(m);
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn os_mutex_unlock(m: i64) -> i64 effects { ffi, mem } {
+  if m == 0 { return -1; }
+  let fp = dll_sym(th_mac_sys(), "pthread_mutex_unlock");
+  if fp == 0 { return -1; }
+  return ffi_sext_i32(dll_call1(fp, m));
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn os_mutex_unlock(m: i64) -> i64 effects { ffi } {
   return -1;
 }
@@ -135,7 +196,16 @@ pub fn os_mutex_free(m: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
 
-#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"))))]
+#[cfg(target_os = "macos")]
+pub fn os_mutex_free(m: i64) -> i64 effects { ffi, mem } {
+  if m == 0 { return 0; }
+  let fp = dll_sym(th_mac_sys(), "pthread_mutex_destroy");
+  if fp != 0 { dll_call1(fp, m); }
+  mem_free(m);
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn os_mutex_free(m: i64) -> i64 effects { ffi, mem } {
   return 0;
 }

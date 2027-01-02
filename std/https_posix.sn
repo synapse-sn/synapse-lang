@@ -3,6 +3,8 @@
 // - Fail-Closed TLS 1.2+ 강제, 서버 인증서·호스트명 검증, HTTPS 전용 프로토콜/리다이렉트 제한(SSRF/다운그레이드 차단)
 // - Windows `std/https.sn`과 완전 대칭 API (`https_posix_get`, `https_posix_request_ex`, `https_posix_available`)
 
+use std.ffi;
+
 const CURL_OPT_WRITEDATA: i64 = 10001;
 const CURL_OPT_URL: i64 = 10002;
 const CURL_OPT_POSTFIELDS: i64 = 10015;
@@ -10,6 +12,7 @@ const CURL_OPT_USERAGENT: i64 = 10018;
 const CURL_OPT_HTTPHEADER: i64 = 10023;
 const CURL_OPT_CUSTOMREQUEST: i64 = 10036;
 const CURL_OPT_SSLVERSION: i64 = 32;
+const CURL_OPT_NOBODY: i64 = 44;
 const CURL_OPT_FOLLOWLOCATION: i64 = 52;
 const CURL_OPT_POSTFIELDSIZE: i64 = 60;
 const CURL_OPT_SSL_VERIFYPEER: i64 = 64;
@@ -37,7 +40,8 @@ fn https_is_safe_host_ch(ch: i64) -> i64 effects { pure } {
 
 fn https_is_safe_path_ch(ch: i64) -> i64 effects { pure } {
   if ch <= 32 || ch >= 127 { return 0; }
-  if ch == 39 || ch == '"' || ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '&' || ch == '<' || ch == '>' || ch == '\\' || ch == '[' || ch == ']' || ch == '{' || ch == '}' { return 0; }
+  // 0-Shell 인메모리 직결이므로 쿼리 구분자 '&' 허용; 제어문자·따옴표·역슬래시·셸 치환문자 차단
+  if ch == 39 || ch == '"' || ch == '`' || ch == '$' || ch == ';' || ch == '|' || ch == '<' || ch == '>' || ch == '\\' || ch == '[' || ch == ']' || ch == '{' || ch == '}' { return 0; }
   return 1;
 }
 
@@ -59,28 +63,40 @@ pub fn https_posix_build_url(host: i64, port: i64, path: i64, out_url: i64, cap:
   let mut p = 0;
   let pref = "https://";
   let mut i = 0;
-  while mem_get_u8(pref, i) != 0 && p + 2 < cap { mem_set_u8(out_url, p, mem_get_u8(pref, i)); p = p + 1; i = i + 1; }
+  while mem_get_u8(pref, i) != 0 {
+    if p + 1 >= cap { return -1; }
+    mem_set_u8(out_url, p, mem_get_u8(pref, i)); p = p + 1; i = i + 1;
+  }
   i = 0;
   let mut hlen = 0;
-  while mem_get_u8(host, i) != 0 && p + 2 < cap {
+  while mem_get_u8(host, i) != 0 {
+    if p + 1 >= cap { return -1; }
     let ch = mem_get_u8(host, i);
     if https_is_safe_host_ch(ch) == 0 { return -1; }
     mem_set_u8(out_url, p, ch); p = p + 1; i = i + 1; hlen = hlen + 1;
   }
   if hlen == 0 { return -1; }
   if port > 0 && port != 443 {
+    if p + 1 >= cap { return -1; }
     mem_set_u8(out_url, p, ':'); p = p + 1;
     let tmp = mem_alloc(24);
     if tmp == 0 { return -1; }
     let mut k = 0; let mut v = port;
     while v > 0 && k < 16 { mem_set_u8(tmp, k, '0' + (v % 10)); v = v / 10; k = k + 1; }
-    while k > 0 && p + 2 < cap { k = k - 1; mem_set_u8(out_url, p, mem_get_u8(tmp, k)); p = p + 1; }
+    while k > 0 {
+      if p + 1 >= cap { mem_free(tmp); return -1; }
+      k = k - 1; mem_set_u8(out_url, p, mem_get_u8(tmp, k)); p = p + 1;
+    }
     mem_free(tmp);
   }
-  if path != 0 && mem_get_u8(path, 0) != '/' && p + 2 < cap { mem_set_u8(out_url, p, '/'); p = p + 1; }
+  if path != 0 && mem_get_u8(path, 0) != '/' {
+    if p + 1 >= cap { return -1; }
+    mem_set_u8(out_url, p, '/'); p = p + 1;
+  }
   if path != 0 {
     i = 0;
-    while mem_get_u8(path, i) != 0 && p + 1 < cap {
+    while mem_get_u8(path, i) != 0 {
+      if p + 1 >= cap { return -1; }
       let ch = mem_get_u8(path, i);
       if https_is_safe_path_ch(ch) == 0 { return -1; }
       mem_set_u8(out_url, p, ch); p = p + 1; i = i + 1;
@@ -91,16 +107,18 @@ pub fn https_posix_build_url(host: i64, port: i64, path: i64, out_url: i64, cap:
 }
 
 fn https_open_curl_lib() -> i64 effects { ffi, mem } {
-  let mut h = dll_open("libcurl.so.4");
-  if h == 0 { h = dll_open("libcurl.4.dylib"); }
-  if h == 0 { h = dll_open("libcurl.so"); }
+  let mut h = ffi_open_cached("libcurl.so.4");
+  if h == 0 { h = ffi_open_cached("/usr/lib/libcurl.4.dylib"); }
+  if h == 0 { h = ffi_open_cached("libcurl.4.dylib"); }
+  if h == 0 { h = ffi_open_cached("libcurl.so"); }
   return h;
 }
 
 fn https_open_libc() -> i64 effects { ffi, mem } {
-  let mut h = dll_open("libc.so.6");
-  if h == 0 { h = dll_open("libSystem.B.dylib"); }
-  if h == 0 { h = dll_open("libc.so"); }
+  let mut h = ffi_open_cached("libc.so.6");
+  if h == 0 { h = ffi_open_cached("/usr/lib/libSystem.B.dylib"); }
+  if h == 0 { h = ffi_open_cached("libSystem.B.dylib"); }
+  if h == 0 { h = ffi_open_cached("libc.so"); }
   return h;
 }
 
@@ -201,8 +219,14 @@ pub fn https_posix_request_ex(method_ascii: i64, host_ascii: i64, port: i64, pat
   // Fail-Closed TLS 1.2+ · CA/호스트명 검증 · HTTPS 전용 프로토콜 · 인메모리 스트림 설정
   dll_call3(f_setopt, curl, CURL_OPT_URL, url);
   dll_call3(f_setopt, curl, CURL_OPT_WRITEDATA, fp);
-  dll_call3(f_setopt, curl, CURL_OPT_USERAGENT, "SynapseLang/8.0");
-  dll_call3(f_setopt, curl, CURL_OPT_CUSTOMREQUEST, method_ascii);
+  dll_call3(f_setopt, curl, CURL_OPT_USERAGENT, "SynapseLang/9.1");
+  if mem_get_u8(method_ascii, 0) == 'H' && mem_get_u8(method_ascii, 1) == 'E'
+    && mem_get_u8(method_ascii, 2) == 'A' && mem_get_u8(method_ascii, 3) == 'D' && mem_get_u8(method_ascii, 4) == 0
+  {
+    dll_call3(f_setopt, curl, CURL_OPT_NOBODY, 1);
+  } else {
+    dll_call3(f_setopt, curl, CURL_OPT_CUSTOMREQUEST, method_ascii);
+  }
   dll_call3(f_setopt, curl, CURL_OPT_SSLVERSION, CURL_SSLVERSION_TLSV1_2);
   dll_call3(f_setopt, curl, CURL_OPT_SSL_VERIFYPEER, 1);
   dll_call3(f_setopt, curl, CURL_OPT_SSL_VERIFYHOST, 2);

@@ -3,7 +3,7 @@
 // 지원 문법: 리터럴, ., [a-z], [^0-9], \d/\w/\s/\D/\W/\S, ^, $, *, +, ?, |, (...) 캡처(최대 8그룹)
 
 // 내부 레이아웃:
-// re (64B): [0]=ilen, [1]=op[512], [2]=a[512], [3]=b[512], [4]=cls_cnt, [5]=cls_bits[64*4], [6]=grp_cnt, [7]=0
+// re (64B): [0]=ilen, [1]=op[512], [2]=a[512], [3]=b[512], [4]=cls_cnt, [5]=cls_bits[64*4], [6]=grp_cnt, [7]=scratch_ptr(재사용 NFA 버퍼)
 // 명령어(op): 0=MATCH, 1=CHAR(a=byte), 2=ANY, 3=CLASS(a=cid), 4=SPLIT(a=x,b=y), 5=JMP(a=x), 6=BOL, 7=EOL, 8=SAVE(a=slot)
 
 fn rx_cstr_len(p: i64) -> i64 effects { mem } {
@@ -136,7 +136,9 @@ fn rx_compile_class(cp: i64) -> i64 effects { mem } {
       w = w + 1;
     }
   }
-  return rx_emit(re, 3, cid, 0);
+  let rc = rx_emit(re, 3, cid, 0);
+  if rc < 0 { mem_set_i64(cp, 4, 1); }
+  return rc;
 }
 
 // 재귀 하강 컴파일러: alt -> concat -> quant -> atom (깊이 <= 32)
@@ -164,21 +166,39 @@ fn rx_compile_atom(cp: i64) -> i64 effects { mem } {
       if gc < 8 {
         gid = gc;
         mem_set_i64(re, 6, gc + 1);
-        rx_emit(re, 8, gid * 2, 0);
+        if rx_emit(re, 8, gid * 2, 0) < 0 { mem_set_i64(cp, 4, 1); return -1; }
       }
     }
     rx_compile_alt(cp);
     mem_set_i64(cp, 5, d);
+    if mem_get_i64(cp, 4) != 0 { return -1; }
     let pe = mem_get_i64(cp, 2);
     if pe >= plen || mem_get_u8(pat, pe) != ')' { mem_set_i64(cp, 4, 1); return -1; }
     mem_set_i64(cp, 2, pe + 1);
-    if gid >= 0 { rx_emit(re, 8, gid * 2 + 1, 0); }
+    if gid >= 0 {
+      if rx_emit(re, 8, gid * 2 + 1, 0) < 0 { mem_set_i64(cp, 4, 1); return -1; }
+    }
     return start_pc;
   }
   if ch == '[' { return rx_compile_class(cp); }
-  if ch == '.' { mem_set_i64(cp, 2, p + 1); return rx_emit(re, 2, 0, 0); }
-  if ch == '^' { mem_set_i64(cp, 2, p + 1); return rx_emit(re, 6, 0, 0); }
-  if ch == '$' { mem_set_i64(cp, 2, p + 1); return rx_emit(re, 7, 0, 0); }
+  if ch == '.' {
+    mem_set_i64(cp, 2, p + 1);
+    let rc = rx_emit(re, 2, 0, 0);
+    if rc < 0 { mem_set_i64(cp, 4, 1); }
+    return rc;
+  }
+  if ch == '^' {
+    mem_set_i64(cp, 2, p + 1);
+    let rc = rx_emit(re, 6, 0, 0);
+    if rc < 0 { mem_set_i64(cp, 4, 1); }
+    return rc;
+  }
+  if ch == '$' {
+    mem_set_i64(cp, 2, p + 1);
+    let rc = rx_emit(re, 7, 0, 0);
+    if rc < 0 { mem_set_i64(cp, 4, 1); }
+    return rc;
+  }
   if ch == '\\' {
     if p + 1 >= plen { mem_set_i64(cp, 4, 1); return -1; }
     let ec = mem_get_u8(pat, p + 1);
@@ -187,12 +207,18 @@ fn rx_compile_atom(cp: i64) -> i64 effects { mem } {
       let cid = rx_new_cls(re);
       if cid < 0 { mem_set_i64(cp, 4, 1); return -1; }
       rx_cls_add_esc(mem_get_i64(re, 5), cid, ec);
-      return rx_emit(re, 3, cid, 0);
+      let rc = rx_emit(re, 3, cid, 0);
+      if rc < 0 { mem_set_i64(cp, 4, 1); }
+      return rc;
     }
-    return rx_emit(re, 1, rx_unesc_char(ec), 0);
+    let rc = rx_emit(re, 1, rx_unesc_char(ec), 0);
+    if rc < 0 { mem_set_i64(cp, 4, 1); }
+    return rc;
   }
   mem_set_i64(cp, 2, p + 1);
-  return rx_emit(re, 1, ch, 0);
+  let rc = rx_emit(re, 1, ch, 0);
+  if rc < 0 { mem_set_i64(cp, 4, 1); }
+  return rc;
 }
 
 // 명령어 범위 [from..len)을 1칸 뒤로 밀고 점프 타깃을 +1 보정 (전위 SPLIT 삽입용)
@@ -242,8 +268,10 @@ fn rx_compile_quant(cp: i64) -> i64 effects { mem } {
   let bs_a = mem_get_i64(re, 3);
   if q == '+' {
     let end_pc = mem_get_i64(re, 0);
-    if lazy != 0 { rx_emit(re, 4, end_pc + 1, atom_start); }
-    else { rx_emit(re, 4, atom_start, end_pc + 1); }
+    let mut rc = 0;
+    if lazy != 0 { rc = rx_emit(re, 4, end_pc + 1, atom_start); }
+    else { rc = rx_emit(re, 4, atom_start, end_pc + 1); }
+    if rc < 0 { mem_set_i64(cp, 4, 1); return -1; }
   } else if q == '?' {
     if rx_shift_right(re, atom_start) != 0 { mem_set_i64(cp, 4, 1); return -1; }
     let end_pc = mem_get_i64(re, 0);
@@ -297,32 +325,95 @@ fn rx_compile_alt(cp: i64) -> i64 effects { mem } {
   return start;
 }
 
+fn rx_free_scratch(sc: i64) -> i64 effects { mem } {
+  if sc == 0 { return 0; }
+  let mut k = 0;
+  while k < 11 {
+    let p = mem_get_i64(sc, k);
+    if p != 0 { mem_free(p); }
+    k = k + 1;
+  }
+  mem_free(sc);
+  return 0;
+}
+
+fn rx_ensure_scratch(re: i64) -> i64 effects { mem } {
+  let existing = mem_get_i64(re, 7);
+  if existing != 0 { return existing; }
+  let sc = mem_alloc(96);
+  if sc == 0 { return 0; }
+  let mut zi = 0;
+  while zi < 12 { mem_set_i64(sc, zi, 0); zi = zi + 1; }
+  let vs = mem_alloc(96);
+  let seen = mem_alloc(4096);
+  let c_pc = mem_alloc(4096);
+  let c_cap = mem_alloc(65536);
+  let n_pc = mem_alloc(4096);
+  let n_cap = mem_alloc(65536);
+  let w_pc = mem_alloc(4096);
+  let w_cap = mem_alloc(65536);
+  let init_cap = mem_alloc(128);
+  let best_cap = mem_alloc(128);
+  let caps_tmp = mem_alloc(128);
+  mem_set_i64(sc, 0, vs);
+  mem_set_i64(sc, 1, seen);
+  mem_set_i64(sc, 2, c_pc);
+  mem_set_i64(sc, 3, c_cap);
+  mem_set_i64(sc, 4, n_pc);
+  mem_set_i64(sc, 5, n_cap);
+  mem_set_i64(sc, 6, w_pc);
+  mem_set_i64(sc, 7, w_cap);
+  mem_set_i64(sc, 8, init_cap);
+  mem_set_i64(sc, 9, best_cap);
+  mem_set_i64(sc, 10, caps_tmp);
+  mem_set_i64(sc, 11, 0);
+  if vs == 0 || seen == 0 || c_pc == 0 || c_cap == 0 || n_pc == 0 || n_cap == 0
+    || w_pc == 0 || w_cap == 0 || init_cap == 0 || best_cap == 0 || caps_tmp == 0 {
+    rx_free_scratch(sc);
+    return 0;
+  }
+  let mut i = 0;
+  while i < 512 { mem_set_i64(seen, i, 0); i = i + 1; }
+  mem_set_i64(re, 7, sc);
+  return sc;
+}
+
 pub fn regex_free(re: i64) -> i64 effects { mem } {
   if re == 0 { return 0; }
-  mem_free(mem_get_i64(re, 1));
-  mem_free(mem_get_i64(re, 2));
-  mem_free(mem_get_i64(re, 3));
-  mem_free(mem_get_i64(re, 5));
+  let p1 = mem_get_i64(re, 1); if p1 != 0 { mem_free(p1); }
+  let p2 = mem_get_i64(re, 2); if p2 != 0 { mem_free(p2); }
+  let p3 = mem_get_i64(re, 3); if p3 != 0 { mem_free(p3); }
+  let p5 = mem_get_i64(re, 5); if p5 != 0 { mem_free(p5); }
+  let sc = mem_get_i64(re, 7); if sc != 0 { rx_free_scratch(sc); }
   mem_free(re);
   return 0;
 }
 
-// 정규식 패턴 컴파일 -> NFA 핸들 (구문 오류 또는 용량 초과 시 0)
+// 정규식 패턴 컴파일 -> NFA 핸들 (구문 오류 또는 용량 초과 / OOM 시 0)
 pub fn regex_compile(pat: i64) -> i64 effects { mem } {
   if pat == 0 { return 0; }
   let plen = rx_cstr_len(pat);
   let re = mem_alloc(64);
   if re == 0 { return 0; }
+  let ops = mem_alloc(4096);
+  let as_a = mem_alloc(4096);
+  let bs_a = mem_alloc(4096);
+  let cbits = mem_alloc(2048);
   mem_set_i64(re, 0, 0);
-  mem_set_i64(re, 1, mem_alloc(4096));
-  mem_set_i64(re, 2, mem_alloc(4096));
-  mem_set_i64(re, 3, mem_alloc(4096));
+  mem_set_i64(re, 1, ops);
+  mem_set_i64(re, 2, as_a);
+  mem_set_i64(re, 3, bs_a);
   mem_set_i64(re, 4, 0);
-  mem_set_i64(re, 5, mem_alloc(2048));
+  mem_set_i64(re, 5, cbits);
   mem_set_i64(re, 6, 1); // 그룹 0 = 전체 매치
   mem_set_i64(re, 7, 0);
+  if ops == 0 || as_a == 0 || bs_a == 0 || cbits == 0 {
+    regex_free(re);
+    return 0;
+  }
 
   let cp = mem_alloc(48);
+  if cp == 0 { regex_free(re); return 0; }
   mem_set_i64(cp, 0, pat); mem_set_i64(cp, 1, plen);
   mem_set_i64(cp, 2, 0); mem_set_i64(cp, 3, re);
   mem_set_i64(cp, 4, 0); mem_set_i64(cp, 5, 0);
@@ -340,8 +431,10 @@ pub fn regex_compile(pat: i64) -> i64 effects { mem } {
     regex_free(re);
     return 0;
   }
-  rx_emit(re, 8, 1, 0);
-  rx_emit(re, 0, 0, 0);
+  if rx_emit(re, 8, 1, 0) < 0 || rx_emit(re, 0, 0, 0) < 0 {
+    regex_free(re);
+    return 0;
+  }
   return re;
 }
 
@@ -415,31 +508,37 @@ fn rx_add_thread(vs: i64, start_pc: i64, init_cap: i64, init_off: i64, sp: i64) 
   return 0;
 }
 
-// 내부 PikeVM 실행: text[start_pos..tlen)에서 최좌측-우선 매치 탐색
+// 내부 PikeVM 실행: text[start_pos..tlen)에서 최좌측-우선 매치 탐색 (핸들 내 스크래치 재사용, 호출당 0B 할당!)
 fn rx_exec_from(re: i64, text: i64, tlen: i64, start_pos: i64, caps_out: i64) -> i64 effects { mem } {
   if re == 0 || text == 0 || start_pos > tlen { return 0; }
+  let sc = rx_ensure_scratch(re);
+  if sc == 0 { return 0; }
   let ops = mem_get_i64(re, 1);
   let as_a = mem_get_i64(re, 2);
   let cls_bits = mem_get_i64(re, 5);
 
-  let vs = mem_alloc(96);
-  let seen = mem_alloc(4096);
-  let c_pc = mem_alloc(4096);
-  let c_cap = mem_alloc(65536);
-  let n_pc = mem_alloc(4096);
-  let n_cap = mem_alloc(65536);
-  let w_pc = mem_alloc(4096);
-  let w_cap = mem_alloc(65536);
-  let init_cap = mem_alloc(128);
-  let best_cap = mem_alloc(128);
+  let vs = mem_get_i64(sc, 0);
+  let seen = mem_get_i64(sc, 1);
+  let c_pc = mem_get_i64(sc, 2);
+  let c_cap = mem_get_i64(sc, 3);
+  let n_pc = mem_get_i64(sc, 4);
+  let n_cap = mem_get_i64(sc, 5);
+  let w_pc = mem_get_i64(sc, 6);
+  let w_cap = mem_get_i64(sc, 7);
+  let init_cap = mem_get_i64(sc, 8);
+  let best_cap = mem_get_i64(sc, 9);
 
+  let mut gen = mem_get_i64(sc, 11) + 1;
+  if gen > 1000000000 {
+    let mut zi = 0;
+    while zi < 512 { mem_set_i64(seen, zi, 0); zi = zi + 1; }
+    gen = 1;
+  }
   let mut i = 0;
-  while i < 512 { mem_set_i64(seen, i, 0); i = i + 1; }
-  i = 0;
   while i < 16 { mem_set_i64(init_cap, i, -1); mem_set_i64(best_cap, i, -1); i = i + 1; }
 
   mem_set_i64(vs, 0, re); mem_set_i64(vs, 1, text); mem_set_i64(vs, 2, tlen);
-  mem_set_i64(vs, 3, seen); mem_set_i64(vs, 4, 1);
+  mem_set_i64(vs, 3, seen); mem_set_i64(vs, 4, gen);
   mem_set_i64(vs, 5, c_pc); mem_set_i64(vs, 6, c_cap); mem_set_i64(vs, 7, 0);
   mem_set_i64(vs, 9, w_pc); mem_set_i64(vs, 10, w_cap);
 
@@ -448,12 +547,16 @@ fn rx_exec_from(re: i64, text: i64, tlen: i64, start_pos: i64, caps_out: i64) ->
 
   rx_add_thread(vs, 0, init_cap, 0, start_pos);
   let mut cur_n = mem_get_i64(vs, 7);
-  let mut gen = 1;
   let mut matched = 0;
   let mut sp = start_pos;
 
   while sp <= tlen && cur_n > 0 {
     gen = gen + 1;
+    if gen > 1000000000 {
+      let mut zi = 0;
+      while zi < 512 { mem_set_i64(seen, zi, 0); zi = zi + 1; }
+      gen = 1;
+    }
     mem_set_i64(vs, 4, gen);
     mem_set_i64(vs, 5, nxt_pc);
     mem_set_i64(vs, 6, nxt_cap);
@@ -492,15 +595,11 @@ fn rx_exec_from(re: i64, text: i64, tlen: i64, start_pos: i64, caps_out: i64) ->
     sp = sp + 1;
   }
 
+  mem_set_i64(sc, 11, gen);
   if matched != 0 && caps_out != 0 {
     i = 0;
     while i < 16 { mem_set_i64(caps_out, i, mem_get_i64(best_cap, i)); i = i + 1; }
   }
-  mem_free(vs); mem_free(seen);
-  mem_free(c_pc); mem_free(c_cap);
-  mem_free(n_pc); mem_free(n_cap);
-  mem_free(w_pc); mem_free(w_cap);
-  mem_free(init_cap); mem_free(best_cap);
   return matched;
 }
 
@@ -511,20 +610,23 @@ pub fn regex_is_match(re: i64, text: i64) -> i64 effects { mem } {
 
 pub fn regex_find(re: i64, text: i64, out_start: i64, out_end: i64) -> i64 effects { mem } {
   if re == 0 || text == 0 { return 0; }
-  let caps = mem_alloc(128);
+  let sc = rx_ensure_scratch(re);
+  if sc == 0 { return 0; }
+  let caps = mem_get_i64(sc, 10);
   let ok = rx_exec_from(re, text, rx_cstr_len(text), 0, caps);
   if ok != 0 {
     if out_start != 0 { mem_set_i64(out_start, 0, mem_get_i64(caps, 0)); }
     if out_end != 0 { mem_set_i64(out_end, 0, mem_get_i64(caps, 1)); }
   }
-  mem_free(caps);
   return ok;
 }
 
 // 캡처 그룹 [g0_s, g0_e, g1_s, g1_e, ...] 최대 16슬롯 기록 -> 매칭 시 그룹 수(>=1), 실패 시 0
 pub fn regex_captures(re: i64, text: i64, caps_out: i64, max_slots: i64) -> i64 effects { mem } {
   if re == 0 || text == 0 || caps_out == 0 || max_slots < 2 { return 0; }
-  let caps = mem_alloc(128);
+  let sc = rx_ensure_scratch(re);
+  if sc == 0 { return 0; }
+  let caps = mem_get_i64(sc, 10);
   let ok = rx_exec_from(re, text, rx_cstr_len(text), 0, caps);
   let mut ret = 0;
   if ok != 0 {
@@ -534,16 +636,17 @@ pub fn regex_captures(re: i64, text: i64, caps_out: i64, max_slots: i64) -> i64 
     while i < lim { mem_set_i64(caps_out, i, mem_get_i64(caps, i)); i = i + 1; }
     ret = mem_get_i64(re, 6);
   }
-  mem_free(caps);
   return ret;
 }
 
 // 모든 비겹침 매치를 repl로 치환하여 호출자 버퍼 out_buf에 기록 (반환: 출력 길이, 버퍼 부족 시 -1)
 pub fn regex_replace_all(re: i64, text: i64, repl: i64, out_buf: i64, max_len: i64) -> i64 effects { mem } {
   if re == 0 || text == 0 || repl == 0 || out_buf == 0 || max_len < 1 { return -1; }
+  let sc = rx_ensure_scratch(re);
+  if sc == 0 { return -1; }
   let tlen = rx_cstr_len(text);
   let rlen = rx_cstr_len(repl);
-  let caps = mem_alloc(128);
+  let caps = mem_get_i64(sc, 10);
   let mut pos = 0;
   let mut op = 0;
   let mut err = 0;
@@ -581,7 +684,6 @@ pub fn regex_replace_all(re: i64, text: i64, repl: i64, out_buf: i64, max_len: i
       pos = me;
     }
   }
-  mem_free(caps);
   if err != 0 { return -1; }
   mem_set_u8(out_buf, op, 0);
   return op;

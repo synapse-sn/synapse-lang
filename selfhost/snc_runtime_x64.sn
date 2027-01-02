@@ -19,15 +19,16 @@ fn e_rt_epi(c: i64) -> i64 effects { mem } {
   return e1(c, 0xC3);
 }
 
-// OS 공용 순수 x86-64 문자열 헬퍼 (__sn_str_cat, __sn_str_from_i64 -> rt_alloc 사용)
+// OS 공용 순수 x86-64 문자열 헬퍼 (__sn_str_cat, __sn_str_from_i64 -> rt_alloc 사용, NULL/OOM 안전 가드)
 fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
-  // __sn_str_cat(a=rcx, b=rdx) -> newly allocated NUL-terminated concat
+  // __sn_str_cat(a=rcx, b=rdx) -> newly allocated NUL-terminated concat (OOM 시 0 반환)
   bind_lbl(c, cget(c, 126));
   e_rt_pro(c);
   e_mov_mr_rbp(c, -24, 1);
   e_mov_mr_rbp(c, -32, 2);
   e_xor_rr(c, 8, 8);
   let sc_la = new_lbl(c); let sc_lad = new_lbl(c);
+  e_test_rr(c, 1, 1); e_jcc(c, 0x4, sc_lad); // a == NULL -> len_a = 0
   bind_lbl(c, sc_la);
   e3(c, 0x42, 0x80, 0x3C); e2(c, 0x01, 0x00); // cmp byte ptr [rcx+r8], 0
   e_jcc(c, 0x4, sc_lad);
@@ -36,6 +37,7 @@ fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
   e_mov_mr_rbp(c, -40, 8);
   e_xor_rr(c, 9, 9);
   let sc_lb = new_lbl(c); let sc_lbd = new_lbl(c);
+  e_test_rr(c, 2, 2); e_jcc(c, 0x4, sc_lbd); // b == NULL -> len_b = 0
   bind_lbl(c, sc_lb);
   e3(c, 0x42, 0x80, 0x3C); e2(c, 0x0A, 0x00); // cmp byte ptr [rdx+r9], 0
   e_jcc(c, 0x4, sc_lbd);
@@ -46,6 +48,8 @@ fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
   e_add_rr(c, 1, 9);
   e_add_ri32(c, 1, 1);
   e_call(c, cget(c, 32)); // rt_alloc
+  let sc_oom = new_lbl(c);
+  e_test_rr(c, 0, 0); e_jcc(c, 0x4, sc_oom); // OOM 가드
   e_mov_mr_rbp(c, -56, 0);
   e_mov_rr(c, 7, 0); // rdi = dst
   e_mov_rm_rbp(c, 6, -24); // rsi = a
@@ -69,13 +73,18 @@ fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
   e3(c, 0xC6, 0x07, 0); // NUL
   e_mov_rm_rbp(c, 0, -56);
   e_rt_epi(c);
+  bind_lbl(c, sc_oom);
+  e_xor_rr(c, 0, 0);
+  e_rt_epi(c);
 
-  // __sn_str_from_i64(n=rcx) -> newly allocated NUL-terminated decimal string
+  // __sn_str_from_i64(n=rcx) -> newly allocated NUL-terminated decimal string (OOM 시 0 반환)
   bind_lbl(c, cget(c, 127));
   e_rt_pro(c);
   e_mov_mr_rbp(c, -24, 1);
   e_mov_ri32(c, 1, 32);
   e_call(c, cget(c, 32)); // rt_alloc(32)
+  let si_oom = new_lbl(c);
+  e_test_rr(c, 0, 0); e_jcc(c, 0x4, si_oom);
   e_mov_mr_rbp(c, -32, 0); // dst
   e_mov_rm_rbp(c, 0, -24); // rax = n
   e_xor_rr(c, 6, 6); // sign
@@ -106,11 +115,14 @@ fn emit_rt_str_helpers(c: i64) -> i64 effects { mem } {
   let si_cp = new_lbl(c); let si_dn = new_lbl(c);
   bind_lbl(c, si_cp);
   e3(c, 0x0F, 0xB6, 0x06); e4(c, 0x88, 0x07, 0x3C, 0);
- e_jcc(c, 0x4, si_dn);
+  e_jcc(c, 0x4, si_dn);
   e3(c, 0x48, 0xFF, 0xC6); e3(c, 0x48, 0xFF, 0xC7);
   e_jmp(c, si_cp);
   bind_lbl(c, si_dn);
   e_mov_rm_rbp(c, 0, -32);
+  e_rt_epi(c);
+  bind_lbl(c, si_oom);
+  e_xor_rr(c, 0, 0);
   e_rt_epi(c);
   return 0;
 }
@@ -174,9 +186,13 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_test_rr(c, 8, 8);
   e_jcc(c, 0x4, la_carve);
 
-  // 프리리스트 히트! head 팝 + 스핀락 해제 + payload 0 초기화(rep stosq)
+  // 프리리스트 히트! head 팝 + 라이브 태그 복구([r8]=-(cls+1)) + 스핀락 해제 + payload 0 초기화(rep stosq)
   e4(c, 0x49, 0x8B, 0x40, 0x08); // mov rax, [r8+8] (next_free)
   e4(c, 0x4B, 0x89, 0x44, 0xCB); e1(c, 0x18); // mov [r11 + r9*8 + 24], rax
+  e_mov_rr(c, 0, 9);
+  e_add_ri32(c, 0, 1);
+  e_neg(c, 0);
+  e3(c, 0x49, 0x89, 0x00);       // mov [r8], rax (라이브 슬랩 태그 복구)
   e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock
   e_mov_rr(c, 7, 8);
   e_add_ri32(c, 7, 16);
@@ -264,22 +280,24 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_add_ri32(c, 0, 16);       // 16B 정렬 유지
   e_rt_epi(c);
 
-  // 2) rt_mem_free(ptr=rcx): tag<0이면 Size-Class 프리리스트 O(1) 회수, tag>0이면 SYS_munmap
+  // 2) rt_mem_free(ptr=rcx): tag<0이면 Size-Class 프리리스트 O(1) 회수(이중해제 가드 tag=-100), tag>0이면 SYS_munmap
   bind_lbl(c, cget(c, 70));
   e_rt_pro(c);
   let lf_dn = new_lbl(c);
   let lf_mmap = new_lbl(c);
   let lf_spin = new_lbl(c);
+  let lf_unl = new_lbl(c);
   e_test_rr(c, 1, 1); e_jcc(c, 0x4, lf_dn);
   e_sub_ri32(c, 1, 16);       // rcx = base = ptr - 16
   e3(c, 0x48, 0x8B, 0x01);    // mov rax, [rcx] (tag)
   e_cmp_ri(c, 0, 0);
   e_jcc(c, 0xF, lf_mmap);     // jg > 0 -> direct munmap
   e_jcc(c, 0x4, lf_dn);       // je == 0 -> skip
-  // cls = (-tag) - 1 (0..6 범위 확인)
+  e_cmp_ri(c, 0, -7);
+  e_jcc(c, 0xC, lf_dn);       // jl < -7 -> 이미 해제된 슬랩(-100) 또는 손상 태그 차단!
+  // cls = (-tag) - 1 (0..6 범위 확정)
   e_neg(c, 0);
   e_sub_ri32(c, 0, 1);
-  e_cmp_ri(c, 0, 7); e_jcc(c, 0xD, lf_dn); // jge >= 7 -> invalid
   e_mov_rr(c, 9, 0);          // r9 = cls
   e_lea_r11_slab_meta(c);
   bind_lbl(c, lf_spin);
@@ -287,9 +305,16 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e4(c, 0x41, 0x87, 0x43, 0x10); // xchg [r11+16], eax
   e_test_rr(c, 0, 0);
   e_jcc(c, 0x5, lf_spin);
+  // 락 내부 이중 해제 재검사 (동시성 double-free 방어)
+  e3(c, 0x48, 0x8B, 0x01);    // mov rax, [rcx]
+  e_cmp_ri(c, 0, -7);
+  e_jcc(c, 0xC, lf_unl);      // 이미 해제됨 -> 프리리스트 사이클 차단
+  e_mov_ri32(c, 0, -100);
+  e3(c, 0x48, 0x89, 0x01);    // [rcx] = -100 (FREED 마커)
   e4(c, 0x4B, 0x8B, 0x44, 0xCB); e1(c, 0x18); // mov rax, [r11 + r9*8 + 24] (old_head)
   e4(c, 0x48, 0x89, 0x41, 0x08);              // mov [rcx+8], rax
   e4(c, 0x4B, 0x89, 0x4C, 0xCB); e1(c, 0x18); // mov [r11 + r9*8 + 24], rcx
+  bind_lbl(c, lf_unl);
   e4(c, 0x41, 0xC7, 0x43, 0x10); e_u32(c, 0); // unlock
   e_jmp(c, lf_dn);
   bind_lbl(c, lf_mmap);
@@ -410,11 +435,13 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_mov_ri32(c, 0, -1);
   e_rt_epi(c);
 
-  // 7) rt_mkdir(rcx) / rt_remove(rcx) / rt_rename(rcx, rdx) / rt_time()
+  // 7) rt_mkdir(rcx) / rt_remove(rcx) / rt_rename(rcx, rdx) -> Win64/ARM64 통일 규약(1=성공, 0=실패) / rt_time()
   bind_lbl(c, cget(c, 43));
-  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_ri32(c, 6, 493); e_mov_ri32(c, 0, 83); e2(c, 0x0F, 0x05); e_rt_epi(c);
+  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_ri32(c, 6, 493); e_mov_ri32(c, 0, 83); e2(c, 0x0F, 0x05);
+  e_test_rr(c, 0, 0); e_setcc_rax(c, 0x4); e_rt_epi(c);
   bind_lbl(c, cget(c, 44));
-  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_ri32(c, 0, 87); e2(c, 0x0F, 0x05); e_rt_epi(c);
+  e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_ri32(c, 0, 87); e2(c, 0x0F, 0x05);
+  e_test_rr(c, 0, 0); e_setcc_rax(c, 0x4); e_rt_epi(c);
   bind_lbl(c, cget(c, 45));
   e_rt_pro(c); e_mov_rr(c, 7, 1); e_mov_rr(c, 6, 2); e_mov_ri32(c, 0, 82); e2(c, 0x0F, 0x05);
   e_test_rr(c, 0, 0); e_setcc_rax(c, 0x4); e_rt_epi(c);
@@ -496,7 +523,7 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   bind_lbl(c, larg_fail);
   e_mov_rm_rbp(c, 1, -72);
   e_call(c, cget(c, 70));
-  e_xor_rr(c, 0, 0);
+  e_mov_ri32(c, 0, -1);       // Win64/ARM64 통일 규약: 범위 초과/실패 시 -1
   e_rt_epi(c);
 
   // 9) rt_proc(cmd=rcx) -> Linux SYS_fork(57) + child SYS_execve("/bin/sh", ["/bin/sh","-c",cmd,0], 0) + parent SYS_wait4(61)
@@ -537,6 +564,14 @@ fn emit_linux_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_mov_ri32(c, 0, 61);       // SYS_wait4
   e2(c, 0x0F, 0x05);
   e_mov_rm_rbp(c, 0, -32);    // rax = status
+  e_mov_rr(c, 1, 0);
+  e_and_ri32(c, 1, 127);      // WTERMSIG(status)
+  let lp_exited = new_lbl(c);
+  e_test_rr(c, 1, 1); e_jcc(c, 0x4, lp_exited);
+  e_mov_rr(c, 0, 1);
+  e_add_ri32(c, 0, 128);      // 시그널 사망 시 128 + sig 반환
+  e_rt_epi(c);
+  bind_lbl(c, lp_exited);
   e_shr_ri8(c, 0, 8);
   e_and_ri32(c, 0, 255);      // WEXITSTATUS(status)
   e_rt_epi(c);
@@ -927,11 +962,13 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   bind_lbl(c, a_dn);
   e_rt_epi(c);
 
-  // 6) __sn_sys_write_buf(buf=rcx, len=rdx)
+  // 6) __sn_sys_write_buf(buf=rcx, len=rdx) -> 기록 바이트 수 반환 (실패 시 -1, Linux/ARM64 통일)
   bind_lbl(c, cget(c, 36));
   e_rt_pro(c);
   e_mov_mr_rbp(c, -24, 1);
   e_mov_mr_rbp(c, -32, 2);
+  e_xor_rr(c, 0, 0);
+  e_mov_mr_rbp(c, -40, 0);
   e_mov_ri32(c, 1, -11);
   e_call_iat(c, 1);
   e_mov_rr(c, 1, 0);
@@ -940,6 +977,13 @@ fn emit_runtime_helpers(c: i64) -> i64 effects { mem } {
   e_lea_rbp(c, 9, -40);
   e_mov_mr_rsp_i32(c, 32, 0);
   e_call_iat(c, 2);
+  let sw_ok = new_lbl(c);
+  e_test_rr(c, 0, 0);
+  e_jcc(c, 0x5, sw_ok);
+  e_mov_ri32(c, 0, -1);
+  e_rt_epi(c);
+  bind_lbl(c, sw_ok);
+  e_mov_rm_rbp(c, 0, -40);
   e_rt_epi(c);
 
   // 7) __sn_fs_mkdir(path=rcx) -> CreateDirectoryA(rcx, 0)

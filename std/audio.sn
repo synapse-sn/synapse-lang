@@ -7,6 +7,7 @@
 //      Windows WASAPI COM(ole32.dll) / macOS AudioToolbox(CoreAudio) / Linux ALSA(libasound.so.2) + 헤드리스 폴백
 
 use std.ring;
+use std.ffi;
 
 pub const AUDIO_BACKEND_HEADLESS: i64 = 0;
 pub const AUDIO_BACKEND_WASAPI: i64 = 1;
@@ -31,7 +32,6 @@ extern "C" from "avrt.dll" {
 extern "C" from "libc.so.6" {
   fn aud_posix_mlock(addr: i64, len: i64) -> i32 as "mlock";
   fn aud_posix_munlock(addr: i64, len: i64) -> i32 as "munlock";
-  fn aud_posix_dlopen(name: i64, flags: i32) -> i64 as "dlopen";
 }
 
 // 1) 물리 RAM 고정 (Win32 / Linux / macOS / 폴백)
@@ -51,7 +51,7 @@ pub fn audio_lock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
 #[cfg(target_os = "macos")]
 pub fn audio_lock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
   if ptr == 0 || bytes <= 0 { return 0; }
-  let h = dll_open("/usr/lib/libSystem.B.dylib");
+  let h = ffi_open_cached("/usr/lib/libSystem.B.dylib");
   let fp = dll_sym(h, "mlock");
   if fp == 0 { return 0; }
   if bit_and(dll_call2(fp, ptr, bytes), 0xFFFFFFFF) == 0 { return 1; }
@@ -79,7 +79,7 @@ pub fn audio_unlock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
 #[cfg(target_os = "macos")]
 pub fn audio_unlock_ram(ptr: i64, bytes: i64) -> i64 effects { ffi, mem } {
   if ptr == 0 || bytes <= 0 { return 0; }
-  let h = dll_open("/usr/lib/libSystem.B.dylib");
+  let h = ffi_open_cached("/usr/lib/libSystem.B.dylib");
   let fp = dll_sym(h, "munlock");
   if fp == 0 { return 0; }
   if bit_and(dll_call2(fp, ptr, bytes), 0xFFFFFFFF) == 0 { return 1; }
@@ -163,13 +163,19 @@ pub fn biquad_free(bq: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// ===================== 4) 크로스플랫폼 실시간 오디오 스트림 I/O (v7.0) =====================
-// 스트림 핸들 s (192B = 24 * i64):
+// ===================== 4) 크로스플랫폼 실시간 오디오 스트림 I/O (v9.1) =====================
+// 스트림 핸들 s (256B = 32 * i64):
 //   [0]=sample_rate  [1]=channels     [2]=frames_per_buf  [3]=backend_id
 //   [4]=running      [5]=ring         [6]=ram_locked      [7]=avrt_handle
 //   [8]=dev_handle   [9]=aux_handle   [10]=fn_write       [11]=fn_close
 //   [12]=frames_written  [13]=frames_dropped  [14]=com_init  [15]=scratch_f32
-//   [16]=scratch_bytes   [17]=dev2_handle (Win32 IMMDevice / COM enum)
+//   [16]=scratch_bytes   [17]=dev2_handle (Win32 IMMDeviceEnumerator)
+//   [18]=render_handle (WASAPI IAudioRenderClient / ALSA snd_pcm_prepare / CoreAudio Enqueue)
+//   [19]=hw_buf_frames (WASAPI GetBufferSize / CoreAudio AllocateBuffer)
+//   [20]=hw_mix_ch     (WASAPI mix channels / CoreAudio AudioQueueStop)
+//   [21]=hw_aux_fn     (WASAPI CoUninitialize / CoreAudio AudioQueueStart)
+//   [22]=hw_started    (1=하드웨어 스트림 활성 시작됨)
+//   [23]=hw_aux2       (CoreAudio AudioQueueBufferRef 캐시)
 
 fn aud_wr_u32(p: i64, off: i64, v: i64) -> i64 effects { mem } {
   mem_set_u8(p, off, bit_and(v, 255));
@@ -185,6 +191,11 @@ fn aud_wr_u16(p: i64, off: i64, v: i64) -> i64 effects { mem } {
   return 0;
 }
 
+#[cfg(all(aot, target_os = "macos"))]
+fn aud_mac_aq_cb(ud: i64, q: i64, buf: i64) -> i64 effects { pure } {
+  return 0;
+}
+
 // OS별 네이티브 오디오 디바이스 오픈 (실패, VM 샌드박스, 헤드리스 CI 시 0 반환 -> 링버퍼 헤드리스 안전 폴백)
 #[cfg(vm)]
 fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
@@ -197,35 +208,42 @@ fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
   if hole == 0 { hole = aud_win_load_ex("ole32.dll", 0, 0x0800); }
   if hole == 0 { return 0; }
   let f_coinit = dll_sym(hole, "CoInitializeEx");
+  let f_couninit = dll_sym(hole, "CoUninitialize");
   let f_cocreate = dll_sym(hole, "CoCreateInstance");
+  let f_cotaskfree = dll_sym(hole, "CoTaskMemFree");
   if f_coinit == 0 || f_cocreate == 0 { return 0; }
   let hr_i = bit_and(dll_call2(f_coinit, 0, 0), 0xFFFFFFFF); // COINIT_MULTITHREADED=0
-  if hr_i == 0 || hr_i == 1 { mem_set_i64(s, 14, 1); }
+  if hr_i == 0 || hr_i == 1 {
+    mem_set_i64(s, 14, 1);
+    mem_set_i64(s, 21, f_couninit);
+  }
 
-  // CLSID_MMDeviceEnumerator = {BCDE0395-E52F-467C-8E3D-C4579291692E}
-  // IID_IMMDeviceEnumerator  = {A95664D2-9614-4F35-A746-DE8DB63617E6}
-  // IID_IAudioClient         = {1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}
-  let guids = mem_alloc(64);
-  let out_p = mem_alloc(24);
+  // CLSID_MMDeviceEnumerator (0) | IID_IMMDeviceEnumerator (16) | IID_IAudioClient (32) | IID_IAudioRenderClient (48)
+  let guids = mem_alloc(80);
+  let out_p = mem_alloc(48);
   if guids == 0 || out_p == 0 {
     if guids != 0 { mem_free(guids); }
     if out_p != 0 { mem_free(out_p); }
     return 0;
   }
-  // CLSID_MMDeviceEnumerator (offset 0)
   aud_wr_u32(guids, 0, 0xBCDE0395); aud_wr_u16(guids, 4, 0xE52F); aud_wr_u16(guids, 6, 0x467C);
   mem_set_u8(guids, 8, 0x8E); mem_set_u8(guids, 9, 0x3D); mem_set_u8(guids, 10, 0xC4); mem_set_u8(guids, 11, 0x57);
   mem_set_u8(guids, 12, 0x92); mem_set_u8(guids, 13, 0x91); mem_set_u8(guids, 14, 0x69); mem_set_u8(guids, 15, 0x2E);
-  // IID_IMMDeviceEnumerator (offset 16)
+
   aud_wr_u32(guids, 16, 0xA95664D2); aud_wr_u16(guids, 20, 0x9614); aud_wr_u16(guids, 22, 0x4F35);
   mem_set_u8(guids, 24, 0xA7); mem_set_u8(guids, 25, 0x46); mem_set_u8(guids, 26, 0xDE); mem_set_u8(guids, 27, 0x8D);
   mem_set_u8(guids, 28, 0xB6); mem_set_u8(guids, 29, 0x36); mem_set_u8(guids, 30, 0x17); mem_set_u8(guids, 31, 0xE6);
-  // IID_IAudioClient (offset 32)
+
   aud_wr_u32(guids, 32, 0x1CB9AD4C); aud_wr_u16(guids, 36, 0xDBFA); aud_wr_u16(guids, 38, 0x4C32);
   mem_set_u8(guids, 40, 0xB1); mem_set_u8(guids, 41, 0x78); mem_set_u8(guids, 42, 0xC2); mem_set_u8(guids, 43, 0xF5);
   mem_set_u8(guids, 44, 0x68); mem_set_u8(guids, 45, 0xA7); mem_set_u8(guids, 46, 0x03); mem_set_u8(guids, 47, 0xB2);
 
-  mem_set_i64(out_p, 0, 0); mem_set_i64(out_p, 1, 0); mem_set_i64(out_p, 2, 0);
+  // IID_IAudioRenderClient = {F294ACFC-3146-4483-A7BF-ADDCA7C260E2}
+  aud_wr_u32(guids, 48, 0xF294ACFC); aud_wr_u16(guids, 52, 0x3146); aud_wr_u16(guids, 54, 0x4483);
+  mem_set_u8(guids, 56, 0xA7); mem_set_u8(guids, 57, 0xBF); mem_set_u8(guids, 58, 0xAD); mem_set_u8(guids, 59, 0xDC);
+  mem_set_u8(guids, 60, 0xA7); mem_set_u8(guids, 61, 0xC2); mem_set_u8(guids, 62, 0x60); mem_set_u8(guids, 63, 0xE2);
+
+  ffi_zero(out_p, 48);
   let mut ok = 0;
   let hr1 = bit_and(dll_call5(f_cocreate, guids, 0, 23, guids + 16, out_p), 0xFFFFFFFF);
   let p_enum = mem_get_i64(out_p, 0);
@@ -240,10 +258,33 @@ fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
       let hr3 = bit_and(dll_call5(mem_get_i64(vt_d, 3), p_dev, guids + 32, 23, 0, out_p + 16), 0xFFFFFFFF);
       let p_cli = mem_get_i64(out_p, 2);
       if hr3 == 0 && p_cli != 0 {
+        let vt_c = mem_get_i64(p_cli, 0);
+        // IAudioClient::GetMixFormat (vtable[8]) -> Initialize (vtable[3]) -> GetBufferSize (vtable[4]) -> GetService (vtable[14])
+        let hr4 = bit_and(dll_call2(mem_get_i64(vt_c, 8), p_cli, out_p + 24), 0xFFFFFFFF);
+        let pwfx = mem_get_i64(out_p, 3);
+        let mut p_rend = 0;
+        let mut buf_frames = 0;
+        let mut mix_ch = mem_get_i64(s, 1);
+        if hr4 == 0 && pwfx != 0 {
+          let wfx_ch = ffi_get_u16(pwfx, 2);
+          if wfx_ch >= 1 && wfx_ch <= 8 { mix_ch = wfx_ch; }
+          // AUDCLNT_SHAREMODE_SHARED=0, StreamFlags=0, hnsBufferDuration=400000 (40ms)
+          let hr5 = bit_and(dll_call7(mem_get_i64(vt_c, 3), p_cli, 0, 0, 400000, 0, pwfx, 0), 0xFFFFFFFF);
+          if f_cotaskfree != 0 { dll_call1(f_cotaskfree, pwfx); }
+          if hr5 == 0 {
+            let hr6 = bit_and(dll_call2(mem_get_i64(vt_c, 4), p_cli, out_p + 32), 0xFFFFFFFF);
+            if hr6 == 0 { buf_frames = ffi_get_u32(out_p, 32); }
+            let hr7 = bit_and(dll_call3(mem_get_i64(vt_c, 14), p_cli, guids + 48, out_p + 40), 0xFFFFFFFF);
+            if hr7 == 0 { p_rend = mem_get_i64(out_p, 5); }
+          }
+        }
         mem_set_i64(s, 3, AUDIO_BACKEND_WASAPI);
         mem_set_i64(s, 8, p_cli);
         mem_set_i64(s, 9, p_dev);
         mem_set_i64(s, 17, p_enum);
+        mem_set_i64(s, 18, p_rend);
+        mem_set_i64(s, 19, buf_frames);
+        mem_set_i64(s, 20, mix_ch);
         ok = 1;
       } else {
         dll_call1(mem_get_i64(vt_d, 2), p_dev);
@@ -260,13 +301,14 @@ fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
 
 #[cfg(all(aot, target_os = "linux", target_env = "gnu"))]
 fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
-  let mut h = aud_posix_dlopen("libasound.so.2", 1);
-  if h == 0 { h = aud_posix_dlopen("libasound.so", 1); }
+  let mut h = ffi_open_cached("libasound.so.2");
+  if h == 0 { h = ffi_open_cached("libasound.so"); }
   if h == 0 { return 0; }
   let f_open = dll_sym(h, "snd_pcm_open");
   let f_setp = dll_sym(h, "snd_pcm_set_params");
   let f_wr = dll_sym(h, "snd_pcm_writei");
   let f_cl = dll_sym(h, "snd_pcm_close");
+  let f_prep = dll_sym(h, "snd_pcm_prepare");
   if f_open == 0 || f_setp == 0 || f_wr == 0 || f_cl == 0 { return 0; }
   let pbox = mem_alloc(8);
   if pbox == 0 { return 0; }
@@ -287,28 +329,217 @@ fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
   mem_set_i64(s, 9, h);
   mem_set_i64(s, 10, f_wr);
   mem_set_i64(s, 11, f_cl);
+  mem_set_i64(s, 18, f_prep);
   return 1;
 }
 
 #[cfg(all(aot, target_os = "macos"))]
 fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
-  let h = dll_open("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox");
+  let h = ffi_open_cached("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox");
   if h == 0 { return 0; }
   let f_new = dll_sym(h, "AudioQueueNewOutput");
+  let f_alloc = dll_sym(h, "AudioQueueAllocateBuffer");
+  let f_enq = dll_sym(h, "AudioQueueEnqueueBuffer");
   let f_st = dll_sym(h, "AudioQueueStart");
   let f_sp = dll_sym(h, "AudioQueueStop");
   let f_dp = dll_sym(h, "AudioQueueDispose");
   if f_new == 0 || f_st == 0 || f_sp == 0 || f_dp == 0 { return 0; }
-  // AudioToolbox 프레임워크 실탐지 완료 (헤드리스/실기기 공용 링버퍼 구동 경로 활성화)
+  let asbd = mem_alloc(48);
+  let qbox = mem_alloc(16);
+  if asbd != 0 && qbox != 0 {
+    ffi_zero(asbd, 48);
+    mem_set_i64(qbox, 0, 0);
+    let ch = mem_get_i64(s, 1);
+    let sr = f64_from_i64(mem_get_i64(s, 0));
+    mem_set_f64(asbd, 0, sr);
+    aud_wr_u32(asbd, 8, 0x6C70636D);  // 'lpcm'
+    aud_wr_u32(asbd, 12, 9);          // kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+    aud_wr_u32(asbd, 16, ch * 4);     // mBytesPerPacket
+    aud_wr_u32(asbd, 20, 1);          // mFramesPerPacket
+    aud_wr_u32(asbd, 24, ch * 4);     // mBytesPerFrame
+    aud_wr_u32(asbd, 28, ch);         // mChannelsPerFrame
+    aud_wr_u32(asbd, 32, 32);         // mBitsPerChannel
+    let rc = ffi_sext_i32(dll_call7(f_new, asbd, fn_addr(aud_mac_aq_cb), 0, 0, 0, 0, qbox));
+    let aq = mem_get_i64(qbox, 0);
+    if rc == 0 && aq != 0 {
+      mem_set_i64(s, 8, aq);
+      if f_alloc != 0 {
+        let bbox = mem_alloc(8);
+        if bbox != 0 {
+          mem_set_i64(bbox, 0, 0);
+          let bsz = mem_get_i64(s, 2) * ch * 4;
+          if ffi_sext_i32(dll_call3(f_alloc, aq, bsz, bbox)) == 0 {
+            mem_set_i64(s, 23, mem_get_i64(bbox, 0));
+          }
+          mem_free(bbox);
+        }
+      }
+    }
+  }
+  if asbd != 0 { mem_free(asbd); }
+  if qbox != 0 { mem_free(qbox); }
   mem_set_i64(s, 3, AUDIO_BACKEND_COREAUDIO);
   mem_set_i64(s, 9, h);
   mem_set_i64(s, 10, f_st);
   mem_set_i64(s, 11, f_dp);
+  mem_set_i64(s, 18, f_enq);
+  mem_set_i64(s, 19, f_alloc);
+  mem_set_i64(s, 20, f_sp);
+  mem_set_i64(s, 21, f_st);
   return 1;
 }
 
 #[cfg(all(aot, not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos"))))]
 fn aud_os_open(s: i64) -> i64 effects { ffi, mem } {
+  return 0;
+}
+
+#[cfg(all(aot, target_os = "windows"))]
+fn aud_os_start(s: i64) -> i64 effects { ffi, mem } {
+  let p_cli = mem_get_i64(s, 8);
+  let p_rend = mem_get_i64(s, 18);
+  if p_cli != 0 && p_rend != 0 && mem_get_i64(s, 22) == 0 {
+    let vt_c = mem_get_i64(p_cli, 0);
+    // IAudioClient::Start (vtable[10])
+    if bit_and(dll_call1(mem_get_i64(vt_c, 10), p_cli), 0xFFFFFFFF) == 0 {
+      mem_set_i64(s, 22, 1);
+    }
+  }
+  return 0;
+}
+
+#[cfg(all(aot, target_os = "macos"))]
+fn aud_os_start(s: i64) -> i64 effects { ffi, mem } {
+  let q = mem_get_i64(s, 8);
+  let f_st = mem_get_i64(s, 21);
+  if q != 0 && f_st != 0 && mem_get_i64(s, 22) == 0 {
+    if ffi_sext_i32(dll_call2(f_st, q, 0)) == 0 {
+      mem_set_i64(s, 22, 1);
+    }
+  }
+  return 0;
+}
+
+#[cfg(not(all(aot, any(target_os = "windows", target_os = "macos"))))]
+fn aud_os_start(s: i64) -> i64 effects { pure } {
+  return 0;
+}
+
+#[cfg(all(aot, target_os = "windows"))]
+fn aud_os_stop(s: i64) -> i64 effects { ffi, mem } {
+  let p_cli = mem_get_i64(s, 8);
+  if p_cli != 0 && mem_get_i64(s, 22) != 0 {
+    let vt_c = mem_get_i64(p_cli, 0);
+    dll_call1(mem_get_i64(vt_c, 11), p_cli); // IAudioClient::Stop
+    mem_set_i64(s, 22, 0);
+  }
+  return 0;
+}
+
+#[cfg(all(aot, target_os = "macos"))]
+fn aud_os_stop(s: i64) -> i64 effects { ffi, mem } {
+  let q = mem_get_i64(s, 8);
+  let f_sp = mem_get_i64(s, 20);
+  if q != 0 && f_sp != 0 && mem_get_i64(s, 22) != 0 {
+    dll_call2(f_sp, q, 1);
+    mem_set_i64(s, 22, 0);
+  }
+  return 0;
+}
+
+#[cfg(not(all(aot, any(target_os = "windows", target_os = "macos"))))]
+fn aud_os_stop(s: i64) -> i64 effects { pure } {
+  return 0;
+}
+
+#[cfg(all(aot, target_os = "windows"))]
+fn aud_os_write(s: i64, f32_ptr: i64, frames: i64) -> i64 effects { ffi, mem } {
+  let p_cli = mem_get_i64(s, 8);
+  let p_rend = mem_get_i64(s, 18);
+  let bframes = mem_get_i64(s, 19);
+  if p_cli == 0 || p_rend == 0 || bframes <= 0 || mem_get_i64(s, 22) == 0 { return 0; }
+  let vt_c = mem_get_i64(p_cli, 0);
+  let vt_r = mem_get_i64(p_rend, 0);
+  let pbox = mem_alloc(16);
+  if pbox == 0 { return 0; }
+  ffi_zero(pbox, 16);
+  // IAudioClient::GetCurrentPadding (vtable[6])
+  if bit_and(dll_call2(mem_get_i64(vt_c, 6), p_cli, pbox), 0xFFFFFFFF) != 0 {
+    mem_free(pbox);
+    return 0;
+  }
+  let pad = ffi_get_u32(pbox, 0);
+  let avail = bframes - pad;
+  if avail <= 0 { mem_free(pbox); return 0; }
+  let mut nw = frames;
+  if nw > avail { nw = avail; }
+  mem_set_i64(pbox, 0, 0);
+  // IAudioRenderClient::GetBuffer (vtable[3])
+  let hr_g = bit_and(dll_call3(mem_get_i64(vt_r, 3), p_rend, nw, pbox), 0xFFFFFFFF);
+  let dst = mem_get_i64(pbox, 0);
+  mem_free(pbox);
+  if hr_g != 0 || dst == 0 { return 0; }
+  let src_ch = mem_get_i64(s, 1);
+  let mut dst_ch = mem_get_i64(s, 20);
+  if dst_ch <= 0 { dst_ch = src_ch; }
+  let mut fi = 0;
+  while fi < nw {
+    let mut ci = 0;
+    while ci < dst_ch {
+      let sc = if ci < src_ch { ci } else { src_ch - 1 };
+      mem_set_f32(dst, fi * dst_ch + ci, mem_get_f32(f32_ptr, fi * src_ch + sc));
+      ci = ci + 1;
+    }
+    fi = fi + 1;
+  }
+  // IAudioRenderClient::ReleaseBuffer (vtable[4])
+  dll_call3(mem_get_i64(vt_r, 4), p_rend, nw, 0);
+  return nw;
+}
+
+#[cfg(all(aot, target_os = "linux", target_env = "gnu"))]
+fn aud_os_write(s: i64, f32_ptr: i64, frames: i64) -> i64 effects { ffi, mem } {
+  let pcm = mem_get_i64(s, 8);
+  let f_wr = mem_get_i64(s, 10);
+  let f_prep = mem_get_i64(s, 18);
+  if pcm == 0 || f_wr == 0 { return 0; }
+  let mut rc = ffi_sext_i32(dll_call3(f_wr, pcm, f32_ptr, frames));
+  if rc == -32 && f_prep != 0 { // -EPIPE (ALSA XRUN underrun recovery)
+    dll_call1(f_prep, pcm);
+    rc = ffi_sext_i32(dll_call3(f_wr, pcm, f32_ptr, frames));
+  }
+  if rc < 0 { return 0; }
+  return rc;
+}
+
+#[cfg(all(aot, target_os = "macos"))]
+fn aud_os_write(s: i64, f32_ptr: i64, frames: i64) -> i64 effects { ffi, mem } {
+  let q = mem_get_i64(s, 8);
+  let f_enq = mem_get_i64(s, 18);
+  let aqbuf = mem_get_i64(s, 23);
+  if q == 0 || f_enq == 0 || aqbuf == 0 { return 0; }
+  // AudioQueueBuffer: [0]=u32 mAudioDataBytesCapacity, [8]=void* mAudioData, [16]=u32 mAudioDataByteSize
+  let cap_b = ffi_get_u32(aqbuf, 0);
+  let dst = mem_get_i64(aqbuf, 1);
+  if dst == 0 || cap_b <= 0 { return 0; }
+  let ch = mem_get_i64(s, 1);
+  let mut bytes = frames * ch * 4;
+  if bytes > cap_b { bytes = cap_b; }
+  let n_s = bytes / 4;
+  let mut i = 0;
+  while i < n_s {
+    mem_set_f32(dst, i, mem_get_f32(f32_ptr, i));
+    i = i + 1;
+  }
+  aud_wr_u32(aqbuf, 16, bytes);
+  if ffi_sext_i32(dll_call4(f_enq, q, aqbuf, 0, 0)) == 0 {
+    return n_s / ch;
+  }
+  return 0;
+}
+
+#[cfg(not(all(aot, any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos"))))]
+fn aud_os_write(s: i64, f32_ptr: i64, frames: i64) -> i64 effects { pure } {
   return 0;
 }
 
@@ -319,12 +550,20 @@ fn aud_os_close(s: i64) -> i64 effects { ffi, mem } {
 
 #[cfg(all(aot, target_os = "windows"))]
 fn aud_os_close(s: i64) -> i64 effects { ffi, mem } {
+  aud_os_stop(s);
+  let p_rend = mem_get_i64(s, 18);
   let p_cli = mem_get_i64(s, 8);
   let p_dev = mem_get_i64(s, 9);
   let p_enum = mem_get_i64(s, 17);
+  if p_rend != 0 { dll_call1(mem_get_i64(mem_get_i64(p_rend, 0), 2), p_rend); mem_set_i64(s, 18, 0); }
   if p_cli != 0 { dll_call1(mem_get_i64(mem_get_i64(p_cli, 0), 2), p_cli); mem_set_i64(s, 8, 0); }
   if p_dev != 0 { dll_call1(mem_get_i64(mem_get_i64(p_dev, 0), 2), p_dev); mem_set_i64(s, 9, 0); }
   if p_enum != 0 { dll_call1(mem_get_i64(mem_get_i64(p_enum, 0), 2), p_enum); mem_set_i64(s, 17, 0); }
+  if mem_get_i64(s, 14) != 0 {
+    let f_couninit = mem_get_i64(s, 21);
+    if f_couninit != 0 { dll_call0(f_couninit); }
+    mem_set_i64(s, 14, 0);
+  }
   return 0;
 }
 
@@ -338,9 +577,10 @@ fn aud_os_close(s: i64) -> i64 effects { ffi, mem } {
 
 #[cfg(all(aot, target_os = "macos"))]
 fn aud_os_close(s: i64) -> i64 effects { ffi, mem } {
+  aud_os_stop(s);
   let q = mem_get_i64(s, 8);
   let f_dp = mem_get_i64(s, 11);
-  if q != 0 && f_dp != 0 { dll_call2(f_dp, q, 1); mem_set_i64(s, 8, 0); }
+  if q != 0 && f_dp != 0 { dll_call2(f_dp, q, 1); mem_set_i64(s, 8, 0); mem_set_i64(s, 23, 0); }
   return 0;
 }
 
@@ -353,10 +593,10 @@ fn aud_stream_alloc(sample_rate: i64, channels: i64, frames_per_buf: i64, try_hw
   if sample_rate < 8000 || sample_rate > 384000 { return 0; }
   if channels < 1 || channels > 8 { return 0; }
   if frames_per_buf < 16 || frames_per_buf > 4096 { return 0; }
-  let s = mem_alloc(192);
+  let s = mem_alloc(256);
   if s == 0 { return 0; }
   let mut i = 0;
-  while i < 24 { mem_set_i64(s, i, 0); i = i + 1; }
+  while i < 32 { mem_set_i64(s, i, 0); i = i + 1; }
   let ring_cap_samples = frames_per_buf * channels * 4;
   let r = ring_new(ring_cap_samples);
   let scratch_bytes = frames_per_buf * channels * 4;
@@ -406,19 +646,49 @@ pub fn audio_stream_start(s: i64) -> i64 effects { ffi, mem } {
       mem_free(tbox);
     }
   }
+  aud_os_start(s);
   mem_set_i64(s, 4, 1);
   return 0;
 }
 
-// 무할당(Zero-Alloc) 실시간 f32 프레임 쓰기 -> 링버퍼 적재(ALSA 활성 시 비블로킹 송출)
+// 무할당(Zero-Alloc) 실시간 f32 프레임 쓰기 (원자적 다채널 프레임 단위 적재 + 하드웨어 백엔드 송출)
 pub fn audio_stream_write_f32(s: i64, f32_ptr: i64, frames: i64) -> i64 effects { ffi, mem } {
   if s == 0 || f32_ptr == 0 || frames <= 0 { return 0; }
   if mem_get_i64(s, 4) == 0 { return 0; }
   let ch = mem_get_i64(s, 1);
   let r = mem_get_i64(s, 5);
+  let bk = mem_get_i64(s, 3);
+  let cap_s = ring_cap(r);
+  let scratch = mem_get_i64(s, 15);
+  if bk != AUDIO_BACKEND_HEADLESS {
+    // 하드웨어 재생 경로: 링 포화로 인한 송출 영구 정지를 방지하기 위해 직접 장치 송출 + 링 최신 미러링
+    let hw_w = aud_os_write(s, f32_ptr, frames);
+    let mut f = 0;
+    while f < frames {
+      while cap_s - ring_len(r) < ch {
+        let mut dc = 0;
+        while dc < ch { ring_try_pop(r, scratch); dc = dc + 1; }
+      }
+      let mut c = 0;
+      while c < ch {
+        ring_try_push(r, mem_get_f32(f32_ptr, f * ch + c));
+        c = c + 1;
+      }
+      f = f + 1;
+    }
+    let mut cnt_w = frames;
+    if hw_w > 0 { cnt_w = hw_w; }
+    mem_set_i64(s, 12, mem_get_i64(s, 12) + cnt_w);
+    return cnt_w;
+  }
   let mut written = 0;
   let mut f = 0;
   while f < frames {
+    // 다채널 프레임 원자성 보장: 여유 슬롯이 ch 미만이면 부분 프레임을 넣지 않고 중단(L/R 위상 뒤바뀜 차단)
+    if cap_s - ring_len(r) < ch {
+      mem_set_i64(s, 13, mem_get_i64(s, 13) + (frames - f));
+      break;
+    }
     let mut c = 0;
     let mut ok_frame = 1;
     while c < ch {
@@ -434,24 +704,19 @@ pub fn audio_stream_write_f32(s: i64, f32_ptr: i64, frames: i64) -> i64 effects 
     f = f + 1;
   }
   mem_set_i64(s, 12, mem_get_i64(s, 12) + written);
-  // Linux ALSA 활성 시 즉시 비블로킹 송출
-  if mem_get_i64(s, 3) == AUDIO_BACKEND_ALSA && written > 0 {
-    let pcm = mem_get_i64(s, 8);
-    let f_wr = mem_get_i64(s, 10);
-    if pcm != 0 && f_wr != 0 { dll_call3(f_wr, pcm, f32_ptr, written); }
-  }
   return written;
 }
 
-// 무할당(Zero-Alloc) 링버퍼 f32 프레임 읽기 (루프백·DSP 테스트·모니터링용)
+// 무할당(Zero-Alloc) 링버퍼 f32 프레임 읽기 (원자적 다채널 프레임 단위 Pop — L/R 정렬 보장)
 pub fn audio_stream_read_f32(s: i64, out_f32_ptr: i64, frames: i64) -> i64 effects { mem } {
   if s == 0 || out_f32_ptr == 0 || frames <= 0 { return 0; }
   let ch = mem_get_i64(s, 1);
   let r = mem_get_i64(s, 5);
-  let scratch = mem_get_i64(s, 15); // 이미 사전 할당된 0-할당 임시 8B 슬롯 재사용
+  let scratch = mem_get_i64(s, 15);
   let mut read_f = 0;
   let mut f = 0;
   while f < frames {
+    if ring_len(r) < ch { break; }
     let mut c = 0;
     let mut ok_frame = 1;
     while c < ch {
@@ -486,6 +751,7 @@ pub fn audio_stream_frames_dropped(s: i64) -> i64 effects { mem } {
 pub fn audio_stream_stop(s: i64) -> i64 effects { ffi, mem } {
   if s == 0 { return -1; }
   mem_set_i64(s, 4, 0);
+  aud_os_stop(s);
   let ah = mem_get_i64(s, 7);
   if ah != 0 {
     audio_leave_pro_audio(ah);

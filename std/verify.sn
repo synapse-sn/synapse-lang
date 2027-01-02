@@ -316,7 +316,8 @@ pub fn mc_liveness(
   let max_edges = max_states * vfy_max_nexts();
   let edge_dst = mem_alloc(max_edges * 8);
   let next_buf = mem_alloc(vfy_max_nexts() * 8);
-  if ht_keys == 0 || ht_vals == 0 || ht_used == 0 || states == 0 || parent == 0 || edge_off == 0 || edge_dst == 0 || next_buf == 0 {
+  let cut_node = mem_alloc(max_states);
+  if ht_keys == 0 || ht_vals == 0 || ht_used == 0 || states == 0 || parent == 0 || edge_off == 0 || edge_dst == 0 || next_buf == 0 || cut_node == 0 {
     if ht_keys != 0 { mem_free(ht_keys); }
     if ht_vals != 0 { mem_free(ht_vals); }
     if ht_used != 0 { mem_free(ht_used); }
@@ -325,11 +326,14 @@ pub fn mc_liveness(
     if edge_off != 0 { mem_free(edge_off); }
     if edge_dst != 0 { mem_free(edge_dst); }
     if next_buf != 0 { mem_free(next_buf); }
+    if cut_node != 0 { mem_free(cut_node); }
     return mc_verdict_bounded();
   }
 
   let mut zi = 0;
   while zi < ht_cap { mem_set_u8(ht_used, zi, 0); zi = zi + 1; }
+  zi = 0;
+  while zi < max_states { mem_set_u8(cut_node, zi, 0); zi = zi + 1; }
 
   vfy_ht_put(ht_keys, ht_vals, ht_used, ht_mask, init_state, 0);
   mem_set_i64(states, 0, init_state);
@@ -357,6 +361,7 @@ pub fn mc_liveness(
           n_states = n_states + 1;
         } else {
           truncated = 1;
+          mem_set_u8(cut_node, head, 1);
         }
       }
       if dst_id >= 0 {
@@ -365,6 +370,7 @@ pub fn mc_liveness(
           n_edges = n_edges + 1;
         } else {
           truncated = 1;
+          mem_set_u8(cut_node, head, 1);
         }
       }
       ni = ni + 1;
@@ -386,7 +392,7 @@ pub fn mc_liveness(
     if p_parent != 0 { mem_free(p_parent); }
     if reach_no_p != 0 { mem_free(reach_no_p); }
     mem_free(ht_keys); mem_free(ht_vals); mem_free(ht_used);
-    mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf);
+    mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf); mem_free(cut_node);
     return mc_verdict_bounded();
   }
   let mut si = 0;
@@ -506,7 +512,7 @@ pub fn mc_liveness(
     if scc_members != 0 { mem_free(scc_members); }
     mem_free(has_p); mem_free(has_q); mem_free(after_p); mem_free(p_parent); mem_free(reach_no_p);
     mem_free(ht_keys); mem_free(ht_vals); mem_free(ht_used);
-    mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf);
+    mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf); mem_free(cut_node);
     return mc_verdict_bounded();
   }
 
@@ -583,7 +589,8 @@ pub fn mc_liveness(
               let m0 = mem_get_i64(scc_members, 0);
               let es0 = mem_get_i64(edge_off, m0);
               let ee0 = mem_get_i64(edge_off, m0 + 1);
-              if es0 == ee0 { is_sink = 1; }
+              // 예산 절단 프론티어 노드는 미탐색 전이가 존재하므로 거짓 데드락 싱크(VIOLATED)로 오판하지 않음!
+              if es0 == ee0 && mem_get_u8(cut_node, m0) == 0 { is_sink = 1; }
               let mut ek = es0;
               while ek < ee0 {
                 if mem_get_i64(edge_dst, ek) == m0 { has_cycle = 1; }
@@ -766,7 +773,7 @@ pub fn mc_liveness(
   }
 
   mem_free(ht_keys); mem_free(ht_vals); mem_free(ht_used);
-  mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf);
+  mem_free(states); mem_free(parent); mem_free(edge_off); mem_free(edge_dst); mem_free(next_buf); mem_free(cut_node);
   mem_free(has_p); mem_free(has_q); mem_free(after_p); mem_free(p_parent); mem_free(reach_no_p);
   mem_free(disc); mem_free(low); mem_free(on_stk); mem_free(scc_id);
   mem_free(t_stk); mem_free(dfs_u); mem_free(dfs_ei); mem_free(scc_members);
@@ -921,7 +928,7 @@ pub fn mc_linearizable(
 // 레이아웃: rt[0]=cap, rt[1]=cnt, rt[2]=entries_ptr
 // 각 엔트리 (5 * i64 = 40B): [0]=id, [1]=kind(1..5), [2]=hits, [3]=trues, [4]=falses
 
-pub fn rt_new(cap_in: i64) -> i64 effects { mem } {
+pub fn reach_new(cap_in: i64) -> i64 effects { mem } {
   let mut cap = cap_in;
   if cap < 8 { cap = 8; }
   if cap > 1024 { cap = 1024; }
@@ -936,7 +943,7 @@ pub fn rt_new(cap_in: i64) -> i64 effects { mem } {
   return rt;
 }
 
-pub fn rt_free(rt: i64) -> i64 effects { mem } {
+pub fn reach_free(rt: i64) -> i64 effects { mem } {
   if rt == 0 { return 0; }
   let ent = mem_get_i64(rt, 2);
   if ent != 0 { mem_free(ent); }
@@ -1155,6 +1162,7 @@ pub fn bt1_decode(tok_buf: i64, out_3: i64) -> i64 effects { mem } {
     || mem_get_u8(tok_buf, 2) != '1' || mem_get_u8(tok_buf, 3) != ':'
   { return 0; }
   let vals = mem_alloc(32);
+  if vals == 0 { return 0; }
   let mut pos = 4;
   let mut field = 0;
   let mut crc_end = 0;

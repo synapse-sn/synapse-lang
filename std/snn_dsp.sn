@@ -27,18 +27,30 @@ pub fn snn_dsp_log_compress(x_q16: i64) -> i64 effects { pure } {
   return 65536;
 }
 
-// f32 PCM 버퍼 -> Q16.16 정수 버퍼 변환 (외부 오디오 인터페이스 연결용, 무할당)
+// f32 PCM 버퍼 -> Q16.16 정수 버퍼 변환 (외부 오디오 인터페이스 연결용, 무할당, NaN/Inf 무음 가드)
 pub fn snn_dsp_f32_to_q16(pcm_f32: i64, out_q16: i64, n_samples: i64) -> i64 effects { mem } {
   if pcm_f32 == 0 || out_q16 == 0 || n_samples <= 0 { return 0; }
   let scale = f64_from_i64(65536);
   let mut i = 0;
   while i < n_samples {
     let fv = f32_to_f64(mem_get_f32(pcm_f32, i));
-    let qv = dsnn_clamp(f64_to_i64(f64_mul(fv, scale)), -131072, 131072);
+    let mut qv = 0;
+    if fv == fv && (fv - fv) == 0.0 {
+      qv = dsnn_clamp(f64_to_i64(f64_mul(fv, scale)), -131072, 131072);
+    }
     mem_set_i64(out_q16, i, qv);
     i = i + 1;
   }
   return n_samples;
+}
+
+// 1-pole 로우패스 계수 alpha_q16 = (2*pi*fc / (sr + 2*pi*fc)) * 65536 동적 산출
+fn snn_dsp_calc_alpha_q16(fc_hz: i64, sr_hz: i64) -> i64 effects { pure } {
+  let w_hz = (fc_hz * 6283) / 1000;
+  let mut denom = sr_hz + w_hz;
+  if denom < 1 { denom = 1; } else { }
+  let alpha = (fc_hz * 411775) / denom;
+  return dsnn_clamp(alpha, 64, 62000);
 }
 
 // ===================== 1) 16채널 무할당 오디오 특징 추출기 =====================
@@ -95,7 +107,8 @@ pub fn snn_dsp_fe_new(sample_rate: i64) -> i64 effects { mem } {
   let ls = mem_alloc(64);
   let pb = mem_alloc(64);
   let cb = mem_alloc(64);
-  mem_set_i64(fe, 0, dsnn_clamp(sample_rate, 8000, 192000));
+  let sr = dsnn_clamp(sample_rate, 8000, 192000);
+  mem_set_i64(fe, 0, sr);
   mem_set_i64(fe, 1, lc);
   mem_set_i64(fe, 2, ls);
   mem_set_i64(fe, 3, pb);
@@ -104,16 +117,16 @@ pub fn snn_dsp_fe_new(sample_rate: i64) -> i64 effects { mem } {
     snn_dsp_fe_free(fe);
     return 0;
   }
-  // 48kHz 기준 8개 로그 스케일 컷오프(1-pole alpha_q16):
-  // ~100Hz, ~250Hz, ~550Hz, ~1.2kHz, ~2.5kHz, ~5kHz, ~10kHz, ~20kHz
-  mem_set_i64(lc, 0, 860);
-  mem_set_i64(lc, 1, 2100);
-  mem_set_i64(lc, 2, 4600);
-  mem_set_i64(lc, 3, 9800);
-  mem_set_i64(lc, 4, 18500);
-  mem_set_i64(lc, 5, 31000);
-  mem_set_i64(lc, 6, 46000);
-  mem_set_i64(lc, 7, 58000);
+  // sample_rate 기반 8개 로그 스케일 컷오프 동적 계산:
+  // ~100Hz, ~250Hz, ~550Hz, ~1.2kHz, ~2.5kHz, ~5kHz, ~10kHz, ~20kHz (lc[0..6]으로 8대역 분할, lc[7]은 초고역 참조)
+  mem_set_i64(lc, 0, snn_dsp_calc_alpha_q16(100, sr));
+  mem_set_i64(lc, 1, snn_dsp_calc_alpha_q16(250, sr));
+  mem_set_i64(lc, 2, snn_dsp_calc_alpha_q16(550, sr));
+  mem_set_i64(lc, 3, snn_dsp_calc_alpha_q16(1200, sr));
+  mem_set_i64(lc, 4, snn_dsp_calc_alpha_q16(2500, sr));
+  mem_set_i64(lc, 5, snn_dsp_calc_alpha_q16(5000, sr));
+  mem_set_i64(lc, 6, snn_dsp_calc_alpha_q16(10000, sr));
+  mem_set_i64(lc, 7, snn_dsp_calc_alpha_q16(20000, sr));
   snn_dsp_fe_reset(fe);
   return fe;
 }
@@ -360,12 +373,15 @@ pub fn snn_dsp_process_gate_inplace(det: i64, pcm_q16: i64, n_samples: i64, nois
   let cur_g = mem_get_i64(det, 5);
   let mut coeff = mem_get_i64(det, 8); // release
   if tgt_g > cur_g { coeff = mem_get_i64(det, 7); } // attack
-  let next_g = cur_g + sar((tgt_g - cur_g) * coeff, 16);
-  mem_set_i64(det, 5, dsnn_clamp(next_g, 0, 65536));
+  let next_g = dsnn_clamp(cur_g + sar((tgt_g - cur_g) * coeff, 16), 0, 65536);
+  mem_set_i64(det, 5, next_g);
 
+  // 샘플별 선형 보간 램핑(지퍼/계단 클릭 노이즈 0%)
+  let dg = next_g - cur_g;
   let mut i = 0;
   while i < n_samples {
-    mem_set_i64(pcm_q16, i, sar(mem_get_i64(pcm_q16, i) * next_g, 16));
+    let g_i = cur_g + (dg * (i + 1)) / n_samples;
+    mem_set_i64(pcm_q16, i, sar(mem_get_i64(pcm_q16, i) * g_i, 16));
     i = i + 1;
   }
   return pred;

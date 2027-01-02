@@ -67,6 +67,18 @@ pub fn prop_next_u64(t: i64) -> i64 effects { mem } {
   return bit_xor(z, shr(z, 31));
 }
 
+fn prop_safe_mid(a: i64, b: i64) -> i64 effects { pure } {
+  // i64::MIN..i64::MAX 전 구간에서 (a + b) / 2 오버플로 없는 정확한 중간값 계산
+  return (a / 2) + (b / 2) + (((a % 2) + (b % 2)) / 2);
+}
+
+fn prop_is_adj(a: i64, b: i64) -> i64 effects { pure } {
+  if a == b { return 1; }
+  if a > b && a - 1 == b { return 1; }
+  if b > a && b - 1 == a { return 1; }
+  return 0;
+}
+
 // [lo, hi] 범위의 결정론적 정수 생성 (첫 번째 추출값 자동 기록 -> 실패 시 이진 축소 지원!)
 pub fn prop_i64(t: i64, lo: i64, hi: i64) -> i64 effects { mem } {
   if t == 0 { return lo; }
@@ -78,19 +90,24 @@ pub fn prop_i64(t: i64, lo: i64, hi: i64) -> i64 effects { mem } {
   }
   let mut val = lo;
   if hi > lo {
-    let pos = bit_and(r, prop_i64_max());
-    // 부호 정수 오버플로우 방어: hi - lo + 1이 i64::MAX를 넘을 수 있는 대형 구간은 절반 분할 샘플링
+    // 부호 정수 오버플로우 방어: [i64::MIN, i64::MAX] 및 대형 구간은 64비트 무편향 기각 샘플링
     let ovf = (lo < 0 && hi > 0 && hi > prop_i64_max() + lo - 1);
     if ovf != 0 {
-      let hspan = (hi / 2) - (lo / 2);
-      if hspan > 0 {
-        let half_step = pos % hspan;
-        let lsb = bit_and(shr(r, 62), 1);
-        val = lo + half_step * 2 + lsb;
-        if val > hi { val = hi; }
-        if val < lo { val = lo; }
+      if lo == prop_i64_min() && hi == prop_i64_max() {
+        val = r;
+      } else {
+        let mut cand = r;
+        let mut tries = 0;
+        let mut ok = 0;
+        while tries < 128 {
+          if cand >= lo && cand <= hi { val = cand; ok = 1; break; }
+          cand = prop_next_u64(t);
+          tries = tries + 1;
+        }
+        if ok == 0 { val = lo; }
       }
     } else {
+      let pos = bit_and(r, prop_i64_max());
       let span = hi - lo + 1;
       if span > 0 { val = lo + (pos % span); }
     }
@@ -282,9 +299,8 @@ pub fn prop_check_i64(pred_fn: i64, seed: i64, cases_in: i64, lo: i64, hi: i64, 
       let mut step = 0;
       let max_s = prop_max_shrink_steps();
       while step < max_s {
-        let diff = cur_fail - near_pass;
-        if diff == 1 || diff == -1 || diff == 0 { break; }
-        let mid = near_pass + diff / 2;
+        if prop_is_adj(cur_fail, near_pass) != 0 { break; }
+        let mid = prop_safe_mid(near_pass, cur_fail);
         if mid == cur_fail || mid == near_pass { break; }
         if dll_call1(pred_fn, mid) != 0 {
           cur_fail = mid;
@@ -343,9 +359,8 @@ pub fn prop_run_tape_fn(prop_fn: i64, name: i64, seed_base: i64, cases_in: i64) 
             near_p = tgt;
             let mut st = 0;
             while st < prop_max_shrink_steps() {
-              let d = min_v - near_p;
-              if d == 1 || d == -1 || d == 0 { break; }
-              let mid = near_p + d / 2;
+              if prop_is_adj(min_v, near_p) != 0 { break; }
+              let mid = prop_safe_mid(near_p, min_v);
               if mid == min_v || mid == near_p { break; }
               prop_tape_set_override(t, 0, mid);
               if dll_call1(prop_fn, t) != 0 { min_v = mid; }

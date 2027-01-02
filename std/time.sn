@@ -1,6 +1,8 @@
 // Synapse Lang v7.0 표준 라이브러리 — 시간·단조 시계·그레고리력·ISO-8601 (std/time.sn)
 // Win32 KERNEL32.dll / Linux libc.so.6 / macOS libSystem.B.dylib / VM·WASM 안전 폴백
 
+use std.ffi;
+
 #[cfg(target_os = "windows")]
 extern "C" from "KERNEL32.dll" {
   fn time_win_qpc(out_cnt: i64) -> i32 as "QueryPerformanceCounter";
@@ -16,11 +18,12 @@ extern "C" from "libc.so.6" {
 }
 
 #[cfg(target_os = "macos")]
-fn time_mac_sys() -> i64 effects { ffi } {
-  return dll_open("/usr/lib/libSystem.B.dylib");
+fn time_mac_sys() -> i64 effects { ffi, mem } {
+  return ffi_open_cached("/usr/lib/libSystem.B.dylib");
 }
 
 // 1) 단조 시계 (나노초)
+
 #[cfg(target_os = "windows")]
 pub fn time_now_ns() -> i64 effects { io, ffi, mem } {
   let buf = mem_alloc(16);
@@ -72,6 +75,7 @@ pub fn time_now_ns() -> i64 effects { io, ffi, mem } {
 }
 
 // 2) UTC Unix Epoch (밀리초 / 초)
+
 #[cfg(target_os = "windows")]
 pub fn time_unix_ms() -> i64 effects { io, ffi, mem } {
   let ft = mem_alloc(8);
@@ -123,6 +127,7 @@ pub fn time_unix_secs() -> i64 effects { io, ffi, mem } {
 }
 
 // 3) 밀리초 대기
+
 #[cfg(target_os = "windows")]
 pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
   if ms <= 0 { return 0; }
@@ -144,7 +149,7 @@ pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
 }
 
 #[cfg(target_os = "macos")]
-pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi } {
+pub fn time_sleep_ms(ms: i64) -> i64 effects { ffi, mem } {
   if ms <= 0 { return 0; }
   let fp = dll_sym(time_mac_sys(), "usleep");
   if fp == 0 { return 0; }
@@ -269,12 +274,22 @@ fn time_parse_dig(s: i64, pos: i64, cnt: i64) -> i64 effects { mem } {
   return v;
 }
 
-// "YYYY-MM-DDTHH:MM:SSZ" 또는 "YYYY-MM-DDTHH:MM:SS+HH:MM" 파싱 (성공=1, 실패=0)
+fn time_days_in_month(y: i64, m: i64) -> i64 effects { pure } {
+  if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 { return 31; }
+  if m == 4 || m == 6 || m == 9 || m == 11 { return 30; }
+  if m == 2 {
+    if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) { return 29; }
+    return 28;
+  }
+  return 0;
+}
+
+// "YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)" 엄격 파싱 (윤년/월별 일수 + 소수초 + 후행 쓰레기 거부, 성공=1, 실패=0)
 pub fn time_parse_iso8601(s: i64, out_secs: i64) -> i64 effects { mem } {
   if s == 0 || out_secs == 0 { return 0; }
   let mut n = 0;
   while mem_get_u8(s, n) != 0 && n < 64 { n = n + 1; }
-  if n < 20 { return 0; }
+  if n < 20 || n >= 64 { return 0; }
   if mem_get_u8(s, 4) != '-' || mem_get_u8(s, 7) != '-' || (mem_get_u8(s, 10) != 'T' && mem_get_u8(s, 10) != ' ')
     || mem_get_u8(s, 13) != ':' || mem_get_u8(s, 16) != ':'
   { return 0; }
@@ -284,20 +299,38 @@ pub fn time_parse_iso8601(s: i64, out_secs: i64) -> i64 effects { mem } {
   let hh = time_parse_dig(s, 11, 2);
   let mm = time_parse_dig(s, 14, 2);
   let ss = time_parse_dig(s, 17, 2);
-  if y < 0 || m < 1 || m > 12 || d < 1 || d > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return 0; }
+  if y < 0 || m < 1 || m > 12 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return 0; }
+  let max_d = time_days_in_month(y, m);
+  if d < 1 || d > max_d { return 0; }
+  let mut pos = 19;
+  // 선택적 소수초(.123456789)
+  if pos < n && mem_get_u8(s, pos) == '.' {
+    pos = pos + 1;
+    let mut fdig = 0;
+    while pos < n && mem_get_u8(s, pos) >= '0' && mem_get_u8(s, pos) <= '9' {
+      pos = pos + 1;
+      fdig = fdig + 1;
+    }
+    if fdig == 0 || fdig > 9 { return 0; }
+  }
+  if pos >= n { return 0; }
   let mut tz_off = 0;
-  let tz_ch = mem_get_u8(s, 19);
+  let tz_ch = mem_get_u8(s, pos);
   if tz_ch == 'Z' || tz_ch == 'z' {
+    pos = pos + 1;
     tz_off = 0;
-  } else if (tz_ch == '+' || tz_ch == '-') && n >= 25 && mem_get_u8(s, 22) == ':' {
-    let oh = time_parse_dig(s, 20, 2);
-    let om = time_parse_dig(s, 23, 2);
+  } else if (tz_ch == '+' || tz_ch == '-') && pos + 6 <= n && mem_get_u8(s, pos + 3) == ':' {
+    let oh = time_parse_dig(s, pos + 1, 2);
+    let om = time_parse_dig(s, pos + 4, 2);
     if oh < 0 || oh > 23 || om < 0 || om > 59 { return 0; }
-    tz_off = (oh * 3600 + om * 60);
+    tz_off = oh * 3600 + om * 60;
     if tz_ch == '-' { tz_off = 0 - tz_off; }
+    pos = pos + 6;
   } else {
     return 0;
   }
+  // 후행 쓰레기 문자 엄격 차단
+  if pos != n { return 0; }
   mem_set_i64(out_secs, 0, time_to_unix_secs(y, m, d, hh, mm, ss) - tz_off);
   return 1;
 }

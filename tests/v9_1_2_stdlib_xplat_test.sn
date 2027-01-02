@@ -1,0 +1,405 @@
+// Synapse Lang v9.1.2 Track C 통합 검증 테스트 (tests/v9_1_2_stdlib_xplat_test.sn)
+// 검증 범위: C1 런타임/FFI + C2 자료구조·코어·수치·검증·SNN + C3 시스템·SQLite REAL/BLOB·HTTP/Time + C4 오디오·UI
+
+use std.ffi;
+use std.f128;
+use std.math;
+use std.vec;
+use std.map;
+use std.collections;
+use std.json;
+use std.regex;
+use std.algebra;
+use std.cell;
+use std.island;
+use std.provide;
+use std.verify;
+use std.snn_dsp;
+use std.sqlite;
+use std.https_posix;
+use std.time;
+use std.audio;
+use std.ui_theme;
+use std.ui_layout;
+use std.ui_css;
+use std.ui_html;
+use std.ui_scene;
+
+fn cstr_eq_c(a: i64, b: i64) -> i64 effects { mem } {
+  if a == 0 || b == 0 { return 0; }
+  let mut i = 0;
+  while 1 != 0 {
+    let ca = mem_get_u8(a, i);
+    let cb = mem_get_u8(b, i);
+    if ca != cb { return 0; }
+    if ca == 0 { return 1; }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn cstr_len_c(a: i64) -> i64 effects { mem } {
+  if a == 0 { return 0; }
+  let mut n = 0;
+  while mem_get_u8(a, n) != 0 { n = n + 1; }
+  return n;
+}
+
+// 1) Map<str, i64> 값 기반 해싱 + Map<i64, F128> 16B 값 구조체 박싱 소유권 + Vec<F128>
+fn test_c2_collections() -> i64 effects { mem } {
+  let m: Map<str, i64> = Map::<str, i64>::new(8);
+  let k1 = mem_alloc(16);
+  let k2 = mem_alloc(16);
+  mem_set_u8(k1, 0, 'a'); mem_set_u8(k1, 1, 'l'); mem_set_u8(k1, 2, 'p'); mem_set_u8(k1, 3, 'h'); mem_set_u8(k1, 4, 'a'); mem_set_u8(k1, 5, 0);
+  mem_set_u8(k2, 0, 'a'); mem_set_u8(k2, 1, 'l'); mem_set_u8(k2, 2, 'p'); mem_set_u8(k2, 3, 'h'); mem_set_u8(k2, 4, 'a'); mem_set_u8(k2, 5, 0);
+  m.put(k1, 777);
+  // k1을 덮어써도 Map 내부 복제 키로 인해 k2 조회가 성공해야 함
+  mem_set_u8(k1, 0, 'X');
+  let got = m.get_or(k2, -1);
+  m.put(k2, 888);
+  let got2 = m.get_or("alpha", -1);
+  m.del("alpha");
+  let got3 = m.get_or("alpha", -1);
+  m.free();
+  mem_free(m);
+  mem_free(k1);
+  mem_free(k2);
+  if got != 777 || got2 != 888 || got3 != -1 { return 101; }
+
+  // Map<i64, F128>: 16B #[value] 구조체 저장/조회/덮어쓰기/삭제/해제(인접 슬롯 오염 & 누수 0%)
+  let mf: Map<i64, F128> = Map::<i64, F128>::new(8);
+  let z = F128 { hi: 0.0, lo: 0.0 };
+  let v1 = F128 { hi: 3.141592653589793, lo: 0.00000000000000012246467991473532 };
+  let v2 = F128 { hi: 2.718281828459045, lo: 0.00000000000000014456468917292502 };
+  mf.put(1, v1);
+  mf.put(2, v2);
+  let r1 = mf.get_or(1, z);
+  let r1_hi = r1.hi;
+  let r1_lo = r1.lo;
+  let r2 = mf.get_or(2, z);
+  let r2_hi = r2.hi;
+  mf.put(1, v2);
+  let r1b = mf.get_or(1, z);
+  let r1b_hi = r1b.hi;
+  mf.del(2);
+  let r2d = mf.get_or(2, z);
+  let r2d_hi = r2d.hi;
+  mf.free();
+  mem_free(mf);
+  if r1_hi != v1.hi || r1_lo != v1.lo || r2_hi != v2.hi || r1b_hi != v2.hi || r2d_hi != 0.0 { return 102; }
+
+  // Vec<F128>: 스트라이드 성장 복사 + 정합성
+  let vf: Vec<F128> = Vec::<F128>::new(2);
+  let mut vi = 0;
+  while vi < 10 {
+    vf.push(F128 { hi: f64_from_i64(vi) + 0.5, lo: f64_from_i64(vi) * 1.0e-18 });
+    vi = vi + 1;
+  }
+  let e9 = vf.get_or(9, z);
+  let e9_hi = e9.hi;
+  let n_vf = vf.len();
+  vf.free();
+  mem_free(vf);
+  if n_vf != 10 || e9_hi != 9.5 { return 103; }
+  return 0;
+}
+
+// 2) JSON 엄격 파싱 + \uXXXX 서로게이트 쌍 + NaN/Inf/과학표기 빌더
+fn test_c2_json() -> i64 effects { mem } {
+  let j_bad_i = "{\"a\":123abc}";
+  let j_good_i = "{\"a\":-456}";
+  let j_bad_f = "{\"x\":1.5xyz}";
+  let j_sci_f = "{\"x\":1.25e2}";
+  let v_bad_i = json_get_i64(j_bad_i, cstr_len_c(j_bad_i), "a", -999);
+  let v_good_i = json_get_i64(j_good_i, cstr_len_c(j_good_i), "a", -999);
+  let v_bad_f = json_get_f64(j_bad_f, cstr_len_c(j_bad_f), "x", -99.0);
+  let v_sci_f = json_get_f64(j_sci_f, cstr_len_c(j_sci_f), "x", -99.0);
+  if v_bad_i != -999 || v_good_i != -456 || v_bad_f != -99.0 || v_sci_f != 125.0 { return 111; }
+
+  // \u0041 + UTF-16 서로게이트 쌍 \uD83D\uDE00 (U+1F600 -> F0 9F 98 80)
+  let j_uni = "{\"s\":\"\\u0041\\uD83D\\uDE00\"}";
+  let sbuf = mem_alloc(64);
+  let slen = json_get_str(j_uni, cstr_len_c(j_uni), "s", sbuf, 64);
+  let ok_u = slen == 5 && mem_get_u8(sbuf, 0) == 'A' && mem_get_u8(sbuf, 1) == 0xF0
+    && mem_get_u8(sbuf, 2) == 0x9F && mem_get_u8(sbuf, 3) == 0x98 && mem_get_u8(sbuf, 4) == 0x80;
+  mem_free(sbuf);
+  if !ok_u { return 112; }
+
+  // NaN -> null, 1.5e20 -> 지수 표기
+  let jb = mem_alloc(256);
+  let mut jp = 0;
+  jp = json_b_ch(jb, jp, 256, '{');
+  jp = json_b_key(jb, jp, 256, "nan", 0);
+  let zero_f: f64 = 0.0;
+  let nan_v = zero_f / zero_f;
+  jp = json_b_f64(jb, jp, 256, nan_v);
+  jp = json_b_key(jb, jp, 256, "big", 1);
+  jp = json_b_f64(jb, jp, 256, 1.5e20);
+  jp = json_b_ch(jb, jp, 256, '}');
+  mem_set_u8(jb, jp, 0);
+  let has_null = regex_match_quick("\"nan\":null", jb);
+  let has_exp = regex_match_quick("1\\.50*e\\+20", jb);
+  mem_free(jb);
+  if has_null == 0 || has_exp == 0 { return 113; }
+  return 0;
+}
+
+// 3) Regex 스크래치 재사용 + 500명령 초과 실패 전파
+fn test_c2_regex() -> i64 effects { mem } {
+  let re = regex_compile("([a-z]+)=([0-9]+)");
+  if re == 0 { return 121; }
+  let mut i = 0;
+  while i < 20 {
+    if regex_is_match(re, "foo=12345") == 0 { regex_free(re); return 122; }
+    if regex_is_match(re, "12345=foo") != 0 { regex_free(re); return 123; }
+    i = i + 1;
+  }
+  regex_free(re);
+
+  // 500개 이상 명령을 유발하는 초대형 패턴 -> 절단 성공 대신 0 반환(Fail-Closed)
+  let big = mem_alloc(600);
+  let mut k = 0;
+  while k < 550 { mem_set_u8(big, k, 'a'); k = k + 1; }
+  mem_set_u8(big, 550, 0);
+  let re_big = regex_compile(big);
+  mem_free(big);
+  if re_big != 0 { regex_free(re_big); return 124; }
+  return 0;
+}
+
+// 4) Algebra 외측 라운딩 / 대형 모듈러스 mod_mul / Cell / Provide / Verify / Island / SNN DSP
+fn test_c2_core_safety() -> i64 effects { io, gc, mem } {
+  // 대형 모듈러스 m = 1000000000039 (> 3037000499): 오버플로 없는 Russian Peasant mod_mul
+  let m = 1000000000039;
+  let prod = mod_mul(1000000000000, 1000000000000, m);
+  // 10^12 ≡ -39 (mod m), (-39)^2 = 1521
+  if prod != 1521 { return 131; }
+
+  // iv_mul 외측 라운딩: [1, 1] * [1, 1] (Q16 최소 양수 1/65536 * 1/65536 = 1/2^32): lo=0, hi=1(올림!)
+  let iv_a = iv_new(1, 1);
+  let iv_p = iv_mul(iv_a, iv_a);
+  if iv_lo(iv_p) != 0 || iv_hi(iv_p) != 1 { return 132; }
+
+  // refcell_try_get: mut 대여 중 거부(0), 해제 후 성공(1)
+  let rc = refcell_new(99);
+  let ob = mem_alloc(8);
+  let ok_before = refcell_try_get(rc, ob);
+  let v_before = mem_get_i64(ob, 0);
+  let bm = refcell_borrow_mut(rc);
+  let ok_during = refcell_try_get(rc, ob);
+  refcell_release_mut(rc);
+  let ok_after = refcell_try_get(rc, ob);
+  mem_free(ob);
+  refcell_free(rc);
+  if ok_before != 1 || v_before != 99 || bm == 0 || ok_during != 0 || ok_after != 1 { return 133; }
+
+  // provide strict_sandbox: svc_time_ms -> -403
+  let ctx = prov_new();
+  prov_set_strict_sandbox(ctx, 1);
+  let t_sb = svc_time_ms(ctx);
+  prov_drop(ctx);
+  if t_sb != -403 { return 134; }
+
+  // cslab_unpin: 만료 세대 핸들 거부 (GC 회수 후 재할당된 동일 슬롯의 이전 세대 핸들로 unpin 시도 차단)
+  let sl = cslab_new(8, 16);
+  let h1 = cslab_alloc(sl);
+  let p1 = cslab_pin(sl, h1);
+  let u1 = cslab_unpin(sl, h1);
+  cslab_collect_full(sl); // h1은 unpin 상태이므로 회수됨(세대 증가)
+  let h2 = cslab_alloc(sl);
+  let p2 = cslab_pin(sl, h2);
+  let u_stale = cslab_unpin(sl, h1); // 이전 세대 핸들로 unpin 시도 -> 0(차단)!
+  let pin_cnt = cslab_pin_count(sl, h2);
+  let u2 = cslab_unpin(sl, h2);
+  cslab_free(sl);
+  if p1 != 1 || u1 != 0 || p2 != 1 || u_stale != 0 || pin_cnt != 1 || u2 != 0 { return 135; }
+
+  // SNN DSP: NaN/Inf -> 0 안전 변환 + 동적 샘플레이트(48kHz vs 96kHz) 필터뱅크 알파
+  let zf: f64 = 0.0;
+  let fbuf = mem_alloc(8);
+  let qbuf = mem_alloc(16);
+  mem_set_f32(fbuf, 0, f32_from_f64(zf / zf));      // NaN
+  mem_set_f32(fbuf, 1, f32_from_f64(1.0 / zf));     // +Inf
+  snn_dsp_f32_to_q16(fbuf, qbuf, 2);
+  let q_nan = mem_get_i64(qbuf, 0);
+  let q_inf = mem_get_i64(qbuf, 1);
+  mem_free(fbuf);
+  mem_free(qbuf);
+  let fe48 = snn_dsp_fe_new(48000);
+  let fe96 = snn_dsp_fe_new(96000);
+  let a48 = mem_get_i64(mem_get_i64(fe48, 1), 3);
+  let a96 = mem_get_i64(mem_get_i64(fe96, 1), 3);
+  snn_dsp_fe_free(fe48);
+  snn_dsp_fe_free(fe96);
+  if q_nan != 0 || q_inf != 0 || a48 <= a96 || a96 <= 0 { return 136; }
+  return 0;
+}
+
+// 5) SQLite 네이티브 REAL(f64) & BLOB & errmsg + HTTPS URL '&'/overflow + Time 윤년/소수초/후행쓰레기
+fn test_c3_sys_sqlite() -> i64 effects { ffi, mem } {
+  // https_posix_build_url: '&' 허용 + 오버플로 Fail-Closed(-1)
+  let ubuf = mem_alloc(128);
+  let ul = https_posix_build_url("api.example.com", 443, "/v1?a=1&b=2", ubuf, 128);
+  let ok_amp = ul > 0 && cstr_eq_c(ubuf, "https://api.example.com/v1?a=1&b=2") != 0;
+  let ul_ovf = https_posix_build_url("api.example.com", 443, "/very/long/path/overflow", ubuf, 20);
+  mem_free(ubuf);
+  if !ok_amp || ul_ovf != -1 { return 141; }
+
+  // time_parse_iso8601: 비윤년 2/29 거부, 윤년 2/29 + .789 밀리초 허용, 후행 쓰레기 거부
+  let tbox = mem_alloc(8);
+  let r_nonleap = time_parse_iso8601("2025-02-29T00:00:00Z", tbox);
+  let r_leap_ms = time_parse_iso8601("2024-02-29T12:34:56.789Z", tbox);
+  let v_leap = mem_get_i64(tbox, 0);
+  let r_trail = time_parse_iso8601("2026-01-01T00:00:00Zgarbage", tbox);
+  mem_free(tbox);
+  if r_nonleap != 0 || r_leap_ms == 0 || v_leap != time_to_unix_secs(2024, 2, 29, 12, 34, 56) || r_trail != 0 { return 142; }
+
+  // SQLite3 REAL / BLOB / busy_timeout / errmsg 검증
+  if sqlite_available() != 0 {
+    let db = sqlite_open(":memory:");
+    if db == 0 { return 143; }
+    sqlite_busy_timeout(db, 1000);
+    if sqlite_exec(db, "CREATE TABLE t (x REAL, b BLOB);") != SQLITE_OK { sqlite_close(db); return 144; }
+    let ins = sqlite_prepare(db, "INSERT INTO t (x, b) VALUES (?1, ?2);");
+    if ins == 0 { sqlite_close(db); return 145; }
+    let blob_in = mem_alloc(4);
+    mem_set_u8(blob_in, 0, 0xDE); mem_set_u8(blob_in, 1, 0xAD);
+    mem_set_u8(blob_in, 2, 0x00); mem_set_u8(blob_in, 3, 0xEF);
+    let rbf = sqlite_bind_f64(ins, 1, 1.5e20);
+    let rbb = sqlite_bind_blob(ins, 2, blob_in, 4);
+    let stp = sqlite_step(ins);
+    sqlite_finalize(ins);
+    mem_free(blob_in);
+    if rbf != SQLITE_OK || rbb != SQLITE_OK || stp != SQLITE_DONE { sqlite_close(db); return 146; }
+
+    let sel = sqlite_prepare(db, "SELECT x, b FROM t;");
+    if sel == 0 { sqlite_close(db); return 147; }
+    let mut ok_sql = 0;
+    if sqlite_step(sel) == SQLITE_ROW {
+      let cty_x = sqlite_column_type(sel, 0);
+      let cty_b = sqlite_column_type(sel, 1);
+      let vx = sqlite_column_f64(sel, 0);
+      let blen = sqlite_column_bytes(sel, 1);
+      let bptr = sqlite_column_blob(sel, 1);
+      let mut diff_x = vx - 1.5e20;
+      if diff_x < 0.0 { diff_x = 0.0 - diff_x; }
+      if cty_x == SQLITE_TYPE_FLOAT && cty_b == SQLITE_TYPE_BLOB && diff_x < 1.0e8 && blen == 4 && bptr != 0
+        && mem_get_u8(bptr, 0) == 0xDE && mem_get_u8(bptr, 2) == 0x00 && mem_get_u8(bptr, 3) == 0xEF
+      {
+        ok_sql = 1;
+      }
+    }
+    sqlite_finalize(sel);
+    let em = sqlite_errmsg(db);
+    sqlite_close(db);
+    if ok_sql == 0 || em == 0 { return 148; }
+  }
+  return 0;
+}
+
+// 6) C4: Audio 다채널 프레임 원자성 + UI Layout 언링크 + CSS @media + HTML 엔티티 + Scene 전체 해시
+fn test_c4_audio_ui() -> i64 effects { ffi, mem } {
+  // Audio: 2채널(ch=2) 헤드리스 스트림(frames_per_buf=16 -> cap=128 samples = 64 frames)
+  // 80프레임 쓰기 시 64프레임만 원자적으로 들어가고 16프레임 드롭, 읽기 후 L/R 위상 100% 보존
+  let st = audio_stream_new_headless(48000, 2, 16);
+  if st == 0 { return 151; }
+  audio_stream_start(st);
+  let in_b = mem_alloc(80 * 2 * 4);
+  let out_b = mem_alloc(80 * 2 * 4);
+  let mut i = 0;
+  while i < 80 {
+    mem_set_f32(in_b, i * 2, f32_from_f64(1.0));      // L = +1.0
+    mem_set_f32(in_b, i * 2 + 1, f32_from_f64(-1.0)); // R = -1.0
+    i = i + 1;
+  }
+  let wn = audio_stream_write_f32(st, in_b, 80);
+  let rn = audio_stream_read_f32(st, out_b, 80);
+  let mut phase_ok = wn == 64 && rn == 64 && audio_stream_frames_dropped(st) == 16;
+  let mut j = 0;
+  while j < rn {
+    if f32_to_f64(mem_get_f32(out_b, j * 2)) != 1.0 || f32_to_f64(mem_get_f32(out_b, j * 2 + 1)) != -1.0 {
+      phase_ok = 0;
+    }
+    j = j + 1;
+  }
+  mem_free(in_b); mem_free(out_b);
+  audio_stream_close(st);
+  if !phase_ok { return 152; }
+
+  // UI Layout: ui_layout_node_free 부모 언링크 + 재레이아웃 안전성
+  let tr = ui_layout_new(32);
+  let root = ui_layout_node_new(tr);
+  let c1 = ui_layout_node_new(tr);
+  let c2 = ui_layout_node_new(tr);
+  ui_layout_set_width(tr, c1, 1, 100);
+  ui_layout_set_height(tr, c1, 1, 40);
+  ui_layout_set_width(tr, c2, 1, 120);
+  ui_layout_set_height(tr, c2, 1, 40);
+  ui_layout_append_child(tr, root, c1);
+  ui_layout_append_child(tr, root, c2);
+  ui_layout_node_free(tr, c1);
+  ui_layout_compute(tr, root, 400, 200);
+  let c2_x = ui_layout_get_x(tr, c2);
+  let c2_w = ui_layout_get_w(tr, c2);
+  ui_layout_free(tr);
+  if c2_x != 0 || c2_w != 120 { return 153; }
+
+  // UI CSS: @media 중첩 브레이스 스킵 + padding-top / max-width / opacity
+  let th = ui_theme_dark();
+  let ss = ui_stylesheet_new();
+  let css = "@media (max-width: 600px) { .ignored { color: #ff0000; } } .box { padding-top: 12px; max-width: 320px; opacity: 0.5; }";
+  let rc_css = ui_stylesheet_parse(ss, th, css, cstr_len_c(css));
+  let uist = mem_alloc(384);
+  ui_style_reset(uist, th);
+  ui_stylesheet_apply(ss, uist, th, ui_hash_cstr("div"), 0, "box", 0, 3, 0, 0, 0);
+  let pad_t = mem_get_i64(uist, 13);
+  let max_w = mem_get_i64(uist, 41);
+  let opa = mem_get_i64(uist, 34);
+  mem_free(uist);
+  ui_stylesheet_free(ss);
+  ui_theme_free(th);
+  if rc_css < 1 || pad_t != 12 || max_w != 320 || opa < 126 || opa > 129 { return 154; }
+
+  // UI HTML: void 태그 <meta><link><wbr> + HTML 엔티티 디코더
+  let doc = ui_html_new(64, 128);
+  let hsrc = "<div><meta charset=\"utf-8\"><link rel=\"x\"><p>ok</p></div>";
+  ui_html_parse(doc, hsrc, cstr_len_c(hsrc));
+  let ncnt = ui_html_node_count(doc);
+  ui_html_free(doc);
+  let eout = mem_alloc(64);
+  let esrc = "A&amp;B&lt;C&gt;&#39;&#x41;";
+  let elen = ui_html_decode_entities(esrc, 0, cstr_len_c(esrc), eout, 64);
+  let ok_ent = elen == 8 && cstr_eq_c(eout, "A&B<C>'A") != 0;
+  mem_free(eout);
+  if ncnt < 5 || !ok_ent { return 155; }
+
+  // UI Scene: 64바이트 이후 문자열 변경 시에도 ui_scene_hash 감지
+  let sc = ui_scene_new(64);
+  let t1 = "0123456789012345678901234567890123456789012345678901234567890123456789TAIL_AAA";
+  let t2 = "0123456789012345678901234567890123456789012345678901234567890123456789TAIL_BBB";
+  ui_scene_begin(sc, 800, 600);
+  ui_draw_text_cstr(sc, 10, 10, t1, 14, 0xFFFFFFFF, 0, 0);
+  let h1 = ui_scene_hash(sc);
+  ui_scene_begin(sc, 800, 600);
+  ui_draw_text_cstr(sc, 10, 10, t2, 14, 0xFFFFFFFF, 0, 0);
+  let h2 = ui_scene_hash(sc);
+  ui_scene_free(sc);
+  if h1 == h2 { return 156; }
+  return 0;
+}
+
+pub fn main() -> i64 effects { io, fs_read, fs_write, ffi, gc, mem } {
+  let r1 = test_c2_collections();
+  if r1 != 0 { return r1; }
+  let r2 = test_c2_json();
+  if r2 != 0 { return r2; }
+  let r3 = test_c2_regex();
+  if r3 != 0 { return r3; }
+  let r4 = test_c2_core_safety();
+  if r4 != 0 { return r4; }
+  let r5 = test_c3_sys_sqlite();
+  if r5 != 0 { return r5; }
+  let r6 = test_c4_audio_ui();
+  if r6 != 0 { return r6; }
+  return 0;
+}

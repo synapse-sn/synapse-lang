@@ -93,17 +93,47 @@ pub fn proj_den(r: i64) -> i64 effects { pure } { return alg_unpack_hi_i32(r); }
 pub fn proj_is_inf(r: i64) -> i64 effects { pure } { return proj_den(r) == 0 && proj_num(r) != 0; }
 pub fn proj_is_indet(r: i64) -> i64 effects { pure } { return proj_den(r) == 0 && proj_num(r) == 0; }
 
+fn alg_add_ovf(a: i64, b: i64) -> i64 effects { pure } {
+  if b > 0 && a > alg_i64_max() - b { return 1; }
+  if b < 0 && a < alg_i64_min() - b { return 1; }
+  return 0;
+}
+
 pub fn proj_add(a: i64, b: i64) -> i64 effects { pure } {
   let na = proj_num(a); let da = proj_den(a);
   let nb = proj_num(b); let db = proj_den(b);
   if (da == 0 && na == 0) || (db == 0 && nb == 0) { return proj_indet(); }
   if da == 0 && db == 0 { return proj_indet(); } // inf + inf -> 사영 직선 상 부정형
-  return proj_new(na * db + nb * da, da * db);
+  if da == 0 || db == 0 { return proj_inf(); }
+  let g = alg_gcd(da, db);
+  let mut g_div = g;
+  if g_div < 1 { g_div = 1; } else { }
+  let da2 = da / g_div;
+  let db2 = db / g_div;
+  // da, db <= i32::MAX이고 na, nb in [i32::MIN, i32::MAX]이므로 na*db2, nb*da2는 64비트 안전
+  let t1 = na * db2;
+  let t2 = nb * da2;
+  if alg_add_ovf(t1, t2) != 0 { return proj_indet(); }
+  if db > 0 && da2 > alg_i64_max() / db { return proj_indet(); }
+  return proj_new(t1 + t2, da2 * db);
 }
 
 pub fn proj_sub(a: i64, b: i64) -> i64 effects { pure } {
+  let na = proj_num(a); let da = proj_den(a);
   let nb = proj_num(b); let db = proj_den(b);
-  return proj_add(a, proj_new(0 - nb, db));
+  if (da == 0 && na == 0) || (db == 0 && nb == 0) { return proj_indet(); }
+  if da == 0 && db == 0 { return proj_indet(); }
+  if da == 0 || db == 0 { return proj_inf(); }
+  let g = alg_gcd(da, db);
+  let mut g_div = g;
+  if g_div < 1 { g_div = 1; } else { }
+  let da2 = da / g_div;
+  let db2 = db / g_div;
+  let t1 = na * db2;
+  let t2 = 0 - (nb * da2);
+  if alg_add_ovf(t1, t2) != 0 { return proj_indet(); }
+  if db > 0 && da2 > alg_i64_max() / db { return proj_indet(); }
+  return proj_new(t1 + t2, da2 * db);
 }
 
 pub fn proj_mul(a: i64, b: i64) -> i64 effects { pure } {
@@ -196,7 +226,22 @@ pub fn mod_sub(a: i64, b: i64, m: i64) -> i64 effects { pure } {
 }
 
 pub fn mod_mul(a: i64, b: i64, m: i64) -> i64 effects { pure } {
-  return mod_norm(mod_norm(a, m) * mod_norm(b, m), m);
+  if m <= 1 { return 0; }
+  let mut x = mod_norm(a, m);
+  let mut y = mod_norm(b, m);
+  if m <= 3037000499 {
+    return (x * y) % m;
+  }
+  // 64비트 오버플로우 없는 이진 모듈러 곱셈 (전체 i64::MAX 법 지원)
+  let mut res = 0;
+  while y > 0 {
+    if bit_and(y, 1) != 0 {
+      if res >= m - x { res = res - (m - x); } else { res = res + x; }
+    }
+    if x >= m - x { x = x - (m - x); } else { x = x + x; }
+    y = shr(y, 1);
+  }
+  return res;
 }
 
 pub fn mod_pow(base: i64, exp: i64, m: i64) -> i64 effects { pure } {
@@ -205,8 +250,8 @@ pub fn mod_pow(base: i64, exp: i64, m: i64) -> i64 effects { pure } {
   let mut b = mod_norm(base, m);
   let mut e = exp;
   while e > 0 {
-    if bit_and(e, 1) != 0 { res = (res * b) % m; }
-    b = (b * b) % m;
+    if bit_and(e, 1) != 0 { res = mod_mul(res, b, m); }
+    b = mod_mul(b, b, m);
     e = shr(e, 1);
   }
   return res;
@@ -403,13 +448,22 @@ pub fn iv_sub(a: i64, b: i64) -> i64 effects { pure } {
   return iv_new(iv_lo(a) - iv_hi(b), iv_hi(a) - iv_lo(b));
 }
 
+// 외향 반올림(Outward Rounding)용 Q16 내림/올림 시프트: 구간 포함 불변량([lo, hi]) 엄격 보장!
+fn alg_div16_floor(v: i64) -> i64 effects { pure } {
+  return sar(v, 16);
+}
+
+fn alg_div16_ceil(v: i64) -> i64 effects { pure } {
+  return sar(v + 65535, 16);
+}
+
 pub fn iv_mul(a: i64, b: i64) -> i64 effects { pure } {
   let a0 = iv_lo(a); let a1 = iv_hi(a);
   let b0 = iv_lo(b); let b1 = iv_hi(b);
-  let p0 = alg_arshift16(a0 * b0);
-  let p1 = alg_arshift16(a0 * b1);
-  let p2 = alg_arshift16(a1 * b0);
-  let p3 = alg_arshift16(a1 * b1);
+  let p0 = a0 * b0;
+  let p1 = a0 * b1;
+  let p2 = a1 * b0;
+  let p3 = a1 * b1;
   let mut mn = p0;
   if p1 < mn { mn = p1; }
   if p2 < mn { mn = p2; }
@@ -418,7 +472,7 @@ pub fn iv_mul(a: i64, b: i64) -> i64 effects { pure } {
   if p1 > mx { mx = p1; }
   if p2 > mx { mx = p2; }
   if p3 > mx { mx = p3; }
-  return iv_new(mn, mx);
+  return iv_new(alg_div16_floor(mn), alg_div16_ceil(mx));
 }
 
 pub fn iv_contains(iv: i64, x_q16: i64) -> i64 effects { pure } {

@@ -957,6 +957,23 @@ pub fn a64_codegen_ssa_fn(c: i64, sc: i64) -> i64 effects { mem } {
             a64_emit(c, 0xD63F0200); // BLR X16
             a64_fmov_xd(c, 0, 0);
             a64_store_val(c, reg_of, id, 0);
+          } else if op == 51 && oa == -3 {
+            // ARM64 간접 혼합 호출 dll_call_i2f1(fp, a0, a1, f0) -> X0 (X0, X1, D0)
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob + 3), 9);
+            a64_fmov_dx(c, 0, 9);
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob + 1), 0);
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob + 2), 1);
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob), 16);
+            a64_emit(c, 0xD63F0200); // BLR X16
+            a64_store_val(c, reg_of, id, 0);
+          } else if op == 51 && oa == -4 {
+            // ARM64 간접 혼합 호출 dll_call_i2f64(fp, a0, a1) -> D0 (X0, X1)
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob + 1), 0);
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob + 2), 1);
+            a64_load_val(c, sc, reg_of, mem_get_i64(cargs, ob), 16);
+            a64_emit(c, 0xD63F0200); // BLR X16
+            a64_fmov_xd(c, 0, 0);
+            a64_store_val(c, reg_of, id, 0);
           } else {
             let mut sai = 8;
             while sai < oc && sai < 16 {
@@ -1507,36 +1524,38 @@ pub fn a64_emit_rt(c: i64, is_macos: i64) -> i64 effects { mem } {
   bind_lbl(c, l_wr_done);
   a64_epi_fp(c);
 
-  // 9) __sn_fs_mkdir (slot 43): fs_mkdir(X0=path) -> mkdirat(-100, path, 0755)
+  // 9) __sn_fs_mkdir (slot 43): fs_mkdir(X0=path) -> 1(성공) / 0(실패) 통일
   bind_lbl(c, cget(c, 43));
   if is_macos != 0 {
-    let l_mk_ok = new_lbl(c);
     a64_movz(c, 1, 493, 0);
     a64_movz(c, 16, 136, 0);
     a64_svc(c, 0x80);
-    a64_bcc(c, 3, l_mk_ok); a64_movn(c, 0, 0); bind_lbl(c, l_mk_ok);
+    a64_cset(c, 0, 3);          // CSET X0, CC (Carry=0 -> 1)
   } else {
     a64_mov_rr(c, 1, 0);
     a64_mov_imm64(c, 0, -100);
     a64_movz(c, 2, 493, 0);
-    a64_movz(c, 8, 34, 0);    // SYS_mkdirat = 34
+    a64_movz(c, 8, 34, 0);      // SYS_mkdirat = 34
     a64_svc(c, 0);
+    a64_cmp_rr(c, 0, 31);
+    a64_cset(c, 0, 0);          // CSET X0, EQ (0 -> 1)
   }
   a64_emit(c, 0xD65F03C0);
 
-  // 10) __sn_fs_remove (slot 44): fs_remove(X0=path) -> unlinkat(-100, path, 0) / macOS Carry 체크
+  // 10) __sn_fs_remove (slot 44): fs_remove(X0=path) -> 1(성공) / 0(실패) 통일
   bind_lbl(c, cget(c, 44));
   if is_macos != 0 {
-    let l_rm_ok = new_lbl(c);
     a64_movz(c, 16, 10, 0);
     a64_svc(c, 0x80);
-    a64_bcc(c, 3, l_rm_ok); a64_movn(c, 0, 0); bind_lbl(c, l_rm_ok);
+    a64_cset(c, 0, 3);          // CSET X0, CC (Carry=0 -> 1)
   } else {
     a64_mov_rr(c, 1, 0);
     a64_mov_imm64(c, 0, -100);
     a64_movz(c, 2, 0, 0);
-    a64_movz(c, 8, 35, 0);    // SYS_unlinkat = 35
+    a64_movz(c, 8, 35, 0);      // SYS_unlinkat = 35
     a64_svc(c, 0);
+    a64_cmp_rr(c, 0, 31);
+    a64_cset(c, 0, 0);          // CSET X0, EQ (0 -> 1)
   }
   a64_emit(c, 0xD65F03C0);
 
@@ -1902,7 +1921,7 @@ fn a64_emit_rt_ext(c: i64, is_macos: i64) -> i64 effects { mem } {
   bind_lbl(c, l_ca_fail);
   a64_emit(c, 0x3900003F);      // STRB WZR, [X1]
   bind_lbl(c, l_ca_ret0);
-  a64_movz(c, 0, 0, 0);
+  a64_movn(c, 0, 0);            // -1 (Win64/Linux x64 통일 규약)
   a64_emit(c, 0xD65F03C0);
 
   // 17) __sn_fs_rename (slot 45): fs_rename(X0=old, X1=new) -> 1(성공) / 0(실패)
@@ -1983,6 +2002,14 @@ fn a64_emit_rt_ext(c: i64, is_macos: i64) -> i64 effects { mem } {
   if is_macos != 0 { a64_movz(c, 16, 7, 0); a64_svc(c, 0x80); }  // macOS SYS_wait4 = 7
   else { a64_movz(c, 8, 260, 0); a64_svc(c, 0); }                // Linux ARM64 SYS_wait4 = 260
   a64_ldr_uoff(c, 0, 31, 8);    // status
+  a64_movz(c, 9, 127, 0);
+  a64_alu_rr(c, 0x8A000000, 10, 0, 9); // X10 = status & 127 (WTERMSIG)
+  let l_pr_exited = new_lbl(c);
+  a64_cmp_rr(c, 10, 31);
+  a64_bcc(c, 0, l_pr_exited);          // B.EQ normal exit
+  a64_add_imm(c, 0, 10, 128);          // 128 + sig
+  a64_epi_fp(c);
+  bind_lbl(c, l_pr_exited);
   a64_movz(c, 9, 8, 0);
   a64_alu_rr(c, 0x9AC02400, 0, 0, 9); // LSR X0, X0, #8
   a64_movz(c, 9, 255, 0);

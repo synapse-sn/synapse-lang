@@ -1,6 +1,8 @@
 // Synapse Lang 표준 라이브러리 — 결정론적 SplitMix64 PRNG & OS CSPRNG (std/rand.sn)
 // Windows / Linux / VM / WASM 전 플랫폼 호환 (기각 샘플링 무편향 rng_range)
 
+use std.ffi;
+
 pub fn rng_new(seed: i64) -> i64 effects { mem } {
   let r = mem_alloc(8);
   if r == 0 { return 0; }
@@ -23,11 +25,15 @@ pub fn rng_next(r: i64) -> i64 effects { mem } {
 // 기각 샘플링(Rejection Sampling) 기반 무편향 범위 난수 [lo, hi_excl)
 pub fn rng_range(r: i64, lo: i64, hi_excl: i64) -> i64 effects { mem } {
   if r == 0 || hi_excl <= lo { return lo; }
-  // 부호 오버플로(hi_excl - lo < 0) 방어
+  // 부호 오버플로(hi_excl - lo < 0) 구간: 완전 무편향 기각 샘플링 루프 (수락 확률 > 50%/회)
   let half_diff = (hi_excl / 2) - (lo / 2);
   if half_diff > 4611686018427387900 {
-    let raw_f = rng_next(r);
-    if raw_f >= lo && raw_f < hi_excl { return raw_f; }
+    let mut tries_big = 0;
+    while tries_big < 128 {
+      let raw_f = rng_next(r);
+      if raw_f >= lo && raw_f < hi_excl { return raw_f; }
+      tries_big = tries_big + 1;
+    }
     return lo;
   }
   let span = hi_excl - lo;
@@ -51,7 +57,7 @@ pub fn rng_range(r: i64, lo: i64, hi_excl: i64) -> i64 effects { mem } {
 #[cfg(target_os = "windows")]
 pub fn rng_csprng_try(out_box: i64) -> i64 effects { fs_read, ffi, mem } {
   if out_box == 0 { return 0; }
-  let h_win = dll_open("bcrypt.dll");
+  let h_win = ffi_open_cached("bcrypt.dll");
   if h_win != 0 {
     let fp = dll_sym(h_win, "BCryptGenRandom");
     if fp != 0 {
@@ -66,14 +72,14 @@ pub fn rng_csprng_try(out_box: i64) -> i64 effects { fs_read, ffi, mem } {
 pub fn rng_csprng_try(out_box: i64) -> i64 effects { fs_read, ffi, mem } {
   if out_box == 0 { return 0; }
   if fs_read_bytes("/dev/urandom", out_box, 8) == 8 { return 1; }
-  let h_lin = dll_open("libc.so.6");
+  let h_lin = ffi_open_cached("libc.so.6");
   if h_lin != 0 {
     let fp2 = dll_sym(h_lin, "getrandom");
     if fp2 != 0 {
       if dll_call3(fp2, out_box, 8, 0) == 8 { return 1; }
     }
   }
-  let h_mac = dll_open("/usr/lib/libSystem.B.dylib");
+  let h_mac = ffi_open_cached("/usr/lib/libSystem.B.dylib");
   if h_mac != 0 {
     let fp3 = dll_sym(h_mac, "arc4random_buf");
     if fp3 != 0 {

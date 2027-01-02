@@ -1437,7 +1437,7 @@ fn match_builtin(s: i64, p: i64, l: i64) -> i64 effects { mem } {
   if l > 14 { return 0; }
   let r1 = match_id_tbl(s, p, l, "abs=1|min=2|max=3|shl=4|shr=5|clamp=6|bit_and=7|bit_xor=8|bit_or=9|print_i64=10|print_i32=11|mem_alloc=12|mem_get_u8=13|mem_set_u8=14|mem_get_i64=15|mem_set_i64=16|sanitize_i32=17|cli_arg_copy=18|fs_read_bytes=19|sys_write_buf=20|fs_write_bytes=21|fs_mkdir=22|fs_remove=23|fs_rename=24|proc_run=25|sys_time_ms=26|dll_open=27|dll_sym=28|dll_call0=29|dll_call1=30|dll_call2=31|dll_call3=32|dll_call4=33|mem_free=34|f64_from_i64=35|f64_to_i64=36");
   if r1 != 0 { return r1; }
-  return match_id_tbl(s, p, l, "f64_sqrt=37|f64_add=38|f64_sub=39|f64_mul=40|f64_div=41|f64_lt=42|f64_eq=43|sys_read_stdin=44|dll_call5=45|dll_call6=46|dll_call7=47|dll_call8=48|dll_call_f64_1=49|dll_call_f64_2=50|dll_call_f64_3=51|dll_call_f64_4=52|fn_addr=53|f32_from_f64=54|f32_to_f64=55|move=56|str_from_i64=57|pack_u8_4=58|pack_u32_2=59|unpack_lo32=60|unpack_hi32=61|drop=62|borrow=63|borrow_mut=64|region_alloc=65|dll_call9=92|dll_call10=93|dll_call11=94|dll_call12=95|sar=98|panic=104|assert=105|mem_freeze_ro=115|stack_alloc=116|__ptr_cast=117");
+  return match_id_tbl(s, p, l, "f64_sqrt=37|f64_add=38|f64_sub=39|f64_mul=40|f64_div=41|f64_lt=42|f64_eq=43|sys_read_stdin=44|dll_call5=45|dll_call6=46|dll_call7=47|dll_call8=48|dll_call_f64_1=49|dll_call_f64_2=50|dll_call_f64_3=51|dll_call_f64_4=52|fn_addr=53|f32_from_f64=54|f32_to_f64=55|move=56|str_from_i64=57|pack_u8_4=58|pack_u32_2=59|unpack_lo32=60|unpack_hi32=61|drop=62|borrow=63|borrow_mut=64|region_alloc=65|dll_call9=92|dll_call10=93|dll_call11=94|dll_call12=95|sar=98|panic=104|assert=105|mem_freeze_ro=115|stack_alloc=116|__ptr_cast=117|dll_call_i2f1=118|dll_call_i2f64=119");
 }
 
 // O(1) 인라인 리전 범프 할당기: rax=r, rcx=sz -> rax=할당 포인터 (초과 시 0)
@@ -2040,6 +2040,18 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
         if bid == 23 { return e_call(c, cget(c, 44)); }
         if bid == 25 { return e_call(c, cget(c, 46)); }
         if bid == 27 { return e_call(c, cget(c, 48)); }
+        if cget(c, 56) == 3 || cget(c, 56) == 6 {
+          // Linux elf64-dyn/.so: SysV caller-saved RDI/RSI 보존
+          let d_fn29 = push_tmp(c, 1);
+          let d_rdi29 = push_tmp(c, 7);
+          let d_rsi29 = push_tmp(c, 6);
+          e_mov_rm_rbp(c, 10, d_fn29);
+          e_call_r(c, 10);
+          e_mov_rm_rbp(c, 6, d_rsi29);
+          e_mov_rm_rbp(c, 7, d_rdi29);
+          cset(c, 28, cget(c, 28) - 3);
+          return 0;
+        }
         return e_call(c, cget(c, 50));
       }
       if bid == 24 || bid == 28 || bid == 30 { // fs_rename / dll_sym / dll_call1
@@ -2050,6 +2062,21 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
         parse_expr(c);
         if check_sec_sink(c) != 0 { return 0; }
         let d1 = push_tmp(c, 0); expect_sym(c, ')');
+        if bid == 30 && (cget(c, 56) == 3 || cget(c, 56) == 6) {
+          // Linux elf64-dyn/.so: RDI(SysV C ABI)+RCX(fn_addr) 동시 전달 및 RDI/RSI 보존!
+          let d_rdi30 = push_tmp(c, 7);
+          let d_rsi30 = push_tmp(c, 6);
+          e_mov_rm_rbp(c, 7, d1);
+          e_mov_rm_rbp(c, 1, d1);
+          e_mov_rm_rbp(c, 10, d0);
+          e_call_r(c, 10);
+          e_mov_rm_rbp(c, 6, d_rsi30);
+          e_mov_rm_rbp(c, 7, d_rdi30);
+          cset(c, 28, cget(c, 28) - 4);
+          cset(c, 92, 0);
+          cset(c, 134, 0);
+          return 0;
+        }
         e_mov_rm_rbp(c, 1, d0); e_mov_rm_rbp(c, 2, d1);
         cset(c, 28, cget(c, 28) - 2);
         cset(c, 92, 0);
@@ -2079,6 +2106,8 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
         cset(c, 92, 0);
         cset(c, 134, 0);
         if cget(c, 56) == 3 || cget(c, 56) == 6 {
+          let d_rdi_c = push_tmp(c, 7);
+          let d_rsi_c = push_tmp(c, 6);
           let mut j = 0;
           while j < n_args {
             let dp = mem_get_i64(disps, j);
@@ -2094,6 +2123,13 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
             }
             j = j + 1;
           }
+          mem_free(disps);
+          e_mov_rm_rbp(c, 10, d_fn);
+          e_call_r(c, 10);
+          e_mov_rm_rbp(c, 6, d_rsi_c);
+          e_mov_rm_rbp(c, 7, d_rdi_c);
+          cset(c, 28, cget(c, 28) - (3 + n_args));
+          return 0;
         } else {
           let mut j = 0;
           while j < n_args {
@@ -2137,9 +2173,97 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
         }
         mem_free(disps);
         let om_f = cget(c, 56);
-        if om_f == 3 || om_f == 6 { e_mov_ri32(c, 0, n_args); }
+        if om_f == 3 || om_f == 6 {
+          let d_rdi_f = push_tmp(c, 7);
+          let d_rsi_f = push_tmp(c, 6);
+          e_mov_ri32(c, 0, n_args);
+          e_mov_rm_rbp(c, 10, d_fn);
+          e_call_r(c, 10);
+          e_mov_rm_rbp(c, 6, d_rsi_f);
+          e_mov_rm_rbp(c, 7, d_rdi_f);
+          cset(c, 28, cget(c, 28) - (3 + n_args));
+          cset(c, 92, 1);
+          return e_movq_rax_xmm0(c);
+        }
         e_mov_rm_rbp(c, 10, d_fn);
         cset(c, 28, cget(c, 28) - (1 + n_args));
+        e_call_r(c, 10);
+        cset(c, 92, 1);
+        return e_movq_rax_xmm0(c);
+      }
+      if bid == 118 { // dll_call_i2f1(fp, a0: i64, a1: i64, f0: f64) -> i64 (혼합 정수/부동 C ABI)
+        require_eff(c, 32);
+        parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d_fn = push_tmp(c, 0);
+        expect_sym(c, ','); parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d0 = push_tmp(c, 0);
+        expect_sym(c, ','); parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d1 = push_tmp(c, 0);
+        expect_sym(c, ','); parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d2 = push_tmp(c, 0);
+        expect_sym(c, ')');
+        cset(c, 92, 0);
+        cset(c, 134, 0);
+        let om_m = cget(c, 56);
+        if om_m == 3 || om_m == 6 {
+          let d_rdi_m = push_tmp(c, 7);
+          let d_rsi_m = push_tmp(c, 6);
+          e_mov_rm_rbp(c, 1, d2);
+          e_movq_xmm_arg(c, 0); // SysV: xmm0 = f0
+          e_mov_rm_rbp(c, 7, d0); // rdi = a0
+          e_mov_rm_rbp(c, 6, d1); // rsi = a1
+          e_mov_ri32(c, 0, 1);    // al = 1 XMM arg
+          e_mov_rm_rbp(c, 10, d_fn);
+          e_call_r(c, 10);
+          e_mov_rm_rbp(c, 6, d_rsi_m);
+          e_mov_rm_rbp(c, 7, d_rdi_m);
+          cset(c, 28, cget(c, 28) - 6);
+          return 0;
+        }
+        e_mov_rm_rbp(c, 1, d0); // Win64: rcx = a0
+        e_mov_rm_rbp(c, 2, d1); // rdx = a1
+        e_mov_rm_rbp(c, 8, d2); // r8 = f0 (varargs/mirror)
+        e_movq_xmm_arg(c, 2);   // xmm2 = f0
+        e_mov_rm_rbp(c, 10, d_fn);
+        cset(c, 28, cget(c, 28) - 4);
+        return e_call_r(c, 10);
+      }
+      if bid == 119 { // dll_call_i2f64(fp, a0: i64, a1: i64) -> f64 (정수 2인자 -> XMM0 반환 C ABI)
+        require_eff(c, 32);
+        parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d_fn = push_tmp(c, 0);
+        expect_sym(c, ','); parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d0 = push_tmp(c, 0);
+        expect_sym(c, ','); parse_expr(c);
+        if check_sec_sink(c) != 0 { return 0; }
+        let d1 = push_tmp(c, 0);
+        expect_sym(c, ')');
+        cset(c, 134, 0);
+        let om_m2 = cget(c, 56);
+        if om_m2 == 3 || om_m2 == 6 {
+          let d_rdi_m2 = push_tmp(c, 7);
+          let d_rsi_m2 = push_tmp(c, 6);
+          e_mov_rm_rbp(c, 7, d0);
+          e_mov_rm_rbp(c, 6, d1);
+          e_mov_ri32(c, 0, 0);
+          e_mov_rm_rbp(c, 10, d_fn);
+          e_call_r(c, 10);
+          e_mov_rm_rbp(c, 6, d_rsi_m2);
+          e_mov_rm_rbp(c, 7, d_rdi_m2);
+          cset(c, 28, cget(c, 28) - 5);
+          cset(c, 92, 1);
+          return e_movq_rax_xmm0(c);
+        }
+        e_mov_rm_rbp(c, 1, d0);
+        e_mov_rm_rbp(c, 2, d1);
+        e_mov_rm_rbp(c, 10, d_fn);
+        cset(c, 28, cget(c, 28) - 3);
         e_call_r(c, 10);
         cset(c, 92, 1);
         return e_movq_rax_xmm0(c);
@@ -2159,7 +2283,7 @@ fn parse_primary_builtin_b(c: i64, bid: i64) -> i64 effects { mem } {
 }
 
 fn parse_primary_builtin(c: i64, bid: i64) -> i64 effects { mem } {
-  if (bid >= 18 && bid <= 33) || (bid >= 44 && bid <= 53) || (bid >= 92 && bid <= 95) {
+  if (bid >= 18 && bid <= 33) || (bid >= 44 && bid <= 53) || (bid >= 92 && bid <= 95) || bid == 118 || bid == 119 {
     return parse_primary_builtin_b(c, bid);
   }
   return parse_primary_builtin_a(c, bid);
@@ -2297,7 +2421,9 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
           if eargc != earity { fail_err(c, 44); return 0; }
         }
         if cget(c, 56) == 3 || cget(c, 56) == 6 {
-          // Linux System V AMD64 ABI (정수: rdi,rsi,rdx,rcx,r8,r9 / 실수: xmm0..7)
+          // Linux System V AMD64 ABI (정수: rdi,rsi,rdx,rcx,r8,r9 / 실수: xmm0..7) + callee-saved RDI/RSI 보존!
+          let d_rdi_e = push_tmp(c, 7);
+          let d_rsi_e = push_tmp(c, 6);
           let mut g_i = 0;
           let mut x_i = 0;
           let mut ej = 0;
@@ -2326,8 +2452,10 @@ fn parse_primary(c: i64) -> i64 effects { mem } {
             ej = ej + 1;
           }
           e_mov_ri32(c, 0, x_i); // SysV varargs: al = XMM 인자 개수
-          cset(c, 28, cget(c, 28) - eargc);
           e_call_iat(c, 19 + eidx);
+          e_mov_rm_rbp(c, 6, d_rsi_e);
+          e_mov_rm_rbp(c, 7, d_rdi_e);
+          cset(c, 28, cget(c, 28) - (2 + eargc));
         } else {
           // Win64 C ABI (가변인자 float 시 GPR+XMM 동시 적재)
           let mut ej = 0;

@@ -14,7 +14,8 @@
 fn jev_q16_one() -> i64 effects { pure } { return 65536; }
 fn jev_q16_half() -> i64 effects { pure } { return 32768; }
 fn jev_q16_logit_clamp() -> i64 effects { pure } { return 524288; }
-fn jev_fnv64_offset() -> i64 effects { pure } { return 1469598103934665603; }
+fn jev_fnv64_offset() -> i64 effects { pure } { return 0xCBF29CE484222325; }
+fn jev_fnv64_legacy_offset() -> i64 effects { pure } { return 1469598103934665603; }
 fn jev_fnv64_prime() -> i64 effects { pure } { return 1099511628211; }
 fn jev_fnv32_offset() -> i64 effects { pure } { return 2166136261; }
 fn jev_fnv32_prime() -> i64 effects { pure } { return 16777619; }
@@ -168,7 +169,11 @@ pub fn jev_softmax_q16(pots_q16: i64, n: i64, temp_q16: i64, out_probs: i64) -> 
   i = 0;
   while i < n {
     let diff = mem_get_i64(pots_q16, i) - max_v;
-    let scaled = shl(diff, 16) / safe_t;
+    // diff << 16 시프트 64비트 오버플로우 방지 (diff <= -68719476736 이면 scaled <= -logit_clamp 보장)
+    let mut scaled = 0 - jev_q16_logit_clamp();
+    if diff > -68719476736 {
+      scaled = shl(diff, 16) / safe_t;
+    }
     let e = jev_exp_neg_q16(scaled);
     mem_set_i64(out_probs, i, e);
     sum = sum + e;
@@ -235,6 +240,16 @@ pub fn jev_ordinal_probs_q16(scalar_q16: i64, slope_q16: i64, cuts_q16: i64, n_c
 
 pub fn jev_fnv64(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
   let mut h = jev_fnv64_offset();
+  let mut i = 0;
+  while i < len {
+    h = bit_xor(h, mem_get_u8(buf, start + i)) * jev_fnv64_prime();
+    i = i + 1;
+  }
+  return h;
+}
+
+fn jev_fnv64_legacy(buf: i64, start: i64, len: i64) -> i64 effects { mem } {
+  let mut h = jev_fnv64_legacy_offset();
   let mut i = 0;
   while i < len {
     h = bit_xor(h, mem_get_u8(buf, start + i)) * jev_fnv64_prime();
@@ -935,7 +950,7 @@ fn jev_ed_load_consts(c_d: i64, c_d2: i64, c_x: i64, c_y: i64, c_i: i64) -> i64 
 
 fn jev_ed_pt_add(p: i64, q: i64, c_d2: i64) -> i64 effects { mem } {
   let ws = mem_alloc(1152);
-  if ws == 0 { return 0; }
+  if ws == 0 { return -1; }
   let a = ws; let b = ws + 128; let cc = ws + 256;
   let d = ws + 384; let t = ws + 512; let e = ws + 640;
   let f = ws + 768; let g = ws + 896; let h = ws + 1024;
@@ -962,38 +977,39 @@ fn jev_ed_pt_cswap(p: i64, q: i64, b: i64) -> i64 effects { mem } {
 
 fn jev_ed_scalarmult(p: i64, q_in: i64, s32: i64, c_d2: i64) -> i64 effects { mem } {
   let q = mem_alloc(512);
-  if q == 0 { return 0; }
+  if q == 0 { return -1; }
   jev_ed_gf_copy(q, q_in); jev_ed_gf_copy(q + 128, q_in + 128);
   jev_ed_gf_copy(q + 256, q_in + 256); jev_ed_gf_copy(q + 384, q_in + 384);
   jev_ed_gf_zero(p); jev_ed_gf_set1(p + 128); jev_ed_gf_set1(p + 256); jev_ed_gf_zero(p + 384);
+  let mut err = 0;
   let mut i = 255;
-  while i >= 0 {
+  while i >= 0 && err == 0 {
     let b = bit_and(shr(mem_get_u8(s32, shr(i, 3)), bit_and(i, 7)), 1);
     jev_ed_pt_cswap(p, q, b);
-    jev_ed_pt_add(q, p, c_d2);
-    jev_ed_pt_add(p, p, c_d2);
+    if jev_ed_pt_add(q, p, c_d2) != 0 { err = -1; }
+    if err == 0 && jev_ed_pt_add(p, p, c_d2) != 0 { err = -1; }
     jev_ed_pt_cswap(p, q, b);
     i = i - 1;
   }
   mem_free(q);
-  return 0;
+  return err;
 }
 
 fn jev_ed_scalarbase(p: i64, s32: i64, c_d2: i64, c_x: i64, c_y: i64) -> i64 effects { mem } {
   let q = mem_alloc(512);
-  if q == 0 { return 0; }
+  if q == 0 { return -1; }
   jev_ed_gf_copy(q, c_x);
   jev_ed_gf_copy(q + 128, c_y);
   jev_ed_gf_set1(q + 256);
   jev_ed_gf_mul(q + 384, c_x, c_y);
-  jev_ed_scalarmult(p, q, s32, c_d2);
+  let rc = jev_ed_scalarmult(p, q, s32, c_d2);
   mem_free(q);
-  return 0;
+  return rc;
 }
 
 fn jev_ed_pack_pt(r32: i64, p: i64) -> i64 effects { mem } {
   let ws = mem_alloc(384);
-  if ws == 0 { return 0; }
+  if ws == 0 { return -1; }
   let tx = ws; let ty = ws + 128; let zi = ws + 256;
   jev_ed_inv25519(zi, p + 256);
   jev_ed_gf_mul(tx, p, zi);
@@ -1142,7 +1158,7 @@ fn jev_ed_modL(r32: i64, x64: i64) -> i64 effects { mem } {
 
 fn jev_ed_reduce64(r64_bytes: i64) -> i64 effects { mem } {
   let x = mem_alloc(512);
-  if x == 0 { return 0; }
+  if x == 0 { return -1; }
   let mut i = 0;
   while i < 64 { mem_set_i64(x, i, mem_get_u8(r64_bytes, i)); i = i + 1; }
   jev_ed_modL(r64_bytes, x);
@@ -1223,12 +1239,13 @@ pub fn jev_ed25519_verify(sig64: i64, msg: i64, mlen: i64, pk32: i64) -> i64 eff
       i = i + 1;
     }
     if jev_s512_hash_prefixed(pre64, msg, mlen, h) == 1 {
-      jev_ed_reduce64(h);
-      jev_ed_scalarmult(p, p, h, c_d2);
-      jev_ed_scalarbase(q, sig64 + 32, c_d2, c_x, c_y);
-      jev_ed_pt_add(p, q, c_d2);
-      jev_ed_pack_pt(t32, p);
-      ok = jev_ct_eq_32(t32, sig64);
+      if jev_ed_reduce64(h) == 0
+        && jev_ed_scalarmult(p, p, h, c_d2) == 0
+        && jev_ed_scalarbase(q, sig64 + 32, c_d2, c_x, c_y) == 0
+        && jev_ed_pt_add(p, q, c_d2) == 0
+        && jev_ed_pack_pt(t32, p) == 0 {
+        ok = jev_ct_eq_32(t32, sig64);
+      }
     }
   }
   mem_free(consts); mem_free(p); mem_free(q); mem_free(pre64); mem_free(h); mem_free(t32);
@@ -1848,7 +1865,8 @@ pub fn jev_load_bytes_pinned(buf: i64, len: i64, require_signed: i64, pk32: i64)
   }
   let saved_csum = rd_i64(buf, payload_len);
   let actual_csum = jev_fnv64(buf, 0, payload_len);
-  if saved_csum != actual_csum { return 0; }
+  let legacy_csum = jev_fnv64_legacy(buf, 0, payload_len);
+  if saved_csum != actual_csum && saved_csum != legacy_csum { return 0; }
 
   // HAS_ED25519_SIG 설정 시 공개키 피닝(상수시간) 및 RFC 8032 Ed25519 Fail-Closed 서명 검증
   if has_sig != 0 {
