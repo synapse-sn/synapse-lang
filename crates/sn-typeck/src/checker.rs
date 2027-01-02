@@ -639,7 +639,6 @@ impl<'a> BodyChecker<'a> {
                     span,
                 ));
             }
-            return;
         }
     }
 

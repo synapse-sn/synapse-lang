@@ -113,9 +113,9 @@ pub fn fs_is_symlink(path: i64) -> i64 effects { ffi, mem } {
 fn fse_linux_lstat_raw(path: i64, st_buf: i64) -> i64 effects { ffi, mem } {
   let hl = ffi_open_cached("libc.so.6");
   if hl == 0 { return -1; }
-  let f_lstat = dll_sym(hl, "lstat");
+  let f_lstat = ffi_sym(hl, "lstat");
   if f_lstat != 0 { return ffi_sext_i32(dll_call2(f_lstat, path, st_buf)); }
-  let f_lx = dll_sym(hl, "__lxstat");
+  let f_lx = ffi_sym(hl, "__lxstat");
   if f_lx != 0 { return ffi_sext_i32(dll_call3(f_lx, 1, path, st_buf)); }
   return -1;
 }
@@ -127,9 +127,9 @@ fn fse_linux_mode_off() -> i64 effects { pure } { return 24; }
 fn fse_linux_lstat_raw(path: i64, st_buf: i64) -> i64 effects { ffi, mem } {
   let hl = ffi_open_cached("libc.so.6");
   if hl == 0 { return -1; }
-  let f_lstat = dll_sym(hl, "lstat");
+  let f_lstat = ffi_sym(hl, "lstat");
   if f_lstat != 0 { return ffi_sext_i32(dll_call2(f_lstat, path, st_buf)); }
-  let f_lx = dll_sym(hl, "__lxstat");
+  let f_lx = ffi_sym(hl, "__lxstat");
   if f_lx != 0 { return ffi_sext_i32(dll_call3(f_lx, 0, path, st_buf)); }
   return -1;
 }
@@ -179,8 +179,8 @@ pub fn fs_is_symlink(path: i64) -> i64 effects { ffi, mem } {
 fn fse_mac_lstat_raw(path: i64, st_buf: i64) -> i64 effects { ffi, mem } {
   let h = fse_mac_sys();
   if h == 0 { return -1; }
-  let mut fp = dll_sym(h, "lstat$INODE64");
-  if fp == 0 { fp = dll_sym(h, "lstat"); }
+  let mut fp = ffi_sym(h, "lstat$INODE64");
+  if fp == 0 { fp = ffi_sym(h, "lstat"); }
   if fp == 0 { return -1; }
   return ffi_sext_i32(dll_call2(fp, path, st_buf));
 }
@@ -234,6 +234,28 @@ pub fn fs_stat(path: i64, out_info: i64) -> i64 effects { ffi, mem } {
 pub fn fs_is_symlink(path: i64) -> i64 effects { ffi, mem } {
   return 0;
 }
+
+#[cfg(target_os = "windows")]
+pub fn fs_ext_available() -> i64 effects { ffi, mem } { return 1; }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub fn fs_ext_available() -> i64 effects { ffi, mem } {
+  let hl = ffi_open_cached("libc.so.6");
+  if hl == 0 { return 0; }
+  if ffi_sym(hl, "lstat") != 0 || ffi_sym(hl, "__lxstat") != 0 { return 1; }
+  return 0;
+}
+
+#[cfg(target_os = "macos")]
+pub fn fs_ext_available() -> i64 effects { ffi, mem } {
+  let h = fse_mac_sys();
+  if h == 0 { return 0; }
+  if ffi_sym(h, "lstat$INODE64") != 0 || ffi_sym(h, "lstat") != 0 { return 1; }
+  return 0;
+}
+
+#[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+pub fn fs_ext_available() -> i64 effects { ffi, mem } { return 0; }
 
 pub fn fs_exists(path: i64) -> i64 effects { ffi, mem } {
   let st = mem_alloc(24);
@@ -498,9 +520,10 @@ fn fse_rmfile_one(path: i64) -> i64 effects { ffi, fs_write, mem } {
 
 #[cfg(target_os = "macos")]
 fn fse_rmfile_one(path: i64) -> i64 effects { ffi, fs_write, mem } {
-  let fp = dll_sym(fse_mac_sys(), "unlink");
-  if fp == 0 { return -1; }
-  return ffi_sext_i32(dll_call1(fp, path));
+  let fp = ffi_sym(fse_mac_sys(), "unlink");
+  if fp != 0 { return ffi_sext_i32(dll_call1(fp, path)); }
+  if fs_remove(path) != 0 { return 0; }
+  return -1;
 }
 
 #[cfg(not(any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]

@@ -808,13 +808,13 @@ fn gf256_pow(mut base: u8, mut exp: u32) -> u8 {
 
 // ===================== 106-bit Double-Double (`F128`) 내장 엔진 =====================
 
-const DD_PI_HI: f64 = 3.141592653589793115997963468544185161590576171875;
+const DD_PI_HI: f64 = std::f64::consts::PI;
 const DD_PI_LO: f64 = 1.2246467991473532071737640294583966046256921246775800637962561268e-16;
-const DD_PI_2_HI: f64 = 1.5707963267948965579989817342720925807952880859375;
+const DD_PI_2_HI: f64 = std::f64::consts::FRAC_PI_2;
 const DD_PI_2_LO: f64 = 6.123233995736766035868820147291983023128460623387900318981280634e-17;
-const DD_E_HI: f64 = 2.718281828459045090795598298427648842334747314453125;
+const DD_E_HI: f64 = std::f64::consts::E;
 const DD_E_LO: f64 = 1.4456468917292501580346838239411220265864329894513031521801151096e-16;
-const DD_LN2_HI: f64 = 0.69314718055994528622676398299518041312694549560546875;
+const DD_LN2_HI: f64 = std::f64::consts::LN_2;
 const DD_LN2_LO: f64 = 2.3190468138462995584177713068089626179545495479109717607498168945e-17;
 
 pub fn f128_val(hi: f64, lo: f64) -> Value {
@@ -1051,9 +1051,7 @@ pub fn f128_format(hi: f64, lo: f64) -> String {
     while scaled.0 < 1.0 && scaled.0 > 0.0 { scaled = dd_mul(scaled, (10.0, 0.0)); exp -= 1; }
     let mut digits = [0u8; 32];
     for d in &mut digits {
-        let mut dig = scaled.0.floor() as i32;
-        if dig < 0 { dig = 0; }
-        if dig > 9 { dig = 9; }
+        let dig = (scaled.0.floor() as i32).clamp(0, 9);
         *d = dig as u8;
         scaled = dd_mul(dd_sub(scaled, (dig as f64, 0.0)), (10.0, 0.0));
     }
@@ -1072,8 +1070,8 @@ pub fn f128_format(hi: f64, lo: f64) -> String {
     if (-4..=15).contains(&exp) {
         if exp >= 0 {
             let int_len = (exp + 1) as usize;
-            for idx in 0..int_len {
-                out.push((b'0' + if idx <= last { digits[idx] } else { 0 }) as char);
+            for (idx, &dig) in digits.iter().enumerate().take(int_len) {
+                out.push((b'0' + if idx <= last { dig } else { 0 }) as char);
             }
             out.push('.');
             if last >= int_len {
