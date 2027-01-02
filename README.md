@@ -1,13 +1,13 @@
-﻿# ⚡ Synapse Lang (`snc`) v9.0.1 (5 MiB Frontier)
+﻿# ⚡ Synapse Lang (`snc`) v9.1.0 (5 MiB Frontier — Quad-Precision & Hardening)
 
-> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `Value Structs/Enums/Vec<T> & Pattern Matching 2.0`, `Trait Default Methods / Operator Overloading / Iterator`, `FnMut & First-Class String`, `Zero-Shell -j Parallel & b7 Cache`, `SMT 2.0 Octagon & Auto-Invariants`, `Native DWARF v5 / MSF 7.0 PDB`, `snc fmt / lint / box & Workspace LSP 3.0` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
+> **100% Pure `.sn` Self-Hosting Systems Language — Dual Engine (`AOT Native Compiler` + `Production Bytecode VM Interpreter`), `First-Class 106-bit F128 & IEEE-754 Math`, `Value Structs/Enums/Vec<T> & Pattern Matching 2.0`, `Trait Default Methods / Operator Overloading / Iterator`, `FnMut & First-Class String`, `Zero-Shell -j Parallel & b7 Cache`, `SMT 2.0 Octagon & Auto-Invariants`, `Native DWARF v5 / MSF 7.0 PDB`, `snc fmt / lint / box & Workspace LSP 3.0` — 0% Cargo / Rust / LLVM / MSVC Dependency**  
 > 🌐 **Official Website & Docs**: [**sn.minseok.online**](https://sn.minseok.online) ([Playground (WASM)](https://sn.minseok.online/playground) · [Docs](https://sn.minseok.online/docs/overview) · [Install](https://sn.minseok.online/install) · [Benchmarks](https://sn.minseok.online/benchmarks) · [Examples](https://sn.minseok.online/examples))  
 > ☁️ **Zero-Install Cloud IDE**: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/synapse-sn/synapse-lang)  
 > 🌐 **Language / 언어**: **English (Global)** | [한국어 (Korean)](./README.ko.md)  
-> **Latest Release**: [v9.0.1 (5 MiB Frontier)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.1) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
+> **Latest Release**: [v9.1.0 (5 MiB Frontier — Quad-Precision & Hardening)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.1.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **Spec**: [SPEC.md](./SPEC.md)
 
 > [!IMPORTANT]
-> **v9.0.0 (5 MiB Frontier):** Expanding the binary budget ceiling to `5 MiB` unlocked full systems-language ergonomics while keeping `snc.exe` at just **`2.18 MiB` (`2,289,152 B` — `2.82 MiB` headroom!)**, 3-Stage SHA-256 bit-identical, **`1,372 fns | smt=0 | 0 unsafe | 0 O3 fallbacks`**, and **10/10 Strict Security Audit PASS**.
+> **v9.1.0 (Quad-Precision `F128` & Full-Codebase Hardening):** Ships first-class 106-bit `#[value] F128` with 34-digit `_f128` literals and 5-target Double-Double parity, full IEEE-754 `std.math` fixes, SMT 2.0 & compiler security hardening (`sn-sec` + `fmt`/`lint`/`lsp`/`dwarf`), 69/69 cross-platform `std/` strict audit parity (zero-stub WASAPI/CoreAudio/ALSA + X11/Cocoa/Win32 + mixed float FFI), and `v9.1` WASM Playground + Rust Dual-TCB float parity — all in **`2.30 MiB` (`2,407,424 B` — `2.70 MiB` headroom under 5 MiB!)**, 3-Stage SHA-256 bit-identical, **`1,439 fns | smt=0 | 0 unsafe | 0 O3 fallbacks`**, and **10/10 Strict Security Audit PASS**.
 
 > [!NOTE]
 > **Disambiguation:** This repository (`synapse-sn/synapse-lang`, compiler `snc`, file extension `.sn`) is an independent, zero-dependency, self-hosting systems programming language. It is **not affiliated with** Microsoft Azure Synapse Analytics, unrelated quantum/DSL projects named "Synapse-Lang", or other marketplace extensions such as `xzdes.synapse-lang` or `synapse-lang.synapse-language`.
@@ -42,26 +42,26 @@ scoop install https://synapse.minseok.online/scoop.json
 scoop bucket add synapse https://github.com/synapse-sn/synapse-lang
 scoop install synapse
 
-# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/9.0.1)
-winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\9.0.1
+# WinGet (validated v1.6.0 manifest in packaging/winget/manifests/s/SynapseSN/SynapseLang/9.1.0)
+winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\9.1.0
 ```
 
 **Option C — Standalone Single Binary & Editor Extensions:**
-Download `snc.exe` (`2,289,664 B`, 2.18 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `2.82 MiB` under the 5 MiB ceiling!), `snc-sse2.exe` (`2,285,568 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,288,581 B`, Static PIE ELF64), `snc-linux-aarch64` (`3,812,664 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`3,825,156 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`54,272 B`) / `sn-sec-linux-x86_64` (`52,492 B`) / `sn-sec-linux-aarch64` (`73,968 B`) / `sn-sec-darwin-aarch64` (`82,308 B`) from [v9.0.1](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.0.1). No Cargo, Rust, LLVM, or MSVC toolchain is required.
+Download `snc.exe` (`2,407,424 B`, 2.30 MiB Windows AVX2/FMA3 3-Stage Fixed Point — `2.70 MiB` under the 5 MiB ceiling!), `snc-sse2.exe` (`2,405,376 B`, 0-VEX SSE2 Baseline), `snc-linux-x86_64` (`2,401,571 B`, Static PIE ELF64), `snc-linux-aarch64` (`4,022,940 B`, Linux ARM64 PIE), `snc-darwin-aarch64` (`4,038,564 B`, macOS Apple Silicon 14-Cmd Mach-O), or the pure `.sn` security scanner `sn-sec.exe` (`59,904 B`) / `sn-sec-linux-x86_64` (`58,288 B`) / `sn-sec-linux-aarch64` (`85,012 B`) / `sn-sec-darwin-aarch64` (`98,724 B`) from [v9.1.0](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.1.0). No Cargo, Rust, LLVM, or MSVC toolchain is required.
 
 ```powershell
-# Verify SHA-256 checksums (v9.0.1 5 MiB Frontier --release 3-Stage Fixed Point)
+# Verify SHA-256 checksums (v9.1.0 5 MiB Frontier --release 3-Stage Fixed Point)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):            D89EA5E2112A240319C962697001831D0664DC2FD8AF258DA123A0D31549CA78
-# snc-sse2.exe (SSE2 0-VEX):      AF95314C1A3AD67404AB22F7301ABCF9A5C7E2810AB9394B31F605E5B0D905D8
-# snc-linux-x86_64 (ELF64):       1751338E81563B4AEBDA514DAB48FEA9A9F884B050314B42131A6F06CEBB7A29
-# snc-linux-aarch64 (ARM64):      3E539439B267FCBA44496D1D13771965B085FD4D8CB54174202D4D9C59CAAEE8
-# snc-darwin-aarch64 (macOS):     928731EC7191A115F8D3EA507A6F575ACA0B0CFF8264E67EFC6941E834C7D1EC
-# sn-sec.exe (Win64 0-dep):       31E409DF6480A28A4503357EB51FC0C71BE9C20EE16371F6A0C6024264C57815
-# sn-sec-linux-x86_64:            89073F73B2B8C0122D9AFA77D7218CC5CB3467913E1FE40699FB71637543D521
-# sn-sec-linux-aarch64:           2F8241AF0300958CB32D640AA5C601316539C7E009793EC41D333C755882D82D
-# sn-sec-darwin-aarch64:          5B4506A13F0B5C2D771E3BA6EFEDA9247B5E9231A603CDF68D7124000EF6E233
-# sn_playground_wasm.wasm:        2413E3C9EE3805975B85F00BDB7A62EF33CE1133DE0E658FD3FF1AD0158F0A98
+# snc.exe (AVX2/FMA3):            FA7A1D3655A0476C6F017E57E988292704F0C82DEDCAD64BEA66C0AC11F61EE2
+# snc-sse2.exe (SSE2 0-VEX):      32540E770CA8AB15D3775447475C9AA9A2E5F3094972CC723A3132283D0104B5
+# snc-linux-x86_64 (ELF64):       CD101076A6303E68C203EF260D1792B727118A7CDF3735E553C133A463D8D1B5
+# snc-linux-aarch64 (ARM64):      06E614180734DD7E15BC5506EAF848B493674E8DE41CE45B023666C909A19EC3
+# snc-darwin-aarch64 (macOS):     F116EFCA0D60C46B40B66D0FA943F31D2533A8BF02231C3B84007D3837739BD1
+# sn-sec.exe (Win64 0-dep):       C827A02636510D582706525CC2A0A9543039B693363B537CE2FA7D6054CCB882
+# sn-sec-linux-x86_64:            ED4F17CFD5B0C0D923DAA9E4FAB3E4861E0C4F573A1245DE2DCC098C39E50861
+# sn-sec-linux-aarch64:           4D8A840030C5483265764483BDBE1D47432ED604F9CB35A35390B859477A34D4
+# sn-sec-darwin-aarch64:          7B849C335C464F133C0C3C3698FAC7E0826DAB189A12DE43BE0034202A4B5EFC
+# sn_playground_wasm.wasm:        9C8D452B07E032257803A5C9E284CA194E53B90F7F864916556628A4D1EB18A5
 
 # Install from Visual Studio Code Marketplace
 code --install-extension synapse-sn.synapse-snc
@@ -86,7 +86,13 @@ snc build src\main.sn --release --incremental --trace build_trace.json -o out\my
 snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 ```
 
-### ✨ What's New in `v9.0.0` (5 MiB Frontier — Value Semantics, Pattern 2.0, Traits/Ops/Iterator, `FnMut`/String, Unified HIR, `-j` Parallel + `b7` Cache, SMT 2.0, Native DWARF5/PDB, `snc lint` & Workspace LSP 3.0)
+### ✨ What's New in `v9.1.0` (Quad-Precision `F128` & Full-Codebase Hardening)
+- **Track A — First-Class 106-bit `#[value] F128`, IEEE-754 `std.math` & Codegen Hardening (`std/f128.sn`, `selfhost/snc_f128.sn`)**: Zero-heap 106-bit Double-Double `F128` with 34-digit `_f128` & scientific literals, operator overloading (`+`/`-`/`*`/`/`/`Display`), 5-target runtime parity (x64 FMA3/SSE2, ARM64 `FMADD`, WASM, VM), full IEEE-754 fixes in `std/math.sn` (including `f64_exp` Horner constant term), AVX2 AutoVec fixes, and frontend `sbuf_*` dynamic buffer hardening.
+- **Track B — SMT 2.0, Security Tags & Toolchain Hardening (`snc_verify_smt.sn`, `tools/sn_sec/`, `snc_fmt.sn`, `snc_lint.sn`, `snc_lsp.sn`, `snc_dwarf_pdb.sn`)**: Hardened SMT 2.0 division/termination soundness, closed `Secret<T>`/`Tainted<T>` effect & laundering bypasses, upgraded `sn-sec v9.1.0` (18 SARIF 2.1.0 rules), and hardened formatter/linter/LSP/DWARF emitters.
+- **Track C — 69/69 Cross-Platform `std/` Parity & Security (`std/`, `tests/`)**: Eliminated audio/UI stubs across WASAPI/CoreAudio/ALSA and X11/Cocoa/Win32, added mixed int+float FFI (`dll_call_i2f1`/`dll_call_i2f64` for SQLite & CoreText), expanded Linux Seccomp-BPF blocked syscall filters (`24`/`26`), standardized `FNV-64` offset basis (`0xCBF29CE484222325`) with RFC 8032 Ed25519 re-verification, and achieved **69/69 `std/*.sn` strict verify + lint 0-warning PASS**.
+- **Track D — Browser WASM Playground `v9.1` Parity, Rust Dual-TCB Float IR & `std/` v9.0 Modernization (`crates/sn-playground-wasm`, `crates/sn-*`, `std/`)**: Full `v9.0`/`v9.1` feature parity in the zero-crate Browser WASM Playground (tuples, Pattern 2.0, operator overloading, `String`/`str`, `FnMut`, `Iterator`, 106-bit `F128` — `23/23` unit tests PASS), native `f64` MIR across all Rust Dual-TCB crates (`35/35` Dual-Verify, `0` divergences), and zero-heap `#[value]` `RangeIter`/`SliceIter`/`Slice` + full `std/str.sn` & `std/float.sn` v9.0 APIs — all in **`2.30 MiB` (`2,407,424 B`)**, **`1,439 fns | smt=0`**, **10/10 Strict Security Audit PASS**.
+
+### ✨ Previous Highlights (`v9.0.0` — 5 MiB Frontier)
 - **Value Semantics, Zero-Heap Containers & 8× Capacity**: Expanded internal compiler tables 8×, added `stack_alloc` + `__ptr_cast`, multi-field value `struct`s, tagged-union value `enum`s, and contiguous value-stride `Vec<T>` / `ValOption<T>` / `ValResult<T, E>`.
 - **First-Class Tuples & Pattern Matching 2.0 (`selfhost/snc_pat_tup.sn`)**: Multi-element tuples `(T1, T2, ...)` with `.0`/`.1` indexing, destructuring `let (a, b) = ...`, OR-patterns `A | B`, inclusive/exclusive range patterns `1..=5`, match guards `if cond`, nested destructuring, and strict `E83` exhaustiveness checking.
 - **Default Trait Methods, Operator Overloading, `Display` & `Iterator` (`selfhost/snc_op_iter.sn`)**: Trait default implementations, `Add`/`Sub`/`Mul`/`Div`/`Eq`/`Ord`/`Display` overloading (`f"{obj}"`), and zero-overhead `Iterator` (`for x in iter` + `.map`/`.filter`/`.fold`/`.take`/`.sum`).

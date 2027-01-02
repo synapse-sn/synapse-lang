@@ -2,6 +2,19 @@
 
 All notable changes to the `synapse-lang` npm distribution package are documented in this file.
 
+## [9.1.0] - 2027-01-02 (Quad-Precision `F128` & Full-Codebase Hardening)
+
+### Added
+- **First-Class 106-bit Quad-Precision `F128` (`std/f128.sn`, `selfhost/snc_f128.sn`, 5-Target Runtime)**: Zero-heap `#[value] F128` (`hi`/`lo` Double-Double), 34-digit scientific & `_f128` literals, operator overloading (`+`/`-`/`*`/`/`/unary `-`/`Display`), high-precision `F128::pi()`/`sin`/`cos`/`tan`/`atan2`/`sqrt`/`exp`/`log`/`pow`, and identical Double-Double runtime across x86-64 (FMA3 & 0-VEX SSE2), Linux/macOS ARM64 (`FMADD`), WebAssembly, Bytecode VM, and Browser WASM Playground.
+- **Browser WASM Playground `v9.1` Parity (`crates/sn-playground-wasm`)**: Added 1st-class tuples, Pattern Matching 2.0 (OR/range/guard/tuple destructuring), operator overloading & `Display`, default trait methods, 1st-class `String`/`str` methods, mutable `FnMut` shared-cell captures, `&self`/`&mut self` & `Iterator` `for`-loops, binary/octal/scientific/`_f128` literals, and built-in 106-bit `F128` math (`23/23` unit tests PASS).
+- **Rust Dual-TCB Float IR Parity (`crates/sn-*`)**: Added native `f64` MIR literals & arithmetic (`MirExpr::Float`, `FAdd`/`FSub`/`FMul`/`FDiv`) across `sn-mir`, `sn-typeck`, `sn-verify`, `sn-native` (SSE2), and `sn-wasm`, plus restored `SN-TYPE-002` `Result<T, E>` compatibility checking and LSP `(line, col)` diagnostics (`35/35` Dual-Verify cases, `0` divergences).
+- **`std/` v9.0 Modernization (`69/69` Strict Audit PASS)**: Native `f64` helpers & IEEE-754 predicates in `std/float.sn`, zero-heap `#[value]` `RangeIter`/`SliceIter`/`Slice` in `std/iter.sn` & `std/slice.sn`, full string utilities (`str_find`/`contains`/`replace`/`split`/`to_lower`/`to_upper`/`parse_f64`) in `std/str.sn`, tag-checked `ValOption`/`ValResult` helpers, and consolidated `*_posix.sn` delegation wrappers.
+
+### Fixed & Hardened
+- **IEEE-754 Math, AutoVec & Codegen Correctness (Track A)**: Fixed `std/math.sn` `f64_exp` missing Horner `+ 1.0`, `f64_sin`/`cos`/`tan`/`atan2`/`log`/`pow` edge cases, AVX2 AutoVec mask/reduction bugs, backend spilling & register edge cases, and frontend dynamic `sbuf_*` buffer safety.
+- **SMT 2.0, Security Tags & Tooling Hardening (Track B)**: Hardened SMT 2.0 division-by-zero / `f64 /` / `#[total]` termination soundness, closed `Secret<T>`/`Tainted<T>` effect & laundering bypasses, upgraded `sn-sec v9.1.0` (18 SARIF 2.1.0 rules), and hardened `snc fmt`/`lint`/`lsp`/`dwarf`.
+- **Cross-Platform Stdlib Parity & Security (Track C)**: Eliminated stubs in WASAPI/CoreAudio/ALSA audio and X11/Cocoa/Win32 UI, added mixed int+float FFI (`dll_call_i2f1`/`dll_call_i2f64` for SQLite `sqlite3_bind_double` & CoreText), expanded Linux Seccomp-BPF blocked syscall filters (`24`/`26`), and standardized `FNV-64` offset basis (`0xCBF29CE484222325`) with re-verified RFC 8032 Ed25519 signatures.
+
 ## [9.0.1] - 2027-01-01 (Bugfix Patch — Compiler `clos_str` & Zero-WebView UI)
 
 ### Fixed
