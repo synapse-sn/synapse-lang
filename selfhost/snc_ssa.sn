@@ -838,7 +838,9 @@ pub fn ssa_try_inline_call(sc: i64, fidx: i64, arg_vals: i64, argc: i64) -> i64 
     if pt == 1 { vty_s = 1; }
     let vid = ssa_add_var(sc, mem_get_i64(p_pos, i), mem_get_i64(p_len, i), vty_s);
     if pt >= 100 && pt < 200 { mem_set_i64(mem_get_i64(sc, 67), vid, pt - 100); }
+    else if pt >= 200 { mem_set_i64(mem_get_i64(sc, 67), vid, 1000 + (pt - 200)); }
     let mut av = mem_get_i64(arg_vals, i);
+    if pt == 3 && av >= 0 { mem_set_i64(mem_get_i64(sc, 9), av, bit_or(mem_get_i64(mem_get_i64(sc, 9), av), 65536)); }
     if mem_get_i64(p_i32, i) != 0 { av = ssa_emit(sc, 36, 0, av, 0, 0, 0); }
     ssa_write_var(sc, cur_bb, vid, av);
     i = i + 1;
@@ -1073,7 +1075,11 @@ pub fn ssa_lower_builtin(sc: i64, bid: i64) -> i64 effects { mem } {
     if mem_get_i64(sc, 62) < 1 { mem_set_i64(sc, 62, 1); }
     let mut sl1 = 46;
     if bid == 27 { sl1 = 48; } else if bid == 57 { sl1 = 127; }
-    return ssa_emit(sc, 51, 0, sl1, cs, 1, -1);
+    let r57 = ssa_emit(sc, 51, 0, sl1, cs, 1, -1);
+    if bid == 57 && r57 >= 0 {
+      mem_set_i64(mem_get_i64(sc, 9), r57, bit_or(mem_get_i64(mem_get_i64(sc, 9), r57), 65536));
+    }
+    return r57;
   }
   // ARM64 전용 간접호출/NEON SNN 내장 (29..33, 45..53, 58..61, 70..74, 87..89, 92..97, 99..102, 109)
   if cget(c, 56) == 7 || cget(c, 56) == 8 {
@@ -1365,7 +1371,9 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
   if k == 3 {
     let slbl = add_str_lit(c, cur_p(c), cur_l(c));
     adv(c);
-    return ssa_emit(sc, 6, 0, 0, 0, 0, slbl); // OP_STR
+    let sv = ssa_emit(sc, 6, 0, 0, 0, 0, slbl); // OP_STR
+    if sv >= 0 { mem_set_i64(mem_get_i64(sc, 9), sv, bit_or(mem_get_i64(mem_get_i64(sc, 9), sv), 65536)); }
+    return sv;
   }
   if is_sym(c, '(') {
     adv(c);
@@ -1550,6 +1558,9 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
       if mem_get_i64(cget(c, 60), fidx) == 1 {
         mem_set_i64(mem_get_i64(sc, 9), cid, 8); // PURE 플래그
       }
+      if rty == 3 && cid >= 0 {
+        mem_set_i64(mem_get_i64(sc, 9), cid, bit_or(mem_get_i64(mem_get_i64(sc, 9), cid), 65536));
+      }
       if rty >= 100 && rty < 200 { mem_set_i64(sc, 80, rty - 100); }
       else if rty >= 200 { mem_set_i64(sc, 80, 1000 + (rty - 200)); }
       return cid;
@@ -1600,6 +1611,9 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
         let mut ssa_arty = 0;
         if arty == 1 { ssa_arty = 1; }
         let acid = ssa_emit(sc, 50, ssa_arty, aflbl, cs_a, argc_a, amfidx);
+        if arty == 3 && acid >= 0 {
+          mem_set_i64(mem_get_i64(sc, 9), acid, bit_or(mem_get_i64(mem_get_i64(sc, 9), acid), 65536));
+        }
         if arty >= 100 && arty < 200 { mem_set_i64(sc, 80, arty - 100); }
         else if arty >= 200 { mem_set_i64(sc, 80, 1000 + (arty - 200)); }
         return acid;
@@ -1749,6 +1763,9 @@ pub fn ssa_lower_primary(sc: i64) -> i64 effects { mem } {
           if rty == 1 { ssa_rty = 1; }
           cur_mval = ssa_emit(sc, 50, ssa_rty, flbl, cs, argc, mfidx);
           if mem_get_i64(cget(c, 60), mfidx) == 1 { mem_set_i64(mem_get_i64(sc, 9), cur_mval, 8); }
+          if rty == 3 && cur_mval >= 0 {
+            mem_set_i64(mem_get_i64(sc, 9), cur_mval, bit_or(mem_get_i64(mem_get_i64(sc, 9), cur_mval), 65536));
+          }
         }
         let mut cur_rty = rty;
         while is_sym(c, '.') && cur_rty >= 100 && cur_rty < 200 {
@@ -1861,6 +1878,11 @@ pub fn ssa_lower_mul(sc: i64) -> i64 effects { mem } {
   return lhs;
 }
 
+pub fn ssa_is_str_val(sc: i64, id: i64) -> i64 effects { mem } {
+  if id < 0 { return 0; }
+  return bit_and(mem_get_i64(mem_get_i64(sc, 9), id), 65536) != 0;
+}
+
 pub fn ssa_lower_add(sc: i64) -> i64 effects { mem } {
   let c = mem_get_i64(sc, 0);
   let mut lhs = ssa_lower_mul(sc);
@@ -1870,6 +1892,17 @@ pub fn ssa_lower_add(sc: i64) -> i64 effects { mem } {
     if ssa_val_ty(sc, lhs) == 1 || ssa_val_ty(sc, rhs) == 1 {
       if op == '+' { lhs = ssa_emit(sc, 21, 1, lhs, rhs, 0, 0); }
       else { lhs = ssa_emit(sc, 22, 1, lhs, rhs, 0, 0); }
+    } else if op == '+' && (ssa_is_str_val(sc, lhs) != 0 || ssa_is_str_val(sc, rhs) != 0) {
+      // str + str -> rt_str_cat (slot 126)
+      mem_set_i64(sc, 41, 1);
+      let cs_s = mem_get_i64(sc, 32);
+      if cs_s + 2 >= 32700 { return ssa_fail(sc, 107); }
+      mem_set_i64(mem_get_i64(sc, 31), cs_s, lhs);
+      mem_set_i64(mem_get_i64(sc, 31), cs_s + 1, rhs);
+      mem_set_i64(sc, 32, cs_s + 2);
+      if mem_get_i64(sc, 62) < 2 { mem_set_i64(sc, 62, 2); }
+      lhs = ssa_emit(sc, 51, 0, 126, cs_s, 2, -1);
+      if lhs >= 0 { mem_set_i64(mem_get_i64(sc, 9), lhs, bit_or(mem_get_i64(mem_get_i64(sc, 9), lhs), 65536)); }
     } else {
       if op == '+' { lhs = ssa_emit(sc, 10, 0, lhs, rhs, 0, 0); }
       else { lhs = ssa_emit(sc, 11, 0, lhs, rhs, 0, 0); }
@@ -2465,8 +2498,11 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     adv(c);
     let st_v = ssa_lower_expr(sc);
     let op_dd = '.' * 256 + '.';
-    if !is_sym(c, op_dd) { return ssa_fail(sc, 122); }
-    adv(c);
+    let op_dde = '.' * 256 + '=';
+    let mut is_incl = 0;
+    if is_sym(c, op_dde) { is_incl = 1; adv(c); }
+    else if is_sym(c, op_dd) { adv(c); }
+    else { return ssa_fail(sc, 122); }
     let en_v = ssa_lower_expr(sc);
     let iv = ssa_add_var(sc, iv_p, iv_l, 0);
     mem_set_i64(mem_get_i64(sc, 90), iv, 1);
@@ -2487,7 +2523,9 @@ pub fn ssa_lower_stmt(sc: i64, fn_bt: i64) -> i64 effects { mem } {
     ssa_emit_jmp(sc, hdr_bb);
     mem_set_i64(sc, 18, hdr_bb);
     let cur_iv = ssa_read_var(sc, hdr_bb, iv);
-    let cond = ssa_emit(sc, 30, 0, cur_iv, en_v, 0xC, 0); // iv < end
+    let mut cmp_cc = 0xC; // iv < end
+    if is_incl != 0 { cmp_cc = 0xE; } // iv <= end
+    let cond = ssa_emit(sc, 30, 0, cur_iv, en_v, cmp_cc, 0);
     ssa_emit_br(sc, cond, body_bb, exit_bb);
     ssa_seal_bb(sc, body_bb);
     let ld = mem_get_i64(sc, 39);
@@ -2750,7 +2788,9 @@ pub fn ssa_build_fn(c: i64, bt: i64, p_pos_arr: i64, p_len_arr: i64, p_ty_arr: i
     if pt == 1 { sty = 1; }
     let vid = ssa_add_var(sc, mem_get_i64(p_pos_arr, pi), mem_get_i64(p_len_arr, pi), sty);
     if pt >= 100 && pt < 200 { mem_set_i64(mem_get_i64(sc, 67), vid, pt - 100); }
+    else if pt >= 200 { mem_set_i64(mem_get_i64(sc, 67), vid, 1000 + (pt - 200)); }
     let mut av = ssa_emit(sc, 3, sty, pi, 0, 0, 0); // OP_ARG
+    if pt == 3 && av >= 0 { mem_set_i64(mem_get_i64(sc, 9), av, bit_or(mem_get_i64(mem_get_i64(sc, 9), av), 65536)); }
     if mem_get_i64(p_i32_arr, pi) != 0 {
       av = ssa_emit(sc, 36, 0, av, 0, 0, 0); // OP_SEXT32
     }

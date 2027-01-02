@@ -132,9 +132,11 @@ pub fn tokenize(c: i64) -> i64 effects { mem } {
       if done_s == 0 { return fail_err(c, 12); }
     } else if ch == '\'' {
       i = i + 1;
+      if i >= slen { return fail_err(c, 12); }
       let mut code = ch_at(s, i);
       if code == '\\' {
         i = i + 1;
+        if i >= slen { return fail_err(c, 12); }
         let ec = ch_at(s, i);
         if ec == 'n' { code = 10; }
         else if ec == 't' { code = 9; }
@@ -151,32 +153,98 @@ pub fn tokenize(c: i64) -> i64 effects { mem } {
       let start = i;
       i = i + 2;
       let mut val = 0;
-      while i < slen && hex_val(ch_at(s, i)) >= 0 {
-        val = shl(val, 4) + hex_val(ch_at(s, i));
+      while i < slen && (hex_val(ch_at(s, i)) >= 0 || ch_at(s, i) == '_') {
+        let hc = ch_at(s, i);
+        if hc != '_' { val = shl(val, 4) + hex_val(hc); }
+        i = i + 1;
+      }
+      push_tok(c, 1, val, start, i - start);
+    } else if ch == '0' && i + 1 < slen && (ch_at(s, i + 1) == 'b' || ch_at(s, i + 1) == 'B') {
+      let start = i;
+      i = i + 2;
+      let mut val = 0;
+      while i < slen && (ch_at(s, i) == '0' || ch_at(s, i) == '1' || ch_at(s, i) == '_') {
+        let bc = ch_at(s, i);
+        if bc != '_' { val = shl(val, 1) + (bc - '0'); }
+        i = i + 1;
+      }
+      push_tok(c, 1, val, start, i - start);
+    } else if ch == '0' && i + 1 < slen && (ch_at(s, i + 1) == 'o' || ch_at(s, i + 1) == 'O') {
+      let start = i;
+      i = i + 2;
+      let mut val = 0;
+      while i < slen && ((ch_at(s, i) >= '0' && ch_at(s, i) <= '7') || ch_at(s, i) == '_') {
+        let oc = ch_at(s, i);
+        if oc != '_' { val = shl(val, 3) + (oc - '0'); }
         i = i + 1;
       }
       push_tok(c, 1, val, start, i - start);
     } else if is_digit(ch) {
       let start = i;
       let mut val = 0;
-      while i < slen && is_digit(ch_at(s, i)) {
-        val = val * 10 + (ch_at(s, i) - '0');
+      let mut sig = 0;
+      let mut sdigs = 0;
+      let mut exp10 = 0;
+      while i < slen && (is_digit(ch_at(s, i)) || ch_at(s, i) == '_') {
+        let dc = ch_at(s, i);
+        if dc != '_' {
+          let d = dc - '0';
+          val = val * 10 + d;
+          if sig == 0 && d == 0 {
+          } else if sdigs < 17 {
+            sig = sig * 10 + d;
+            sdigs = sdigs + 1;
+          } else {
+            if sdigs == 17 && d >= 5 { sig = sig + 1; }
+            sdigs = 18;
+            exp10 = exp10 + 1;
+          }
+        }
         i = i + 1;
       }
+      let mut is_flt = 0;
       if i + 1 < slen && ch_at(s, i) == '.' && is_digit(ch_at(s, i + 1)) {
+        is_flt = 1;
         i = i + 1;
-        let mut frac = 0;
-        let mut scale = 1;
-        let mut fdigs = 0;
-        while i < slen && is_digit(ch_at(s, i)) {
-          if fdigs < 15 {
-            frac = frac * 10 + (ch_at(s, i) - '0');
-            scale = scale * 10;
-            fdigs = fdigs + 1;
+        while i < slen && (is_digit(ch_at(s, i)) || ch_at(s, i) == '_') {
+          let dc2 = ch_at(s, i);
+          if dc2 != '_' {
+            let d2 = dc2 - '0';
+            if sig == 0 && d2 == 0 {
+              exp10 = exp10 - 1;
+            } else if sdigs < 17 {
+              sig = sig * 10 + d2;
+              sdigs = sdigs + 1;
+              exp10 = exp10 - 1;
+            } else {
+              if sdigs == 17 && d2 >= 5 { sig = sig + 1; }
+              sdigs = 18;
+            }
           }
           i = i + 1;
         }
-        let fv = f64_add(f64_from_i64(val), f64_div(f64_from_i64(frac), f64_from_i64(scale)));
+      }
+      if i < slen && (ch_at(s, i) == 'e' || ch_at(s, i) == 'E') {
+        let mut ei = i + 1;
+        let mut esgn = 1;
+        if ei < slen && (ch_at(s, ei) == '+' || ch_at(s, ei) == '-') {
+          if ch_at(s, ei) == '-' { esgn = -1; }
+          ei = ei + 1;
+        }
+        if ei < slen && is_digit(ch_at(s, ei)) {
+          is_flt = 1;
+          let mut ev = 0;
+          while ei < slen && (is_digit(ch_at(s, ei)) || ch_at(s, ei) == '_') {
+            let ec2 = ch_at(s, ei);
+            if ec2 != '_' && ev < 10000 { ev = ev * 10 + (ec2 - '0'); }
+            ei = ei + 1;
+          }
+          exp10 = exp10 + esgn * ev;
+          i = ei;
+        }
+      }
+      if is_flt != 0 {
+        let fv = lex_scale_f64_pow10(sig, exp10);
         push_tok(c, 6, fv, start, i - start);
       } else {
         push_tok(c, 1, val, start, i - start);
@@ -210,6 +278,44 @@ pub fn tokenize(c: i64) -> i64 effects { mem } {
   }
   push_tok(c, 5, 0, slen, 0);
   return cget(c, 30);
+}
+
+// 17자리 유효숫자 + 10진 지수 -> 정확 IEEE-754 f64 변환 (10^0..10^22 정확 구간 분할 적용)
+fn lex_pow10_small(k: i64) -> f64 effects { pure } {
+  let mut p = f64_from_i64(1);
+  let ten = f64_from_i64(10);
+  let mut n = k;
+  while n > 0 {
+    p = f64_mul(p, ten);
+    n = n - 1;
+  }
+  return p;
+}
+
+fn lex_scale_f64_pow10(sig: i64, exp10: i64) -> f64 effects { pure } {
+  if sig == 0 { return f64_from_i64(0); }
+  let mut r = f64_from_i64(sig);
+  if exp10 == 0 { return r; }
+  if exp10 > 0 {
+    if exp10 > 310 { return f64_div(f64_from_i64(1), f64_from_i64(0)); }
+    let mut e = exp10;
+    let p22 = lex_pow10_small(22);
+    while e >= 22 {
+      r = f64_mul(r, p22);
+      e = e - 22;
+    }
+    if e > 0 { r = f64_mul(r, lex_pow10_small(e)); }
+    return r;
+  }
+  let mut ne = 0 - exp10;
+  if ne > 345 { return f64_from_i64(0); }
+  let p22d = lex_pow10_small(22);
+  while ne >= 22 {
+    r = f64_div(r, p22d);
+    ne = ne - 22;
+  }
+  if ne > 0 { r = f64_div(r, lex_pow10_small(ne)); }
+  return r;
 }
 
 pub fn tk_kind(c: i64, idx: i64) -> i64 effects { mem } {

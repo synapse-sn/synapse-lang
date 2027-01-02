@@ -25,6 +25,10 @@ pub fn gen_needs_expand(s: i64, n: i64) -> i64 effects { mem } {
       while i < n && mem_get_u8(s, i) != '\n' { i = i + 1; }
     } else if ch == 'f' && i + 1 < n && mem_get_u8(s, i + 1) == '"' && (i == 0 || tr_is_id_ch(mem_get_u8(s, i - 1)) == 0) {
       return 1;
+    } else if ch == 'f' && i + 8 <= n && (i == 0 || tr_is_id_ch(mem_get_u8(s, i - 1)) == 0)
+      && (eq_cstr(s, i, 8, "fmt_str(") != 0 || eq_cstr(s, i, 8, "fmt_i64(") != 0 || eq_cstr(s, i, 8, "fmt_f64(") != 0 || (i + 9 <= n && eq_cstr(s, i, 9, "fmt_bool(") != 0))
+    {
+      return 1;
     } else if ch == '?' {
       return 1;
     } else if ch == 'd' && (tr_match_kw(s, n, i, "dyn") != 0 || tr_match_kw(s, n, i, "dyn_box") != 0) {
@@ -894,8 +898,22 @@ pub fn gc_emit_subst_v2(gc: i64, st: i64, en: i64, tcnt: i64, tpp_arr: i64, tpl_
         op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1;
       }
       if i < en { op = b_ch(out, op, '"'); i = i + 1; }
+    } else if ch == '\'' {
+      if i + 3 < en && mem_get_u8(s, i + 1) == '\\' && mem_get_u8(s, i + 3) == '\'' {
+        op = b_append_slice(out, op, s, i, 4); i = i + 4;
+      } else if i + 2 < en && mem_get_u8(s, i + 2) == '\'' {
+        op = b_append_slice(out, op, s, i, 3); i = i + 3;
+      } else {
+        op = b_ch(out, op, ch); i = i + 1;
+      }
     } else if ch == '/' && i + 1 < en && mem_get_u8(s, i + 1) == '/' {
       while i < en && mem_get_u8(s, i) != '\n' { op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1; }
+    } else if ch == '/' && i + 1 < en && mem_get_u8(s, i + 1) == '*' {
+      op = b_ch(out, op, '/'); op = b_ch(out, op, '*'); i = i + 2;
+      while i + 1 < en && !(mem_get_u8(s, i) == '*' && mem_get_u8(s, i + 1) == '/') {
+        op = b_ch(out, op, mem_get_u8(s, i)); i = i + 1;
+      }
+      if i + 1 < en { op = b_ch(out, op, '*'); op = b_ch(out, op, '/'); i = i + 2; }
     } else if tr_is_id_ch(ch) != 0 && !(ch >= '0' && ch <= '9') {
       let id_s = i;
       while i < en && tr_is_id_ch(mem_get_u8(s, i)) != 0 { i = i + 1; }
@@ -1479,7 +1497,7 @@ pub fn gc_emit_fstring_helpers(out: i64, op0: i64) -> i64 effects { mem } {
   op = b_append_cstr(out, op, "fn __sn_f_str(st: i64, p: i64) -> i64 effects { mem } {\n  if p == 0 { return 0; }\n  let mut i = 0; while mem_get_u8(p, i) != 0 { __sn_f_push(st, mem_get_u8(p, i)); i = i + 1; }\n  return 0;\n}\n");
   op = b_append_cstr(out, op, "fn __sn_f_bool(st: i64, v: i64) -> i64 effects { mem } {\n  if v != 0 { return __sn_f_str(st, \"true\"); } return __sn_f_str(st, \"false\");\n}\n");
   op = b_append_cstr(out, op, "fn __sn_f_i64(st: i64, v: i64, is_hex: i64) -> i64 effects { mem } {\n  if is_hex != 0 {\n    let hex = \"0123456789abcdef\";\n    if v == 0 { return __sn_f_push(st, '0'); }\n    let tmp = mem_alloc(24); let mut k = 0; let mut u = v;\n    while k < 16 && u != 0 { mem_set_u8(tmp, k, mem_get_u8(hex, bit_and(u, 15))); u = bit_and(shr(u, 4), 1152921504606846975); k = k + 1; }\n    while k > 0 { k = k - 1; __sn_f_push(st, mem_get_u8(tmp, k)); }\n    mem_free(tmp); return 0;\n  }\n  if v == 0 { return __sn_f_push(st, '0'); }\n  if v == -9223372036854775807 - 1 { return __sn_f_str(st, \"-9223372036854775808\"); }\n  let mut x = v; if x < 0 { __sn_f_push(st, '-'); x = 0 - x; }\n  let tmp = mem_alloc(24); let mut k = 0;\n  while x > 0 { mem_set_u8(tmp, k, '0' + (x % 10)); x = x / 10; k = k + 1; }\n  while k > 0 { k = k - 1; __sn_f_push(st, mem_get_u8(tmp, k)); }\n  mem_free(tmp); return 0;\n}\n");
-  op = b_append_cstr(out, op, "fn __sn_f_f64(st: i64, v: f64, prec: i64) -> i64 effects { mem } {\n  let mut x = v; let z = f64_from_i64(0);\n  if f64_lt(x, z) != 0 { __sn_f_push(st, '-'); x = f64_sub(z, x); }\n  let mut p = prec; if p < 0 { p = 0; } if p > 9 { p = 9; }\n  let mut sc = 1; let mut k = 0; while k < p { sc = sc * 10; k = k + 1; }\n  let half = f64_div(f64_from_i64(1), f64_from_i64(2));\n  let scaled = f64_to_i64(f64_add(f64_mul(x, f64_from_i64(sc)), half));\n  __sn_f_i64(st, scaled / sc, 0);\n  if p > 0 {\n    __sn_f_push(st, '.');\n    let fp = scaled % sc; let mut dv = sc / 10;\n    while dv > 0 { __sn_f_push(st, '0' + ((fp / dv) % 10)); dv = dv / 10; }\n  }\n  return 0;\n}\n");
+  op = b_append_cstr(out, op, "fn __sn_f_f64(st: i64, v: f64, prec: i64) -> i64 effects { mem } {\n  let mut x = v; let z = f64_from_i64(0);\n  if f64_lt(x, z) != 0 { __sn_f_push(st, '-'); x = f64_sub(z, x); }\n  let mut p = prec; if p < 0 { p = 0; } if p > 9 { p = 9; }\n  let mut sc = 1; let mut k = 0; while k < p { sc = sc * 10; k = k + 1; }\n  let half = f64_div(f64_from_i64(1), f64_from_i64(2));\n  let scaled = f64_to_i64(f64_add(f64_mul(x, f64_from_i64(sc)), half));\n  if sc > 0 {\n    __sn_f_i64(st, scaled / sc, 0);\n    if p > 0 {\n      __sn_f_push(st, '.');\n      let fp = scaled % sc; let mut dv = sc / 10;\n      while dv > 0 { __sn_f_push(st, '0' + ((fp / dv) % 10)); dv = dv / 10; }\n    }\n  }\n  return 0;\n}\n");
   op = b_append_cstr(out, op, "fn __sn_f_finish(st: i64) -> i64 effects { mem } {\n  let buf = mem_get_i64(st, 0); mem_free(st); return buf;\n}\n");
   op = b_append_cstr(out, op, "fn fmt_str(fb: i64, p: i64) -> i64 effects { mem } { return __sn_f_str(fb, p); }\n");
   op = b_append_cstr(out, op, "fn fmt_i64(fb: i64, v: i64) -> i64 effects { mem } { return __sn_f_i64(fb, v, 0); }\n");
@@ -1994,7 +2012,7 @@ pub fn gc_try_let_stmt(gc: i64, vt: i64, dv: i64, s: i64, n: i64, i: i64, out: i
       if has_nested_f != 0 && ee_h < n && mem_get_u8(s, ee_h) == ';' {
         let f_seqs = mem_alloc(64);
         let mut f_cnt = 0;
-        let rhs_buf = mem_alloc(4096);
+        let rhs_buf = mem_alloc((ee_h - es_h) * 2 + 4096);
         let mut rp_h = 0;
         let mut fk = es_h;
         while fk < ee_h {
@@ -2026,6 +2044,23 @@ pub fn gc_try_let_stmt(gc: i64, vt: i64, dv: i64, s: i64, n: i64, i: i64, out: i
             rp_h = b_ch(rhs_buf, rp_h, fc); fk = fk + 1;
           }
         }
+        // 튜플/배열/구조체/Enum 생성자가 `__fa_N` 포인터를 보관하는 경우 즉시 해제하면 UAF 발생 -> 해제 보류!
+        let mut keep_fa = 0;
+        let es0_h = tr_skip_ws(s, ee_h, es_h);
+        if es0_h < ee_h {
+          let c0_h = mem_get_u8(s, es0_h);
+          if c0_h == '(' || c0_h == '[' { keep_fa = 1; }
+          else if c0_h >= 'A' && c0_h <= 'Z' {
+            let mut ie0_h = es0_h + 1;
+            while ie0_h < ee_h && tr_is_id_ch(mem_get_u8(s, ie0_h)) != 0 { ie0_h = ie0_h + 1; }
+            let nx0_h = tr_skip_ws(s, ee_h, ie0_h);
+            if nx0_h < ee_h && mem_get_u8(s, nx0_h) == '{' { keep_fa = 1; }
+            else if nx0_h + 2 < ee_h && mem_get_u8(s, nx0_h) == ':' && mem_get_u8(s, nx0_h + 1) == ':' {
+              let vn0_h = tr_skip_ws(s, ee_h, nx0_h + 2);
+              if vn0_h < ee_h && mem_get_u8(s, vn0_h) >= 'A' && mem_get_u8(s, vn0_h) <= 'Z' { keep_fa = 1; }
+            }
+          }
+        }
         let mut op = mem_get_i64(op_box, 0);
         op = b_append_cstr(out, op, "let ");
         if has_own != 0 { op = b_append_cstr(out, op, "own "); }
@@ -2035,11 +2070,13 @@ pub fn gc_try_let_stmt(gc: i64, vt: i64, dv: i64, s: i64, n: i64, i: i64, out: i
         op = b_append_cstr(out, op, " = ");
         op = gc_rewrite_range_ctx(gc, vt, dv, rhs_buf, rp_h, out, op, 0);
         op = b_append_cstr(out, op, "; ");
-        let mut fi_c = 0;
-        while fi_c < f_cnt {
-          op = e_su(out, op, "mem_free(__fa_", mem_get_i64(f_seqs, fi_c));
-          op = b_append_cstr(out, op, "); ");
-          fi_c = fi_c + 1;
+        if keep_fa == 0 {
+          let mut fi_c = 0;
+          while fi_c < f_cnt {
+            op = e_su(out, op, "mem_free(__fa_", mem_get_i64(f_seqs, fi_c));
+            op = b_append_cstr(out, op, "); ");
+            fi_c = fi_c + 1;
+          }
         }
         mem_set_i64(op_box, 0, op);
         mem_free(f_seqs); mem_free(rhs_buf);
@@ -2328,6 +2365,7 @@ pub fn gc_rewrite_ident(gc: i64, vt: i64, dv: i64, s: i64, n: i64, id_s: i64, id
       let mut max_al = 8;
       if eq_cstr(pool, tp0, tl0, "u8") != 0 || eq_cstr(pool, tp0, tl0, "bool") != 0 { max_al = 1; }
       else if eq_cstr(pool, tp0, tl0, "i32") != 0 || eq_cstr(pool, tp0, tl0, "u32") != 0 || eq_cstr(pool, tp0, tl0, "f32") != 0 { max_al = 4; }
+      else if eq_cstr(pool, tp0, tl0, "i128") != 0 || eq_cstr(pool, tp0, tl0, "u128") != 0 { max_al = 16; }
       // 1급 튜플 망글 타입 `__Tup<N>__...`는 선언이 snc_pat_tup.sn에서 지연 방출되므로 N에서 직접 필드 수 추출
       if tl0 >= 8 && eq_cstr(pool, tp0, 5, "__Tup") != 0 && mem_get_u8(pool, tp0 + 5) >= '2' && mem_get_u8(pool, tp0 + 5) <= '8'
         && mem_get_u8(pool, tp0 + 6) == '_' && mem_get_u8(pool, tp0 + 7) == '_'
@@ -3226,7 +3264,19 @@ pub fn gen_expand_source(c: i64) -> i64 effects { mem } {
       op = gc_rewrite_range(gc, work, def_wp, out, op, 0);
     }
     op = tr_emit_dyn_helpers(tc, s, out, op);
-    if mem_get_i64(gc, 63) != 0 && op < 8350000 {
+    let mut need_fh = mem_get_i64(gc, 63);
+    if need_fh == 0 && op < 8350000 {
+      let mut fk_u = 0;
+      while fk_u + 8 < op {
+        if mem_get_u8(out, fk_u) == 'f' && mem_get_u8(out, fk_u + 1) == 'm' && mem_get_u8(out, fk_u + 2) == 't' && mem_get_u8(out, fk_u + 3) == '_' {
+          if eq_cstr(out, fk_u, 8, "fmt_str(") != 0 || eq_cstr(out, fk_u, 8, "fmt_i64(") != 0 || eq_cstr(out, fk_u, 8, "fmt_f64(") != 0 || eq_cstr(out, fk_u, 9, "fmt_bool(") != 0 {
+            need_fh = 1; break;
+          }
+        }
+        fk_u = fk_u + 1;
+      }
+    }
+    if need_fh != 0 && op < 8350000 {
       let mut has_fh = 0;
       let mut fk_h = 0;
       while fk_h + 13 < op {
@@ -3235,13 +3285,17 @@ pub fn gen_expand_source(c: i64) -> i64 effects { mem } {
       }
       if has_fh == 0 { op = gc_emit_fstring_helpers(out, op); }
     }
-    let mut ci = 0;
-    while ci < op {
-      mem_set_u8(s, ci, mem_get_u8(out, ci));
-      ci = ci + 1;
+    if op >= 8350000 {
+      fail_err(c, 60);
+    } else {
+      let mut ci = 0;
+      while ci < op {
+        mem_set_u8(s, ci, mem_get_u8(out, ci));
+        ci = ci + 1;
+      }
+      mem_set_u8(s, op, 0);
+      cset(c, 1, op);
     }
-    mem_set_u8(s, op, 0);
-    cset(c, 1, op);
   }
 
   tr_ctx_free(tc); gc_free_v2(gc);

@@ -1,0 +1,267 @@
+// Synapse Lang v9.1.0 Track A 종합 회귀 테스트:
+// - 렉서 1e-25/0b/0o/숫자구분자(`_`)
+// - 1급 106-bit `F128` (`_f128` 34자리 리터럴, `+ - * / -x < > == !=`, Display 31자리, from_str, 초월함수 10종, RBJ 20Hz@384kHz, 스테레오, dd128_sum/dot, Vec<F128>)
+// - `std/math.sn` IEEE-754 엣지 케이스 (`f64_log`, `f64_exp`, `f64_pow`, `floor/ceil/hypot/asin/tanh`)
+// - 백엔드/프론트엔드 수정 검증: `f64 % f64`, `for ..=`, 6항 문자열 연결(0-누수), `#[value]` `f32` 및 중첩 `#[value]` UAR 방지,
+//   `#[packed]` `u32 >= 2^31`, `FnMut` 타입생략 `f64`, 다중문장 `match` 암, 튜플 `match (a, b)`, `size_of::<i128>()`,
+//   제네릭 char `'T'` 보호, `i64::MIN` `str_from_i64`, `str + str` SSA.
+
+use std.f128;
+use std.math;
+use std.vec;
+
+#[value]
+struct InnerVal {
+  x: f32,
+  y: i64
+}
+
+#[value]
+struct OuterVal {
+  inner: InnerVal,
+  tag: i64
+}
+
+#[value]
+enum ValMsg {
+  Num(f32, i64),
+  Wrapped(InnerVal)
+}
+
+#[packed]
+struct PktHdr {
+  flags: u32,
+  signed_v: i32,
+  kind: u8
+}
+
+struct Holder<T> {
+  v: T
+}
+
+fn check_generic_char<T>(x: T) -> i64 {
+  let c: i64 = 'T';
+  if c == 84 { return 1; }
+  return 0;
+}
+
+fn make_outer(a: f32, b: i64, t: i64) -> OuterVal effects { mem } {
+  let iv = InnerVal { x: a, y: b };
+  return OuterVal { inner: iv, tag: t };
+}
+
+fn make_outer_indirect(a: f32, b: i64, t: i64) -> OuterVal effects { mem } {
+  let o = make_outer(a, b, t);
+  return o;
+}
+
+fn make_wrapped_enum(a: f32, b: i64) -> ValMsg effects { mem } {
+  let iv = InnerVal { x: a, y: b };
+  return ValMsg::Wrapped(iv);
+}
+
+fn abs_d(x: f64) -> f64 effects { pure } {
+  if x < 0.0 { return 0.0 - x; }
+  return x;
+}
+
+fn check_f128_eq(got: F128, exp: F128, tol: f64) -> i64 effects { mem } {
+  let diff = (got - exp).abs().to_f64();
+  if diff <= tol { return 1; }
+  return 0;
+}
+
+fn test_f128_core() -> i64 effects { mem } {
+  // 1) 렉서 0b / 0o / 숫자 구분자 / 1e-25
+  let bin_v: i64 = 0b1010_0101;
+  let oct_v: i64 = 0o755;
+  let dec_v: i64 = 1_000_000;
+  if bin_v != 165 || oct_v != 493 || dec_v != 1000000 { return 1; }
+  let tiny = 1e-25;
+  if !(tiny > 0.0 && tiny < 1e-24) { return 2; }
+
+  // 2) 34자리 `_f128` 리터럴 & 106-bit 정밀도 보존
+  let one_e16 = 10000000000000000.0_f128;
+  let one = 1.0_f128;
+  let sum = one_e16 + one;
+  let back = sum - one_e16;
+  if check_f128_eq(back, one, 1e-30) == 0 { return 3; }
+
+  // 단항 Neg, *, /, 비교 연산자
+  let neg_one = -one;
+  if !(neg_one < F128::zero()) { return 4; }
+  if !(one > neg_one && one == 1.0_f128 && one != neg_one) { return 5; }
+  let pi_lit = 3.1415926535897932384626433832795029_f128;
+  if check_f128_eq(pi_lit, F128::pi(), 1e-30) == 0 { return 6; }
+
+  // Display 31자리 & from_str 왕복
+  let pi_s = f"{pi_lit}";
+  let parsed = F128::from_str(pi_s);
+  mem_free(pi_s);
+  if check_f128_eq(parsed, pi_lit, 1e-29) == 0 { return 7; }
+
+  // 초월함수 10종 (106-bit < 1e-29)
+  let s2 = F128::from_i64(2).sqrt();
+  if check_f128_eq(s2 * s2, F128::from_i64(2), 1e-29) == 0 { return 8; }
+  let e1 = F128::one().exp();
+  if check_f128_eq(e1.log(), F128::one(), 1e-29) == 0 { return 9; }
+  let p23 = F128::from_i64(2).pow(F128::from_f64(0.5));
+  if check_f128_eq(p23, s2, 1e-29) == 0 { return 10; }
+  let x = 0.7_f128;
+  let sx = x.sin();
+  let cx = x.cos();
+  if check_f128_eq(sx * sx + cx * cx, F128::one(), 1e-29) == 0 { return 11; }
+  if check_f128_eq(x.tan(), sx / cx, 1e-29) == 0 { return 12; }
+  if check_f128_eq(F128::one().atan() * F128::from_i64(4), F128::pi(), 1e-29) == 0 { return 13; }
+  if check_f128_eq(F128::atan2(F128::one(), F128::one()) * F128::from_i64(4), F128::pi(), 1e-29) == 0 { return 14; }
+  let sh = x.sinh();
+  let ch = x.cosh();
+  if check_f128_eq(ch * ch - sh * sh, F128::one(), 1e-29) == 0 { return 15; }
+  if check_f128_eq(x.tanh(), sh / ch, 1e-29) == 0 { return 16; }
+
+  // 3) 20Hz @ 384kHz RBJ LPF + 스테레오 biquad + 보상 합/내적
+  let slot = dd128_biquad_slot_new();
+  dd128_rbj_lpf(slot, 384000.0, 20.0, 0.7071067811865476);
+  let dc_num = mem_get_f64(slot, 0) + mem_get_f64(slot, 2) + mem_get_f64(slot, 4);
+  let dc_den = 1.0 + mem_get_f64(slot, 6) + mem_get_f64(slot, 8);
+  if abs_d(dc_num / dc_den - 1.0) > 1e-9 { dd128_biquad_slot_free(slot); return 17; }
+  let pcm = mem_alloc(128);
+  let mut bi: i64 = 0;
+  while bi < 8 {
+    mem_set_f64(pcm, bi * 2, 1.0);
+    mem_set_f64(pcm, bi * 2 + 1, -1.0);
+    bi = bi + 1;
+  }
+  dd128_biquad_process_stereo(slot, pcm, 8);
+  let l_out = mem_get_f64(pcm, 14);
+  let r_out = mem_get_f64(pcm, 15);
+  dd128_biquad_slot_free(slot);
+  mem_free(pcm);
+  if !(l_out > 0.0 && abs_d(l_out + r_out) < 1e-12) { return 18; }
+
+  // dd128_sum_f64 / dd128_dot_f64 (cancellation-free, F128 반환)
+  let arr_a = mem_alloc(32);
+  let arr_b = mem_alloc(32);
+  mem_set_f64(arr_a, 0, 1e16); mem_set_f64(arr_a, 1, 1.0); mem_set_f64(arr_a, 2, -1e16); mem_set_f64(arr_a, 3, 2.0);
+  mem_set_f64(arr_b, 0, 1.0);  mem_set_f64(arr_b, 1, 3.0); mem_set_f64(arr_b, 2, 1.0);   mem_set_f64(arr_b, 3, 4.0);
+  let s_exact = dd128_sum_f64(arr_a, 4);
+  let d_exact = dd128_dot_f64(arr_a, arr_b, 4);
+  mem_free(arr_a); mem_free(arr_b);
+  if check_f128_eq(s_exact, 3.0_f128, 1e-29) == 0 || check_f128_eq(d_exact, 11.0_f128, 1e-29) == 0 { return 19; }
+
+  // Vec<F128> stride == 16B
+  let own vf = Vec<F128>::new(4);
+  if vf.stride() != 16 { return 20; }
+  vf.push(1.5_f128);
+  vf.push(2.25_f128);
+  let vsum = vf.get_ref(0) + vf.get_ref(1);
+  let vlen = vf.len();
+  if vlen != 2 || check_f128_eq(vsum, 3.75_f128, 1e-30) == 0 { return 20; }
+  return 0;
+}
+
+fn test_math_and_codegen() -> i64 effects { mem } {
+  // 1) std/math.sn IEEE-754 엣지 케이스
+  if abs_d(f64_log(0.5) - (-0.6931471805599453)) > 1e-12 { return 21; }
+  if abs_d(f64_log(1e-315) - (-725.3143042946427)) > 1e-9 { return 22; }
+  let em = f64_exp(-708.8);
+  if !(em > 0.0 && em < 1e-300) { return 23; }
+  let p_inf = f64_pow(0.0, -2.0);
+  if !(p_inf > 1e300) { return 24; }
+  if f64_floor(-1.5) != -2.0 || f64_ceil(-1.5) != -1.0 { return 25; }
+  if abs_d(f64_hypot(3.0, 4.0) - 5.0) > 1e-12 { return 26; }
+  if abs_d(f64_asin(0.5) - 0.5235987755982989) > 1e-12 { return 27; }
+  if abs_d(f64_tanh(0.5) - 0.46211715726000974) > 1e-12 { return 28; }
+
+  // 2) f64 % f64 & for ..=
+  let rem = 7.5 % 2.0;
+  if abs_d(rem - 1.5) > 1e-12 { return 29; }
+  let mut acc: i64 = 0;
+  for k in 1..=5 { acc = acc + k; }
+  if acc != 15 { return 30; }
+
+  // 3) 6항 문자열 연결 (0-누수 검증 포함)
+  let s6 = "a" + "b" + "c" + "d" + "e" + "f";
+  let ok6 = (s6 == "abcdef");
+  mem_free(s6);
+  if !ok6 { return 31; }
+
+  // 4) #[value] f32 슬롯 & 중첩 #[value] 반환 UAR 방지
+  let o1 = make_outer(f32_from_f64(1.25), 42, 99);
+  let o2 = make_outer_indirect(f32_from_f64(3.5), 77, 88);
+  let fv1 = f32_to_f64(o1.inner.x);
+  let fv2 = f32_to_f64(o2.inner.x);
+  if abs_d(fv1 - 1.25) > 1e-5 || o1.inner.y != 42 || o1.tag != 99 { return 32; }
+  if abs_d(fv2 - 3.5) > 1e-5 || o2.inner.y != 77 || o2.tag != 88 { return 33; }
+  let em1 = make_wrapped_enum(f32_from_f64(2.5), 11);
+  let mut em_ok: i64 = 0;
+  match em1 {
+    ValMsg::Wrapped(iv) => {
+      if abs_d(f32_to_f64(iv.x) - 2.5) < 1e-5 && iv.y == 11 { em_ok = 1; }
+    },
+    _ => {}
+  }
+  if em_ok == 0 { return 34; }
+
+  // 5) #[packed] u32 >= 2^31 (부호확장 금지!) + i32 음수 + 세미콜론 문자열 보호
+  let pk = PktHdr { flags: 3000000000, signed_v: -12345, kind: 7 };
+  let fl_u = pk.flags;
+  let sv_i = pk.signed_v;
+  let kd_u = pk.kind;
+  mem_free(__ptr_cast(i64, pk));
+  if fl_u != 3000000000 || sv_i != -12345 || kd_u != 7 { return 35; }
+
+  // 6) FnMut 타입 생략 f64 캡처
+  let mut fsum = 1.5;
+  let own add_f = |d: f64| { fsum = fsum + d; return f64_to_i64(fsum * 100.0); };
+  let r_fn = add_f(2.25);
+  if r_fn != 375 || abs_d(fsum - 3.75) > 1e-12 { return 36; }
+
+  // 7) 다중 문장 match 암 + 튜플 match (a, b) + 로컬 f64 튜플 추론
+  let lx = 2.5;
+  let tup = (lx, 10);
+  if abs_d(tup.0 - 2.5) > 1e-12 || tup.1 != 10 { return 37; }
+  let mres: i64 = match (3, 7) {
+    (0, y) => { let t = y * 2; t + 1 },
+    (x, y) if x < y => {
+      let d = y - x;
+      let sq = d * d;
+      sq + 5
+    },
+    _ => 0
+  };
+  if mres != 21 { return 38; }
+
+  // 8) size_of::<i128>(), 제네릭 char 'T' 보호, i64::MIN str_from_i64
+  if size_of::<i128>() != 16 || size_of::<u128>() != 16 { return 39; }
+  if check_generic_char::<i64>(1) != 1 { return 40; }
+  let min_i: i64 = -9223372036854775807 - 1;
+  let min_s = str_from_i64(min_i);
+  let min_ok = (min_s == "-9223372036854775808");
+  mem_free(min_s);
+  if !min_ok { return 41; }
+
+  // 9) 중첩 f"..." 튜플 저장 시 UAF 없음 검증
+  let x_val: i64 = 77;
+  let ft = (1, f"val={x_val}");
+  let ft_ok = (ft.0 == 1 && ft.1 == "val=77");
+  mem_free(ft.1);
+  if !ft_ok { return 42; }
+
+  return 0;
+}
+
+fn main() -> i64 effects { io, mem } {
+  let r1 = test_f128_core();
+  if r1 != 0 {
+    print_i64(1000 + r1);
+    return r1;
+  }
+  let r2 = test_math_and_codegen();
+  if r2 != 0 {
+    print_i64(2000 + r2);
+    return r2;
+  }
+  print_i64(910);
+  return 0;
+}

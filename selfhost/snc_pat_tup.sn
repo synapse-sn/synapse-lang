@@ -4,7 +4,7 @@
 // - 튜플 구조분해 `let (a, mut b, _) = expr;` & 타입 보존 인덱싱 `p.0` -> `p._0` (레거시 raw i64 튜플은 `mem_get_i64` 하위 호환)
 // - 패턴 매칭 2.0: 식 위치 `let/return match`, OR 패턴 `|`, 범위 패턴 `..=`/`..`, 가드 `if cond`, 중첩 Enum 패턴 `A::B(C::D(x))`, 바인딩 `n if ...`
 
-// pt 레이아웃 (20 slots * 8 = 160B):
+// pt 레이아웃 (24 slots * 8 = 192B):
 // [0]=tup_cnt (max 64)
 // [1]=tup_arity (64*8), [2]=tup_mangled_off (64*8), [3]=tup_mangled_len (64*8)
 // [4]=tup_elem_off (64*8*8 = 4096), [5]=tup_elem_len (4096)
@@ -12,8 +12,9 @@
 // [8]=seq (임시 변수 고유 번호)
 // [9]=fn_ret_cnt (max 256), [10]=fr_np, [11]=fr_nl, [12]=fr_tid (반환 튜플 ID)
 // [13]=var_cnt (max 512, 현재 함수 내 튜플 변수 추적), [14]=vn_p, [15]=vn_l, [16]=vn_tid
+// [17]=svar_cnt (max 512, 현재 함수 내 스칼라 f64/Str 변수 타입 추적), [18]=svn_p, [19]=svn_l, [20]=svn_ty (1=f64, 2=Str)
 fn pt_ctx_new() -> i64 effects { mem } {
-  let pt = mem_alloc(160);
+  let pt = mem_alloc(192);
   mem_set_i64(pt, 0, 0);
   mem_set_i64(pt, 1, mem_alloc(512));
   mem_set_i64(pt, 2, mem_alloc(512));
@@ -31,19 +32,46 @@ fn pt_ctx_new() -> i64 effects { mem } {
   mem_set_i64(pt, 14, mem_alloc(4096));
   mem_set_i64(pt, 15, mem_alloc(4096));
   mem_set_i64(pt, 16, mem_alloc(4096));
+  mem_set_i64(pt, 17, 0);
+  mem_set_i64(pt, 18, mem_alloc(4096));
+  mem_set_i64(pt, 19, mem_alloc(4096));
+  mem_set_i64(pt, 20, mem_alloc(4096));
   return pt;
 }
 
 fn pt_ctx_free(pt: i64) -> i64 effects { mem } {
   let mut i = 1;
-  while i <= 16 {
-    if i != 7 && i != 8 && i != 9 && i != 13 {
+  while i <= 20 {
+    if i != 7 && i != 8 && i != 9 && i != 13 && i != 17 {
       let p = mem_get_i64(pt, i);
       if p != 0 { mem_free(p); }
     }
     i = i + 1;
   }
   mem_free(pt);
+  return 0;
+}
+
+fn pt_svar_add(pt: i64, vp: i64, vl: i64, sty: i64) -> i64 effects { mem } {
+  let sc = mem_get_i64(pt, 17);
+  if sc >= 510 || vl <= 0 || sty <= 0 { return 0; }
+  mem_set_i64(mem_get_i64(pt, 18), sc, vp);
+  mem_set_i64(mem_get_i64(pt, 19), sc, vl);
+  mem_set_i64(mem_get_i64(pt, 20), sc, sty);
+  mem_set_i64(pt, 17, sc + 1);
+  return 1;
+}
+
+fn pt_svar_find(pt: i64, s: i64, vp: i64, vl: i64) -> i64 effects { mem } {
+  let sc = mem_get_i64(pt, 17);
+  let vnp = mem_get_i64(pt, 18);
+  let vnl = mem_get_i64(pt, 19);
+  let vty = mem_get_i64(pt, 20);
+  let mut i = sc - 1;
+  while i >= 0 {
+    if eq_slice(s, mem_get_i64(vnp, i), mem_get_i64(vnl, i), vp, vl) { return mem_get_i64(vty, i); }
+    i = i - 1;
+  }
   return 0;
 }
 
@@ -204,35 +232,50 @@ fn pt_try_parse_tuple_type(pt: i64, s: i64, n: i64, lp: i64, out_end: i64) -> i6
   return tid;
 }
 
-// 표현식 조각의 스칼라 타입 추론 (`f64` / `Str` / `i64`)
-fn pt_infer_elem_ty(pt: i64, s: i64, st: i64, en: i64, out_len: i64) -> i64 effects { mem } {
+// 표현식 조각의 스칼라 타입 판별 (풀 미할당: 0=i64/기타, 1=f64, 2=Str)
+fn pt_infer_scalar_kind(pt: i64, s: i64, st: i64, en: i64) -> i64 effects { mem } {
   let a = tr_skip_ws(s, en, st);
   let mut b = en;
   while b > a && (mem_get_u8(s, b - 1) == ' ' || mem_get_u8(s, b - 1) == '\t') { b = b - 1; }
-  if a < b && mem_get_u8(s, a) == '"' {
-    mem_set_i64(out_len, 0, 3);
-    return pt_pool_put_cstr(pt, "Str");
+  if a < b && (mem_get_u8(s, a) == '"' || (a + 1 < b && mem_get_u8(s, a) == 'f' && mem_get_u8(s, a + 1) == '"')) {
+    return 2;
   }
   if a + 4 <= b && eq_cstr(s, a, 4, "f64_") != 0 {
-    mem_set_i64(out_len, 0, 3);
-    return pt_pool_put_cstr(pt, "f64");
+    return 1;
   }
-  // 실수 리터럴 (`1.5`, `-2.0`) 감지
+  // 로컬 변수 타입 조회 (`let x: f64 = ...; let t = (x, s);`)
+  if a < b && is_alpha(mem_get_u8(s, a)) != 0 {
+    let mut ie = a + 1;
+    while ie < b && tr_is_id_ch(mem_get_u8(s, ie)) != 0 { ie = ie + 1; }
+    if ie == b {
+      return pt_svar_find(pt, s, a, b - a);
+    }
+  }
+  // 실수 리터럴 (`1.5`, `-2.0`, `1e-3`) 감지
   let mut k = a;
-  if k < b && mem_get_u8(s, k) == '-' { k = k + 1; }
+  if k < b && (mem_get_u8(s, k) == '-' || mem_get_u8(s, k) == '+') { k = k + 1; }
   let mut has_dig = 0; let mut has_dot = 0; let mut all_num = 1;
   while k < b {
     let ch = mem_get_u8(s, k);
     if ch >= '0' && ch <= '9' { has_dig = 1; }
     else if ch == '.' { has_dot = 1; }
-    else { all_num = 0; break; }
+    else if ch == '_' {}
+    else if (ch == 'e' || ch == 'E') && has_dig != 0 {
+      has_dot = 1;
+      if k + 1 < b && (mem_get_u8(s, k + 1) == '+' || mem_get_u8(s, k + 1) == '-') { k = k + 1; }
+    } else { all_num = 0; break; }
     k = k + 1;
   }
-  if has_dig != 0 && has_dot != 0 && all_num != 0 {
-    mem_set_i64(out_len, 0, 3);
-    return pt_pool_put_cstr(pt, "f64");
-  }
+  if has_dig != 0 && has_dot != 0 && all_num != 0 { return 1; }
+  return 0;
+}
+
+// 표현식 조각의 스칼라 타입 추론 (`f64` / `Str` / `i64`)
+fn pt_infer_elem_ty(pt: i64, s: i64, st: i64, en: i64, out_len: i64) -> i64 effects { mem } {
+  let sk = pt_infer_scalar_kind(pt, s, st, en);
   mem_set_i64(out_len, 0, 3);
+  if sk == 1 { return pt_pool_put_cstr(pt, "f64"); }
+  if sk == 2 { return pt_pool_put_cstr(pt, "Str"); }
   return pt_pool_put_cstr(pt, "i64");
 }
 
@@ -360,8 +403,9 @@ fn pt_match_needs_v2(s: i64, lb: i64, rb: i64) -> i64 effects { mem } {
       else if pd2 == 0 && tr_match_kw(s, pe, q, "if") != 0 { return 1; } // 가드!
       q = q + 1;
     }
-    // 단독 식별자 바인딩 (`n =>`, `_` 제외, `Enum::V` 제외)
+    // 튜플 패턴 `(p0, p1)` 또는 단독 식별자 바인딩 (`n =>`, `_` 제외, `Enum::V` 제외)
     let p_trim = tr_skip_ws(s, pe, ps);
+    if p_trim < pe && mem_get_u8(s, p_trim) == '(' { return 1; }
     if p_trim < pe && is_alpha(mem_get_u8(s, p_trim)) != 0 {
       let mut id_e = p_trim + 1;
       while id_e < pe && tr_is_id_ch(mem_get_u8(s, id_e)) != 0 { id_e = id_e + 1; }
@@ -505,6 +549,46 @@ fn pt_emit_pat_match(pt: i64, s: i64, ps: i64, pe: i64, gs: i64, ge: i64, var_bu
     return op;
   }
 
+  // 2.5) 튜플 패턴 `(p0, p1, ...)` — 각 원소 `<var>._0`, `<var>._1`에 대해 재귀 매칭
+  if mem_get_u8(s, a) == '(' && tr_skip_balanced(s, b, a, '(', ')') == b {
+    let sub_s = mem_alloc(64); let sub_e = mem_alloc(64);
+    let sub_cnt = mem_alloc(16);
+    vt_split_args(s, b, a, sub_s, sub_e, 8, sub_cnt);
+    let sc = mem_get_i64(sub_cnt, 0);
+    if sc >= 2 {
+      let mut ca_cap = act_len + (ge - gs) + 16384;
+      let mut cur_act = mem_alloc(ca_cap);
+      let mut cur_alen = 0;
+      if ge > gs {
+        cur_alen = b_append_cstr(cur_act, cur_alen, "if ");
+        cur_alen = b_append_slice(cur_act, cur_alen, s, gs, ge - gs);
+        cur_alen = b_append_cstr(cur_act, cur_alen, " { ");
+        cur_alen = b_append_slice(cur_act, cur_alen, act_buf, 0, act_len);
+        cur_alen = b_append_cstr(cur_act, cur_alen, " }");
+      } else {
+        cur_alen = b_append_slice(cur_act, cur_alen, act_buf, 0, act_len);
+      }
+      let mut ri = sc - 1;
+      while ri >= 0 {
+        let sv = mem_alloc(var_len + 16);
+        let mut svl = b_append_slice(sv, 0, var_buf, 0, var_len);
+        svl = e_su(sv, svl, "._", ri);
+        let nxt_act = mem_alloc(cur_alen + 16384);
+        let nxt_alen = pt_emit_pat_match(pt, s, mem_get_i64(sub_s, ri), mem_get_i64(sub_e, ri), 0, 0, sv, svl, cur_act, cur_alen, nxt_act, 0);
+        mem_free(sv);
+        mem_free(cur_act);
+        cur_act = nxt_act;
+        cur_alen = nxt_alen;
+        ri = ri - 1;
+      }
+      op = b_append_slice(out, op, cur_act, 0, cur_alen);
+      mem_free(cur_act);
+      mem_free(sub_s); mem_free(sub_e); mem_free(sub_cnt);
+      return op;
+    }
+    mem_free(sub_s); mem_free(sub_e); mem_free(sub_cnt);
+  }
+
   // 3) Enum 패턴 `EnumName::Variant[(sub0, sub1, ...)]`
   let pbox = mem_alloc(16); let lbox = mem_alloc(16);
   let e1 = tr_read_id(s, b, a, pbox, lbox);
@@ -535,8 +619,8 @@ fn pt_emit_pat_match(pt: i64, s: i64, ps: i64, pe: i64, gs: i64, ge: i64, var_bu
           si = si + 1;
         }
         op = b_append_cstr(out, op, ") => { ");
-        // 안쪽에서 바깥쪽으로 서브 패턴을 중첩 생성!
-        let mut cur_act = mem_alloc(32768);
+        // 안쪽에서 바깥쪽으로 서브 패턴을 중첩 생성! (동적 버퍼)
+        let mut cur_act = mem_alloc(act_len + (ge - gs) + 16384);
         let mut cur_alen = 0;
         if ge > gs {
           cur_alen = b_append_cstr(cur_act, cur_alen, "if ");
@@ -551,7 +635,7 @@ fn pt_emit_pat_match(pt: i64, s: i64, ps: i64, pe: i64, gs: i64, ge: i64, var_bu
         while ri >= 0 {
           let sv = mem_alloc(32);
           let svl = e_su(sv, 0, "__sp_", seq_base + ri);
-          let nxt_act = mem_alloc(32768);
+          let nxt_act = mem_alloc(cur_alen + 16384);
           let nxt_alen = pt_emit_pat_match(pt, s, mem_get_i64(sub_s, ri), mem_get_i64(sub_e, ri), 0, 0, sv, svl, cur_act, cur_alen, nxt_act, 0);
           mem_free(sv);
           mem_free(cur_act);
@@ -642,7 +726,7 @@ fn pt_emit_match_v2(pt: i64, s: i64, scr_s: i64, scr_e: i64, lb: i64, rb: i64, m
   op = b_append_slice(out, op, hbuf, 0, hlen);
   op = b_append_cstr(out, op, ": i64 = 0; ");
 
-  let act_buf = mem_alloc(32768);
+  let act_buf = mem_alloc((rb - lb) * 4 + 32768);
   let mut k = tr_skip_ws(s, rb - 1, lb + 1);
   while k < rb - 1 {
     let ps = k;
@@ -700,19 +784,56 @@ fn pt_emit_match_v2(pt: i64, s: i64, scr_s: i64, scr_e: i64, lb: i64, rb: i64, m
         ap = pt_rewrite_range(pt, s, bs, be, act_buf, ap, -1);
         ap = b_append_cstr(act_buf, ap, "; ");
       }
-    } else if mode == 1 {
+    } else if mode == 1 || mode == 2 {
       let mut es = bs; let mut ee = be;
-      if is_blk != 0 { es = bs + 1; ee = be - 1; }
-      ap = b_append_slice(act_buf, ap, dst_buf, 0, dst_len);
-      ap = b_append_cstr(act_buf, ap, " = ");
-      ap = pt_rewrite_range(pt, s, es, ee, act_buf, ap, -1);
-      ap = b_append_cstr(act_buf, ap, "; ");
-    } else {
-      let mut es = bs; let mut ee = be;
-      if is_blk != 0 { es = bs + 1; ee = be - 1; }
-      ap = b_append_cstr(act_buf, ap, "return ");
-      ap = pt_rewrite_range(pt, s, es, ee, act_buf, ap, -1);
-      ap = b_append_cstr(act_buf, ap, "; ");
+      let mut pre_end = -1;
+      if is_blk != 0 {
+        es = bs + 1; ee = be - 1;
+        // 다중 문장 블록 암 `{ stmt1; stmt2; tail_expr }`에서 선행 문장과 마지막 표현식 분리
+        let mut sk = es; let mut spd = 0; let mut sbd = 0; let mut ssd = 0;
+        while sk < ee {
+          let sc2 = mem_get_u8(s, sk);
+          if sc2 == '"' { sk = sk + 1; while sk < ee && mem_get_u8(s, sk) != '"' { if mem_get_u8(s, sk) == '\\' { sk = sk + 1; } sk = sk + 1; } }
+          else if sc2 == '\'' {
+            if sk + 3 < ee && mem_get_u8(s, sk + 1) == '\\' && mem_get_u8(s, sk + 3) == '\'' { sk = sk + 4; continue; }
+            if sk + 2 < ee && mem_get_u8(s, sk + 2) == '\'' { sk = sk + 3; continue; }
+          } else if sc2 == '/' && sk + 1 < ee && mem_get_u8(s, sk + 1) == '/' {
+            while sk < ee && mem_get_u8(s, sk) != '\n' { sk = sk + 1; }
+            continue;
+          } else if sc2 == '(' { spd = spd + 1; } else if sc2 == ')' && spd > 0 { spd = spd - 1; }
+          else if sc2 == '{' { sbd = sbd + 1; } else if sc2 == '}' && sbd > 0 { sbd = sbd - 1; }
+          else if sc2 == '[' { ssd = ssd + 1; } else if sc2 == ']' && ssd > 0 { ssd = ssd - 1; }
+          else if spd == 0 && sbd == 0 && ssd == 0 && sc2 == ';' { pre_end = sk; }
+          sk = sk + 1;
+        }
+      }
+      if pre_end >= 0 {
+        let tail_s = tr_skip_ws(s, ee, pre_end + 1);
+        if tail_s < ee {
+          ap = pt_rewrite_range(pt, s, es, pre_end + 1, act_buf, ap, -1);
+          ap = b_ch(act_buf, ap, ' ');
+          if mode == 1 {
+            ap = b_append_slice(act_buf, ap, dst_buf, 0, dst_len);
+            ap = b_append_cstr(act_buf, ap, " = ");
+          } else {
+            ap = b_append_cstr(act_buf, ap, "return ");
+          }
+          ap = pt_rewrite_range(pt, s, tail_s, ee, act_buf, ap, -1);
+          ap = b_append_cstr(act_buf, ap, "; ");
+        } else {
+          ap = pt_rewrite_range(pt, s, es, ee, act_buf, ap, -1);
+          ap = b_ch(act_buf, ap, ' ');
+        }
+      } else {
+        if mode == 1 {
+          ap = b_append_slice(act_buf, ap, dst_buf, 0, dst_len);
+          ap = b_append_cstr(act_buf, ap, " = ");
+        } else {
+          ap = b_append_cstr(act_buf, ap, "return ");
+        }
+        ap = pt_rewrite_range(pt, s, es, ee, act_buf, ap, -1);
+        ap = b_append_cstr(act_buf, ap, "; ");
+      }
     }
     op = b_append_cstr(out, op, "if ");
     op = b_append_slice(out, op, hbuf, 0, hlen);
@@ -838,10 +959,11 @@ fn pt_rewrite_range(pt: i64, s: i64, st: i64, en: i64, out: i64, op0: i64, cur_f
       let j2 = tr_skip_ws(s, en, j1);
       if j2 < en && mem_get_u8(s, j2) == '(' {
         let rp = tr_skip_balanced(s, en, j2, '(', ')');
-        // 새 함수 진입 시 로컬 튜플 변수 맵 초기화
+        // 새 함수 진입 시 로컬 튜플/스칼라 변수 맵 초기화
         mem_set_i64(pt, 13, 0);
+        mem_set_i64(pt, 17, 0);
         op = b_append_slice(out, op, s, i, (j2 + 1) - i);
-        // 파라미터 목록 내 `p: (T0, T1)` 변환 및 기록
+        // 파라미터 목록 내 `p: (T0, T1)` 변환 및 스칼라(`f64`/`str`) 타입 기록
         let mut pk = tr_skip_ws(s, rp - 1, j2 + 1);
         while pk < rp - 1 {
           let pk1 = tr_read_id(s, rp - 1, pk, pbox, lbox);
@@ -857,6 +979,10 @@ fn pt_rewrite_range(pt: i64, s: i64, st: i64, en: i64, out: i64, op0: i64, cur_f
               pk = mem_get_i64(endb, 0);
               continue;
             }
+            tr_read_id(s, rp - 1, ts, pbox, lbox);
+            let stp = mem_get_i64(pbox, 0); let stl = mem_get_i64(lbox, 0);
+            if eq_cstr(s, stp, stl, "f64") != 0 { pt_svar_add(pt, pnp, pnl, 1); }
+            else if eq_cstr(s, stp, stl, "str") != 0 || eq_cstr(s, stp, stl, "String") != 0 || eq_cstr(s, stp, stl, "Str") != 0 { pt_svar_add(pt, pnp, pnl, 2); }
           }
           op = b_ch(out, op, mem_get_u8(s, pk));
           pk = pk + 1;
@@ -974,6 +1100,8 @@ fn pt_rewrite_range(pt: i64, s: i64, st: i64, en: i64, out: i64, op0: i64, cur_f
           while te < en && mem_get_u8(s, te) != '=' && mem_get_u8(s, te) != ';' { te = te + 1; }
           while te > ts && (mem_get_u8(s, te - 1) == ' ' || mem_get_u8(s, te - 1) == '\t') { te = te - 1; }
           ann_e = te;
+          if eq_cstr(s, ann_s, ann_e - ann_s, "f64") != 0 { pt_svar_add(pt, vp, vl, 1); }
+          else if eq_cstr(s, ann_s, ann_e - ann_s, "str") != 0 || eq_cstr(s, ann_s, ann_e - ann_s, "String") != 0 || eq_cstr(s, ann_s, ann_e - ann_s, "Str") != 0 { pt_svar_add(pt, vp, vl, 2); }
           j_a = tr_skip_ws(s, en, te);
         }
       }
@@ -1011,7 +1139,6 @@ fn pt_rewrite_range(pt: i64, s: i64, st: i64, en: i64, out: i64, op0: i64, cur_f
               op = b_append_cstr(out, op, "mut ");
               op = b_append_slice(out, op, s, vp, vl);
               if ann_tid >= 0 {
-                let pool = mem_get_i64(pt, 6);
                 let mo = mem_get_i64(mem_get_i64(pt, 2), ann_tid);
                 let ml = mem_get_i64(mem_get_i64(pt, 3), ann_tid);
                 op = b_append_cstr(out, op, ": ");
@@ -1107,6 +1234,10 @@ fn pt_rewrite_range(pt: i64, s: i64, st: i64, en: i64, out: i64, op0: i64, cur_f
               i = ee + 1;
               continue;
             }
+          } else if ann_e <= ann_s {
+            // 타입 생략 `let x = 1.5;` / `let s = "hi";`의 스칼라 타입 기록 (풀 미사용, 후속 `(x, s)` 튜플 추론용)
+            let sk_v = pt_infer_scalar_kind(pt, s, es, ee);
+            if sk_v > 0 { pt_svar_add(pt, vp, vl, sk_v); }
           }
         }
       }
@@ -1259,6 +1390,12 @@ pub fn pat_tup_expand_source(c: i64) -> i64 effects { mem } {
   let mut op = pt_rewrite_range(pt, s, 0, n, out, 0, -2);
   if op < 8350000 {
     op = pt_emit_tuple_decls(pt, out, op);
+  }
+  if op >= 8320000 {
+    fail_err(c, 60);
+    mem_free(out);
+    pt_ctx_free(pt);
+    return 0;
   }
   let mut ci = 0;
   while ci < op {

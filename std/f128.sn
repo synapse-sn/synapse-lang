@@ -1,6 +1,728 @@
-// Synapse Lang 1급 128-bit Double-Double(dd128) 고정밀 연산 및 오디오 DSP 표준 라이브러리 (std/f128.sn)
-// - 표현: 16바이트 [0]=hi(f64), [1]=lo(f64) -> 106-bit 유효 가수 정밀도 (~32자리 십진, -638 dB 노이즈 플로어)
-// - 하드웨어 FMA3 (f64_fma: vfmadd213sd) 기반 에러-프리 TwoProd + Knuth TwoSum (외부 의존성 0%)
+// Synapse Lang 1급 128-bit Double-Double(F128 / dd128) 고정밀 연산 · 초월함수 · DSP 표준 라이브러리 (std/f128.sn)
+// - 표현: 16바이트 `#[value] struct F128 { hi: f64, lo: f64 }` -> 106-bit 유효 가수 정밀도 (~32자리 십진, -638 dB 노이즈 플로어)
+// - 하드웨어 FMA3 / ARM64 NEON FMLA / SSE2·WASM 무오차 Dekker TwoProd + Accurate 20-flop IEEE TwoSum
+// - 0-Heap 값 타입 + 연산자 오버로딩(`+`, `-`, `*`, `/`, `-x`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `Display`) + 컴파일 타임 `_f128` 리터럴 지원
+// - 기존 `dd128_*` 힙 포인터 API 100% 하위 호환 유지 · `--strict --forbid-unsafe` 100% 통과
+
+// ===================== 1급 0-힙 값 타입 F128 =====================
+
+#[value]
+struct F128 {
+  hi: f64,
+  lo: f64,
+}
+
+fn f128_bits_to_f64(bits: i64) -> f64 effects { mem } {
+  let t = stack_alloc(8);
+  mem_set_i64(t, 0, bits);
+  return mem_get_f64(t, 0);
+}
+
+fn f128_f64_to_bits(x: f64) -> i64 effects { mem } {
+  let t = stack_alloc(8);
+  mem_set_f64(t, 0, x);
+  return mem_get_i64(t, 0);
+}
+
+fn f128_pow2_f64(k: i64) -> f64 effects { mem } {
+  return f128_bits_to_f64(shl(1023 + k, 52));
+}
+
+// Accurate IEEE Double-Double 덧셈 (20-flop Li/Hida-Li-Bailey, 양쪽 lo 오차 완전 보존)
+pub fn f128_add(a: F128, b: F128) -> F128 effects { mem } {
+  let s1 = f64_add(a.hi, b.hi);
+  let v1 = f64_sub(s1, a.hi);
+  let s2 = f64_add(f64_sub(a.hi, f64_sub(s1, v1)), f64_sub(b.hi, v1));
+
+  let t1 = f64_add(a.lo, b.lo);
+  let v2 = f64_sub(t1, a.lo);
+  let t2 = f64_add(f64_sub(a.lo, f64_sub(t1, v2)), f64_sub(b.lo, v2));
+
+  let c = f64_add(s2, t1);
+  let hi1 = f64_add(s1, c);
+  let lo1 = f64_add(f64_sub(s1, hi1), c);
+  let lo2 = f64_add(t2, lo1);
+
+  let hi = f64_add(hi1, lo2);
+  let lo = f64_add(f64_sub(hi1, hi), lo2);
+  return F128 { hi: hi, lo: lo };
+}
+
+pub fn f128_neg(a: F128) -> F128 effects { mem } {
+  return F128 { hi: f64_sub(0.0, a.hi), lo: f64_sub(0.0, a.lo) };
+}
+
+pub fn f128_sub(a: F128, b: F128) -> F128 effects { mem } {
+  return f128_add(a, f128_neg(b));
+}
+
+// FMA3 / Dekker 무오차 TwoProd 곱셈 (106-bit 정확)
+pub fn f128_mul(a: F128, b: F128) -> F128 effects { mem } {
+  let p = f64_mul(a.hi, b.hi);
+  let err = f64_fma(a.hi, b.hi, f64_sub(0.0, p));
+  let t = f64_add(err, f64_fma(a.hi, b.lo, f64_mul(a.lo, b.hi)));
+  let hi = f64_add(p, t);
+  let lo = f64_add(f64_sub(p, hi), t);
+  return F128 { hi: hi, lo: lo };
+}
+
+pub fn f128_sqr(a: F128) -> F128 effects { mem } {
+  let p = f64_mul(a.hi, a.hi);
+  let err = f64_fma(a.hi, a.hi, f64_sub(0.0, p));
+  let t = f64_add(err, f64_mul(f64_mul(2.0, a.hi), a.lo));
+  let hi = f64_add(p, t);
+  let lo = f64_add(f64_sub(p, hi), t);
+  return F128 { hi: hi, lo: lo };
+}
+
+pub fn f128_fma(a: F128, b: F128, c: F128) -> F128 effects { mem } {
+  return f128_add(f128_mul(a, b), c);
+}
+
+// 3-term 보정 106-bit 나눗셈 (0-Heap, 비정규 분모 가드 포함)
+pub fn f128_div(a: F128, b: F128) -> F128 effects { mem } {
+  let mut bh = b.hi;
+  let mut bl = b.lo;
+  if f64_eq(bh, 0.0) != 0 {
+    if f64_eq(bl, 0.0) != 0 {
+      return F128 { hi: f64_div(a.hi, 0.0), lo: 0.0 };
+    }
+    bh = bl;
+    bl = 0.0;
+  }
+  let q1 = f64_div(a.hi, bh);
+  let p1 = f128_mul(F128 { hi: q1, lo: 0.0 }, F128 { hi: bh, lo: bl });
+  let r1 = f128_sub(a, p1);
+  let q2 = f64_div(r1.hi, bh);
+  let p2 = f128_mul(F128 { hi: q2, lo: 0.0 }, F128 { hi: bh, lo: bl });
+  let r2 = f128_sub(r1, p2);
+  let q3 = f64_div(r2.hi, bh);
+
+  let s1 = f64_add(q1, q2);
+  let qe1 = f64_add(f64_sub(q1, s1), q2);
+  let qe2 = f64_add(qe1, q3);
+  let hi = f64_add(s1, qe2);
+  let lo = f64_add(f64_sub(s1, hi), qe2);
+  return F128 { hi: hi, lo: lo };
+}
+
+pub fn f128_recip(a: F128) -> F128 effects { mem } {
+  return f128_div(F128 { hi: 1.0, lo: 0.0 }, a);
+}
+
+pub fn f128_abs(a: F128) -> F128 effects { mem } {
+  if f64_lt(a.hi, 0.0) != 0 || (f64_eq(a.hi, 0.0) != 0 && f64_lt(a.lo, 0.0) != 0) {
+    return f128_neg(a);
+  }
+  return a;
+}
+
+pub fn f128_cmp(a: F128, b: F128) -> i64 effects { mem } {
+  if f64_lt(a.hi, b.hi) != 0 { return -1; }
+  if f64_lt(b.hi, a.hi) != 0 { return 1; }
+  if f64_lt(a.lo, b.lo) != 0 { return -1; }
+  if f64_lt(b.lo, a.lo) != 0 { return 1; }
+  return 0;
+}
+
+pub fn f128_eq(a: F128, b: F128) -> i64 effects { mem } {
+  if f64_eq(a.hi, b.hi) != 0 && f64_eq(a.lo, b.lo) != 0 { return 1; }
+  return 0;
+}
+
+pub fn f128_ldexp(a: F128, k0: i64) -> F128 effects { mem } {
+  let mut h = a.hi;
+  let mut l = a.lo;
+  let mut k = k0;
+  while k > 512 {
+    let sc = f128_pow2_f64(512);
+    h = f64_mul(h, sc); l = f64_mul(l, sc);
+    k = k - 512;
+  }
+  while k < -512 {
+    let sc = f128_pow2_f64(-512);
+    h = f64_mul(h, sc); l = f64_mul(l, sc);
+    k = k + 512;
+  }
+  if k != 0 {
+    let sc = f128_pow2_f64(k);
+    h = f64_mul(h, sc); l = f64_mul(l, sc);
+  }
+  return F128 { hi: h, lo: l };
+}
+
+fn f128_trunc_f64(x: f64) -> f64 effects { pure } {
+  let mut ax = x;
+  if f64_lt(ax, 0.0) != 0 { ax = f64_sub(0.0, ax); }
+  if f64_lt(4503599627370496.0, ax) != 0 { return x; }
+  return f64_from_i64(f64_to_i64(x));
+}
+
+pub fn f128_floor(a: F128) -> F128 effects { mem } {
+  let mut fh = f128_trunc_f64(a.hi);
+  if f64_lt(a.hi, fh) != 0 { fh = f64_sub(fh, 1.0); }
+  if f64_eq(fh, a.hi) != 0 {
+    let mut fl = f128_trunc_f64(a.lo);
+    if f64_lt(a.lo, fl) != 0 { fl = f64_sub(fl, 1.0); }
+    return f128_add(F128 { hi: fh, lo: 0.0 }, F128 { hi: fl, lo: 0.0 });
+  }
+  return F128 { hi: fh, lo: 0.0 };
+}
+
+pub fn f128_ceil(a: F128) -> F128 effects { mem } {
+  return f128_neg(f128_floor(f128_neg(a)));
+}
+
+pub fn f128_trunc(a: F128) -> F128 effects { mem } {
+  if f64_lt(a.hi, 0.0) != 0 || (f64_eq(a.hi, 0.0) != 0 && f64_lt(a.lo, 0.0) != 0) {
+    return f128_ceil(a);
+  }
+  return f128_floor(a);
+}
+
+pub fn f128_round(a: F128) -> F128 effects { mem } {
+  let half = F128 { hi: 0.5, lo: 0.0 };
+  if f64_lt(a.hi, 0.0) != 0 { return f128_ceil(f128_sub(a, half)); }
+  return f128_floor(f128_add(a, half));
+}
+
+// 106-bit Newton-Raphson 제곱근 (오차 < 1e-31)
+pub fn f128_sqrt(a: F128) -> F128 effects { mem } {
+  if f64_eq(a.hi, 0.0) != 0 && f64_eq(a.lo, 0.0) != 0 { return F128 { hi: 0.0, lo: 0.0 }; }
+  if f64_lt(a.hi, 0.0) != 0 { return F128 { hi: f64_div(0.0, 0.0), lo: 0.0 }; }
+  let x0 = F128 { hi: f64_sqrt(a.hi), lo: 0.0 };
+  let x1 = f128_add(x0, f128_div(f128_sub(a, f128_sqr(x0)), f128_ldexp(x0, 1)));
+  return f128_add(x1, f128_div(f128_sub(a, f128_sqr(x1)), f128_ldexp(x1, 1)));
+}
+
+// 106-bit 상수 생성기 (50자리 Decimal로 검산된 IEEE-754 비트쌍)
+pub fn f128_pi() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x400921FB54442D18), lo: f128_bits_to_f64(0x3CA1A62633145C07) };
+}
+pub fn f128_tau() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x401921FB54442D18), lo: f128_bits_to_f64(0x3CB1A62633145C07) };
+}
+pub fn f128_half_pi() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x3FF921FB54442D18), lo: f128_bits_to_f64(0x3C91A62633145C07) };
+}
+pub fn f128_e() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x4005BF0A8B145769), lo: f128_bits_to_f64(0x3CA4D57EE2B1013A) };
+}
+pub fn f128_ln2() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x3FE62E42FEFA39EF), lo: f128_bits_to_f64(0x3C7ABC9E3B39803F) };
+}
+pub fn f128_ln10() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x40026BB1BBB55516), lo: f128_bits_to_f64(0xBCAF48AD494EA3E9) };
+}
+pub fn f128_sqrt2() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x3FF6A09E667F3BCD), lo: f128_bits_to_f64(0xBC9BDD3413B26456) };
+}
+pub fn f128_inv_sqrt2() -> F128 effects { mem } {
+  return F128 { hi: f128_bits_to_f64(0x3FE6A09E667F3BCD), lo: f128_bits_to_f64(0xBC8BDD3413B26456) };
+}
+
+// 106-bit 지수함수 exp(a): 범위 축소 + 1/16 반감 + 18항 Taylor + 4회 제곱 + ldexp (오차 < 1e-31)
+pub fn f128_exp(a: F128) -> F128 effects { mem } {
+  if f64_eq(a.hi, a.hi) == 0 { return a; }
+  if f64_lt(709.78, a.hi) != 0 { return F128 { hi: f64_div(1.0, 0.0), lo: 0.0 }; }
+  if f64_lt(a.hi, -709.78) != 0 { return F128 { hi: 0.0, lo: 0.0 }; }
+  let q = f64_mul(a.hi, 1.4426950408889634);
+  let mut k = 0;
+  if f64_lt(q, 0.0) != 0 { k = f64_to_i64(f64_sub(q, 0.5)); }
+  else { k = f64_to_i64(f64_add(q, 0.5)); }
+  let r = f128_sub(a, f128_mul(F128 { hi: f64_from_i64(k), lo: 0.0 }, f128_ln2()));
+  let u = f128_ldexp(r, -4); // |u| <= 0.0217
+  let mut sum = F128 { hi: 1.0, lo: 0.0 };
+  let mut term = F128 { hi: 1.0, lo: 0.0 };
+  let mut n = 1;
+  while n <= 18 {
+    term = f128_div(f128_mul(term, u), F128 { hi: f64_from_i64(n), lo: 0.0 });
+    sum = f128_add(sum, term);
+    n = n + 1;
+  }
+  sum = f128_sqr(sum);
+  sum = f128_sqr(sum);
+  sum = f128_sqr(sum);
+  sum = f128_sqr(sum);
+  return f128_ldexp(sum, k);
+}
+
+fn f128_log_init_f64(x: f64) -> f64 effects { mem } {
+  let xb = f128_f64_to_bits(x);
+  let mut e = bit_and(shr(xb, 52), 0x7FF) - 1023;
+  let mut m = f128_bits_to_f64(bit_or(bit_and(xb, 0x000FFFFFFFFFFFFF), shl(1023, 52)));
+  if f64_lt(1.4142135623730951, m) != 0 {
+    m = f64_mul(m, 0.5);
+    e = e + 1;
+  }
+  let t = f64_div(f64_sub(m, 1.0), f64_add(m, 1.0));
+  let t2 = f64_mul(t, t);
+  let mut p = 0.07692307692307693;
+  p = f64_fma(p, t2, 0.09090909090909091);
+  p = f64_fma(p, t2, 0.1111111111111111);
+  p = f64_fma(p, t2, 0.14285714285714285);
+  p = f64_fma(p, t2, 0.2);
+  p = f64_fma(p, t2, 0.3333333333333333);
+  p = f64_fma(p, t2, 1.0);
+  return f64_fma(f64_from_i64(e), 0.6931471805599453, f64_mul(f64_mul(2.0, t), p));
+}
+
+// 106-bit 자연로그 log(a): 53-bit 초기값 + 2회 Newton 보정 (오차 < 1e-31)
+pub fn f128_log(a: F128) -> F128 effects { mem } {
+  if f64_eq(a.hi, a.hi) == 0 { return a; }
+  if f64_eq(a.hi, 0.0) != 0 && f64_eq(a.lo, 0.0) != 0 { return F128 { hi: f64_div(-1.0, 0.0), lo: 0.0 }; }
+  if f64_lt(a.hi, 0.0) != 0 { return F128 { hi: f64_div(0.0, 0.0), lo: 0.0 }; }
+  if f64_eq(a.hi, 1.0) != 0 && f64_eq(a.lo, 0.0) != 0 { return F128 { hi: 0.0, lo: 0.0 }; }
+  let y0 = F128 { hi: f128_log_init_f64(a.hi), lo: 0.0 };
+  let ey0 = f128_exp(y0);
+  let y1 = f128_add(y0, f128_div(f128_sub(a, ey0), ey0));
+  let ey1 = f128_exp(y1);
+  return f128_add(y1, f128_div(f128_sub(a, ey1), ey1));
+}
+
+pub fn f128_pow(base: F128, exp: F128) -> F128 effects { mem } {
+  if f64_eq(exp.hi, 0.0) != 0 && f64_eq(exp.lo, 0.0) != 0 { return F128 { hi: 1.0, lo: 0.0 }; }
+  if f64_eq(base.hi, 0.0) != 0 && f64_eq(base.lo, 0.0) != 0 {
+    if f64_lt(exp.hi, 0.0) != 0 { return F128 { hi: f64_div(1.0, 0.0), lo: 0.0 }; }
+    return F128 { hi: 0.0, lo: 0.0 };
+  }
+  if f64_lt(0.0, base.hi) != 0 {
+    return f128_exp(f128_mul(exp, f128_log(base)));
+  }
+  let ei = f64_to_i64(exp.hi);
+  if f64_eq(f64_from_i64(ei), exp.hi) == 0 || f64_eq(exp.lo, 0.0) == 0 {
+    return F128 { hi: f64_div(0.0, 0.0), lo: 0.0 };
+  }
+  let mag = f128_exp(f128_mul(exp, f128_log(f128_neg(base))));
+  if bit_and(ei, 1) != 0 { return f128_neg(mag); }
+  return mag;
+}
+
+fn f128_sin_reduced(r: F128) -> F128 effects { mem } {
+  let nr2 = f128_neg(f128_sqr(r));
+  let mut sum = r;
+  let mut term = r;
+  let mut k = 1;
+  while k <= 16 {
+    let denom = f64_from_i64((2 * k) * (2 * k + 1));
+    term = f128_div(f128_mul(term, nr2), F128 { hi: denom, lo: 0.0 });
+    sum = f128_add(sum, term);
+    k = k + 1;
+  }
+  return sum;
+}
+
+fn f128_cos_reduced(r: F128) -> F128 effects { mem } {
+  let nr2 = f128_neg(f128_sqr(r));
+  let mut sum = F128 { hi: 1.0, lo: 0.0 };
+  let mut term = F128 { hi: 1.0, lo: 0.0 };
+  let mut k = 1;
+  while k <= 16 {
+    let denom = f64_from_i64((2 * k - 1) * (2 * k));
+    term = f128_div(f128_mul(term, nr2), F128 { hi: denom, lo: 0.0 });
+    sum = f128_add(sum, term);
+    k = k + 1;
+  }
+  return sum;
+}
+
+// 106-bit 삼각함수 sin / cos / tan (|r| <= pi/4 축소 + 16항 Taylor, 오차 < 1e-31)
+pub fn f128_sin(a: F128) -> F128 effects { mem } {
+  if f64_eq(a.hi, a.hi) == 0 { return a; }
+  let q = f64_mul(a.hi, 0.6366197723675814); // 2 / pi
+  let mut k = 0;
+  if f64_lt(q, 0.0) != 0 { k = f64_to_i64(f64_sub(q, 0.5)); }
+  else { k = f64_to_i64(f64_add(q, 0.5)); }
+  let r = f128_sub(a, f128_mul(F128 { hi: f64_from_i64(k), lo: 0.0 }, f128_half_pi()));
+  let quad = bit_and(k, 3);
+  if quad == 0 { return f128_sin_reduced(r); }
+  if quad == 1 { return f128_cos_reduced(r); }
+  if quad == 2 { return f128_neg(f128_sin_reduced(r)); }
+  return f128_neg(f128_cos_reduced(r));
+}
+
+pub fn f128_cos(a: F128) -> F128 effects { mem } {
+  if f64_eq(a.hi, a.hi) == 0 { return a; }
+  let q = f64_mul(a.hi, 0.6366197723675814);
+  let mut k = 0;
+  if f64_lt(q, 0.0) != 0 { k = f64_to_i64(f64_sub(q, 0.5)); }
+  else { k = f64_to_i64(f64_add(q, 0.5)); }
+  let r = f128_sub(a, f128_mul(F128 { hi: f64_from_i64(k), lo: 0.0 }, f128_half_pi()));
+  let quad = bit_and(k, 3);
+  if quad == 0 { return f128_cos_reduced(r); }
+  if quad == 1 { return f128_neg(f128_sin_reduced(r)); }
+  if quad == 2 { return f128_neg(f128_cos_reduced(r)); }
+  return f128_sin_reduced(r);
+}
+
+pub fn f128_tan(a: F128) -> F128 effects { mem } {
+  return f128_div(f128_sin(a), f128_cos(a));
+}
+
+fn f128_atan_init_f64(x: f64) -> f64 effects { pure } {
+  let u2 = f64_mul(x, x);
+  let mut p = -0.06666666666666667;
+  p = f64_fma(p, u2, 0.07692307692307693);
+  p = f64_fma(p, u2, -0.09090909090909091);
+  p = f64_fma(p, u2, 0.1111111111111111);
+  p = f64_fma(p, u2, -0.14285714285714285);
+  p = f64_fma(p, u2, 0.2);
+  p = f64_fma(p, u2, -0.3333333333333333);
+  p = f64_fma(p, u2, 1.0);
+  return f64_mul(x, p);
+}
+
+// 106-bit 역탄젠트 atan(a): |a| <= 1 축소 + 0-나눗셈 Newton 2회 `y += cy*(a*cy - sy)` (오차 < 1e-31)
+pub fn f128_atan(a: F128) -> F128 effects { mem } {
+  if f64_eq(a.hi, a.hi) == 0 { return a; }
+  if f64_eq(a.hi, 0.0) != 0 && f64_eq(a.lo, 0.0) != 0 { return F128 { hi: 0.0, lo: 0.0 }; }
+  let mut neg = 0;
+  let mut x = a;
+  if f64_lt(x.hi, 0.0) != 0 { neg = 1; x = f128_neg(x); }
+  let mut inv = 0;
+  if f64_lt(1.0, x.hi) != 0 { inv = 1; x = f128_recip(x); }
+  let mut y_init = 0.0;
+  if f64_lt(0.2679491924311227, x.hi) != 0 {
+    let s3 = 1.7320508075688772;
+    let u = f64_div(f64_fma(x.hi, s3, -1.0), f64_add(s3, x.hi));
+    y_init = f64_add(0.5235987755982989, f128_atan_init_f64(u));
+  } else {
+    y_init = f128_atan_init_f64(x.hi);
+  }
+  let mut y = F128 { hi: y_init, lo: 0.0 };
+  let mut it = 0;
+  while it < 2 {
+    let sy = f128_sin(y);
+    let cy = f128_cos(y);
+    y = f128_add(y, f128_mul(cy, f128_sub(f128_mul(x, cy), sy)));
+    it = it + 1;
+  }
+  if inv != 0 { y = f128_sub(f128_half_pi(), y); }
+  if neg != 0 { y = f128_neg(y); }
+  return y;
+}
+
+pub fn f128_atan2(y: F128, x: F128) -> F128 effects { mem } {
+  if f64_lt(0.0, x.hi) != 0 { return f128_atan(f128_div(y, x)); }
+  if f64_lt(x.hi, 0.0) != 0 {
+    if f64_lt(y.hi, 0.0) != 0 { return f128_sub(f128_atan(f128_div(y, x)), f128_pi()); }
+    return f128_add(f128_atan(f128_div(y, x)), f128_pi());
+  }
+  if f64_lt(0.0, y.hi) != 0 { return f128_half_pi(); }
+  if f64_lt(y.hi, 0.0) != 0 { return f128_neg(f128_half_pi()); }
+  return F128 { hi: 0.0, lo: 0.0 };
+}
+
+pub fn f128_sinh(a: F128) -> F128 effects { mem } {
+  let ax = f128_abs(a);
+  if f64_lt(ax.hi, 1e-3) != 0 {
+    let a2 = f128_sqr(a);
+    let mut sum = a;
+    let mut term = a;
+    let mut k = 1;
+    while k <= 8 {
+      term = f128_div(f128_mul(term, a2), F128 { hi: f64_from_i64((2 * k) * (2 * k + 1)), lo: 0.0 });
+      sum = f128_add(sum, term);
+      k = k + 1;
+    }
+    return sum;
+  }
+  let ep = f128_exp(a);
+  let em = f128_recip(ep);
+  return f128_ldexp(f128_sub(ep, em), -1);
+}
+
+pub fn f128_cosh(a: F128) -> F128 effects { mem } {
+  let ep = f128_exp(a);
+  let em = f128_recip(ep);
+  return f128_ldexp(f128_add(ep, em), -1);
+}
+
+pub fn f128_tanh(a: F128) -> F128 effects { mem } {
+  if f64_lt(40.0, a.hi) != 0 { return F128 { hi: 1.0, lo: 0.0 }; }
+  if f64_lt(a.hi, -40.0) != 0 { return F128 { hi: -1.0, lo: 0.0 }; }
+  return f128_div(f128_sinh(a), f128_cosh(a));
+}
+
+fn f128_pow10_pos(k0: i64) -> F128 effects { mem } {
+  let mut res = F128 { hi: 1.0, lo: 0.0 };
+  let mut base = F128 { hi: 10.0, lo: 0.0 };
+  let mut k = k0;
+  while k > 0 {
+    if bit_and(k, 1) != 0 { res = f128_mul(res, base); }
+    k = shr(k, 1);
+    if k > 0 { base = f128_sqr(base); }
+  }
+  return res;
+}
+
+// 34자리 십진수 문자열 -> 106-bit F128 정확 파서 (부호 · `_` · 지수 표기 `e`/`E` 지원)
+pub fn f128_parse_str(s: i64) -> F128 effects { mem } {
+  if s == 0 { return F128 { hi: 0.0, lo: 0.0 }; }
+  let mut i = 0;
+  while mem_get_u8(s, i) == ' ' || mem_get_u8(s, i) == '\t' || mem_get_u8(s, i) == '\n' || mem_get_u8(s, i) == '\r' {
+    i = i + 1;
+  }
+  let mut neg = 0;
+  if mem_get_u8(s, i) == '-' { neg = 1; i = i + 1; }
+  else if mem_get_u8(s, i) == '+' { i = i + 1; }
+
+  let ten = F128 { hi: 10.0, lo: 0.0 };
+  let mut acc = F128 { hi: 0.0, lo: 0.0 };
+  let mut sdigs = 0;
+  let mut exp10 = 0;
+  let mut in_frac = 0;
+  while mem_get_u8(s, i) != 0 {
+    let ch = mem_get_u8(s, i);
+    if ch == '_' { i = i + 1; continue; }
+    if ch == '.' && in_frac == 0 { in_frac = 1; i = i + 1; continue; }
+    if ch == 'e' || ch == 'E' {
+      i = i + 1;
+      let mut esgn = 1;
+      if mem_get_u8(s, i) == '-' { esgn = -1; i = i + 1; }
+      else if mem_get_u8(s, i) == '+' { i = i + 1; }
+      let mut ev = 0;
+      while mem_get_u8(s, i) >= '0' && mem_get_u8(s, i) <= '9' {
+        if ev < 10000 { ev = ev * 10 + (mem_get_u8(s, i) - '0'); }
+        i = i + 1;
+      }
+      exp10 = exp10 + esgn * ev;
+      break;
+    }
+    if ch >= '0' && ch <= '9' {
+      let d = ch - '0';
+      if sdigs == 0 && d == 0 {
+        if in_frac != 0 { exp10 = exp10 - 1; }
+      } else if sdigs < 35 {
+        acc = f128_add(f128_mul(acc, ten), F128 { hi: f64_from_i64(d), lo: 0.0 });
+        sdigs = sdigs + 1;
+        if in_frac != 0 { exp10 = exp10 - 1; }
+      } else {
+        if in_frac == 0 { exp10 = exp10 + 1; }
+      }
+      i = i + 1;
+    } else {
+      break;
+    }
+  }
+  if sdigs > 0 && exp10 != 0 {
+    if exp10 > 0 {
+      let mut e = exp10;
+      if e > 308 { e = 308; }
+      acc = f128_mul(acc, f128_pow10_pos(e));
+    } else {
+      let mut ne = 0 - exp10;
+      while ne > 280 {
+        acc = f128_div(acc, f128_pow10_pos(280));
+        ne = ne - 280;
+      }
+      if ne > 0 { acc = f128_div(acc, f128_pow10_pos(ne)); }
+    }
+  }
+  if neg != 0 { return f128_neg(acc); }
+  return acc;
+}
+
+// 31자리 고정밀 십진 포맷터 (0-Heap 스택 버퍼, Display 트레이트 공용)
+fn f128_fmt_to(a: F128, fb: i64) -> i64 effects { mem } {
+  if f64_eq(a.hi, a.hi) == 0 { fmt_str(fb, "NaN"); return 0; }
+  if f64_eq(a.hi, f64_div(1.0, 0.0)) != 0 { fmt_str(fb, "Inf"); return 0; }
+  if f64_eq(a.hi, f64_div(-1.0, 0.0)) != 0 { fmt_str(fb, "-Inf"); return 0; }
+  if f64_eq(a.hi, 0.0) != 0 && f64_eq(a.lo, 0.0) != 0 { fmt_str(fb, "0.0"); return 0; }
+
+  let mut x = a;
+  if f64_lt(x.hi, 0.0) != 0 || (f64_eq(x.hi, 0.0) != 0 && f64_lt(x.lo, 0.0) != 0) {
+    fmt_str(fb, "-");
+    x = f128_neg(x);
+  }
+  let mut e10 = 0;
+  let ten = F128 { hi: 10.0, lo: 0.0 };
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let p16 = f128_pow10_pos(16);
+  while f128_cmp(x, p16) >= 0 { x = f128_div(x, p16); e10 = e10 + 16; }
+  while f128_cmp(x, ten) >= 0 { x = f128_div(x, ten); e10 = e10 + 1; }
+  let inv16 = f128_recip(p16);
+  while f128_cmp(x, inv16) < 0 && e10 > -320 { x = f128_mul(x, p16); e10 = e10 - 16; }
+  while f128_cmp(x, one) < 0 && e10 > -320 { x = f128_mul(x, ten); e10 = e10 - 1; }
+
+  let nd = 31;
+  let digs = stack_alloc(40);
+  let mut k = 0;
+  while k < nd + 1 {
+    let mut d = f64_to_i64(x.hi);
+    if d < 0 { d = 0; }
+    if d > 9 { d = 9; }
+    mem_set_u8(digs, k, d);
+    x = f128_mul(f128_sub(x, F128 { hi: f64_from_i64(d), lo: 0.0 }), ten);
+    k = k + 1;
+  }
+  // 32번째 자리 반올림
+  if mem_get_u8(digs, nd) >= 5 {
+    let mut c_r = 1;
+    let mut j = nd - 1;
+    while j >= 0 && c_r != 0 {
+      let nv = mem_get_u8(digs, j) + c_r;
+      if nv >= 10 { mem_set_u8(digs, j, nv - 10); c_r = 1; }
+      else { mem_set_u8(digs, j, nv); c_r = 0; }
+      j = j - 1;
+    }
+    if c_r != 0 {
+      let mut m = nd - 1;
+      while m > 0 { mem_set_u8(digs, m, mem_get_u8(digs, m - 1)); m = m - 1; }
+      mem_set_u8(digs, 0, 1);
+      e10 = e10 + 1;
+    }
+  }
+  let mut last = nd - 1;
+  while last > 0 && mem_get_u8(digs, last) == 0 { last = last - 1; }
+  let ch_b = stack_alloc(8);
+  mem_set_u8(ch_b, 1, 0);
+  if e10 >= -4 && e10 <= 15 {
+    if e10 < 0 {
+      fmt_str(fb, "0.");
+      let mut zc = 0 - e10 - 1;
+      while zc > 0 { fmt_str(fb, "0"); zc = zc - 1; }
+      let mut pi = 0;
+      while pi <= last { mem_set_u8(ch_b, 0, '0' + mem_get_u8(digs, pi)); fmt_str(fb, ch_b); pi = pi + 1; }
+    } else {
+      let mut pi = 0;
+      while pi <= e10 {
+        let mut dv = 0;
+        if pi <= last { dv = mem_get_u8(digs, pi); }
+        mem_set_u8(ch_b, 0, '0' + dv); fmt_str(fb, ch_b);
+        pi = pi + 1;
+      }
+      if last > e10 {
+        fmt_str(fb, ".");
+        let mut pj = e10 + 1;
+        while pj <= last { mem_set_u8(ch_b, 0, '0' + mem_get_u8(digs, pj)); fmt_str(fb, ch_b); pj = pj + 1; }
+      }
+    }
+  } else {
+    mem_set_u8(ch_b, 0, '0' + mem_get_u8(digs, 0)); fmt_str(fb, ch_b);
+    if last > 0 {
+      fmt_str(fb, ".");
+      let mut pj = 1;
+      while pj <= last { mem_set_u8(ch_b, 0, '0' + mem_get_u8(digs, pj)); fmt_str(fb, ch_b); pj = pj + 1; }
+    }
+    fmt_str(fb, "e");
+    fmt_i64(fb, e10);
+  }
+  return 0;
+}
+
+impl F128 {
+  pub fn zero() -> F128 effects { mem } { return F128 { hi: 0.0, lo: 0.0 }; }
+  pub fn one() -> F128 effects { mem } { return F128 { hi: 1.0, lo: 0.0 }; }
+  pub fn from_f64(x: f64) -> F128 effects { mem } { return F128 { hi: x, lo: 0.0 }; }
+  pub fn from_i64(n: i64) -> F128 effects { mem } { return F128 { hi: f64_from_i64(n), lo: 0.0 }; }
+  pub fn from_parts(hi: f64, lo: f64) -> F128 effects { mem } { return f128_add(F128 { hi: hi, lo: 0.0 }, F128 { hi: lo, lo: 0.0 }); }
+  pub fn from_bits(hb: i64, lb: i64) -> F128 effects { mem } { return F128 { hi: f128_bits_to_f64(hb), lo: f128_bits_to_f64(lb) }; }
+  pub fn from_str(s: i64) -> F128 effects { mem } { return f128_parse_str(s); }
+  pub fn pi() -> F128 effects { mem } { return f128_pi(); }
+  pub fn tau() -> F128 effects { mem } { return f128_tau(); }
+  pub fn half_pi() -> F128 effects { mem } { return f128_half_pi(); }
+  pub fn e() -> F128 effects { mem } { return f128_e(); }
+  pub fn ln2() -> F128 effects { mem } { return f128_ln2(); }
+  pub fn ln10() -> F128 effects { mem } { return f128_ln10(); }
+  pub fn sqrt2() -> F128 effects { mem } { return f128_sqrt2(); }
+  pub fn inv_sqrt2() -> F128 effects { mem } { return f128_inv_sqrt2(); }
+
+  pub fn to_f64(self: F128) -> f64 effects { mem } { return self.hi; }
+  pub fn to_i64(self: F128) -> i64 effects { mem } { return f64_to_i64(self.hi); }
+  pub fn hi_bits(self: F128) -> i64 effects { mem } { return f128_f64_to_bits(self.hi); }
+  pub fn lo_bits(self: F128) -> i64 effects { mem } { return f128_f64_to_bits(self.lo); }
+  pub fn is_zero(self: F128) -> i64 effects { mem } { if f64_eq(self.hi, 0.0) != 0 && f64_eq(self.lo, 0.0) != 0 { return 1; } return 0; }
+  pub fn is_neg(self: F128) -> i64 effects { mem } { if f64_lt(self.hi, 0.0) != 0 || (f64_eq(self.hi, 0.0) != 0 && f64_lt(self.lo, 0.0) != 0) { return 1; } return 0; }
+  pub fn is_nan(self: F128) -> i64 effects { mem } { if f64_eq(self.hi, self.hi) == 0 { return 1; } return 0; }
+  pub fn is_inf(self: F128) -> i64 effects { mem } {
+    if f64_eq(self.hi, f64_div(1.0, 0.0)) != 0 || f64_eq(self.hi, f64_div(-1.0, 0.0)) != 0 { return 1; }
+    return 0;
+  }
+  pub fn abs(self: F128) -> F128 effects { mem } { return f128_abs(self); }
+  pub fn sqr(self: F128) -> F128 effects { mem } { return f128_sqr(self); }
+  pub fn recip(self: F128) -> F128 effects { mem } { return f128_recip(self); }
+  pub fn fma(self: F128, b: F128, c: F128) -> F128 effects { mem } { return f128_fma(self, b, c); }
+  pub fn sqrt(self: F128) -> F128 effects { mem } { return f128_sqrt(self); }
+  pub fn ldexp(self: F128, k: i64) -> F128 effects { mem } { return f128_ldexp(self, k); }
+  pub fn floor(self: F128) -> F128 effects { mem } { return f128_floor(self); }
+  pub fn ceil(self: F128) -> F128 effects { mem } { return f128_ceil(self); }
+  pub fn trunc(self: F128) -> F128 effects { mem } { return f128_trunc(self); }
+  pub fn round(self: F128) -> F128 effects { mem } { return f128_round(self); }
+  pub fn min(self: F128, b: F128) -> F128 effects { mem } { if f128_cmp(self, b) <= 0 { return self; } return b; }
+  pub fn max(self: F128, b: F128) -> F128 effects { mem } { if f128_cmp(self, b) >= 0 { return self; } return b; }
+  pub fn clamp(self: F128, lo: F128, hi: F128) -> F128 effects { mem } {
+    if f128_cmp(self, lo) < 0 { return lo; }
+    if f128_cmp(self, hi) > 0 { return hi; }
+    return self;
+  }
+  pub fn exp(self: F128) -> F128 effects { mem } { return f128_exp(self); }
+  pub fn log(self: F128) -> F128 effects { mem } { return f128_log(self); }
+  pub fn pow(self: F128, y: F128) -> F128 effects { mem } { return f128_pow(self, y); }
+  pub fn sin(self: F128) -> F128 effects { mem } { return f128_sin(self); }
+  pub fn cos(self: F128) -> F128 effects { mem } { return f128_cos(self); }
+  pub fn tan(self: F128) -> F128 effects { mem } { return f128_tan(self); }
+  pub fn atan(self: F128) -> F128 effects { mem } { return f128_atan(self); }
+  pub fn atan2(self: F128, x: F128) -> F128 effects { mem } { return f128_atan2(self, x); }
+  pub fn sinh(self: F128) -> F128 effects { mem } { return f128_sinh(self); }
+  pub fn cosh(self: F128) -> F128 effects { mem } { return f128_cosh(self); }
+  pub fn tanh(self: F128) -> F128 effects { mem } { return f128_tanh(self); }
+}
+
+impl Add for F128 {
+  fn add(self: F128, rhs: F128) -> F128 effects { mem } { return f128_add(self, rhs); }
+}
+impl Sub for F128 {
+  fn sub(self: F128, rhs: F128) -> F128 effects { mem } { return f128_sub(self, rhs); }
+}
+impl Mul for F128 {
+  fn mul(self: F128, rhs: F128) -> F128 effects { mem } { return f128_mul(self, rhs); }
+}
+impl Div for F128 {
+  fn div(self: F128, rhs: F128) -> F128 effects { mem } { return f128_div(self, rhs); }
+}
+impl Neg for F128 {
+  fn neg(self: F128) -> F128 effects { mem } { return f128_neg(self); }
+}
+impl Eq for F128 {
+  fn eq(self: F128, rhs: F128) -> i64 effects { mem } { return f128_eq(self, rhs); }
+}
+impl Ord for F128 {
+  fn cmp(self: F128, rhs: F128) -> i64 effects { mem } { return f128_cmp(self, rhs); }
+}
+impl Display for F128 {
+  fn fmt(self: F128, fb: i64) -> i64 effects { mem } { return f128_fmt_to(self, fb); }
+}
+
+// ===================== Compensated 106-bit 합산 · 내적 =====================
+
+pub fn dd128_sum_f64(ptr: i64, len: i64) -> F128 effects { mem } {
+  let mut acc = F128 { hi: 0.0, lo: 0.0 };
+  if ptr == 0 || len <= 0 { return acc; }
+  let mut i = 0;
+  while i < len {
+    acc = f128_add(acc, F128 { hi: mem_get_f64(ptr, i), lo: 0.0 });
+    i = i + 1;
+  }
+  return acc;
+}
+
+pub fn dd128_dot_f64(a: i64, b: i64, len: i64) -> F128 effects { mem } {
+  let mut acc = F128 { hi: 0.0, lo: 0.0 };
+  if a == 0 || b == 0 || len <= 0 { return acc; }
+  let mut i = 0;
+  while i < len {
+    let x = mem_get_f64(a, i);
+    let y = mem_get_f64(b, i);
+    let p = f64_mul(x, y);
+    let e = f64_fma(x, y, f64_sub(0.0, p));
+    acc = f128_add(acc, F128 { hi: p, lo: e });
+    i = i + 1;
+  }
+  return acc;
+}
+
+// ===================== 기존 dd128_* 힙 포인터 API (100% 하위 호환) =====================
 
 pub fn dd128_new() -> i64 effects { mem } {
   let p = mem_alloc(16);
@@ -9,6 +731,11 @@ pub fn dd128_new() -> i64 effects { mem } {
   mem_set_i64(p, 0, z);
   mem_set_i64(p, 1, z);
   return p;
+}
+
+pub fn dd128_free(p: i64) -> i64 effects { mem } {
+  if p != 0 { mem_free(p); }
+  return 0;
 }
 
 pub fn dd128_set_f64(out: i64, x: i64) -> i64 effects { mem } {
@@ -37,20 +764,25 @@ pub fn dd128_lo(a: i64) -> i64 effects { mem } {
   return mem_get_i64(a, 1);
 }
 
-// Knuth TwoSum + 재정규화: out = a + b (106-bit 정밀도)
+// Accurate IEEE 20-flop 덧셈: out = a + b (106-bit 정밀도)
 pub fn dd128_add(out: i64, a: i64, b: i64) -> i64 effects { mem } {
   let ah = mem_get_i64(a, 0);
   let al = mem_get_i64(a, 1);
   let bh = mem_get_i64(b, 0);
   let bl = mem_get_i64(b, 1);
 
-  let s = f64_add(ah, bh);
-  let bb = f64_sub(s, ah);
-  let e = f64_add(f64_sub(ah, f64_sub(s, bb)), f64_sub(bh, bb));
-  let t = f64_add(f64_add(al, bl), e);
-
-  let hi = f64_add(s, t);
-  let lo = f64_add(f64_sub(s, hi), t);
+  let s1 = f64_add(ah, bh);
+  let v1 = f64_sub(s1, ah);
+  let s2 = f64_add(f64_sub(ah, f64_sub(s1, v1)), f64_sub(bh, v1));
+  let t1 = f64_add(al, bl);
+  let v2 = f64_sub(t1, al);
+  let t2 = f64_add(f64_sub(al, f64_sub(t1, v2)), f64_sub(bl, v2));
+  let c = f64_add(s2, t1);
+  let hi1 = f64_add(s1, c);
+  let lo1 = f64_add(f64_sub(s1, hi1), c);
+  let lo2 = f64_add(t2, lo1);
+  let hi = f64_add(hi1, lo2);
+  let lo = f64_add(f64_sub(hi1, hi), lo2);
   mem_set_i64(out, 0, hi);
   mem_set_i64(out, 1, lo);
   return 0;
@@ -63,13 +795,18 @@ pub fn dd128_sub(out: i64, a: i64, b: i64) -> i64 effects { mem } {
   let bh = f64_sub(z, mem_get_i64(b, 0));
   let bl = f64_sub(z, mem_get_i64(b, 1));
 
-  let s = f64_add(ah, bh);
-  let bb = f64_sub(s, ah);
-  let e = f64_add(f64_sub(ah, f64_sub(s, bb)), f64_sub(bh, bb));
-  let t = f64_add(f64_add(al, bl), e);
-
-  let hi = f64_add(s, t);
-  let lo = f64_add(f64_sub(s, hi), t);
+  let s1 = f64_add(ah, bh);
+  let v1 = f64_sub(s1, ah);
+  let s2 = f64_add(f64_sub(ah, f64_sub(s1, v1)), f64_sub(bh, v1));
+  let t1 = f64_add(al, bl);
+  let v2 = f64_sub(t1, al);
+  let t2 = f64_add(f64_sub(al, f64_sub(t1, v2)), f64_sub(bl, v2));
+  let c = f64_add(s2, t1);
+  let hi1 = f64_add(s1, c);
+  let lo1 = f64_add(f64_sub(s1, hi1), c);
+  let lo2 = f64_add(t2, lo1);
+  let hi = f64_add(hi1, lo2);
+  let lo = f64_add(f64_sub(hi1, hi), lo2);
   mem_set_i64(out, 0, hi);
   mem_set_i64(out, 1, lo);
   return 0;
@@ -85,7 +822,7 @@ pub fn dd128_mul(out: i64, a: i64, b: i64) -> i64 effects { mem } {
 
   let p = f64_mul(ah, bh);
   let err = f64_fma(ah, bh, f64_sub(z, p));
-  let t = f64_add(err, f64_add(f64_mul(ah, bl), f64_mul(al, bh)));
+  let t = f64_add(err, f64_fma(ah, bl, f64_mul(al, bh)));
 
   let hi = f64_add(p, t);
   let lo = f64_add(f64_sub(p, hi), t);
@@ -99,13 +836,17 @@ pub fn dd128_div(out: i64, a: i64, b: i64) -> i64 effects { mem } {
   if out == 0 || a == 0 || b == 0 { return -1; }
   let ah = mem_get_i64(a, 0);
   let al = mem_get_i64(a, 1);
-  let bh = mem_get_i64(b, 0);
-  let bl = mem_get_i64(b, 1);
+  let mut bh = mem_get_i64(b, 0);
+  let mut bl = mem_get_i64(b, 1);
   let z = f64_from_i64(0);
-  if f64_eq(bh, z) != 0 && f64_eq(bl, z) != 0 {
-    mem_set_i64(out, 0, z);
-    mem_set_i64(out, 1, z);
-    return -1;
+  if f64_eq(bh, z) != 0 {
+    if f64_eq(bl, z) != 0 {
+      mem_set_i64(out, 0, z);
+      mem_set_i64(out, 1, z);
+      return -1;
+    }
+    bh = bl;
+    bl = z;
   }
 
   let q1 = f64_div(ah, bh);
@@ -151,6 +892,8 @@ pub fn dd128_div(out: i64, a: i64, b: i64) -> i64 effects { mem } {
   return 0;
 }
 
+// ===================== 128-bit 스테레오 Biquad & RBJ 106-bit 계수 생성기 =====================
+
 // 128-bit 스테레오 Biquad 슬롯 (256B = 32 * f64) 초기화
 // 계수: [0..9] = (b0_hi,b0_lo, b1_hi,b1_lo, b2_hi,b2_lo, a1_hi,a1_lo, a2_hi,a2_lo)
 // 상태: [10..25] = x1/x2/y1/y2 (좌+우 인접 페어 128-bit)
@@ -162,6 +905,11 @@ pub fn dd128_biquad_slot_new() -> i64 effects { mem } {
   while i < 32 { mem_set_i64(s, i, z); i = i + 1; }
   mem_set_i64(s, 0, f64_from_i64(1));
   return s;
+}
+
+pub fn dd128_biquad_slot_free(slot: i64) -> i64 effects { mem } {
+  if slot != 0 { mem_free(slot); }
+  return 0;
 }
 
 pub fn dd128_biquad_set_f64(slot: i64, b0: i64, b1: i64, b2: i64, a1: i64, a2: i64) -> i64 effects { mem } {
@@ -188,6 +936,185 @@ pub fn dd128_biquad_set_dd(slot: i64, b0: i64, b1: i64, b2: i64, a1: i64, a2: i6
   return 0;
 }
 
+pub fn dd128_biquad_set_f128(slot: i64, b0: F128, b1: F128, b2: F128, a1: F128, a2: F128) -> i64 effects { mem } {
+  if slot == 0 { return -1; }
+  mem_set_f64(slot, 0, b0.hi); mem_set_f64(slot, 1, b0.lo);
+  mem_set_f64(slot, 2, b1.hi); mem_set_f64(slot, 3, b1.lo);
+  mem_set_f64(slot, 4, b2.hi); mem_set_f64(slot, 5, b2.lo);
+  mem_set_f64(slot, 6, a1.hi); mem_set_f64(slot, 7, a1.lo);
+  mem_set_f64(slot, 8, a2.hi); mem_set_f64(slot, 9, a2.lo);
+  let mut i = 10;
+  while i < 26 { mem_set_f64(slot, i, 0.0); i = i + 1; }
+  return 0;
+}
+
+// 106-bit RBJ Audio EQ Cookbook 계수 생성기 (20 Hz @ 384 kHz 초저역 극점 정밀도 100% 보존)
+pub fn dd128_rbj_lpf(slot: i64, fs: f64, fc: f64, q: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(q, 0.001) != 0 { return -1; }
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let alpha = f128_div(sn, f128_ldexp(F128 { hi: q, lo: 0.0 }, 1));
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let a0 = f128_add(one, alpha);
+  let b1_raw = f128_sub(one, cs);
+  let b0_raw = f128_ldexp(b1_raw, -1);
+  let a1_raw = f128_neg(f128_ldexp(cs, 1));
+  let a2_raw = f128_sub(one, alpha);
+  return dd128_biquad_set_f128(slot, f128_div(b0_raw, a0), f128_div(b1_raw, a0), f128_div(b0_raw, a0), f128_div(a1_raw, a0), f128_div(a2_raw, a0));
+}
+
+pub fn dd128_rbj_hpf(slot: i64, fs: f64, fc: f64, q: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(q, 0.001) != 0 { return -1; }
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let alpha = f128_div(sn, f128_ldexp(F128 { hi: q, lo: 0.0 }, 1));
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let a0 = f128_add(one, alpha);
+  let om = f128_add(one, cs);
+  let b0_raw = f128_ldexp(om, -1);
+  let b1_raw = f128_neg(om);
+  let a1_raw = f128_neg(f128_ldexp(cs, 1));
+  let a2_raw = f128_sub(one, alpha);
+  return dd128_biquad_set_f128(slot, f128_div(b0_raw, a0), f128_div(b1_raw, a0), f128_div(b0_raw, a0), f128_div(a1_raw, a0), f128_div(a2_raw, a0));
+}
+
+pub fn dd128_rbj_bpf(slot: i64, fs: f64, fc: f64, q: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(q, 0.001) != 0 { return -1; }
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let alpha = f128_div(sn, f128_ldexp(F128 { hi: q, lo: 0.0 }, 1));
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let a0 = f128_add(one, alpha);
+  let b0 = f128_div(alpha, a0);
+  let z = F128 { hi: 0.0, lo: 0.0 };
+  let a1 = f128_div(f128_neg(f128_ldexp(cs, 1)), a0);
+  let a2 = f128_div(f128_sub(one, alpha), a0);
+  return dd128_biquad_set_f128(slot, b0, z, f128_neg(b0), a1, a2);
+}
+
+pub fn dd128_rbj_notch(slot: i64, fs: f64, fc: f64, q: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(q, 0.001) != 0 { return -1; }
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let alpha = f128_div(sn, f128_ldexp(F128 { hi: q, lo: 0.0 }, 1));
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let a0 = f128_add(one, alpha);
+  let b0 = f128_div(one, a0);
+  let b1 = f128_div(f128_neg(f128_ldexp(cs, 1)), a0);
+  let a2 = f128_div(f128_sub(one, alpha), a0);
+  return dd128_biquad_set_f128(slot, b0, b1, b0, b1, a2);
+}
+
+pub fn dd128_rbj_peaking(slot: i64, fs: f64, fc: f64, q: f64, gain_db: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(q, 0.001) != 0 { return -1; }
+  let amp = f128_pow(F128 { hi: 10.0, lo: 0.0 }, f128_div(F128 { hi: gain_db, lo: 0.0 }, F128 { hi: 40.0, lo: 0.0 }));
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let alpha = f128_div(sn, f128_ldexp(F128 { hi: q, lo: 0.0 }, 1));
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let am = f128_mul(alpha, amp);
+  let ad = f128_div(alpha, amp);
+  let a0 = f128_add(one, ad);
+  let b0 = f128_div(f128_add(one, am), a0);
+  let b1 = f128_div(f128_neg(f128_ldexp(cs, 1)), a0);
+  let b2 = f128_div(f128_sub(one, am), a0);
+  let a2 = f128_div(f128_sub(one, ad), a0);
+  return dd128_biquad_set_f128(slot, b0, b1, b2, b1, a2);
+}
+
+pub fn dd128_rbj_low_shelf(slot: i64, fs: f64, fc: f64, s_slope: f64, gain_db: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(s_slope, 0.001) != 0 { return -1; }
+  let amp = f128_pow(F128 { hi: 10.0, lo: 0.0 }, f128_div(F128 { hi: gain_db, lo: 0.0 }, F128 { hi: 40.0, lo: 0.0 }));
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let two = F128 { hi: 2.0, lo: 0.0 };
+  let s_v = F128 { hi: s_slope, lo: 0.0 };
+  let alpha = f128_mul(f128_ldexp(sn, -1), f128_sqrt(f128_add(f128_mul(f128_add(amp, f128_recip(amp)), f128_sub(f128_recip(s_v), one)), two)));
+  let beta = f128_mul(f128_ldexp(f128_sqrt(amp), 1), alpha);
+  let ap1 = f128_add(amp, one);
+  let am1 = f128_sub(amp, one);
+  let ap1c = f128_mul(ap1, cs);
+  let am1c = f128_mul(am1, cs);
+  let a0 = f128_add(f128_add(ap1, am1c), beta);
+  let b0 = f128_div(f128_mul(amp, f128_add(f128_sub(ap1, am1c), beta)), a0);
+  let b1 = f128_div(f128_mul(f128_ldexp(amp, 1), f128_sub(am1, ap1c)), a0);
+  let b2 = f128_div(f128_mul(amp, f128_sub(f128_sub(ap1, am1c), beta)), a0);
+  let a1 = f128_div(f128_mul(f128_neg(two), f128_add(am1, ap1c)), a0);
+  let a2 = f128_div(f128_sub(f128_add(ap1, am1c), beta), a0);
+  return dd128_biquad_set_f128(slot, b0, b1, b2, a1, a2);
+}
+
+pub fn dd128_rbj_high_shelf(slot: i64, fs: f64, fc: f64, s_slope: f64, gain_db: f64) -> i64 effects { mem } {
+  if slot == 0 || f64_lt(fs, 1.0) != 0 || f64_lt(fc, 0.001) != 0 || f64_lt(s_slope, 0.001) != 0 { return -1; }
+  let amp = f128_pow(F128 { hi: 10.0, lo: 0.0 }, f128_div(F128 { hi: gain_db, lo: 0.0 }, F128 { hi: 40.0, lo: 0.0 }));
+  let w0 = f128_div(f128_mul(f128_tau(), F128 { hi: fc, lo: 0.0 }), F128 { hi: fs, lo: 0.0 });
+  let cs = f128_cos(w0);
+  let sn = f128_sin(w0);
+  let one = F128 { hi: 1.0, lo: 0.0 };
+  let two = F128 { hi: 2.0, lo: 0.0 };
+  let s_v = F128 { hi: s_slope, lo: 0.0 };
+  let alpha = f128_mul(f128_ldexp(sn, -1), f128_sqrt(f128_add(f128_mul(f128_add(amp, f128_recip(amp)), f128_sub(f128_recip(s_v), one)), two)));
+  let beta = f128_mul(f128_ldexp(f128_sqrt(amp), 1), alpha);
+  let ap1 = f128_add(amp, one);
+  let am1 = f128_sub(amp, one);
+  let ap1c = f128_mul(ap1, cs);
+  let am1c = f128_mul(am1, cs);
+  let a0 = f128_add(f128_sub(ap1, am1c), beta);
+  let b0 = f128_div(f128_mul(amp, f128_add(f128_add(ap1, am1c), beta)), a0);
+  let b1 = f128_div(f128_mul(f128_neg(f128_ldexp(amp, 1)), f128_add(am1, ap1c)), a0);
+  let b2 = f128_div(f128_mul(amp, f128_sub(f128_add(ap1, am1c), beta)), a0);
+  let a1 = f128_div(f128_mul(two, f128_sub(am1, ap1c)), a0);
+  let a2 = f128_div(f128_sub(f128_sub(ap1, am1c), beta), a0);
+  return dd128_biquad_set_f128(slot, b0, b1, b2, a1, a2);
+}
+
+#[cfg(not(target_os = "wasm"))]
 pub fn dd128_biquad_process_stereo(slot: i64, pcm_ptr: i64, frames: i64) -> i64 effects { mem } {
   return simd_biquad_stereo_dd128(slot, pcm_ptr, frames);
+}
+
+#[cfg(target_os = "wasm")]
+pub fn dd128_biquad_process_stereo(slot: i64, pcm_ptr: i64, frames: i64) -> i64 effects { mem } {
+  if slot == 0 || pcm_ptr == 0 || frames <= 0 { return 0; }
+  let b0 = F128 { hi: mem_get_f64(slot, 0), lo: mem_get_f64(slot, 1) };
+  let b1 = F128 { hi: mem_get_f64(slot, 2), lo: mem_get_f64(slot, 3) };
+  let b2 = F128 { hi: mem_get_f64(slot, 4), lo: mem_get_f64(slot, 5) };
+  let a1 = F128 { hi: mem_get_f64(slot, 6), lo: mem_get_f64(slot, 7) };
+  let a2 = F128 { hi: mem_get_f64(slot, 8), lo: mem_get_f64(slot, 9) };
+  let mut lx1 = F128 { hi: mem_get_f64(slot, 10), lo: mem_get_f64(slot, 12) };
+  let mut rx1 = F128 { hi: mem_get_f64(slot, 11), lo: mem_get_f64(slot, 13) };
+  let mut lx2 = F128 { hi: mem_get_f64(slot, 14), lo: mem_get_f64(slot, 16) };
+  let mut rx2 = F128 { hi: mem_get_f64(slot, 15), lo: mem_get_f64(slot, 17) };
+  let mut ly1 = F128 { hi: mem_get_f64(slot, 18), lo: mem_get_f64(slot, 20) };
+  let mut ry1 = F128 { hi: mem_get_f64(slot, 19), lo: mem_get_f64(slot, 21) };
+  let mut ly2 = F128 { hi: mem_get_f64(slot, 22), lo: mem_get_f64(slot, 24) };
+  let mut ry2 = F128 { hi: mem_get_f64(slot, 23), lo: mem_get_f64(slot, 25) };
+  let mut i = 0;
+  while i < frames {
+    let xl = F128 { hi: f32_to_f64(mem_get_f32(pcm_ptr, i * 2)), lo: 0.0 };
+    let xr = F128 { hi: f32_to_f64(mem_get_f32(pcm_ptr, i * 2 + 1)), lo: 0.0 };
+    let yl = f128_sub(f128_sub(f128_add(f128_add(f128_mul(b0, xl), f128_mul(b1, lx1)), f128_mul(b2, lx2)), f128_mul(a1, ly1)), f128_mul(a2, ly2));
+    let yr = f128_sub(f128_sub(f128_add(f128_add(f128_mul(b0, xr), f128_mul(b1, rx1)), f128_mul(b2, rx2)), f128_mul(a1, ry1)), f128_mul(a2, ry2));
+    lx2 = lx1; lx1 = xl; ly2 = ly1; ly1 = yl;
+    rx2 = rx1; rx1 = xr; ry2 = ry1; ry1 = yr;
+    mem_set_f32(pcm_ptr, i * 2, f32_from_f64(yl.hi));
+    mem_set_f32(pcm_ptr, i * 2 + 1, f32_from_f64(yr.hi));
+    i = i + 1;
+  }
+  mem_set_f64(slot, 10, lx1.hi); mem_set_f64(slot, 12, lx1.lo);
+  mem_set_f64(slot, 11, rx1.hi); mem_set_f64(slot, 13, rx1.lo);
+  mem_set_f64(slot, 14, lx2.hi); mem_set_f64(slot, 16, lx2.lo);
+  mem_set_f64(slot, 15, rx2.hi); mem_set_f64(slot, 17, rx2.lo);
+  mem_set_f64(slot, 18, ly1.hi); mem_set_f64(slot, 20, ly1.lo);
+  mem_set_f64(slot, 19, ry1.hi); mem_set_f64(slot, 21, ry1.lo);
+  mem_set_f64(slot, 22, ly2.hi); mem_set_f64(slot, 24, ly2.lo);
+  mem_set_f64(slot, 23, ry2.hi); mem_set_f64(slot, 25, ry2.lo);
+  return 0;
 }

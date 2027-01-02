@@ -324,8 +324,8 @@ pub fn av_try_emit_vec_loop(c: i64, sc: i64, pre_bb: i64, hdr_bb: i64, ngpr: i64
   // 1) hdr_bb가 정확히 2개 선행자(pre_bb, back_bb) + Fused CMP(i < n) + BR(body_bb, exit_bb)인지 검사
   if mem_get_i64(mem_get_i64(sc, 13), hdr_bb) != 2 { return 0; }
   let preds = mem_get_i64(sc, 14);
-  let p0 = mem_get_i64(preds, shl(hdr_bb, 3));
-  let p1 = mem_get_i64(preds, shl(hdr_bb, 3) + 1);
+  let p0 = mem_get_i64(preds, shl(hdr_bb, 7));
+  let p1 = mem_get_i64(preds, shl(hdr_bb, 7) + 1);
   let mut back_bb = -1;
   if p0 == pre_bb { back_bb = p1; }
   else if p1 == pre_bb { back_bb = p0; }
@@ -1066,8 +1066,13 @@ pub fn av_slp_pack2_safe(c: i64, sc: i64, dst_x: i64, v0: i64, v1: i64, ngpr: i6
   if mem_get_i64(ops, v1) == 2 || mem_get_i64(ops, v1) == 1 {
     e_mov_imm(c, 10, mem_get_i64(mem_get_i64(sc, 7), v1));
     if cget(c, 214) == 1 {
-      e_movq_xmm_r(c, 1 - dst_x, 10);
-      return sse2_pd_rr(c, 0x14, dst_x, 1 - dst_x);
+      // 0-XMM-clobber 스택 슬롯 경유 movhpd xmm(dst_x), [rsp] (라이브 xmm1 완전 보존!)
+      e4(c, 0x48, 0x83, 0xEC, 16);
+      e4(c, 0x4C, 0x89, 0x14, 0x24); // mov [rsp], r10
+      e1(c, 0x66);
+      if dst_x >= 8 { e1(c, 0x44); }
+      e4(c, 0x0F, 0x16, bit_or(0x04, shl(bit_and(dst_x, 7), 3)), 0x24); // movhpd xmm(dst_x), [rsp]
+      return e4(c, 0x48, 0x83, 0xC4, 16);
     }
     // vpinsrq xmm(dst_x), xmm(dst_x), r10, 1
     let b2_p = 128 + shl(15 - dst_x, 3) + 1;

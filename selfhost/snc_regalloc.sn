@@ -1564,7 +1564,8 @@ pub fn ra_emit_parallel_copies(c: i64, dsts: i64, srcs: i64, is_c: i64, cvals: i
   }
 
   let mut guard = 0;
-  while rem > 0 && guard < 256 {
+  let guard_lim = cnt * 4 + 256;
+  while rem > 0 && guard < guard_lim {
     guard = guard + 1;
     // 다른 미완료 복사의 src로 쓰이지 않는 안전한 dst 탐색
     let mut picked = -1;
@@ -1667,10 +1668,18 @@ pub fn ra_emit_edge_phis(c: i64, sc: i64, from_bb: i64, to_bb: i64, ngpr: i64) -
   let pbb_arr = mem_get_i64(sc, 27);
   let pval_arr = mem_get_i64(sc, 28);
   let pnext = mem_get_i64(sc, 29);
-  let dsts = mem_alloc(512);
-  let srcs = mem_alloc(512);
-  let is_c = mem_alloc(512);
-  let cvals = mem_alloc(512);
+  let mut pcap = 0;
+  let mut cid = mem_get_i64(heads, to_bb);
+  while cid >= 0 {
+    if bit_and(mem_get_i64(flags, cid), 1) == 0 && mem_get_i64(ops, cid) == 4 { pcap = pcap + 1; }
+    cid = mem_get_i64(inext, cid);
+  }
+  if pcap <= 0 { return 0; }
+  if pcap < 64 { pcap = 64; }
+  let dsts = mem_alloc(pcap * 8);
+  let srcs = mem_alloc(pcap * 8);
+  let is_c = mem_alloc(pcap * 8);
+  let cvals = mem_alloc(pcap * 8);
   let mut cnt = 0;
 
   let mut id = mem_get_i64(heads, to_bb);
@@ -1682,7 +1691,7 @@ pub fn ra_emit_edge_phis(c: i64, sc: i64, from_bb: i64, to_bb: i64, ngpr: i64) -
         if mem_get_i64(pbb_arr, pc) == from_bb { found = mem_get_i64(pval_arr, pc); }
         pc = mem_get_i64(pnext, pc);
       }
-      if found >= 0 && cnt < 64 {
+      if found >= 0 && cnt < pcap {
         let dloc = ra_loc_of(sc, id);
         mem_set_i64(dsts, cnt, dloc);
         if mem_get_i64(ops, found) == 1 {
@@ -2029,7 +2038,14 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
       let mut div_rs = rb_s;
       if rb_s == 0 || rb_s == 2 { div_rs = 11; }
       ra_mov_i_into(c, sc, oa, 0, ngpr);
+      let l_nz_s = new_lbl(c);
       let l_div_s = new_lbl(c);
+      e_test_rr(c, div_rs, div_rs);
+      e_jcc(c, 0x5, l_nz_s);
+      e_xor_rr(c, 0, 0);
+      ra_store_i_from(c, sc, id, 0, ngpr);
+      e_jmp(c, l_mdone);
+      bind_lbl(c, l_nz_s);
       e_cmp_ri(c, div_rs, -1);
       e_jcc(c, 0x5, l_div_s);
       e_neg(c, 0);
@@ -2257,12 +2273,16 @@ pub fn ra_emit_inst(c: i64, sc: i64, id: i64, bb: i64, next_bb: i64, epi_lbl: i6
       ra_e_vex_fma3_rbp(c, fop231, 1, 0, ra_spill_disp(sl_b2, ngpr));
       return ra_store_f_from(c, sc, id, 1, ngpr);
     }
-    // 최후 폴백 (모든 3개 오퍼랜드가 레지스터/스필 없는 상수/GP인 극희귀 경우)
-    ra_e_vex_sd3(c, 0x59, 0, 0, xb);
+    // 최후 폴백: xb(xmm1)를 16B 스택 슬롯에 임시 저장 후 하드웨어 FMA3 단일 반올림 유지 (xmm1 = xc +/- xa*[rsp])
+    e4(c, 0x48, 0x83, 0xEC, 16);
+    e4(c, 0xF2, 0x0F, 0x11, 0x0C); e1(c, 0x24); // movsd [rsp], xmm1
     let xc2 = ra_load_f_to(c, sc, oc, 1, ngpr);
-    if op == 52 { ra_e_vex_sd3(c, 0x58, 0, 0, xc2); }
-    else { ra_e_vex_sd3(c, 0x5C, 0, xc2, 0); }
-    return ra_store_f_from(c, sc, id, 0, ngpr);
+    if xc2 != 1 { ra_e_vmovapd(c, 1, xc2); }
+    let mut fop_m = 0xB9;
+    if op == 53 { fop_m = 0xBD; }
+    e4(c, 0xC4, 0xE2, 0xF9, fop_m); e2(c, 0x0C, 0x24); // vfmadd231sd/vfnmadd231sd xmm1, xmm0, [rsp]
+    e4(c, 0x48, 0x83, 0xC4, 16);
+    return ra_store_f_from(c, sc, id, 1, ngpr);
   }
 
   // FSQRT(25)

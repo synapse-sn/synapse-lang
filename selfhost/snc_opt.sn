@@ -634,6 +634,7 @@ pub fn opt_alloc_free_reg(c: i64, allow_rdi: i64) -> i64 effects { mem } {
 
 // 함수 진입 시 토큰 선스캔: 루프 깊이 가중치로 상위 6~7개 GPR + 순수 리프 함수 상위 6개 f64 XMM6..XMM11 배정
 pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, p_ty: i64, pidx: i64, bt: i64) -> i64 effects { mem } {
+  cset(c, 164, 0);
   cset(c, 168, 0);
   cset(c, 169, 0);
   cset(c, 175, 0);
@@ -670,6 +671,7 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, p_ty: i64, pidx: i64, bt: i
   let mut has_div_loop = 0;
   let mut has_any_call = 0;
   let mut let_cnt_p = 0;
+  let mut sa_slots_p = 0;
   let mut has_magic_or_ext = 0;
   if cget(c, 56) >= 3 || cget(c, 78) > 0 { has_magic_or_ext = 1; }
 
@@ -742,6 +744,14 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, p_ty: i64, pidx: i64, bt: i
             cnt = cnt + 1;
           }
         }
+      } else if eq_cstr(s, tp, tl, "stack_alloc") {
+        let mut ssz = 16;
+        if tk_kind(c, ti + 1) == 4 && tk_val(c, ti + 1) == '(' && tk_kind(c, ti + 2) == 1 {
+          ssz = tk_val(c, ti + 2);
+          if ssz < 8 { ssz = 8; }
+          if ssz > 4096 { ssz = 4096; }
+        }
+        sa_slots_p = sa_slots_p + shr(ssz + 7, 3);
       } else if eq_cstr(s, tp, tl, "let") {
         let_cnt_p = let_cnt_p + 1;
         // let [own] [mut] <ident>
@@ -882,14 +892,16 @@ pub fn opt_plan_regs(c: i64, p_pos: i64, p_len: i64, p_ty: i64, pidx: i64, bt: i
 
   let total_cnt = wcnt + xcnt;
   if total_cnt == 0 { cset(c, 168, -2); } else { cset(c, 168, total_cnt); }
-  // 함수별 동적 스택 프레임 산출 (최대 1024 로컬 슬롯 + 16인자 FFI Outgoing Arg 격리 여유 +96슬롯 + XMM6..11 보존 +144B)
-  let mut tbase = 8 + pidx + let_cnt_p + 48;
+  // 함수별 동적 스택 프레임 산출 (최대 1024 로컬 슬롯 + stack_alloc 슬롯 + 16인자 FFI Outgoing Arg 격리 여유 +96슬롯 + XMM6..11 보존 +144B)
+  let mut tbase = 8 + pidx + let_cnt_p + sa_slots_p + 48;
   if tbase < 64 { tbase = 64; }
   if tbase > 1032 { tbase = 1032; }
   let mut fsz = shl(shr((tbase + 96) * 8 + 15, 4), 4);
   if xcnt > 0 { fsz = fsz + 144; }
   cset(c, 173, tbase);
   cset(c, 174, fsz);
+  // stack_alloc 포함 함수는 -O1 AST 인라인 시 루프 슬롯 충돌 방지를 위해 인라인 깊이 상한(16) 설정 (--release는 SSA 인라이너가 최적화)
+  if sa_slots_p > 0 { cset(c, 164, 16); }
   mem_free(c_pos); mem_free(c_len); mem_free(c_wt); mem_free(c_dcnt); mem_free(c_f64); mem_free(b_loop); mem_free(picked);
   return total_cnt;
 }
@@ -1024,6 +1036,7 @@ pub fn opt_check_inlineable(c: i64, fidx: i64) -> i64 effects { mem } {
         || eq_cstr(s, tp, tl, "Secret")
         || eq_cstr(s, tp, tl, "Trusted")
         || eq_cstr(s, tp, tl, "ensures")
+        || eq_cstr(s, tp, tl, "stack_alloc")
         || (tl == 8 && eq_cstr(s, tp, 4, "requ") && eq_cstr(s, tp + 4, 4, "ires"))
       {
         mem_set_i64(cget(c, 163), fidx, -1);
@@ -1040,7 +1053,7 @@ pub fn opt_check_inlineable(c: i64, fidx: i64) -> i64 effects { mem } {
 // 호출 시점 토큰 커서: '(' 직후 첫 인자 토큰
 pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { mem } {
   let depth = cget(c, 164);
-  if depth >= 2 || cget(c, 69) != 0 || cget(c, 9) > 2600000 || cget(c, 11) > 110000 || cget(c, 15) > 110000 || cget(c, 28) > 56 { return 0; }
+  if cget(c, 170) == 0 || depth >= 2 || cget(c, 69) != 0 || cget(c, 9) > 2600000 || cget(c, 11) > 110000 || cget(c, 15) > 110000 || cget(c, 28) > 56 { return 0; }
   if cget(c, 27) + 24 >= cget(c, 173) - 10 { return 0; }
   if opt_check_inlineable(c, fidx) == 0 { return 0; }
   // 바이너리 슬림화 정책: 루프 밖(cold path)에서는 초소형 단일식(<=8토큰)만 인라이닝;
@@ -1243,7 +1256,7 @@ pub fn opt_try_inline_call(c: i64, fidx: i64, ret_ty_fn: i64) -> i64 effects { m
     bind_lbl(c, inl_epi);
   }
 
-  // 호출자 상태 완전 복원
+  // 호출자 상태 완전 복원 (stack_alloc 미포함 함수만 인라인되므로 saved_lcnt 되감기 안전 + tbase 초과 방지)
   cset(c, 7, saved_ti);
   cset(c, 27, saved_lcnt);
   cset(c, 29, saved_epi);
