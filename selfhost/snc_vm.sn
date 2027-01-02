@@ -4877,19 +4877,24 @@ pub fn vm_ct_is_sec_name(s: i64, sp: i64, sl: i64, scnt: i64, tp: i64, tl: i64) 
 }
 
 fn vm_ct_add(s: i64, pa: i64, la: i64, cnt: i64, p: i64, l: i64) -> i64 effects { mem } {
-  if cnt >= 64 || vm_ct_is_sec_name(s, pa, la, cnt, p, l) != 0 { return cnt; }
+  if cnt >= 512 || vm_ct_is_sec_name(s, pa, la, cnt, p, l) != 0 { return cnt; }
   mem_set_i64(pa, cnt, p); mem_set_i64(la, cnt, l);
   return cnt + 1;
 }
 
 // st = [0:sp, 1:sl, 2:scnt, 3:csp, 4:csl, 5:cscnt, 6:tp, 7:tl, 8:tvcnt, 9:sfnp, 10:sfnl, 11:sfnc]
-// 반환 비트: 1=sec, 2=csec, 4=tnt, 8=san, 16=cont_lit, 32=trusted_lhs
+// 반환 비트: 1=sec, 2=csec, 4=tnt(미정화 Tainted만!), 8=san, 16=cont_lit, 32=trusted_lhs
 fn vm_ct_scan_rhs(c: i64, st: i64, q0: i64, has_eq: i64) -> i64 effects { mem } {
   let s = cget(c, 0); let tcnt = cget(c, 6);
   let mut fl = 0; let mut seen_eq = 1 - has_eq; let mut q = q0;
+  let mut san_depth = 0;
   while q < tcnt && !(tk_kind(c, q) == 4 && tk_val(c, q) == ';') {
     if tk_kind(c, q) == 4 && tk_val(c, q) == '=' { seen_eq = 1; }
-    else if seen_eq != 0 && tk_kind(c, q) == 4 && (tk_val(c, q) == '[' || tk_val(c, q) == '{') { fl = bit_or(fl, 16); }
+    else if tk_kind(c, q) == 4 && tk_val(c, q) == '(' {
+      if san_depth > 0 { san_depth = san_depth + 1; }
+    } else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' {
+      if san_depth > 0 { san_depth = san_depth - 1; }
+    } else if seen_eq != 0 && tk_kind(c, q) == 4 && (tk_val(c, q) == '[' || tk_val(c, q) == '{') { fl = bit_or(fl, 16); }
     else if tk_kind(c, q) == 2 {
       let qp = tk_pos(c, q); let ql = tk_len(c, q);
       if seen_eq == 0 && eq_cstr(s, qp, ql, "Trusted") { fl = bit_or(fl, 32); }
@@ -4898,8 +4903,13 @@ fn vm_ct_scan_rhs(c: i64, st: i64, q0: i64, has_eq: i64) -> i64 effects { mem } 
         || vm_ct_is_sec_name(s, mem_get_i64(st, 9), mem_get_i64(st, 10), mem_get_i64(st, 11), qp, ql) != 0
       { fl = bit_or(fl, 1); }
       if vm_ct_is_sec_name(s, mem_get_i64(st, 3), mem_get_i64(st, 4), mem_get_i64(st, 5), qp, ql) != 0 { fl = bit_or(fl, 2); }
-      if eq_cstr(s, qp, ql, "Tainted") || vm_ct_is_sec_name(s, mem_get_i64(st, 6), mem_get_i64(st, 7), mem_get_i64(st, 8), qp, ql) != 0 { fl = bit_or(fl, 4); }
-      if ql >= 9 && eq_cstr(s, qp, 9, "sanitize_") { fl = bit_or(fl, 8); }
+      // sanitize_*(...) 괄호 내부만 Tainted 정화, 외부 다른 Tainted 토큰이 함께 있으면 그대로 bit 4 유지!
+      if ql >= 9 && eq_cstr(s, qp, 9, "sanitize_") && q + 1 < tcnt && tk_kind(c, q + 1) == 4 && tk_val(c, q + 1) == '(' {
+        fl = bit_or(fl, 8);
+        if san_depth == 0 { san_depth = 1; q = q + 2; continue; }
+      } else if san_depth == 0 && (eq_cstr(s, qp, ql, "Tainted") || vm_ct_is_sec_name(s, mem_get_i64(st, 6), mem_get_i64(st, 7), mem_get_i64(st, 8), qp, ql) != 0) {
+        fl = bit_or(fl, 4);
+      }
     }
     q = q + 1;
   }
@@ -4910,10 +4920,10 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
   let s = cget(c, 0);
   let tcnt = cget(c, 6);
   let st = mem_alloc(96);
-  let sp = mem_alloc(512); let sl = mem_alloc(512);
-  let csp = mem_alloc(512); let csl = mem_alloc(512);
-  let tp_arr = mem_alloc(512); let tl_arr = mem_alloc(512);
-  let sfn_p = mem_alloc(512); let sfn_l = mem_alloc(512);
+  let sp = mem_alloc(4096); let sl = mem_alloc(4096);
+  let csp = mem_alloc(4096); let csl = mem_alloc(4096);
+  let tp_arr = mem_alloc(4096); let tl_arr = mem_alloc(4096);
+  let sfn_p = mem_alloc(4096); let sfn_l = mem_alloc(4096);
   mem_set_i64(st, 0, sp); mem_set_i64(st, 1, sl); mem_set_i64(st, 3, csp); mem_set_i64(st, 4, csl);
   mem_set_i64(st, 6, tp_arr); mem_set_i64(st, 7, tl_arr); mem_set_i64(st, 9, sfn_p); mem_set_i64(st, 10, sfn_l);
   let mut sfn_cnt = 0;
@@ -4973,22 +4983,29 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
           if kk == 4 && kv == '{' { bd = bd + 1; k = k + 1; continue; }
           if kk == 4 && kv == '}' { bd = bd - 1; k = k + 1; continue; }
           mem_set_i64(st, 2, scnt); mem_set_i64(st, 5, cscnt); mem_set_i64(st, 8, tvcnt);
-          // let / x = / s.f = / arr[i] = 전파 통합 처리
+          // let [own|owned] [mut] / x = / s.f = / arr[i] = 전파 통합 처리
           if kk == 2 && eq_cstr(s, tk_pos(c, k), tk_len(c, k), "let") {
             let mut lx = k + 1;
-            if lx < tcnt && tk_kind(c, lx) == 2 && eq_cstr(s, tk_pos(c, lx), tk_len(c, lx), "mut") { lx = lx + 1; }
+            let mut lstep = 0;
+            while lstep < 3 && lx < tcnt && tk_kind(c, lx) == 2 {
+              let lp = tk_pos(c, lx); let ll = tk_len(c, lx);
+              if eq_cstr(s, lp, ll, "mut") || eq_cstr(s, lp, ll, "own") || eq_cstr(s, lp, ll, "owned") {
+                lx = lx + 1;
+              } else { break; }
+              lstep = lstep + 1;
+            }
             if lx < tcnt && tk_kind(c, lx) == 2 {
               let vnp = tk_pos(c, lx); let vnl = tk_len(c, lx);
               let fl = vm_ct_scan_rhs(c, st, lx + 1, 1);
-              if bit_and(fl, 32) != 0 && bit_and(fl, 4) != 0 && bit_and(fl, 8) == 0 { viol = 81; mem_set_i64(out_line, 0, own_line_of(s, vnp)); break; }
+              if bit_and(fl, 32) != 0 && bit_and(fl, 4) != 0 { viol = 81; mem_set_i64(out_line, 0, own_line_of(s, vnp)); break; }
               if bit_and(fl, 1) != 0 && bit_and(fl, 16) != 0 { cscnt = vm_ct_add(s, csp, csl, cscnt, vnp, vnl); }
               else if bit_and(fl, 3) != 0 { scnt = vm_ct_add(s, sp, sl, scnt, vnp, vnl); }
-              if bit_and(fl, 4) != 0 && bit_and(fl, 8) == 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, vnp, vnl); }
+              if bit_and(fl, 4) != 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, vnp, vnl); }
             }
           } else if kk == 2 && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '=' {
             let fl = vm_ct_scan_rhs(c, st, k + 2, 0);
             if bit_and(fl, 3) != 0 { scnt = vm_ct_add(s, sp, sl, scnt, tk_pos(c, k), tk_len(c, k)); }
-            if bit_and(fl, 4) != 0 && bit_and(fl, 8) == 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, tk_pos(c, k), tk_len(c, k)); }
+            if bit_and(fl, 4) != 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, tk_pos(c, k), tk_len(c, k)); }
           } else if kk == 2 && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && (tk_val(c, k + 1) == '.' || tk_val(c, k + 1) == '[') {
             let mut eq_q = k + 1; let mut pd_c = 0;
             while eq_q < tcnt && !(tk_kind(c, eq_q) == 4 && tk_val(c, eq_q) == ';') {
@@ -5000,22 +5017,28 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
             if eq_q < tcnt && tk_kind(c, eq_q) == 4 && tk_val(c, eq_q) == '=' {
               let fl = vm_ct_scan_rhs(c, st, eq_q + 1, 0);
               if bit_and(fl, 1) != 0 { cscnt = vm_ct_add(s, csp, csl, cscnt, tk_pos(c, k), tk_len(c, k)); }
-              if bit_and(fl, 4) != 0 && bit_and(fl, 8) == 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, tk_pos(c, k), tk_len(c, k)); }
+              if bit_and(fl, 4) != 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, tk_pos(c, k), tk_len(c, k)); }
             }
           }
-          // mem_set_*(buf, idx, val): val에 Secret/Tainted 포함 시 buf 컨테이너에도 태그 전파
-          if (scnt > 0 || tvcnt > 0) && kk == 2 && tk_len(c, k) >= 10 && eq_cstr(s, tk_pos(c, k), 8, "mem_set_") && k + 2 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '(' && tk_kind(c, k + 2) == 2 {
-            let bnp = tk_pos(c, k + 2); let bnl = tk_len(c, k + 2);
-            let mut q = k + 2; let mut pd_m = 0; let mut argi_m = 0;
-            while q < tcnt && !(pd_m == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ')') {
-              if tk_kind(c, q) == 4 && tk_val(c, q) == '(' { pd_m = pd_m + 1; }
-              else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' { pd_m = pd_m - 1; }
-              else if pd_m == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ',' { argi_m = argi_m + 1; }
-              else if argi_m >= 2 && tk_kind(c, q) == 2 {
-                if scnt > 0 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 { cscnt = vm_ct_add(s, csp, csl, cscnt, bnp, bnl); }
-                if tvcnt > 0 && vm_ct_is_sec_name(s, tp_arr, tl_arr, tvcnt, tk_pos(c, q), tk_len(c, q)) != 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, bnp, bnl); }
+          // mem_set_*(buf, idx, val) / atomic_store|add|cas(buf, ...): val에 Secret/Tainted 포함 시 buf 컨테이너에도 태그 전파
+          if (scnt > 0 || tvcnt > 0) && kk == 2 && k + 2 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '(' && tk_kind(c, k + 2) == 2 {
+            let kp_m = tk_pos(c, k); let kl_m = tk_len(c, k);
+            let is_ms = kl_m >= 10 && eq_cstr(s, kp_m, 8, "mem_set_");
+            let is_atw = eq_cstr(s, kp_m, kl_m, "atomic_store") || eq_cstr(s, kp_m, kl_m, "atomic_add") || eq_cstr(s, kp_m, kl_m, "atomic_cas");
+            if is_ms != 0 || is_atw != 0 {
+              let min_ai = 2 - is_atw;
+              let bnp = tk_pos(c, k + 2); let bnl = tk_len(c, k + 2);
+              let mut q = k + 2; let mut pd_m = 0; let mut argi_m = 0;
+              while q < tcnt && !(pd_m == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ')') {
+                if tk_kind(c, q) == 4 && tk_val(c, q) == '(' { pd_m = pd_m + 1; }
+                else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' { pd_m = pd_m - 1; }
+                else if pd_m == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ',' { argi_m = argi_m + 1; }
+                else if argi_m >= min_ai && tk_kind(c, q) == 2 {
+                  if scnt > 0 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 { cscnt = vm_ct_add(s, csp, csl, cscnt, bnp, bnl); }
+                  if tvcnt > 0 && vm_ct_is_sec_name(s, tp_arr, tl_arr, tvcnt, tk_pos(c, q), tk_len(c, q)) != 0 { tvcnt = vm_ct_add(s, tp_arr, tl_arr, tvcnt, bnp, bnl); }
+                }
+                q = q + 1;
               }
-              q = q + 1;
             }
           }
           // Secret 비-Secret 함수 return 누출 차단 (E82)
@@ -5028,10 +5051,10 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
               q = q + 1;
             }
           }
-          // Secret/Tainted 출력·외부 싱크(print/sys_write_buf/fs_write_bytes/proc_run/dll_call/panic) 차단 (E81/E82)
+          // Secret/Tainted 출력·외부 싱크(print/sys_write/fs_*/proc_run/dll_*/panic) 차단 (E81/E82)
           if (scnt > 0 || cscnt > 0 || tvcnt > 0) && kk == 2 && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '(' {
             let kp = tk_pos(c, k); let kl = tk_len(c, k);
-            let mut sk_m = match_id_tbl(s, kp, kl, "print_i64=1|print_i32=1|sys_write_buf=1|panic=1|fs_write_bytes=3|proc_run=3");
+            let mut sk_m = match_id_tbl(s, kp, kl, "print_i64=1|print_i32=1|print_f64=1|sys_write_buf=1|sys_write=1|panic=1|fs_write_bytes=3|fs_read_bytes=3|fs_mkdir=3|fs_remove=3|proc_run=3|dll_open=3|dll_sym=3");
             if sk_m == 0 && kl >= 8 && eq_cstr(s, kp, 8, "dll_call") { sk_m = 3; }
             if sk_m == 0 && kl >= 7 && eq_cstr(s, kp, 7, "__sn_f_") { sk_m = 3; }
             if sk_m != 0 {
@@ -5052,11 +5075,25 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
               }
             }
           }
-          // if / while / match 조건에 Secret 유입 -> E_VM_CT_VIOLATION (114)
-          if scnt > 0 && kk == 2 && match_id_tbl(s, tk_pos(c, k), tk_len(c, k), "if=1|while=1|match=1") != 0 {
+          // if / while / match / for 조건·경계에 Secret 유입 -> E_VM_CT_VIOLATION (114)
+          if scnt > 0 && kk == 2 && match_id_tbl(s, tk_pos(c, k), tk_len(c, k), "if=1|while=1|match=1|for=1") != 0 {
             let mut q = k + 1;
             while q < tcnt && !(tk_kind(c, q) == 4 && tk_val(c, q) == '{') {
               if tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
+                viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
+              }
+              q = q + 1;
+            }
+          }
+          // 가변-시간 부동소수점 내장 f64_div / f64_sqrt 에 Secret 유입 -> 114
+          if scnt > 0 && kk == 2 && (eq_cstr(s, tk_pos(c, k), tk_len(c, k), "f64_div") || eq_cstr(s, tk_pos(c, k), tk_len(c, k), "f64_sqrt"))
+            && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '('
+          {
+            let mut q = k + 2; let mut pd_f = 0;
+            while q < tcnt && viol == 0 && !(pd_f == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ')') {
+              if tk_kind(c, q) == 4 && tk_val(c, q) == '(' { pd_f = pd_f + 1; }
+              else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' { pd_f = pd_f - 1; }
+              else if tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
                 viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
               }
               q = q + 1;
@@ -5075,18 +5112,23 @@ pub fn vm_ct_audit_ctx(c: i64, out_line: i64) -> i64 effects { mem } {
               q = q + 1;
             }
           }
-          // mem_get_*/mem_set_* 1번째(ptr) 및 2번째(idx) 인자 모두 Secret 유입 차단 -> 114
-          if scnt > 0 && kk == 2 && tk_len(c, k) >= 10 && eq_cstr(s, tk_pos(c, k), 4, "mem_") && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '(' {
-            let mut q = k + 2;
-            let mut pd = 0; let mut argi = 0;
-            while q < tcnt && !(pd == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ')') {
-              if tk_kind(c, q) == 4 && tk_val(c, q) == '(' { pd = pd + 1; }
-              else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' { pd = pd - 1; }
-              else if pd == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ',' { argi = argi + 1; }
-              else if (argi == 0 || argi == 1) && tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
-                viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
+          // mem_get_*/mem_set_*/atomic_* 포인터(0번) 및 mem_* 인덱스(1번) 인자 Secret 유입 차단 -> 114
+          if scnt > 0 && kk == 2 && k + 1 < tcnt && tk_kind(c, k + 1) == 4 && tk_val(c, k + 1) == '(' {
+            let kp_a = tk_pos(c, k); let kl_a = tk_len(c, k);
+            let is_mem_op = kl_a >= 10 && eq_cstr(s, kp_a, 4, "mem_");
+            let is_ato_op = kl_a >= 10 && eq_cstr(s, kp_a, 7, "atomic_");
+            if is_mem_op != 0 || is_ato_op != 0 {
+              let mut q = k + 2;
+              let mut pd = 0; let mut argi = 0;
+              while q < tcnt && !(pd == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ')') {
+                if tk_kind(c, q) == 4 && tk_val(c, q) == '(' { pd = pd + 1; }
+                else if tk_kind(c, q) == 4 && tk_val(c, q) == ')' { pd = pd - 1; }
+                else if pd == 0 && tk_kind(c, q) == 4 && tk_val(c, q) == ',' { argi = argi + 1; }
+                else if (argi == 0 || (is_mem_op != 0 && argi == 1)) && tk_kind(c, q) == 2 && vm_ct_is_sec_name(s, sp, sl, scnt, tk_pos(c, q), tk_len(c, q)) != 0 {
+                  viol = 114; mem_set_i64(out_line, 0, own_line_of(s, tk_pos(c, q))); break;
+                }
+                q = q + 1;
               }
-              q = q + 1;
             }
           }
           // 가변-시간 나눗셈/나머지('/', '%') 좌우 표현식(괄호 포함)에 Secret 유입 -> 114

@@ -5060,6 +5060,9 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
   if in_p != 0 && cget(c, 38) != 0 { cstr_copy(cget(c, 38), in_p); }
   let seen = mem_alloc(16384);
   let mut seen_cnt = 0;
+  let std_s = mem_alloc(1024);
+  let std_e = mem_alloc(1024);
+  let mut std_cnt = 0;
   let root = mem_alloc(1024);
   let root_len = resolve_lang_root(root);
   let mut dir_len = 0;
@@ -5203,6 +5206,7 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
           mem_set_u8(seen, base + pp, 0);
           seen_cnt = seen_cnt + 1;
           let mut cur_len = cget(c, 1);
+          let mod_start_off = cur_len;
           if cur_len + 64 < 8380000 {
             cur_len = b_append_cstr(s, cur_len, "\n// @sn_file ");
             cur_len = b_append_cstr(s, cur_len, mod_path);
@@ -5213,6 +5217,11 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
             mem_set_u8(s, cur_len, mem_get_u8(tmp, cp));
             cur_len = cur_len + 1;
             cp = cp + 1;
+          }
+          if is_std != 0 && std_cnt < 128 {
+            mem_set_i64(std_s, std_cnt, mod_start_off);
+            mem_set_i64(std_e, std_cnt, cur_len);
+            std_cnt = std_cnt + 1;
           }
           cset(c, 1, cur_len);
         }
@@ -5230,12 +5239,14 @@ fn load_uses(c: i64, in_p: i64) -> i64 effects { io, fs_read, mem } {
     cset(c, cslot_deps_iface_sha(), dsha);
   }
   tcb_hash_opaque_interface(s, orig_entry_len, raw_full_len, dsha);
-  cfg_expand_source(c);
-  // --require-unsafe-blocks: mac_expand_source가 `unsafe { ... }`를 제거하기 직전 신뢰 @sn_file 경계 기준으로 감사
-  if cget(c, 183) == 2 && dx_check_require_unsafe_raw(cget(c, 0), cget(c, 1)) != 0 {
+  // --require-unsafe-blocks: 주석 텍스트 면제 대신 load_uses 실측 stdlib 바이트 범위 메타데이터 기준으로 엄격 감사
+  if cget(c, 183) == 2 && dx_check_require_unsafe_ranges(s, raw_full_len, std_s, std_e, std_cnt) != 0 {
+    mem_free(std_s); mem_free(std_e);
     cset(c, 30, 86);
     return 1;
   }
+  mem_free(std_s); mem_free(std_e);
+  cfg_expand_source(c);
   mac_expand_source(c);
   if island_expand_source(c) != 0 { return 1; }
   if ctfe_expand_source(c) != 0 { return 1; }
@@ -5330,7 +5341,7 @@ fn compile_file_ctx(c: i64, in_p: i64, out_p: i64, out_size_ptr: i64, is_dll: i6
   if cget(c, 181) != 0 { pgo_load_profile(c, cget(c, 181)); }
   if cget(c, 170) >= 3 { pgo_apply_snn_hints(c); }
   if tr_on != 0 { cset(c, 196, sys_time_ms()); }
-  if is_dll == 4 || is_dll == 7 || is_dll == 8 {
+  if is_dll == 4 || is_dll == 5 || is_dll == 7 || is_dll == 8 {
     let ct_ln = mem_alloc(16);
     mem_set_i64(ct_ln, 0, 0);
     let sec_rc = vm_ct_audit_ctx(c, ct_ln);

@@ -140,18 +140,19 @@ pub fn dbg_record_ssa_params(c: i64, fn_idx: i64, p_pos: i64, p_len: i64, p_ty: 
 
 pub fn dbg_ty_name(ty: i64) -> i64 effects { pure } {
   if ty == 1 { return "f64"; }
-  if ty == 2 { return "bool"; }
+  if ty == 2 { return "f32"; }
   if ty == 3 { return "str"; }
+  if ty >= 200 { return "enum"; }
   if ty >= 100 { return "struct"; }
   return "i64";
 }
 
-// CodeView 타입 ID 매핑 (T_INT8=0x0076, T_REAL64=0x0041, T_BOOL08=0x0030, T_64PCHAR=0x0670)
+// CodeView 타입 ID 매핑 (T_INT8=0x0076, T_REAL32=0x0040, T_REAL64=0x0041, T_64PCHAR=0x0670)
 fn cv_type_id(ty: i64) -> i64 effects { pure } {
   if ty == 1 { return 0x0041; }
-  if ty == 2 { return 0x0030; }
+  if ty == 2 { return 0x0040; }
   if ty == 3 { return 0x0670; }
-  if ty >= 100 { return 0x1000 + (ty - 100) * 2 + 1; }
+  if ty >= 100 && ty < 200 { return 0x1000 + (ty - 100) * 2 + 1; }
   return 0x0076;
 }
 
@@ -356,14 +357,55 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
     fi = fi + 1;
   }
 
-  // 4) DWARF v5 Line Number Program (DW_LNS_advance_pc=2, DW_LNS_advance_line=3(SLEB128!), DW_LNS_copy=1)
+  // 4) DWARF v5 Line Number Program (// @sn_file 멀티파일 전환 시 DW_LNS_set_file=4 + 줄번호 리셋 반영!)
   let larr = cget(c, 155);
   let oarr = cget(c, 156);
+  let ftbl = mem_alloc(2048); // 파일 경로 포인터 최대 256개
+  let mut f_cnt = 1;
+  let f0_p = mem_alloc(512);
+  cstr_copy(f0_p, entry_p);
+  mem_set_i64(ftbl, 0, f0_p);
+  let cur_fb = mem_alloc(512);
+  let cur_lb = mem_alloc(8);
+  let mut cur_fidx = 1;
   let mut prev_off = 0;
   let mut prev_line = 1;
   let mut li = 0;
   while li < lcnt && p < 520000 {
-    let cur_line = dbg_line_of_pos(s, mem_get_i64(larr, li));
+    let pos_l = mem_get_i64(larr, li);
+    mem_set_u8(cur_fb, 0, 0);
+    mem_set_i64(cur_lb, 0, 1);
+    resolve_source_span(c, pos_l, cur_fb, cur_lb, 0, 0, 0);
+    let cur_line = mem_get_i64(cur_lb, 0);
+    // 파일 테이블에서 1-based 파일 인덱스 조회/등록
+    let mut fidx = 1;
+    if mem_get_u8(cur_fb, 0) != 0 {
+      let mut fk = 0;
+      let mut found_f = 0;
+      let fl_c = cstr_len(cur_fb);
+      while fk < f_cnt {
+        let fp_k = mem_get_i64(ftbl, fk);
+        if cstr_len(fp_k) == fl_c {
+          let mut eq_f = 1;
+          let mut fj = 0;
+          while fj < fl_c { if mem_get_u8(fp_k, fj) != mem_get_u8(cur_fb, fj) { eq_f = 0; break; } fj = fj + 1; }
+          if eq_f != 0 { fidx = fk + 1; found_f = 1; break; }
+        }
+        fk = fk + 1;
+      }
+      if found_f == 0 && f_cnt < 256 {
+        let nf = mem_alloc(512);
+        cstr_copy(nf, cur_fb);
+        mem_set_i64(ftbl, f_cnt, nf);
+        f_cnt = f_cnt + 1;
+        fidx = f_cnt;
+      }
+    }
+    if fidx != cur_fidx {
+      mem_set_u8(buf, p, 4); p = p + 1; // DW_LNS_set_file (ULEB128 1-based file index)
+      p = dw_uleb128(buf, p, fidx);
+      cur_fidx = fidx;
+    }
     let cur_off = mem_get_i64(oarr, li);
     let d_off = cur_off - prev_off;
     let d_line = cur_line - prev_line;
@@ -381,6 +423,9 @@ pub fn write_dwarf_v5_sidecar(c: i64, entry_p: i64, out_p: i64, is_dll: i64) -> 
     li = li + 1;
   }
   mem_set_u8(buf, p, 0); mem_set_u8(buf, p + 1, 1); mem_set_u8(buf, p + 2, 1); p = p + 3; // DW_LNE_end_sequence
+  let mut fk_fr = 0;
+  while fk_fr < f_cnt { mem_free(mem_get_i64(ftbl, fk_fr)); fk_fr = fk_fr + 1; }
+  mem_free(ftbl); mem_free(cur_fb); mem_free(cur_lb);
 
   let w = fs_write_bytes(dw_path, buf, p);
   write_codeview_manifest_json(c, entry_p, out_p, fcnt, lcnt);

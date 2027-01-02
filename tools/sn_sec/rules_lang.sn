@@ -12,22 +12,44 @@ fn sec_line_trim_start(buf: i64, st: i64, en: i64) -> i64 effects { mem } {
   return k;
 }
 
-fn sec_line_code_end(buf: i64, st: i64, en: i64) -> i64 effects { mem } {
+fn sec_line_code_end_blk(buf: i64, st: i64, en: i64, blk_box: i64) -> i64 effects { mem } {
   let mut k = st;
   let mut in_str = 0;
+  let mut in_blk = mem_get_i64(blk_box, 0);
+  let mut code_e = en;
   while k < en {
     let ch = mem_get_u8(buf, k);
+    if in_blk != 0 {
+      if ch == '*' && k + 1 < en && mem_get_u8(buf, k + 1) == '/' {
+        in_blk = 0;
+        k = k + 2;
+        continue;
+      }
+      k = k + 1;
+      continue;
+    }
     if in_str != 0 {
       if ch == '\\' { k = k + 2; continue; }
       if ch == '"' { in_str = 0; }
       k = k + 1;
       continue;
     }
+    // 문자 리터럴('"', '\'', 'a') 안전 스킵 -> `'"'`로 인한 문자열 상태 오인 차단!
+    if ch == '\'' {
+      if k + 3 < en && mem_get_u8(buf, k + 1) == '\\' && mem_get_u8(buf, k + 3) == '\'' { k = k + 4; continue; }
+      if k + 2 < en && mem_get_u8(buf, k + 2) == '\'' { k = k + 3; continue; }
+    }
     if ch == '"' { in_str = 1; k = k + 1; continue; }
-    if ch == '/' && k + 1 < en && mem_get_u8(buf, k + 1) == '/' { return k; }
+    if ch == '/' && k + 1 < en && mem_get_u8(buf, k + 1) == '/' { code_e = k; break; }
+    if ch == '/' && k + 1 < en && mem_get_u8(buf, k + 1) == '*' {
+      in_blk = 1;
+      k = k + 2;
+      continue;
+    }
     k = k + 1;
   }
-  return en;
+  mem_set_i64(blk_box, 0, in_blk);
+  return code_e;
 }
 
 // 줄 내 첫 번째 "..." 문자열 리터럴 범위 추출 (out_pair[0]=start, [1]=end)
@@ -47,19 +69,26 @@ fn sec_extract_quoted(buf: i64, st: i64, en: i64, out_pair: i64) -> i64 effects 
   return 1;
 }
 
-// 함수 내 중괄호 깊이 변화 계산 (문자열/주석 안전)
+// 함수 내 중괄호 깊이 변화 계산 (문자열/문자 리터럴/블록 주석 안전)
 fn sec_brace_delta(buf: i64, st: i64, en: i64) -> i64 effects { mem } {
   let mut d = 0;
   let mut k = st;
   let mut in_str = 0;
+  let mut in_blk = 0;
   while k < en {
     let ch = mem_get_u8(buf, k);
+    if in_blk != 0 {
+      if ch == '*' && k + 1 < en && mem_get_u8(buf, k + 1) == '/' { in_blk = 0; k = k + 2; continue; }
+      k = k + 1;
+      continue;
+    }
     if in_str != 0 {
       if ch == '\\' { k = k + 2; continue; }
       if ch == '"' { in_str = 0; }
       k = k + 1;
       continue;
     }
+    if ch == '/' && k + 1 < en && mem_get_u8(buf, k + 1) == '*' { in_blk = 1; k = k + 2; continue; }
     if ch == '"' { in_str = 1; }
     else if ch == '\'' && k + 2 < en && mem_get_u8(buf, k + 1) != '\\' && mem_get_u8(buf, k + 2) == '\'' { k = k + 3; continue; }
     else if ch == '\'' && k + 3 < en && mem_get_u8(buf, k + 1) == '\\' && mem_get_u8(buf, k + 3) == '\'' { k = k + 4; continue; }
@@ -70,32 +99,95 @@ fn sec_brace_delta(buf: i64, st: i64, en: i64) -> i64 effects { mem } {
   return d;
 }
 
-// Secret<T> 파라미터 이름 추출 (fn foo(..., name: Secret<...>) -> 이름 버퍼에 복사, 길이 반환)
-fn sec_extract_secret_param(buf: i64, st: i64, en: i64, out_name: i64) -> i64 effects { mem } {
-  let sp = sec_find_sub(buf, st, en, "Secret<");
-  if sp < 0 { return 0; }
-  let mut k = sp;
-  while k > st && mem_get_u8(buf, k - 1) != ':' { k = k - 1; }
-  if k <= st { return 0; }
-  k = k - 1; // ':' 앞
-  while k > st && (mem_get_u8(buf, k - 1) == ' ' || mem_get_u8(buf, k - 1) == '\t') { k = k - 1; }
-  let ne = k;
-  while k > st && sec_is_alnum(mem_get_u8(buf, k - 1)) != 0 { k = k - 1; }
-  let nl = ne - k;
-  if nl <= 0 || nl >= 60 { return 0; }
-  let mut i = 0;
-  while i < nl { mem_set_u8(out_name, i, mem_get_u8(buf, k + i)); i = i + 1; }
-  mem_set_u8(out_name, nl, 0);
-  return nl;
+// 줄 내 오프셋 target이 문자열("...") 또는 문자('c') 리터럴 내부인지 판정
+fn sec_is_in_literal(buf: i64, st: i64, target: i64) -> i64 effects { mem } {
+  let mut k = st;
+  let mut in_str = 0;
+  while k < target {
+    let ch = mem_get_u8(buf, k);
+    if in_str != 0 {
+      if ch == '\\' { k = k + 2; continue; }
+      if ch == '"' { in_str = 0; }
+      k = k + 1;
+      continue;
+    }
+    if ch == '\'' {
+      if k + 3 < target && mem_get_u8(buf, k + 1) == '\\' && mem_get_u8(buf, k + 3) == '\'' { k = k + 4; continue; }
+      if k + 2 < target && mem_get_u8(buf, k + 2) == '\'' { k = k + 3; continue; }
+    }
+    if ch == '"' { in_str = 1; }
+    k = k + 1;
+  }
+  return in_str;
+}
+
+// 다중 Secret<T> 변수/파라미터 이름 전부 수집 (최대 16개, 각 64B 슬롯, 문자열 리터럴 제외)
+fn sec_collect_secret_names(buf: i64, st: i64, en: i64, names_buf: i64, lens_arr: i64, cnt_in: i64) -> i64 effects { mem } {
+  let mut cnt = cnt_in;
+  let mut pos = st;
+  while pos < en && cnt < 16 {
+    let sp = sec_find_sub(buf, pos, en, "Secret<");
+    if sp < 0 { break; }
+    if sec_is_in_literal(buf, st, sp) != 0 { pos = sp + 7; continue; }
+    let mut k = sp;
+    while k > st && mem_get_u8(buf, k - 1) != ':' && mem_get_u8(buf, k - 1) != ',' && mem_get_u8(buf, k - 1) != '(' && mem_get_u8(buf, k - 1) != ';' {
+      k = k - 1;
+    }
+    if k > st && mem_get_u8(buf, k - 1) == ':' {
+      k = k - 1;
+      while k > st && (mem_get_u8(buf, k - 1) == ' ' || mem_get_u8(buf, k - 1) == '\t') { k = k - 1; }
+      let ne = k;
+      while k > st && sec_is_alnum(mem_get_u8(buf, k - 1)) != 0 { k = k - 1; }
+      let nl = ne - k;
+      if nl > 0 && nl < 60 {
+        let mut dup = 0;
+        let mut di = 0;
+        while di < cnt {
+          if mem_get_i64(lens_arr, di) == nl && sec_slice_eq(buf, k, nl, names_buf + di * 64) != 0 { dup = 1; break; }
+          di = di + 1;
+        }
+        if dup == 0 {
+          let dst = names_buf + cnt * 64;
+          let mut ci = 0;
+          while ci < nl { mem_set_u8(dst, ci, mem_get_u8(buf, k + ci)); ci = ci + 1; }
+          mem_set_u8(dst, nl, 0);
+          mem_set_i64(lens_arr, cnt, nl);
+          cnt = cnt + 1;
+        }
+      }
+    }
+    pos = sp + 7;
+  }
+  return cnt;
+}
+
+// 공백 포함 `arr[ k ]` 또는 `arr[k]` 인덱싱 패턴 감지
+fn sec_has_bracket_use(buf: i64, cs: i64, ce: i64, name: i64) -> i64 effects { mem } {
+  let nl = sec_cstr_len(name);
+  let mut pos = cs;
+  while pos < ce {
+    let hit = sec_find_kw(buf, pos, ce, name);
+    if hit < 0 { return 0; }
+    let mut b = hit - 1;
+    while b >= cs && (mem_get_u8(buf, b) == ' ' || mem_get_u8(buf, b) == '\t') { b = b - 1; }
+    if b >= cs && mem_get_u8(buf, b) == '[' { return 1; }
+    pos = hit + nl;
+  }
+  return 0;
 }
 
 pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> i64 effects { mem } {
   let is_rule_self = sec_find_sub_ci(path, 0, plen, "rules_lang.sn") >= 0
     || sec_find_sub_ci(path, 0, plen, "rules_web_ci.sn") >= 0;
   let qpair = mem_alloc(16);
-  let sec_param = mem_alloc(64);
-  let mut sec_plen = 0;
-  let mut fn_depth = 0;
+  let blk_box = mem_alloc(16);
+  mem_set_i64(blk_box, 0, 0);
+  let sec_names = mem_alloc(1024); // 16 * 64B
+  let sec_lens = mem_alloc(128);   // 16 * 8B
+  let mut sec_cnt = 0;
+  let mut brace_depth = 0;
+  let mut in_fn = 0;
+  let mut fn_base_depth = 0;
   let mut in_const_fn = 0;
   let mut in_eff_fn = 0;
   let mut eff_has_alloc = 0;
@@ -109,16 +201,24 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
     let ls = pos;
     let mut le = pos;
     while le < blen && mem_get_u8(buf, le) != '\n' { le = le + 1; }
-    let mut next_pos = le + 1;
+    let next_pos = le + 1;
     if le > ls && mem_get_u8(buf, le - 1) == '\r' { le = le - 1; }
 
+    let was_blk = mem_get_i64(blk_box, 0);
     let cs = sec_line_trim_start(buf, ls, le);
-    let ce = sec_line_code_end(buf, cs, le);
+    let ce = sec_line_code_end_blk(buf, cs, le, blk_box);
 
-    if ce > cs && is_rule_self == 0 {
-      // 함수 컨텍스트 시작 감지 (top-level depth == 0)
-      if fn_depth == 0 {
-        if sec_find_kw(buf, cs, ce, "const") >= 0 && sec_find_kw(buf, cs, ce, "fn") >= 0 {
+    if was_blk == 0 && ce > cs && is_rule_self == 0 {
+      // 함수/impl 메서드 컨텍스트 시작 감지 (impl 내부 depth > 0 메서드도 활성화, 문자열 리터럴 제외!)
+      let fn_kw_p = sec_find_kw(buf, cs, ce, "fn");
+      if in_fn == 0 && fn_kw_p >= 0 && sec_is_in_literal(buf, cs, fn_kw_p) == 0 && sec_find_sub(buf, fn_kw_p, ce, "(") >= 0 {
+        in_fn = 1;
+        fn_base_depth = brace_depth;
+        in_const_fn = 0;
+        in_eff_fn = 0;
+        eff_has_alloc = 0;
+        sec_cnt = 0;
+        if sec_find_kw(buf, cs, ce, "const") >= 0 {
           in_const_fn = 1;
           if sec_find_kw(buf, cs, ce, "io") >= 0
             || sec_find_kw(buf, cs, ce, "fs_read") >= 0
@@ -129,12 +229,16 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
             sec_add_finding(fc, 4, SEC_SEV_WARN, path, plen, cur_line, "const fn에 비순수 이펙트(io/fs/shell/ffi)가 선언되었습니다.");
           }
         }
-        if sec_find_kw(buf, cs, ce, "eff") >= 0 && sec_find_kw(buf, cs, ce, "fn") >= 0 {
+        if sec_find_kw(buf, cs, ce, "eff") >= 0 {
           in_eff_fn = 1;
           eff_has_alloc = 0;
         }
-        if sec_find_kw(buf, cs, ce, "fn") >= 0 {
-          sec_plen = sec_extract_secret_param(buf, cs, ce, sec_param);
+        sec_cnt = sec_collect_secret_names(buf, cs, ce, sec_names, sec_lens, sec_cnt);
+      } else if in_fn != 0 {
+        let let_kw_p = sec_find_kw(buf, cs, ce, "let");
+        if let_kw_p >= 0 && sec_is_in_literal(buf, cs, let_kw_p) == 0 && sec_find_sub(buf, let_kw_p, ce, "Secret<") >= 0 {
+          // 함수 본문 내 로컬 `let k: Secret<T> = ...` 추가 수집
+          sec_cnt = sec_collect_secret_names(buf, let_kw_p, ce, sec_names, sec_lens, sec_cnt);
         }
       }
 
@@ -148,9 +252,9 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
       if sec_find_sub(buf, cs, ce, "vm_heap_check(vm, a0,") >= 0 {
         vm_chk_a0_age = 16;
         vm_chk_a0_ln = cur_line;
-        // SN-SEC-002: 상한 가드 없이 a*4 또는 a*8 곱셈을 vm_heap_check에 직접 전달
-        if (sec_find_sub(buf, cs, ce, "* 4,") >= 0 || sec_find_sub(buf, cs, ce, "* 8,") >= 0) && vm_guard_age == 0 {
-          sec_add_finding(fc, 2, SEC_SEV_WARN, path, plen, cur_line, "vm_heap_check 길이 곱셈(*4/*8) 직전 상한 오버플로우 가드가 누락되었을 수 있습니다.");
+        // SN-SEC-002: 상한 가드 없이 *4/*8/*16 곱셈을 vm_heap_check에 직접 전달
+        if (sec_find_sub(buf, cs, ce, "* 4,") >= 0 || sec_find_sub(buf, cs, ce, "* 8,") >= 0 || sec_find_sub(buf, cs, ce, "* 16,") >= 0) && vm_guard_age == 0 {
+          sec_add_finding(fc, 2, SEC_SEV_WARN, path, plen, cur_line, "vm_heap_check 길이 곱셈(*4/*8/*16) 직전 상한 오버플로우 가드가 누락되었을 수 있습니다.");
         }
       } else if sec_find_sub(buf, cs, ce, "vm_heap_check_rw(vm, a0,") >= 0 {
         vm_chk_a0_age = 0;
@@ -158,6 +262,8 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
       if vm_chk_a0_age > 0 {
         if sec_find_sub(buf, cs, ce, "mem_set_u8(a0,") >= 0
           || sec_find_sub(buf, cs, ce, "mem_set_i64(a0,") >= 0
+          || sec_find_sub(buf, cs, ce, "mem_set_f32(a0,") >= 0
+          || sec_find_sub(buf, cs, ce, "mem_set_f64(a0,") >= 0
           || sec_find_sub(buf, cs, ce, "simd_biquad_stereo_dd128(a0,") >= 0
         {
           sec_add_finding(fc, 1, SEC_SEV_ERR, path, plen, vm_chk_a0_ln, "쓰기 대상 버퍼(a0)에 읽기 전용 vm_heap_check 대신 vm_heap_check_rw(..., 1, ...)가 필요합니다.");
@@ -185,7 +291,6 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
       if sec_find_sub(buf, cs, ce, "proc_run(") >= 0 {
         let prp = sec_find_sub(buf, cs, ce, "proc_run(");
         let arg_s = sec_line_trim_start(buf, prp + 9, ce);
-        // 자기 래퍼 정의(fn proc_run 또는 snc_vm.sn vm_exec_intrinsic) 제외, 리터럴이 아닌 동적 명령 인자 경고
         let is_self_vm = sec_find_sub_ci(path, 0, plen, "snc_vm.sn") >= 0
           || sec_find_sub_ci(path, 0, plen, "snc_cli.sn") >= 0
           || sec_find_sub_ci(path, 0, plen, "snc_pkg_lock.sn") >= 0
@@ -200,7 +305,7 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
         }
       }
 
-      // SN-SEC-004: const fn 본문 내 sys_time_ms / print_i64 / fs_* / proc_run / dll_* 사용
+      // SN-SEC-004: const fn 본문 내 비순수/비결정 내장 함수 사용
       if in_const_fn != 0 {
         if sec_find_sub(buf, cs, ce, "sys_time_ms(") >= 0
           || sec_find_sub(buf, cs, ce, "proc_run(") >= 0
@@ -213,7 +318,7 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
         }
       }
 
-      // SN-SEC-005: eff fn 내부 소유 할당(mem_alloc/region_enter/let own) 이후 perform 교차 생존
+      // SN-SEC-005: eff fn 내부 소유 할당 이후 perform 교차 생존
       if in_eff_fn != 0 {
         if sec_find_sub(buf, cs, ce, "mem_alloc(") >= 0
           || sec_find_sub(buf, cs, ce, "region_enter(") >= 0
@@ -226,26 +331,36 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
         }
       }
 
-      // SN-SEC-006: Secret<T> 파라미터 조건 분기(if/while) 또는 배열 인덱싱([k]) 부채널 패턴
-      if sec_plen > 0 && fn_depth > 0 {
-        if (sec_find_kw(buf, cs, ce, "if") >= 0 || sec_find_kw(buf, cs, ce, "while") >= 0)
-          && sec_find_kw(buf, cs, ce, sec_param) >= 0
-        {
-          sec_add_finding(fc, 6, SEC_SEV_ERR, path, plen, cur_line, "Secret<T> 비밀값이 분기 조건(if/while)에 사용되어 타이밍 부채널 위험이 있습니다.");
-        }
-        let sp_hit = sec_find_kw(buf, cs, ce, sec_param);
-        if sp_hit > cs && mem_get_u8(buf, sp_hit - 1) == '[' {
-          sec_add_finding(fc, 6, SEC_SEV_ERR, path, plen, cur_line, "Secret<T> 비밀값이 배열 인덱스로 사용되어 캐시 타이밍 부채널 위험이 있습니다.");
+      // SN-SEC-006: 다중 Secret<T> 파라미터·로컬 변수 조건 분기(if/while/match) 및 공백 포함 배열 인덱싱([ k ]) 탐지
+      if sec_cnt > 0 && in_fn != 0 {
+        let if_p = sec_find_kw(buf, cs, ce, "if");
+        let wh_p = sec_find_kw(buf, cs, ce, "while");
+        let ma_p = sec_find_kw(buf, cs, ce, "match");
+        let has_br = (if_p >= 0 && sec_is_in_literal(buf, cs, if_p) == 0)
+          || (wh_p >= 0 && sec_is_in_literal(buf, cs, wh_p) == 0)
+          || (ma_p >= 0 && sec_is_in_literal(buf, cs, ma_p) == 0);
+        let mut si = 0;
+        while si < sec_cnt {
+          let sname = sec_names + si * 64;
+          let sn_hit = sec_find_kw(buf, cs, ce, sname);
+          if has_br != 0 && sn_hit >= 0 && sec_is_in_literal(buf, cs, sn_hit) == 0 {
+            sec_add_finding(fc, 6, SEC_SEV_ERR, path, plen, cur_line, "Secret<T> 비밀값이 분기 조건(if/while/match)에 사용되어 타이밍 부채널 위험이 있습니다.");
+          }
+          if sec_has_bracket_use(buf, cs, ce, sname) != 0 {
+            sec_add_finding(fc, 6, SEC_SEV_ERR, path, plen, cur_line, "Secret<T> 비밀값이 배열 인덱스로 사용되어 캐시 타이밍 부채널 위험이 있습니다.");
+          }
+          si = si + 1;
         }
       }
 
-      fn_depth = fn_depth + sec_brace_delta(buf, cs, ce);
-      if fn_depth <= 0 {
-        fn_depth = 0;
+      brace_depth = brace_depth + sec_brace_delta(buf, cs, ce);
+      if brace_depth < 0 { brace_depth = 0; }
+      if in_fn != 0 && brace_depth <= fn_base_depth {
+        in_fn = 0;
         in_const_fn = 0;
         in_eff_fn = 0;
         eff_has_alloc = 0;
-        sec_plen = 0;
+        sec_cnt = 0;
       }
     }
 
@@ -254,6 +369,8 @@ pub fn sec_scan_sn_rules(fc: i64, path: i64, plen: i64, buf: i64, blen: i64) -> 
   }
 
   mem_free(qpair);
-  mem_free(sec_param);
+  mem_free(blk_box);
+  mem_free(sec_names);
+  mem_free(sec_lens);
   return 0;
 }

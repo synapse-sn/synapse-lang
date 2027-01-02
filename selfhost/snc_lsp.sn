@@ -222,7 +222,8 @@ pub fn lsp_word_at(doc: i64, dlen: i64, target_line: i64, target_ch: i64, out_w:
 }
 
 // 메모리 버퍼 소스를 검사(구문+보안+소유권+계약+타입/효과)하고 진단 에러코드(0=정상) 갱신
-pub fn lsp_analyze_buf(c: i64, doc: i64, dlen: i64) -> i64 effects { io, mem } {
+pub fn lsp_analyze_buf(c: i64, doc: i64, dlen: i64, strict_mode: i64) -> i64 effects { io, fs_read, mem } {
+  ctx_reset(c);
   let s = cget(c, 0);
   let mut i = 0;
   while i < dlen && i < 1040000 {
@@ -230,15 +231,15 @@ pub fn lsp_analyze_buf(c: i64, doc: i64, dlen: i64) -> i64 effects { io, mem } {
     i = i + 1;
   }
   cset(c, 1, i);
-  cset(c, 6, 0); cset(c, 7, 0); cset(c, 9, 0); cset(c, 11, 0);
-  cset(c, 15, 0); cset(c, 19, 0); cset(c, 23, 0); cset(c, 30, 0);
-  cset(c, 37, -1); cset(c, 56, host_default_target()); cset(c, 97, 0); cset(c, 101, 0);
-  cset(c, 106, 0); cset(c, 110, 0); cset(c, 116, 0); cset(c, 125, 0);
-  cset(c, 129, 0); cset(c, 142, 0); cset(c, 147, 0); cset(c, 150, 0); cset(c, 157, 0);
+  cset(c, 56, host_default_target());
+  load_uses(c, "");
+  if cget(c, 30) != 0 { return cget(c, 30); }
   if tokenize(c) != 0 { return 5; }
   let sec_rc = verify_tokens_security(c);
   if sec_rc != 0 { cset(c, 30, sec_rc); return sec_rc; }
-  let smt_rc = smt_verify_contracts_strict(c, 0, 1);
+  let mut smt_flag = -1;
+  if strict_mode != 0 { smt_flag = 1; }
+  let smt_rc = smt_verify_contracts_strict(c, 0, smt_flag);
   if smt_rc != 0 { cset(c, 30, smt_rc); return smt_rc; }
   let own_rc = own_check_tokens(c, 0, 2);
   if own_rc != 0 { cset(c, 30, own_rc); return own_rc; }
@@ -360,39 +361,154 @@ pub fn lsp_append_prefix(out: i64, id_buf: i64) -> i64 effects { mem } {
   return p;
 }
 
-// 다중 문서 저장소 (최대 16개 열린 문서): uri_tbl[16], buf_tbl[16], len_tbl[16]
-pub fn lsp_store_find(uri_tbl: i64, dcnt: i64, uri: i64) -> i64 effects { mem } {
+// 다중 문서 동적 + LRU 저장소: st[7] = [cnt, cap, uri_tbl, buf_tbl, len_tbl, stamp_tbl, tick]
+pub fn lsp_store_new() -> i64 effects { mem } {
+  let cap = 64;
+  let st = mem_alloc(56);
+  let ut = mem_alloc(cap * 8);
+  let bt = mem_alloc(cap * 8);
+  let lt = mem_alloc(cap * 8);
+  let tt = mem_alloc(cap * 8);
+  let mut i = 0;
+  while i < cap {
+    mem_set_i64(ut, i, 0); mem_set_i64(bt, i, 0); mem_set_i64(lt, i, 0); mem_set_i64(tt, i, 0);
+    i = i + 1;
+  }
+  mem_set_i64(st, 0, 0);
+  mem_set_i64(st, 1, cap);
+  mem_set_i64(st, 2, ut);
+  mem_set_i64(st, 3, bt);
+  mem_set_i64(st, 4, lt);
+  mem_set_i64(st, 5, tt);
+  mem_set_i64(st, 6, 1);
+  return st;
+}
+
+pub fn lsp_store_free(st: i64) -> i64 effects { mem } {
+  if st == 0 { return 0; }
+  let dcnt = mem_get_i64(st, 0);
+  let ut = mem_get_i64(st, 2);
+  let bt = mem_get_i64(st, 3);
+  let mut i = 0;
+  while i < dcnt {
+    if mem_get_i64(ut, i) != 0 { mem_free(mem_get_i64(ut, i)); }
+    if mem_get_i64(bt, i) != 0 { mem_free(mem_get_i64(bt, i)); }
+    i = i + 1;
+  }
+  mem_free(ut); mem_free(bt); mem_free(mem_get_i64(st, 4)); mem_free(mem_get_i64(st, 5)); mem_free(st);
+  return 0;
+}
+
+pub fn lsp_store_find(st: i64, uri: i64) -> i64 effects { mem } {
+  let dcnt = mem_get_i64(st, 0);
+  let uri_tbl = mem_get_i64(st, 2);
+  let stamp_tbl = mem_get_i64(st, 5);
   let ul = cstr_len(uri);
   let mut i = 0;
   while i < dcnt {
     let u = mem_get_i64(uri_tbl, i);
-    if u != 0 && cstr_len(u) == ul {
+    if u != 0 && mem_get_u8(u, 0) != 0 && cstr_len(u) == ul {
       let mut ok = 1;
       let mut j = 0;
       while j < ul {
         if mem_get_u8(u, j) != mem_get_u8(uri, j) { ok = 0; break; }
         j = j + 1;
       }
-      if ok != 0 { return i; }
+      if ok != 0 {
+        let tk = mem_get_i64(st, 6) + 1;
+        mem_set_i64(st, 6, tk);
+        mem_set_i64(stamp_tbl, i, tk);
+        return i;
+      }
     }
     i = i + 1;
   }
   return -1;
 }
 
-pub fn lsp_store_put(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, uri: i64, text: i64, tlen: i64) -> i64 effects { mem } {
-  let dcnt = mem_get_i64(cnt_box, 0);
-  let mut idx = lsp_store_find(uri_tbl, dcnt, uri);
-  if idx < 0 {
-    if dcnt < 64 {
-      idx = dcnt;
-      mem_set_i64(cnt_box, 0, dcnt + 1);
-    } else {
-      idx = 0;
-    }
-    if mem_get_i64(uri_tbl, idx) == 0 { mem_set_i64(uri_tbl, idx, mem_alloc(1024)); }
-    if mem_get_i64(buf_tbl, idx) == 0 { mem_set_i64(buf_tbl, idx, mem_alloc(1048576)); }
+fn lsp_store_grow(st: i64) -> i64 effects { mem } {
+  let old_cap = mem_get_i64(st, 1);
+  if old_cap >= 4096 { return 0; }
+  let new_cap = old_cap * 2;
+  let nut = mem_alloc(new_cap * 8);
+  let nbt = mem_alloc(new_cap * 8);
+  let nlt = mem_alloc(new_cap * 8);
+  let ntt = mem_alloc(new_cap * 8);
+  if nut == 0 || nbt == 0 || nlt == 0 || ntt == 0 {
+    if nut != 0 { mem_free(nut); }
+    if nbt != 0 { mem_free(nbt); }
+    if nlt != 0 { mem_free(nlt); }
+    if ntt != 0 { mem_free(ntt); }
+    return 0;
   }
+  let out_u = mem_get_i64(st, 2);
+  let out_b = mem_get_i64(st, 3);
+  let out_l = mem_get_i64(st, 4);
+  let out_t = mem_get_i64(st, 5);
+  let mut i = 0;
+  while i < old_cap {
+    mem_set_i64(nut, i, mem_get_i64(out_u, i));
+    mem_set_i64(nbt, i, mem_get_i64(out_b, i));
+    mem_set_i64(nlt, i, mem_get_i64(out_l, i));
+    mem_set_i64(ntt, i, mem_get_i64(out_t, i));
+    i = i + 1;
+  }
+  while i < new_cap {
+    mem_set_i64(nut, i, 0); mem_set_i64(nbt, i, 0); mem_set_i64(nlt, i, 0); mem_set_i64(ntt, i, 0);
+    i = i + 1;
+  }
+  mem_free(out_u); mem_free(out_b); mem_free(out_l); mem_free(out_t);
+  mem_set_i64(st, 1, new_cap);
+  mem_set_i64(st, 2, nut);
+  mem_set_i64(st, 3, nbt);
+  mem_set_i64(st, 4, nlt);
+  mem_set_i64(st, 5, ntt);
+  return 1;
+}
+
+pub fn lsp_store_put(st: i64, uri: i64, text: i64, tlen: i64) -> i64 effects { mem } {
+  let mut idx = lsp_store_find(st, uri);
+  if idx < 0 {
+    let dcnt = mem_get_i64(st, 0);
+    let uri_tbl0 = mem_get_i64(st, 2);
+    // 1) 닫힌 빈 슬롯 우선 재사용
+    let mut fi = 0;
+    while fi < dcnt {
+      let u0 = mem_get_i64(uri_tbl0, fi);
+      if u0 != 0 && mem_get_u8(u0, 0) == 0 { idx = fi; break; }
+      fi = fi + 1;
+    }
+    // 2) 여유 공간 사용 또는 동적 확장
+    if idx < 0 {
+      if dcnt >= mem_get_i64(st, 1) {
+        lsp_store_grow(st);
+      }
+      if dcnt < mem_get_i64(st, 1) {
+        idx = dcnt;
+        mem_set_i64(st, 0, dcnt + 1);
+      } else {
+        // 3) 최대 용량/OOM 시 LRU(가장 오래된 stamp) 슬롯 축출
+        let stamp_tbl0 = mem_get_i64(st, 5);
+        let mut best_i = 0;
+        let mut best_t = mem_get_i64(stamp_tbl0, 0);
+        let mut li = 1;
+        while li < dcnt {
+          let tv = mem_get_i64(stamp_tbl0, li);
+          if tv < best_t { best_t = tv; best_i = li; }
+          li = li + 1;
+        }
+        idx = best_i;
+      }
+    }
+    let uri_tbl1 = mem_get_i64(st, 2);
+    let buf_tbl1 = mem_get_i64(st, 3);
+    if mem_get_i64(uri_tbl1, idx) == 0 { mem_set_i64(uri_tbl1, idx, mem_alloc(1024)); }
+    if mem_get_i64(buf_tbl1, idx) == 0 { mem_set_i64(buf_tbl1, idx, mem_alloc(1048576)); }
+  }
+  let uri_tbl = mem_get_i64(st, 2);
+  let buf_tbl = mem_get_i64(st, 3);
+  let len_tbl = mem_get_i64(st, 4);
+  let stamp_tbl = mem_get_i64(st, 5);
   let up = mem_get_i64(uri_tbl, idx);
   let ul = cstr_len(uri);
   b_append_slice(up, 0, uri, 0, ul);
@@ -404,11 +520,14 @@ pub fn lsp_store_put(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, uri
   while i < cl { mem_set_u8(bp, i, mem_get_u8(text, i)); i = i + 1; }
   mem_set_u8(bp, cl, 0);
   mem_set_i64(len_tbl, idx, cl);
+  let tk = mem_get_i64(st, 6) + 1;
+  mem_set_i64(st, 6, tk);
+  mem_set_i64(stamp_tbl, idx, tk);
   return idx;
 }
 
-// file:// URI를 로컬 경로로 변환 후 use 모듈 병합 분석 (실패 시 단일 버퍼 분석으로 자동 폴백)
-pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects { io, fs_read, mem } {
+// file:// URI를 로컬 경로로 변환 후 load_uses + v9 전처리기 일괄 적용 (기본 non-strict, 설정 시 --strict)
+pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64, strict_mode: i64) -> i64 effects { io, fs_read, mem } {
   ctx_reset(c);
   let s = cget(c, 0);
   let mut i = 0;
@@ -417,10 +536,12 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
     i = i + 1;
   }
   cset(c, 1, i);
-  // file:///C:/... 또는 file:///c%3A/... 형태 퍼센트 디코딩 후 load_uses로 형제/std 모듈도 함께 해석
+  cset(c, 56, host_default_target());
+  // file:///C:/... 또는 file:///c%3A/... 형태 퍼센트 디코딩 후 load_uses + v9 전처리기 실행
+  let fpath = mem_alloc(1024);
+  mem_set_u8(fpath, 0, 0);
   let ulen = cstr_len(uri);
   if ulen > 8 && mem_get_u8(uri, 0) == 'f' && mem_get_u8(uri, 4) == ':' && mem_get_u8(uri, 5) == '/' && mem_get_u8(uri, 6) == '/' {
-    let fpath = mem_alloc(1024);
     let mut ps = 7;
     if ulen > 10 && mem_get_u8(uri, 7) == '/' && (mem_get_u8(uri, 9) == ':' || (ulen > 12 && mem_get_u8(uri, 9) == '%' && mem_get_u8(uri, 10) == '3' && (mem_get_u8(uri, 11) == 'A' || mem_get_u8(uri, 11) == 'a'))) { ps = 8; }
     let mut fp = 0;
@@ -446,15 +567,17 @@ pub fn lsp_analyze_uri_doc(c: i64, uri: i64, doc: i64, dlen: i64) -> i64 effects
       fp = fp + 1; ps = ps + 1;
     }
     mem_set_u8(fpath, fp, 0);
-    cset(c, 56, host_default_target());
-    load_uses(c, fpath);
-    mem_free(fpath);
   }
+  load_uses(c, fpath);
+  mem_free(fpath);
+  if cget(c, 30) != 0 { return cget(c, 30); }
   cset(c, 56, host_default_target());
   if tokenize(c) != 0 { return 5; }
   let sec_rc = verify_tokens_security(c);
   if sec_rc != 0 { cset(c, 30, sec_rc); return sec_rc; }
-  let smt_rc = smt_verify_contracts_strict(c, 0, 1);
+  let mut smt_flag = -1;
+  if strict_mode != 0 { smt_flag = 1; }
+  let smt_rc = smt_verify_contracts_strict(c, 0, smt_flag);
   if smt_rc != 0 { cset(c, 30, smt_rc); return smt_rc; }
   if own_check_tokens(c, 0, 0) != 0 {
     if cget(c, 30) == 0 { cset(c, 30, 48); }
@@ -631,7 +754,7 @@ fn lsp_uri_to_path(uri: i64, fpath: i64) -> i64 effects { mem } {
 }
 
 // 열린 문서의 로컬 `use <mod>;` 형제 파일들을 워크스페이스 스토어에 자동 색인 (cross-file references/rename 지원)
-fn lsp_index_local_uses(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, doc_uri: i64, doc: i64, dlen: i64) -> i64 effects { fs_read, mem } {
+fn lsp_index_local_uses(st: i64, doc_uri: i64, doc: i64, dlen: i64) -> i64 effects { fs_read, mem } {
   let fpath = mem_alloc(1024);
   let fl = lsp_uri_to_path(doc_uri, fpath);
   if fl <= 0 { mem_free(fpath); return 0; }
@@ -643,7 +766,8 @@ fn lsp_index_local_uses(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, 
   let sib_uri = mem_alloc(1024);
   let sib_buf = mem_alloc(262144);
   let mut i = 0;
-  while i + 5 < dlen && mem_get_i64(cnt_box, 0) < 60 {
+  let mut indexed = 0;
+  while i + 5 < dlen && indexed < 64 {
     let ls = i;
     while i < dlen && mem_get_u8(doc, i) != '\n' { i = i + 1; }
     let le = i;
@@ -675,10 +799,11 @@ fn lsp_index_local_uses(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, 
           ui = ui + 1;
         }
         mem_set_u8(sib_uri, up, 0);
-        if lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), sib_uri) < 0 {
+        if lsp_store_find(st, sib_uri) < 0 {
           let sn = fs_read_bytes(sib_path, sib_buf, 260000);
           if sn > 0 {
-            lsp_store_put(uri_tbl, buf_tbl, len_tbl, cnt_box, sib_uri, sib_buf, sn);
+            lsp_store_put(st, sib_uri, sib_buf, sn);
+            indexed = indexed + 1;
           }
         }
       }
@@ -686,6 +811,39 @@ fn lsp_index_local_uses(uri_tbl: i64, buf_tbl: i64, len_tbl: i64, cnt_box: i64, 
   }
   mem_free(fpath); mem_free(sib_path); mem_free(sib_uri); mem_free(sib_buf);
   return 0;
+}
+
+// references/rename용 주석(//, /* */)·문자열("...")·문자('c') 스킵 헬퍼 (스킵 시 새 인덱스, 아니면 -1)
+fn lsp_skip_noncode(db: i64, si: i64, dl: i64) -> i64 effects { mem } {
+  let ch = mem_get_u8(db, si);
+  if ch == '/' && si + 1 < dl && mem_get_u8(db, si + 1) == '/' {
+    let mut k = si + 2;
+    while k < dl && mem_get_u8(db, k) != '\n' { k = k + 1; }
+    return k;
+  }
+  if ch == '/' && si + 1 < dl && mem_get_u8(db, si + 1) == '*' {
+    let mut k = si + 2;
+    while k + 1 < dl {
+      if mem_get_u8(db, k) == '*' && mem_get_u8(db, k + 1) == '/' { return k + 2; }
+      k = k + 1;
+    }
+    return dl;
+  }
+  if ch == '"' {
+    let mut k = si + 1;
+    while k < dl {
+      let sc = mem_get_u8(db, k);
+      if sc == '\\' { k = k + 2; continue; }
+      if sc == '"' { return k + 1; }
+      k = k + 1;
+    }
+    return dl;
+  }
+  if ch == '\'' {
+    if si + 3 < dl && mem_get_u8(db, si + 1) == '\\' && mem_get_u8(db, si + 3) == '\'' { return si + 4; }
+    if si + 2 < dl && mem_get_u8(db, si + 1) != '\'' && mem_get_u8(db, si + 2) == '\'' { return si + 3; }
+  }
+  return -1;
 }
 
 fn lsp_builtin_sig(word: i64, wl: i64) -> i64 effects { mem } {
@@ -954,17 +1112,23 @@ fn lsp_append_import_fix(out: i64, p0: i64, uri: i64, mod_name: i64, comma: i64)
 }
 
 pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
+  let mut strict_mode = 0;
+  let arg_b = mem_alloc(256);
+  let mut aidx = 2;
+  while aidx < 10 {
+    let al = cli_arg_copy(aidx, arg_b, 240);
+    if al <= 0 { break; }
+    if eq_cstr(arg_b, 0, al, "--strict") { strict_mode = 1; }
+    aidx = aidx + 1;
+  }
+  mem_free(arg_b);
+
   let body = mem_alloc(1048576);
   let doc = mem_alloc(1048576);
   let mut dlen = 0;
   let doc_uri = mem_alloc(1024);
-  let uri_tbl = mem_alloc(512);
-  let buf_tbl = mem_alloc(512);
-  let len_tbl = mem_alloc(512);
-  let mut z_i = 0;
-  while z_i < 64 { mem_set_i64(uri_tbl, z_i, 0); mem_set_i64(buf_tbl, z_i, 0); mem_set_i64(len_tbl, z_i, 0); z_i = z_i + 1; }
-  let cnt_box = mem_alloc(8);
-  mem_set_i64(cnt_box, 0, 0);
+  mem_set_u8(doc_uri, 0, 0);
+  let st = lsp_store_new();
   let c = ctx_new();
   let mut shut = 0;
 
@@ -1003,11 +1167,20 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
       let il = lsp_extract_id(body, blen, id_buf);
 
       if ml == 10 && mem_get_u8(method, 0) == 'i' && mem_get_u8(method, 9) == 'e' {
-        // initialize (LSP 3.0 Full Capabilities: SignatureHelp + SemanticTokens + Workspace Rename/Refs + QuickFix)
+        // initialize (initializationOptions.strict 확인 + LSP 3.0 Full Capabilities)
+        if lsp_doc_contains(body, blen, "\"strict\":true") != 0 || lsp_doc_contains(body, blen, "\"strict\": true") != 0 {
+          strict_mode = 1;
+        }
         if il > 0 {
           let mut p = lsp_append_prefix(out, id_buf);
-          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]},\"full\":true},\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"9.0.1\"}}}");
+          p = b_append_cstr(out, p, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"renameProvider\":true,\"codeActionProvider\":true,\"inlayHintProvider\":true,\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"keyword\",\"type\",\"function\",\"variable\",\"number\",\"string\",\"comment\",\"operator\",\"macro\"],\"tokenModifiers\":[\"declaration\",\"readonly\"]},\"full\":true},\"completionProvider\":{}},\"serverInfo\":{\"name\":\"snc-lsp-self\",\"version\":\"9.1.0\"}}}");
           lsp_send_frame(out, p);
+        }
+      } else if eq_cstr(method, 0, ml, "workspace/didChangeConfiguration") {
+        if lsp_doc_contains(body, blen, "\"strict\":true") != 0 || lsp_doc_contains(body, blen, "\"strict\": true") != 0 {
+          strict_mode = 1;
+        } else if lsp_doc_contains(body, blen, "\"strict\":false") != 0 || lsp_doc_contains(body, blen, "\"strict\": false") != 0 {
+          strict_mode = 0;
         }
       } else if ml == 8 && mem_get_u8(method, 0) == 's' && mem_get_u8(method, 7) == 'n' {
         // shutdown
@@ -1018,16 +1191,9 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           lsp_send_frame(out, p);
         }
       } else if eq_cstr(method, 0, ml, "exit") {
-        let mut fi_e = 0;
-        let dcnt_e = mem_get_i64(cnt_box, 0);
-        while fi_e < dcnt_e {
-          if mem_get_i64(uri_tbl, fi_e) != 0 { mem_free(mem_get_i64(uri_tbl, fi_e)); }
-          if mem_get_i64(buf_tbl, fi_e) != 0 { mem_free(mem_get_i64(buf_tbl, fi_e)); }
-          fi_e = fi_e + 1;
-        }
+        lsp_store_free(st);
         ctx_free(c);
         mem_free(body); mem_free(doc); mem_free(doc_uri);
-        mem_free(uri_tbl); mem_free(buf_tbl); mem_free(len_tbl); mem_free(cnt_box);
         mem_free(k_method); mem_free(k_uri); mem_free(k_text); mem_free(k_line); mem_free(k_char);
         mem_free(k_new_name); mem_free(new_name);
         mem_free(method); mem_free(id_buf); mem_free(out); mem_free(word); mem_free(col_box);
@@ -1039,9 +1205,9 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         let nl = lsp_extract_str(body, blen, k_text, 4, doc, 1040000);
         if nl >= 0 {
           dlen = nl;
-          lsp_store_put(uri_tbl, buf_tbl, len_tbl, cnt_box, doc_uri, doc, dlen);
-          lsp_index_local_uses(uri_tbl, buf_tbl, len_tbl, cnt_box, doc_uri, doc, dlen);
-          let rc = lsp_analyze_uri_doc(c, doc_uri, doc, dlen);
+          lsp_store_put(st, doc_uri, doc, dlen);
+          lsp_index_local_uses(st, doc_uri, doc, dlen);
+          let rc = lsp_analyze_uri_doc(c, doc_uri, doc, dlen, strict_mode);
           lsp_send_diagnostics_ctx(c, doc_uri, rc);
         }
       } else if ml == 22 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 16) == 'C' {
@@ -1050,8 +1216,8 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         let nl = lsp_extract_str(body, blen, k_text, 4, doc, 1040000);
         if nl >= 0 {
           dlen = nl;
-          lsp_store_put(uri_tbl, buf_tbl, len_tbl, cnt_box, doc_uri, doc, dlen);
-          let rc = lsp_analyze_uri_doc(c, doc_uri, doc, dlen);
+          lsp_store_put(st, doc_uri, doc, dlen);
+          let rc = lsp_analyze_uri_doc(c, doc_uri, doc, dlen, strict_mode);
           lsp_send_diagnostics_ctx(c, doc_uri, rc);
         }
       } else if ml == 27 && mem_get_u8(method, 13) == 'd' && mem_get_u8(method, 14) == 'o' {
@@ -1059,11 +1225,11 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         if il > 0 {
           let req_uri = mem_alloc(1024);
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            let sidx = lsp_store_find(st, req_uri);
             if sidx >= 0 {
-              let sb = mem_get_i64(buf_tbl, sidx);
-              let sl = mem_get_i64(len_tbl, sidx);
-              lsp_analyze_uri_doc(c, req_uri, sb, sl);
+              let sb = mem_get_i64(mem_get_i64(st, 3), sidx);
+              let sl = mem_get_i64(mem_get_i64(st, 4), sidx);
+              lsp_analyze_uri_doc(c, req_uri, sb, sl, strict_mode);
               lsp_emit_doc_symbols(c, out, id_buf, sl);
             } else {
               lsp_emit_doc_symbols(c, out, id_buf, dlen);
@@ -1077,20 +1243,20 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         // textDocument/didClose: 닫힌 URI 슬롯만 정리하고 다른 열린 문서 보존
         let cls_uri = mem_alloc(1024);
         lsp_extract_str(body, blen, k_uri, 3, cls_uri, 1000);
-        let cidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), cls_uri);
+        let cidx = lsp_store_find(st, cls_uri);
         if cidx >= 0 {
-          mem_set_i64(len_tbl, cidx, 0);
-          mem_set_u8(mem_get_i64(uri_tbl, cidx), 0, 0);
+          mem_set_i64(mem_get_i64(st, 4), cidx, 0);
+          mem_set_u8(mem_get_i64(mem_get_i64(st, 2), cidx), 0, 0);
         }
-        if cstr_len(cls_uri) == cstr_len(doc_uri) && eq_slice(cls_uri, 0, cstr_len(cls_uri), 0, cstr_len(doc_uri)) != 0 {
+        let ul_c = cstr_len(cls_uri);
+        if ul_c == cstr_len(doc_uri) {
           let mut same_u = 1;
           let mut ui = 0;
-          let ul = cstr_len(cls_uri);
-          while ui < ul {
+          while ui < ul_c {
             if mem_get_u8(cls_uri, ui) != mem_get_u8(doc_uri, ui) { same_u = 0; break; }
             ui = ui + 1;
           }
-          if same_u != 0 { dlen = 0; }
+          if same_u != 0 { dlen = 0; mem_set_u8(doc_uri, 0, 0); }
         }
         lsp_send_diagnostics_ctx(c, cls_uri, 0);
         mem_free(cls_uri);
@@ -1101,11 +1267,11 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let mut q_doc = doc;
           let mut q_len = dlen;
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            let sidx = lsp_store_find(st, req_uri);
             if sidx >= 0 {
-              q_doc = mem_get_i64(buf_tbl, sidx);
-              q_len = mem_get_i64(len_tbl, sidx);
-              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len);
+              q_doc = mem_get_i64(mem_get_i64(st, 3), sidx);
+              q_len = mem_get_i64(mem_get_i64(st, 4), sidx);
+              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len, strict_mode);
             }
           }
           let ln = lsp_extract_int(body, blen, k_line, 4);
@@ -1116,16 +1282,6 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let fi = lsp_find_fn_idx(c, word, wl);
           if wl > 0 && fi >= 0 {
             p = b_append_cstr(out, p, "{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn ");
-
-
-
-
-
-
-
-
-
-
             p = b_append_slice(out, p, word, 0, wl);
             p = e_su(out, p, "(arity=", mem_get_i64(cget(c, 57), fi));
             p = b_append_cstr(out, p, ")\"}}}");
@@ -1142,12 +1298,12 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let mut q_len = dlen;
           let mut q_uri = doc_uri;
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            let sidx = lsp_store_find(st, req_uri);
             if sidx >= 0 {
-              q_doc = mem_get_i64(buf_tbl, sidx);
-              q_len = mem_get_i64(len_tbl, sidx);
+              q_doc = mem_get_i64(mem_get_i64(st, 3), sidx);
+              q_len = mem_get_i64(mem_get_i64(st, 4), sidx);
               q_uri = req_uri;
-              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len);
+              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len, strict_mode);
             }
           }
           let ln = lsp_extract_int(body, blen, k_line, 4);
@@ -1206,20 +1362,14 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
         if il > 0 {
           let req_uri = mem_alloc(1024);
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            let sidx = lsp_store_find(st, req_uri);
             if sidx >= 0 {
-              lsp_analyze_uri_doc(c, req_uri, mem_get_i64(buf_tbl, sidx), mem_get_i64(len_tbl, sidx));
+              lsp_analyze_uri_doc(c, req_uri, mem_get_i64(mem_get_i64(st, 3), sidx), mem_get_i64(mem_get_i64(st, 4), sidx), strict_mode);
             }
           }
           mem_free(req_uri);
           let mut p = lsp_append_prefix(out, id_buf);
           p = b_append_cstr(out, p, "{\"isIncomplete\":false,\"items\":[");
-
-
-
-
-
-
           // 대표 내장 심볼 + 키워드 + 문서 내 구조체·함수
           p = b_append_cstr(out, p, "{\"label\":\"f64_sqrt\",\"kind\":3},{\"label\":\"print_i64\",\"kind\":3},{\"label\":\"mem_alloc\",\"kind\":3},{\"label\":\"mem_free\",\"kind\":3},{\"label\":\"clamp\",\"kind\":3},{\"label\":\"Tainted\",\"kind\":7},{\"label\":\"Secret\",\"kind\":7},{\"label\":\"Trusted\",\"kind\":7},{\"label\":\"region\",\"kind\":14},{\"label\":\"effects\",\"kind\":14},{\"label\":\"requires\",\"kind\":14},{\"label\":\"ensures\",\"kind\":14}");
           let st_cnt = cget(c, 97);
@@ -1245,7 +1395,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           lsp_send_frame(out, p);
         }
       } else if ml == 23 && mem_get_u8(method, 13) == 'r' && mem_get_u8(method, 14) == 'e' {
-        // LSP 3.0: textDocument/references (열린 모든 워크스페이스 문서 크로스-파일 심볼 참조 전수 수집!)
+        // LSP 3.0: textDocument/references (열린 모든 워크스페이스 문서 크로스-파일 심볼 참조 전수 수집, 주석/문자열 스킵!)
         if il > 0 {
           let ln = lsp_extract_int(body, blen, k_line, 4);
           let ch = lsp_extract_int(body, blen, k_char, 9);
@@ -1253,8 +1403,8 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let req_uri = mem_alloc(1024);
           let rl_u = lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000);
           if rl_u > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
-            if sidx >= 0 { q_doc = mem_get_i64(buf_tbl, sidx); q_len = mem_get_i64(len_tbl, sidx); }
+            let sidx = lsp_store_find(st, req_uri);
+            if sidx >= 0 { q_doc = mem_get_i64(mem_get_i64(st, 3), sidx); q_len = mem_get_i64(mem_get_i64(st, 4), sidx); }
           }
           mem_free(req_uri);
           let wl = lsp_word_at(q_doc, q_len, ln, ch, word);
@@ -1262,15 +1412,20 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           p = b_ch(out, p, '[');
           let mut rcnt = 0;
           if wl > 0 {
-            let dcnt = mem_get_i64(cnt_box, 0);
+            let dcnt = mem_get_i64(st, 0);
+            let uri_tbl_r = mem_get_i64(st, 2);
+            let buf_tbl_r = mem_get_i64(st, 3);
+            let len_tbl_r = mem_get_i64(st, 4);
             let mut di = 0;
             while di < dcnt && rcnt < 128 && p + 256 < 130000 {
-              let du = mem_get_i64(uri_tbl, di);
-              let db = mem_get_i64(buf_tbl, di);
-              let dl = mem_get_i64(len_tbl, di);
+              let du = mem_get_i64(uri_tbl_r, di);
+              let db = mem_get_i64(buf_tbl_r, di);
+              let dl = mem_get_i64(len_tbl_r, di);
               if du != 0 && mem_get_u8(du, 0) != 0 && dl > 0 {
                 let mut si = 0;
                 while si + wl <= dl && rcnt < 128 && p + 256 < 130000 {
+                  let sk = lsp_skip_noncode(db, si, dl);
+                  if sk >= 0 { si = sk; continue; }
                   let mut eq = 1;
                   let mut k = 0;
                   while k < wl && eq != 0 {
@@ -1304,7 +1459,7 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           lsp_send_frame(out, p);
         }
       } else if ml == 19 && mem_get_u8(method, 13) == 'r' && mem_get_u8(method, 14) == 'e' {
-        // LSP 3.0: textDocument/rename (열린 모든 워크스페이스 문서 크로스-파일 WorkspaceEdit.changes 생성!)
+        // LSP 3.0: textDocument/rename (열린 모든 워크스페이스 문서 크로스-파일 WorkspaceEdit.changes 생성, 주석/문자열 스킵!)
         if il > 0 {
           let ln = lsp_extract_int(body, blen, k_line, 4);
           let ch = lsp_extract_int(body, blen, k_char, 9);
@@ -1312,8 +1467,8 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let req_uri = mem_alloc(1024);
           let rl_u = lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000);
           if rl_u > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
-            if sidx >= 0 { q_doc = mem_get_i64(buf_tbl, sidx); q_len = mem_get_i64(len_tbl, sidx); }
+            let sidx = lsp_store_find(st, req_uri);
+            if sidx >= 0 { q_doc = mem_get_i64(mem_get_i64(st, 3), sidx); q_len = mem_get_i64(mem_get_i64(st, 4), sidx); }
           }
           mem_free(req_uri);
           let wl = lsp_word_at(q_doc, q_len, ln, ch, word);
@@ -1321,17 +1476,22 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let mut p = lsp_append_prefix(out, id_buf);
           p = b_append_cstr(out, p, "{\"changes\":{");
           if wl > 0 && nnl > 0 {
-            let dcnt = mem_get_i64(cnt_box, 0);
+            let dcnt = mem_get_i64(st, 0);
+            let uri_tbl_n = mem_get_i64(st, 2);
+            let buf_tbl_n = mem_get_i64(st, 3);
+            let len_tbl_n = mem_get_i64(st, 4);
             let mut file_emitted = 0;
             let mut di = 0;
             while di < dcnt && p + 512 < 130000 {
-              let du = mem_get_i64(uri_tbl, di);
-              let db = mem_get_i64(buf_tbl, di);
-              let dl = mem_get_i64(len_tbl, di);
+              let du = mem_get_i64(uri_tbl_n, di);
+              let db = mem_get_i64(buf_tbl_n, di);
+              let dl = mem_get_i64(len_tbl_n, di);
               if du != 0 && mem_get_u8(du, 0) != 0 && dl > 0 {
                 let mut rcnt = 0;
                 let mut si = 0;
                 while si + wl <= dl && rcnt < 128 && p + 320 < 130000 {
+                  let sk = lsp_skip_noncode(db, si, dl);
+                  if sk >= 0 { si = sk; continue; }
                   let mut eq = 1;
                   let mut k = 0;
                   while k < wl && eq != 0 {
@@ -1378,10 +1538,10 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let req_uri = mem_alloc(1024);
           let mut q_doc = doc; let mut q_len = dlen;
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            let sidx = lsp_store_find(st, req_uri);
             if sidx >= 0 {
-              q_doc = mem_get_i64(buf_tbl, sidx); q_len = mem_get_i64(len_tbl, sidx);
-              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len);
+              q_doc = mem_get_i64(mem_get_i64(st, 3), sidx); q_len = mem_get_i64(mem_get_i64(st, 4), sidx);
+              lsp_analyze_uri_doc(c, req_uri, q_doc, q_len, strict_mode);
             }
           }
           let ln = lsp_extract_int(body, blen, k_line, 4);
@@ -1394,8 +1554,8 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let req_uri = mem_alloc(1024);
           let mut q_doc = doc; let mut q_len = dlen;
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
-            if sidx >= 0 { q_doc = mem_get_i64(buf_tbl, sidx); q_len = mem_get_i64(len_tbl, sidx); }
+            let sidx = lsp_store_find(st, req_uri);
+            if sidx >= 0 { q_doc = mem_get_i64(mem_get_i64(st, 3), sidx); q_len = mem_get_i64(mem_get_i64(st, 4), sidx); }
           }
           mem_free(req_uri);
           lsp_emit_semantic_tokens(out, id_buf, q_doc, q_len);
@@ -1407,8 +1567,8 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let mut q_doc = doc; let mut q_len = dlen; let mut q_uri = doc_uri;
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
             q_uri = req_uri;
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
-            if sidx >= 0 { q_doc = mem_get_i64(buf_tbl, sidx); q_len = mem_get_i64(len_tbl, sidx); }
+            let sidx = lsp_store_find(st, req_uri);
+            if sidx >= 0 { q_doc = mem_get_i64(mem_get_i64(st, 3), sidx); q_len = mem_get_i64(mem_get_i64(st, 4), sidx); }
           }
           let last_err = cget(c, 30);
           let mut p = lsp_append_prefix(out, id_buf);
@@ -1464,56 +1624,70 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           lsp_send_frame(out, p);
         }
       } else if ml == 22 && mem_get_u8(method, 13) == 'i' && mem_get_u8(method, 18) == 'H' {
-        // LSP 3.0: textDocument/inlayHint (타입 생략 `let [mut] v = expr;` 추론 타입 힌트 생성!)
+        // LSP 3.0: textDocument/inlayHint (다중 문서 req_uri 반영 + 타입 생략 `let [mut] v = expr;` 추론 타입 힌트)
         if il > 0 {
+          let req_uri = mem_alloc(1024);
+          let mut q_doc = doc;
+          let mut q_len = dlen;
+          if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
+            let sidx = lsp_store_find(st, req_uri);
+            if sidx >= 0 {
+              q_doc = mem_get_i64(mem_get_i64(st, 3), sidx);
+              q_len = mem_get_i64(mem_get_i64(st, 4), sidx);
+            }
+          }
+          mem_free(req_uri);
           let mut p = lsp_append_prefix(out, id_buf);
           p = b_ch(out, p, '[');
           let mut hcnt = 0;
           let mut si = 0;
-          while si + 5 < dlen && hcnt < 128 && p + 256 < 130000 {
-            let ch = mem_get_u8(doc, si);
-            if ch == '/' && si + 1 < dlen && mem_get_u8(doc, si + 1) == '/' {
-              while si < dlen && mem_get_u8(doc, si) != '\n' { si = si + 1; }
+          while si + 5 < q_len && hcnt < 128 && p + 256 < 130000 {
+            let ch = mem_get_u8(q_doc, si);
+            if ch == '/' && si + 1 < q_len && mem_get_u8(q_doc, si + 1) == '/' {
+              while si < q_len && mem_get_u8(q_doc, si) != '\n' { si = si + 1; }
+            } else if ch == '/' && si + 1 < q_len && mem_get_u8(q_doc, si + 1) == '*' {
+              si = si + 2;
+              while si + 1 < q_len && !(mem_get_u8(q_doc, si) == '*' && mem_get_u8(q_doc, si + 1) == '/') { si = si + 1; }
+              if si + 1 < q_len { si = si + 2; }
             } else if ch == '"' {
               si = si + 1;
-              while si < dlen && mem_get_u8(doc, si) != '"' {
-                if mem_get_u8(doc, si) == '\\' { si = si + 1; }
+              while si < q_len && mem_get_u8(q_doc, si) != '"' {
+                if mem_get_u8(q_doc, si) == '\\' { si = si + 1; }
                 si = si + 1;
               }
-              if si < dlen { si = si + 1; }
-            } else if ch == 'l' && mem_get_u8(doc, si + 1) == 'e' && mem_get_u8(doc, si + 2) == 't' && (mem_get_u8(doc, si + 3) == ' ' || mem_get_u8(doc, si + 3) == '\t') && (si == 0 || !is_alnum(mem_get_u8(doc, si - 1))) {
+              if si < q_len { si = si + 1; }
+            } else if ch == 'l' && mem_get_u8(q_doc, si + 1) == 'e' && mem_get_u8(q_doc, si + 2) == 't' && (mem_get_u8(q_doc, si + 3) == ' ' || mem_get_u8(q_doc, si + 3) == '\t') && (si == 0 || !is_alnum(mem_get_u8(q_doc, si - 1))) {
               let mut j = si + 3;
-              while j < dlen && (mem_get_u8(doc, j) == ' ' || mem_get_u8(doc, j) == '\t') { j = j + 1; }
-              if j + 4 < dlen && mem_get_u8(doc, j) == 'm' && mem_get_u8(doc, j + 1) == 'u' && mem_get_u8(doc, j + 2) == 't' && (mem_get_u8(doc, j + 3) == ' ' || mem_get_u8(doc, j + 3) == '\t') {
+              while j < q_len && (mem_get_u8(q_doc, j) == ' ' || mem_get_u8(q_doc, j) == '\t') { j = j + 1; }
+              if j + 4 < q_len && mem_get_u8(q_doc, j) == 'm' && mem_get_u8(q_doc, j + 1) == 'u' && mem_get_u8(q_doc, j + 2) == 't' && (mem_get_u8(q_doc, j + 3) == ' ' || mem_get_u8(q_doc, j + 3) == '\t') {
                 j = j + 3;
-                while j < dlen && (mem_get_u8(doc, j) == ' ' || mem_get_u8(doc, j) == '\t') { j = j + 1; }
+                while j < q_len && (mem_get_u8(q_doc, j) == ' ' || mem_get_u8(q_doc, j) == '\t') { j = j + 1; }
               }
               let vs = j;
-              while j < dlen && is_alnum(mem_get_u8(doc, j)) { j = j + 1; }
+              while j < q_len && is_alnum(mem_get_u8(q_doc, j)) { j = j + 1; }
               let ve = j;
-              while j < dlen && (mem_get_u8(doc, j) == ' ' || mem_get_u8(doc, j) == '\t') { j = j + 1; }
-              // 명시적 `: type`이 없고 바로 `=`이 오는 바인딩에만 추론 타입 힌트 부착!
-              if ve > vs && j < dlen && mem_get_u8(doc, j) == '=' && (j + 1 >= dlen || mem_get_u8(doc, j + 1) != '=') {
+              while j < q_len && (mem_get_u8(q_doc, j) == ' ' || mem_get_u8(q_doc, j) == '\t') { j = j + 1; }
+              if ve > vs && j < q_len && mem_get_u8(q_doc, j) == '=' && (j + 1 >= q_len || mem_get_u8(q_doc, j + 1) != '=') {
                 let mut es = j + 1;
-                while es < dlen && (mem_get_u8(doc, es) == ' ' || mem_get_u8(doc, es) == '\t') { es = es + 1; }
+                while es < q_len && (mem_get_u8(q_doc, es) == ' ' || mem_get_u8(q_doc, es) == '\t') { es = es + 1; }
                 let mut ee = es;
-                while ee < dlen && mem_get_u8(doc, ee) != ';' && mem_get_u8(doc, ee) != '\n' { ee = ee + 1; }
+                while ee < q_len && mem_get_u8(q_doc, ee) != ';' && mem_get_u8(q_doc, ee) != '\n' { ee = ee + 1; }
                 let mut ty_kind = 0; // 0=i64, 1=f64, 2=str
-                if es < ee && mem_get_u8(doc, es) == '"' {
+                if es < ee && mem_get_u8(q_doc, es) == '"' {
                   ty_kind = 2;
                 } else {
                   let mut ek = es;
                   while ek < ee && ty_kind == 0 {
-                    let ec = mem_get_u8(doc, ek);
-                    if ec == '.' && ek > es && ek + 1 < ee && mem_get_u8(doc, ek - 1) >= '0' && mem_get_u8(doc, ek - 1) <= '9' && mem_get_u8(doc, ek + 1) >= '0' && mem_get_u8(doc, ek + 1) <= '9' {
+                    let ec = mem_get_u8(q_doc, ek);
+                    if ec == '.' && ek > es && ek + 1 < ee && mem_get_u8(q_doc, ek - 1) >= '0' && mem_get_u8(q_doc, ek - 1) <= '9' && mem_get_u8(q_doc, ek + 1) >= '0' && mem_get_u8(q_doc, ek + 1) <= '9' {
                       ty_kind = 1;
-                    } else if ec == 'f' && ek + 4 <= ee && mem_get_u8(doc, ek + 1) == '6' && mem_get_u8(doc, ek + 2) == '4' && mem_get_u8(doc, ek + 3) == '_' {
+                    } else if ec == 'f' && ek + 4 <= ee && mem_get_u8(q_doc, ek + 1) == '6' && mem_get_u8(q_doc, ek + 2) == '4' && mem_get_u8(q_doc, ek + 3) == '_' {
                       ty_kind = 1;
                     }
                     ek = ek + 1;
                   }
                 }
-                let hln = lsp_offset_to_line_col(doc, ve, col_box);
+                let hln = lsp_offset_to_line_col(q_doc, ve, col_box);
                 let hcol = mem_get_i64(col_box, 0);
                 if hcnt > 0 { p = b_ch(out, p, ','); }
                 p = e_su(out, p, "{\"position\":{\"line\":", hln);
@@ -1542,10 +1716,10 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
           let mut q_doc = doc;
           let mut q_len = dlen;
           if lsp_extract_str(body, blen, k_uri, 3, req_uri, 1000) > 0 {
-            let sidx = lsp_store_find(uri_tbl, mem_get_i64(cnt_box, 0), req_uri);
+            let sidx = lsp_store_find(st, req_uri);
             if sidx >= 0 {
-              q_doc = mem_get_i64(buf_tbl, sidx);
-              q_len = mem_get_i64(len_tbl, sidx);
+              q_doc = mem_get_i64(mem_get_i64(st, 3), sidx);
+              q_len = mem_get_i64(mem_get_i64(st, 4), sidx);
             }
           }
           mem_free(req_uri);
@@ -1588,9 +1762,9 @@ pub fn cmd_lsp() -> i64 effects { io, fs_read, mem } {
       }
     }
   }
+  lsp_store_free(st);
   ctx_free(c);
   mem_free(body); mem_free(doc); mem_free(doc_uri);
-  mem_free(uri_tbl); mem_free(buf_tbl); mem_free(len_tbl); mem_free(cnt_box);
   mem_free(k_method); mem_free(k_uri); mem_free(k_text); mem_free(k_line); mem_free(k_char);
   mem_free(k_new_name); mem_free(new_name);
   mem_free(method); mem_free(id_buf); mem_free(out); mem_free(word); mem_free(col_box);

@@ -14,9 +14,13 @@
 
 const SEC_MAX_FINDINGS: i64 = 4096;
 const SEC_POOL_CAP: i64 = 1048576;
-const SEC_MAX_FILE_BYTES: i64 = 4194304;
+const SEC_MAX_FILE_BYTES: i64 = 33554432;
 const SEC_SEV_WARN: i64 = 2;
 const SEC_SEV_ERR: i64 = 3;
+
+pub fn sec_version_cstr() -> i64 effects { pure } {
+  return "9.1.0";
+}
 
 // 파일 분류 종류 코드 (공식 .sn* 확장자 레지스트리 포함)
 const FK_UNKNOWN: i64 = 0;
@@ -247,12 +251,27 @@ pub fn sec_classify_path(path: i64, plen: i64) -> i64 effects { mem } {
   return FK_UNKNOWN;
 }
 
+fn sec_has_dir_seg(path: i64, plen: i64, seg: i64) -> i64 effects { mem } {
+  let sl = sec_cstr_len(seg);
+  if sl <= 0 || plen < sl { return 0; }
+  let mut pos = 0;
+  while pos + sl <= plen {
+    let hit = sec_find_sub_ci(path, pos, plen, seg);
+    if hit < 0 { return 0; }
+    let ok_l = hit == 0 || mem_get_u8(path, hit - 1) == '/' || mem_get_u8(path, hit - 1) == '\\';
+    let ok_r = hit + sl < plen && (mem_get_u8(path, hit + sl) == '/' || mem_get_u8(path, hit + sl) == '\\');
+    if ok_l != 0 && ok_r != 0 { return 1; }
+    pos = hit + 1;
+  }
+  return 0;
+}
+
 pub fn sec_is_test_path(path: i64, plen: i64) -> i64 effects { mem } {
   if sec_find_sub_ci(path, 0, plen, "_test.") >= 0
-    || sec_find_sub_ci(path, 0, plen, "tests/") >= 0
-    || sec_find_sub_ci(path, 0, plen, "tests\\") >= 0
     || sec_find_sub_ci(path, 0, plen, ".test.") >= 0
-    || sec_find_sub_ci(path, 0, plen, "fixture") >= 0
+    || sec_has_dir_seg(path, plen, "tests") != 0
+    || sec_has_dir_seg(path, plen, "fixtures") != 0
+    || sec_find_sub_ci(path, 0, plen, "_fixture.") >= 0
   { return 1; }
   return 0;
 }

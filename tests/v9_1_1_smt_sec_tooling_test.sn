@@ -1,0 +1,131 @@
+// Synapse Lang v9.1.1 Track B 회귀 테스트: SMT 2.0 건전성 + 보안 태그 + 표준 라이브러리 정합성
+// 검증 항목:
+//  1) SMT 연산자 우선순위 (`10 / 2 * 5 == 25`) 및 음수 상수 제수 (`x / -2`, `x / -(1 + 1)`)
+//  2) `f64` 나눗셈 (`f64 / f64`)에서 정수 `E71`/`E75` 오탐 없음
+//  3) `match` 독립 분기 검증 및 비반환 분기 환경 합류
+//  4) `#[total]` 양수 `v / 2` 감소 및 `if/else` 양분기 감소 증명
+//  5) `clamp_i32` / `sanitize_i32` / 피호출 함수 `ensures` 구간 전파
+//  6) `std.sanitize` 및 `std.math` 실동작 + `snc lint --deny-warnings` 0경고
+
+use std.sanitize;
+use std.math;
+
+fn smt_prec_div_mul() -> i64
+  effects { pure }
+  ensures { result == 25 }
+{
+  let v = 10 / 2 * 5;
+  return v;
+}
+
+fn smt_neg_divisors(x: i64) -> i64
+  effects { pure }
+{
+  let a = x / -2;
+  let b = x / -(1 + 1);
+  return a + b;
+}
+
+fn smt_f64_div_safe(a: f64, b: f64) -> f64
+  effects { pure }
+{
+  let q = a / b;
+  return q;
+}
+
+fn smt_match_join(tag: i64, x: i64) -> i64
+  effects { pure }
+  ensures { result >= 1 }
+{
+  let mut d = 0;
+  match tag {
+    0 => { d = 2; }
+    1 => { d = 4; }
+    _ => { return 1; }
+  }
+  let q = clamp(x / d, 1, 100);
+  return q;
+}
+
+#[total]
+fn smt_total_halve(n0: i64) -> i64
+  effects { pure }
+{
+  let mut v = clamp(n0, 0, 1024);
+  let mut steps = 0;
+  while v > 0 {
+    v = v / 2;
+    steps = steps + 1;
+  }
+  return steps;
+}
+
+#[total]
+fn smt_total_both_branches(n0: i64) -> i64
+  effects { pure }
+{
+  let mut v = clamp(n0, 0, 200);
+  let mut acc = 0;
+  while v > 0 {
+    if v % 2 == 0 {
+      v = v - 2;
+      acc = acc + 2;
+    } else {
+      v = v - 1;
+      acc = acc + 1;
+    }
+  }
+  return acc;
+}
+
+fn smt_positive_divisor() -> i64
+  effects { pure }
+  ensures { result >= 2 }
+{
+  return 4;
+}
+
+fn smt_callee_ensures_div(x: i64) -> i64
+  effects { pure }
+{
+  let d = smt_positive_divisor();
+  return x / d;
+}
+
+fn smt_clamp_i32_div(raw: i64, x: i64) -> i64
+  effects { pure }
+{
+  let d = clamp_i32(raw, 2, 16);
+  return x / d;
+}
+
+fn smt_fma_and_math_check() -> i64
+  effects { pure }
+{
+  let r = f64_fma(2.5, 4.0, 1.5);
+  if f64_to_i64(r * 10.0) != 115 { return 1; }
+  let q = smt_f64_div_safe(9.0, 2.0);
+  if f64_to_i64(q * 10.0) != 45 { return 2; }
+  let e1 = f64_exp(0.0);
+  if f64_to_i64(e1 * 1000.0) != 1000 { return 3; }
+  return 0;
+}
+
+pub fn main() -> i32
+  effects { io, mem }
+{
+  if smt_prec_div_mul() != 25 { print_i64(-1); return 1; }
+  if smt_neg_divisors(20) != -20 { print_i64(-2); return 2; }
+  if smt_match_join(0, 10) != 5 { print_i64(-3); return 3; }
+  if smt_match_join(1, 20) != 5 { print_i64(-4); return 4; }
+  if smt_match_join(9, 20) != 1 { print_i64(-5); return 5; }
+  if smt_total_halve(16) != 5 { print_i64(-6); return 6; }
+  if smt_total_both_branches(15) != 15 { print_i64(-7); return 7; }
+  if smt_callee_ensures_div(40) != 10 { print_i64(-8); return 8; }
+  if smt_clamp_i32_div(-5, 20) != 10 { print_i64(-9); return 9; }
+  if smt_fma_and_math_check() != 0 { print_i64(-10); return 10; }
+  let s = sanitize_i32(150, 0, 100);
+  if s != 100 { print_i64(-11); return 11; }
+  print_i64(911);
+  return 0;
+}

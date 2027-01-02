@@ -375,12 +375,17 @@ pub fn verify_tokens_security(c: i64) -> i64 effects { mem } {
   return 0;
 }
 
-// --require-unsafe-blocks 공통 검사기 (cmd_verify 및 vm_build_or_load_pol 공유)
-// Phase 4에서 load_uses 이후 `// @sn_file` 모듈 경계 및 `*p = ...` 역참조 대입까지 통합 검사
-pub fn dx_check_require_unsafe_raw(raw_s: i64, raw_n: i64) -> i64 effects { mem } {
+// --require-unsafe-blocks 공통 검사기 (주석 텍스트 `// @sn_file std/` 신뢰 전면 제거 -> load_uses 실측 stdlib 바이트 범위 메타데이터 기반)
+pub fn dx_check_require_unsafe_ranges(raw_s: i64, raw_n: i64, std_s: i64, std_e: i64, std_cnt: i64) -> i64 effects { mem } {
   let mut ri = 0;
-  let mut in_std = 0;
+  let mut ridx = 0;
   while ri < raw_n {
+    // load_uses가 실제로 로드한 표준 라이브러리(std/) 바이트 범위만 신뢰 면제 (사용자 주석 위조 100% 불가능)
+    while ridx < std_cnt && ri >= mem_get_i64(std_e, ridx) { ridx = ridx + 1; }
+    if ridx < std_cnt && ri >= mem_get_i64(std_s, ridx) && ri < mem_get_i64(std_e, ridx) {
+      ri = mem_get_i64(std_e, ridx);
+      continue;
+    }
     let rch = mem_get_u8(raw_s, ri);
     if rch == '"' || rch == 39 {
       let rq = rch;
@@ -388,32 +393,17 @@ pub fn dx_check_require_unsafe_raw(raw_s: i64, raw_n: i64) -> i64 effects { mem 
       while ri < raw_n && mem_get_u8(raw_s, ri) != rq { if mem_get_u8(raw_s, ri) == '\\' { ri = ri + 1; } ri = ri + 1; }
       if ri < raw_n { ri = ri + 1; }
     } else if rch == '/' && ri + 1 < raw_n && mem_get_u8(raw_s, ri + 1) == '/' {
-      if ri + 12 < raw_n && eq_cstr(raw_s, ri, 12, "// @sn_file ") {
-        let mut fp = ri + 12;
-        while fp < raw_n && (mem_get_u8(raw_s, fp) == ' ' || mem_get_u8(raw_s, fp) == '"') { fp = fp + 1; }
-        let mut fe = fp;
-        while fe < raw_n && mem_get_u8(raw_s, fe) != '\n' && mem_get_u8(raw_s, fe) != '\r' { fe = fe + 1; }
-        // std/ 또는 selfhost/ 표준 모듈 마커만 신뢰 면제, 사용자 use 모듈은 엄격 검사
-        in_std = 0;
-        let mut sk = fp;
-        while sk + 4 <= fe {
-          if eq_cstr(raw_s, sk, 4, "std/") || eq_cstr(raw_s, sk, 4, "std\\") { in_std = 1; break; }
-          sk = sk + 1;
-        }
-      }
       while ri < raw_n && mem_get_u8(raw_s, ri) != '\n' { ri = ri + 1; }
     } else if rch == '/' && ri + 1 < raw_n && mem_get_u8(raw_s, ri + 1) == '*' {
       ri = ri + 2;
       while ri + 1 < raw_n && !(mem_get_u8(raw_s, ri) == '*' && mem_get_u8(raw_s, ri + 1) == '/') { ri = ri + 1; }
       if ri + 1 < raw_n { ri = ri + 2; }
-    } else if in_std != 0 {
-      ri = ri + 1;
     } else if tr_match_kw(raw_s, raw_n, ri, "unsafe") != 0 {
       let jb = tr_skip_ws(raw_s, raw_n, ri + 6);
       if jb < raw_n && mem_get_u8(raw_s, jb) == '{' { ri = tr_skip_balanced(raw_s, raw_n, jb, '{', '}'); }
       else { ri = ri + 6; }
     } else if rch == '*' && ri + 1 < raw_n && tr_is_id_ch(mem_get_u8(raw_s, ri + 1)) != 0 {
-      // 원시 포인터 역참조 대입 `*p = ...;` 탐지 (이전 비공백이 문장 시작/구분자이고 식별자 뒤가 `=`이며 `==`가 아닌 경우)
+      // 원시 포인터 역참조 대입 `*p = ...;` 탐지
       let mut prev_i = ri - 1;
       while prev_i >= 0 && (mem_get_u8(raw_s, prev_i) == ' ' || mem_get_u8(raw_s, prev_i) == '\t' || mem_get_u8(raw_s, prev_i) == '\r' || mem_get_u8(raw_s, prev_i) == '\n') { prev_i = prev_i - 1; }
       let is_stmt_pos = prev_i < 0 || mem_get_u8(raw_s, prev_i) == ';' || mem_get_u8(raw_s, prev_i) == '{' || mem_get_u8(raw_s, prev_i) == '}';
@@ -435,6 +425,25 @@ pub fn dx_check_require_unsafe_raw(raw_s: i64, raw_n: i64) -> i64 effects { mem 
     } else {
       ri = ri + 1;
     }
+  }
+  return 0;
+}
+
+pub fn dx_check_require_unsafe_raw(raw_s: i64, raw_n: i64) -> i64 effects { mem } {
+  return dx_check_require_unsafe_ranges(raw_s, raw_n, 0, 0, 0);
+}
+
+fn dx_has_policy_decl(c: i64) -> i64 effects { mem } {
+  let s = cget(c, 0);
+  let tcnt = cget(c, 6);
+  let mut i = 0;
+  while i + 2 < tcnt {
+    if tk_kind(c, i) == 2 && eq_cstr(s, tk_pos(c, i), tk_len(c, i), "policy")
+      && tk_kind(c, i + 1) == 2 && tk_kind(c, i + 2) == 4 && tk_val(c, i + 2) == '{'
+    {
+      return 1;
+    }
+    i = i + 1;
   }
   return 0;
 }
@@ -631,7 +640,7 @@ pub fn cmd_verify() -> i64 effects { io, fs_read, fs_write, shell, ffi, mem } {
   }
   init_rt_labels(c);
   scan_functions(c);
-  if strict != 0 && cget(c, 23) == 0 {
+  if strict != 0 && cget(c, 23) == 0 && dx_has_policy_decl(c) == 0 {
     b7_free(b7_tbl);
     if has_verdict != 0 { tcb_emit_verdict_json(c, entry, verdict_p, strict, 0, mem_get_i64(smt_proved, 0), 6); }
     if json_out != 0 { tcb_emit_verdict_json(c, entry, 0, strict, 0, mem_get_i64(smt_proved, 0), 6); }
