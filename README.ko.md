@@ -7,7 +7,7 @@
 > **최신 릴리즈**: [v9.1.0 (5 MiB Frontier — Quad-Precision & Hardening)](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.1.0) | **npm**: [`synapse-lang`](https://www.npmjs.com/package/synapse-lang) | **VS Code Marketplace**: [`synapse-sn.synapse-snc`](https://marketplace.visualstudio.com/items?itemName=synapse-sn.synapse-snc) | **Open VSX**: [`synapse-sn.synapse-lang`](https://open-vsx.org/extension/synapse-sn/synapse-lang) | **언어 명세**: [SPEC.md](./SPEC.md)
 
 > [!IMPORTANT]
-> **v9.1.0 (106-bit 4배정밀도 `F128` & 전 코드베이스 하드닝):** 34자리 `_f128` 리터럴과 5-타겟 Double-Double 연산을 갖춘 1급 `#[value] F128`, IEEE-754 `std.math` 완전 교정, SMT 2.0 및 컴파일러·도구체인(`sn-sec`/`fmt`/`lint`/`lsp`/`dwarf`) 보안 하드닝, 69/69 크로스플랫폼 `std/` 엄격 감사(무스텁 WASAPI/CoreAudio/ALSA · X11/Cocoa/Win32 · 혼합 실수 FFI), `v9.1` WASM Playground 및 Rust Dual-TCB 실수 동등성까지 단일 바이너리에 통합하면서 실측 크기는 **`2.30 MiB` (`2,407,424 B` — 5 MiB 상한 대비 `2.70 MiB` 여유!)**를 유지합니다. 3-Stage SHA-256 고정점 · **`1,439 fns | smt=0 | 0 unsafe | 0 O3 폴백`** · **10계층 엄격 보안 감사 10/10 통과**.
+> **v9.1.0 (106-bit 4배정밀도 `F128` & 전 코드베이스 하드닝):** 34자리 `_f128` 리터럴과 5-타겟 Double-Double 연산을 갖춘 1급 `#[value] F128`, IEEE-754 `std.math` 완전 교정, SMT 2.0 및 컴파일러·도구체인(`sn-sec`/`fmt`/`lint`/`lsp`/`dwarf`) 보안 하드닝, 69/69 크로스플랫폼 `std/` 엄격 감사(무스텁 WASAPI/CoreAudio/ALSA · X11/Cocoa/Win32 · 혼합 실수 FFI), `v9.1` WASM Playground 및 Rust Dual-TCB 실수 동등성까지 단일 바이너리에 통합하면서 실측 크기는 **`2.30 MiB` (`2,407,936 B` — 5 MiB 상한 대비 `2.70 MiB` 여유!)**를 유지합니다. 3-Stage SHA-256 고정점 · **`1,442 fns | smt=0 | 0 unsafe | 0 O3 폴백`** · **10계층 엄격 보안 감사 10/10 통과**.
 
 > [!NOTE]
 > **동명 프로젝트 구분 안내:** 이 저장소(`synapse-sn/synapse-lang`, 컴파일러 `snc`, 파일 확장자 `.sn`)는 외부 의존성 없이 자체 컴파일되는 독립 시스템 프로그래밍 언어입니다. Microsoft Azure Synapse Analytics나 동명의 다른 양자/DSL 언어("Synapse-Lang"), 그리고 `xzdes.synapse-lang` · `synapse-lang.synapse-language` 등 타 마켓플레이스 확장과는 완전히 별개의 프로젝트입니다.
@@ -47,16 +47,16 @@ winget validate --manifest .\packaging\winget\manifests\s\SynapseSN\SynapseLang\
 ```
 
 **방법 C — 단일 바이너리 수동 다운로드 및 공식 에디터 확장:**
-[v9.1.0 (5 MiB Frontier — Quad-Precision & Hardening) 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.1.0)에서 `snc.exe` (`2,407,424 B`, 2.30 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`2,405,376 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,401,571 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`4,022,940 B`, ARM64 PIE), `snc-darwin-aarch64` (`4,038,564 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`59,904 B`) / `sn-sec-linux-x86_64` (`58,288 B`) / `sn-sec-linux-aarch64` (`85,012 B`) / `sn-sec-darwin-aarch64` (`98,724 B`)를 바로 내려받아 사용할 수 있습니다.
+[v9.1.0 (5 MiB Frontier — Quad-Precision & Hardening) 릴리즈](https://github.com/synapse-sn/synapse-lang/releases/tag/v9.1.0)에서 `snc.exe` (`2,407,936 B`, 2.30 MiB AVX2/FMA3 3-Stage 고정점), `snc-sse2.exe` (`2,405,888 B`, 0-VEX SSE2 베이스라인), `snc-linux-x86_64` (`2,402,115 B`, 정적 PIE ELF64), `snc-linux-aarch64` (`4,023,868 B`, ARM64 PIE), `snc-darwin-aarch64` (`4,038,564 B`, Apple Silicon Mach-O), 순수 `.sn` 보안 검사기 `sn-sec.exe` (`59,904 B`) / `sn-sec-linux-x86_64` (`58,288 B`) / `sn-sec-linux-aarch64` (`85,012 B`) / `sn-sec-darwin-aarch64` (`98,724 B`)를 바로 내려받아 사용할 수 있습니다.
 
 ```powershell
 # SHA-256 무결성 검증 (v9.1.0 5 MiB Frontier --release 3-Stage 고정점)
 Get-FileHash .\bin\snc.exe -Algorithm SHA256
-# snc.exe (AVX2/FMA3):            FA7A1D3655A0476C6F017E57E988292704F0C82DEDCAD64BEA66C0AC11F61EE2
-# snc-sse2.exe (SSE2 0-VEX):      32540E770CA8AB15D3775447475C9AA9A2E5F3094972CC723A3132283D0104B5
-# snc-linux-x86_64 (ELF64):       CD101076A6303E68C203EF260D1792B727118A7CDF3735E553C133A463D8D1B5
-# snc-linux-aarch64 (ARM64):      06E614180734DD7E15BC5506EAF848B493674E8DE41CE45B023666C909A19EC3
-# snc-darwin-aarch64 (macOS):     F116EFCA0D60C46B40B66D0FA943F31D2533A8BF02231C3B84007D3837739BD1
+# snc.exe (AVX2/FMA3):            92F19D5E94A0F017357B05CAFE13F87655BA78AFA05FFFCA6584EB30C5F03FE2
+# snc-sse2.exe (SSE2 0-VEX):      36C12A7220527198441476BAA5ED16454129F27D1F2CB64B30C838AFFF98E517
+# snc-linux-x86_64 (ELF64):       A121B4A1DDF18F95B38011D1887448394DFF8D27933C0E7170C624449DF7BAEE
+# snc-linux-aarch64 (ARM64):      5221C12EB7E5521EB9CD450FA9D50F1C593AE362EB289E4978FB9C8792B94814
+# snc-darwin-aarch64 (macOS):     C71286B27929B0A2CBA61FC613C188332255349F4F69545F96BD81DA7BE8EB31
 # sn-sec.exe (Win64 0-dep):       C827A02636510D582706525CC2A0A9543039B693363B537CE2FA7D6054CCB882
 # sn-sec-linux-x86_64:            ED4F17CFD5B0C0D923DAA9E4FAB3E4861E0C4F573A1245DE2DCC098C39E50861
 # sn-sec-linux-aarch64:           4D8A840030C5483265764483BDBE1D47432ED604F9CB35A35390B859477A34D4
@@ -90,7 +90,7 @@ snc build src\main.sn --release --cpu sse2 -o out\my_app_sse2.exe
 - **Track A — 1급 106-bit `#[value] F128` · IEEE-754 `std.math` · 백엔드/프론트엔드 하드닝 (`std/f128.sn`, `selfhost/snc_f128.sn`)**: 0-힙 106-bit Double-Double `F128`, 34자리 `_f128`·과학적 표기 리터럴, 연산자 오버로딩(`+`/`-`/`*`/`/`/`Display`), 5-타겟 런타임 동등성(x64 FMA3/SSE2, ARM64 `FMADD`, WASM, VM), `std/math.sn` IEEE-754 완전 교정(`f64_exp` Horner 상수항 복구 등), AVX2 AutoVec 수정 및 프론트엔드 `sbuf_*` 동적 버퍼 안전화.
 - **Track B — SMT 2.0 · 보안 태그 · 툴체인 하드닝 (`snc_verify_smt.sn`, `tools/sn_sec/`, `snc_fmt.sn`, `snc_lint.sn`, `snc_lsp.sn`, `snc_dwarf_pdb.sn`)**: SMT 2.0 나눗셈·종료성 건전성 보강, `Secret<T>`/`Tainted<T>` 효과·세탁 우회 경로 차단, `sn-sec v9.1.0`(18 SARIF 2.1.0 규칙) 업그레이드 및 `fmt`/`lint`/`lsp`/`dwarf` 안정화.
 - **Track C — 69/69 크로스플랫폼 `std/` 동등성 & 보안 (`std/`, `tests/`)**: WASAPI/CoreAudio/ALSA 오디오 및 X11/Cocoa/Win32 UI 무스텁 완성, 혼합 정수+실수 FFI(`dll_call_i2f1`/`dll_call_i2f64` — SQLite & CoreText), Linux Seccomp-BPF 차단 시스콜 확대(`24`/`26`), 표준 `FNV-64` 오프셋(`0xCBF29CE484222325`) 통일 및 RFC 8032 Ed25519 재서명 검증, **69/69 `std/*.sn` 엄격 검증·린트 경고 0건 통과**.
-- **Track D — 브라우저 WASM Playground `v9.1` 동등성 · Rust Dual-TCB 실수 IR · `std/` v9.0 현대화 (`crates/sn-playground-wasm`, `crates/sn-*`, `std/`)**: 0-외부크레이트 브라우저 WASM Playground에 `v9.0`/`v9.1` 전 기능 탑재(튜플, 패턴 매칭 2.0, 연산자 오버로딩, `String`/`str`, `FnMut`, `Iterator`, 106-bit `F128` — `23/23` 단위 테스트 통과), Rust Dual-TCB 전 크레이트 네이티브 `f64` MIR(`35/35` Dual-Verify, 불일치 `0`건), 0-힙 `#[value]` `RangeIter`/`SliceIter`/`Slice` 및 `std/str.sn`·`std/float.sn` v9.0 API 확충 — 전체 크기 **`2.30 MiB` (`2,407,424 B`)**, **`1,439 fns | smt=0`**, **10계층 엄격 보안 감사 10/10 통과**.
+- **Track D — 브라우저 WASM Playground `v9.1` 동등성 · Rust Dual-TCB 실수 IR · `std/` v9.0 현대화 (`crates/sn-playground-wasm`, `crates/sn-*`, `std/`)**: 0-외부크레이트 브라우저 WASM Playground에 `v9.0`/`v9.1` 전 기능 탑재(튜플, 패턴 매칭 2.0, 연산자 오버로딩, `String`/`str`, `FnMut`, `Iterator`, 106-bit `F128` — `23/23` 단위 테스트 통과), Rust Dual-TCB 전 크레이트 네이티브 `f64` MIR(`35/35` Dual-Verify, 불일치 `0`건), 0-힙 `#[value]` `RangeIter`/`SliceIter`/`Slice` 및 `std/str.sn`·`std/float.sn` v9.0 API 확충 — 전체 크기 **`2.30 MiB` (`2,407,936 B`)**, **`1,442 fns | smt=0`**, **10계층 엄격 보안 감사 10/10 통과**.
 
 ### ✨ 이전 마일스톤 (`v9.0.0` — 5 MiB Frontier)
 - **값 타입 시맨틱 · 무힙 컨테이너 & 컴파일러 테이블 8배 확장**: 내부 심볼·AST·SSA 한도 8배 확장, `stack_alloc` + `__ptr_cast`, 다중 필드 값 `struct`·태그드 유니온 값 `enum`, 연속 값-스트라이드 `Vec<T>` · `ValOption<T>` · `ValResult<T, E>` 지원.
