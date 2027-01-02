@@ -11,18 +11,21 @@ const WASM_VERSION: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
 
 const VAL_I32: u8 = 0x7f;
 const VAL_I64: u8 = 0x7e;
+const VAL_F64: u8 = 0x7c;
 const BLOCK_VOID: u8 = 0x40;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScalarTy {
     I32,
     I64,
+    F64,
 }
 
 impl ScalarTy {
     fn from_mir(ty: &MirType) -> Self {
         match ty.unwrap_security() {
             MirType::I64 | MirType::U64 => ScalarTy::I64,
+            MirType::F64 | MirType::F32 => ScalarTy::F64,
             _ => ScalarTy::I32,
         }
     }
@@ -31,6 +34,7 @@ impl ScalarTy {
         match self {
             ScalarTy::I32 => VAL_I32,
             ScalarTy::I64 => VAL_I64,
+            ScalarTy::F64 => VAL_F64,
         }
     }
 }
@@ -170,10 +174,12 @@ impl FnEmitter {
         match expr {
             MirExpr::Var(n) => self.locals.get(n).map(|x| x.1).unwrap_or(ScalarTy::I32),
             MirExpr::Int(v) if *v > i32::MAX as i64 || *v < i32::MIN as i64 => ScalarTy::I64,
+            MirExpr::Float(_) => ScalarTy::F64,
             MirExpr::Bool(_) => ScalarTy::I32,
             MirExpr::Unary(MirUnaryOp::Not, _) => ScalarTy::I32,
             MirExpr::Unary(MirUnaryOp::Neg, inner) => self.infer_ty(inner),
             MirExpr::Binary(op, l, r) => match op {
+                MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv => ScalarTy::F64,
                 MirBinOp::Eq
                 | MirBinOp::Ne
                 | MirBinOp::Lt
@@ -183,7 +189,9 @@ impl FnEmitter {
                 | MirBinOp::And
                 | MirBinOp::Or => ScalarTy::I32,
                 _ => {
-                    if self.infer_ty(l) == ScalarTy::I64 || self.infer_ty(r) == ScalarTy::I64 {
+                    if self.infer_ty(l) == ScalarTy::F64 || self.infer_ty(r) == ScalarTy::F64 {
+                        ScalarTy::F64
+                    } else if self.infer_ty(l) == ScalarTy::I64 || self.infer_ty(r) == ScalarTy::I64 {
                         ScalarTy::I64
                     } else {
                         ScalarTy::I32
@@ -202,6 +210,10 @@ impl FnEmitter {
         match (from, to) {
             (ScalarTy::I32, ScalarTy::I64) => code.push(0xac), // i64.extend_i32_s
             (ScalarTy::I64, ScalarTy::I32) => code.push(0xa7), // i32.wrap_i64
+            (ScalarTy::I32, ScalarTy::F64) => code.push(0xb7), // f64.convert_i32_s
+            (ScalarTy::I64, ScalarTy::F64) => code.push(0xb9), // f64.convert_i64_s
+            (ScalarTy::F64, ScalarTy::I32) => code.push(0xaa), // i32.trunc_f64_s
+            (ScalarTy::F64, ScalarTy::I64) => code.push(0xb0), // i64.trunc_f64_s
             _ => {}
         }
     }
@@ -209,7 +221,11 @@ impl FnEmitter {
     fn emit_expr(&mut self, expr: &MirExpr, target: ScalarTy, code: &mut Vec<u8>) -> Result<ScalarTy, String> {
         match expr {
             MirExpr::Int(v) => {
-                if target == ScalarTy::I64 {
+                if target == ScalarTy::F64 {
+                    code.push(0x44); // f64.const
+                    code.extend_from_slice(&(*v as f64).to_bits().to_le_bytes());
+                    Ok(ScalarTy::F64)
+                } else if target == ScalarTy::I64 {
                     code.push(0x42); // i64.const
                     encode_s64(*v, code);
                     Ok(ScalarTy::I64)
@@ -218,6 +234,12 @@ impl FnEmitter {
                     encode_s32(*v as i32, code);
                     Ok(ScalarTy::I32)
                 }
+            }
+            MirExpr::Float(bits) => {
+                code.push(0x44); // f64.const
+                code.extend_from_slice(&bits.to_le_bytes());
+                self.emit_convert(ScalarTy::F64, target, code);
+                Ok(target)
             }
             MirExpr::Bool(b) => {
                 code.push(0x41);
@@ -238,7 +260,10 @@ impl FnEmitter {
             }
             MirExpr::Unary(MirUnaryOp::Neg, inner) => {
                 let ty = self.infer_ty(inner);
-                if ty == ScalarTy::I64 {
+                if ty == ScalarTy::F64 {
+                    self.emit_expr(inner, ScalarTy::F64, code)?;
+                    code.push(0x9a); // f64.neg
+                } else if ty == ScalarTy::I64 {
                     code.push(0x42);
                     encode_s64(0, code);
                     self.emit_expr(inner, ScalarTy::I64, code)?;
@@ -287,12 +312,49 @@ impl FnEmitter {
                 self.emit_convert(ScalarTy::I32, target, code);
                 Ok(target)
             }
+            MirExpr::Binary(op, l, r)
+                if matches!(op, MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv) =>
+            {
+                self.emit_expr(l, ScalarTy::F64, code)?;
+                self.emit_expr(r, ScalarTy::F64, code)?;
+                code.push(match op {
+                    MirBinOp::FAdd => 0xa0, // f64.add
+                    MirBinOp::FSub => 0xa1, // f64.sub
+                    MirBinOp::FMul => 0xa2, // f64.mul
+                    MirBinOp::FDiv => 0xa3, // f64.div
+                    _ => unreachable!(),
+                });
+                self.emit_convert(ScalarTy::F64, target, code);
+                Ok(target)
+            }
             MirExpr::Binary(op, l, r) => {
-                let op_ty = if self.infer_ty(l) == ScalarTy::I64 || self.infer_ty(r) == ScalarTy::I64 {
+                let op_ty = if self.infer_ty(l) == ScalarTy::F64 || self.infer_ty(r) == ScalarTy::F64 {
+                    ScalarTy::F64
+                } else if self.infer_ty(l) == ScalarTy::I64 || self.infer_ty(r) == ScalarTy::I64 {
                     ScalarTy::I64
                 } else {
                     ScalarTy::I32
                 };
+                if op_ty == ScalarTy::F64 {
+                    self.emit_expr(l, ScalarTy::F64, code)?;
+                    self.emit_expr(r, ScalarTy::F64, code)?;
+                    let (opcode, res_ty) = match op {
+                        MirBinOp::Eq => (0x61, ScalarTy::I32), // f64.eq
+                        MirBinOp::Ne => (0x62, ScalarTy::I32), // f64.ne
+                        MirBinOp::Lt => (0x63, ScalarTy::I32), // f64.lt
+                        MirBinOp::Gt => (0x64, ScalarTy::I32), // f64.gt
+                        MirBinOp::Le => (0x65, ScalarTy::I32), // f64.le
+                        MirBinOp::Ge => (0x66, ScalarTy::I32), // f64.ge
+                        MirBinOp::Add => (0xa0, ScalarTy::F64),
+                        MirBinOp::Sub => (0xa1, ScalarTy::F64),
+                        MirBinOp::Mul => (0xa2, ScalarTy::F64),
+                        MirBinOp::Div => (0xa3, ScalarTy::F64),
+                        _ => return Err(format!("지원하지 않는 WASM f64 이항 연산자입니다: {:?}", op)),
+                    };
+                    code.push(opcode);
+                    self.emit_convert(res_ty, target, code);
+                    return Ok(target);
+                }
                 match op {
                     MirBinOp::Div | MirBinOp::Rem => {
                         // 0 나눗셈 안전 방어 (제수가 0이면 0 반환)

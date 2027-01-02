@@ -17,6 +17,7 @@ pub enum Value {
         params: Vec<String>,
         body: Vec<Stmt>,
         captures: HashMap<String, Value>,
+        capture_cells: HashMap<String, usize>,
     },
     Struct {
         name: String,
@@ -28,6 +29,7 @@ pub enum Value {
         fields: Vec<Value>,
     },
     Array(Vec<Value>),
+    Tuple(Vec<Value>),
     Ref(usize),
 }
 
@@ -80,8 +82,16 @@ impl Value {
                     && f1.len() == f2.len()
                     && f1.iter().zip(f2.iter()).all(|(x, y)| x.eq_value(y))
             }
-            (Value::Array(a), Value::Array(b)) => {
+            (Value::Array(a), Value::Array(b)) | (Value::Tuple(a), Value::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.eq_value(y))
+            }
+            (
+                Value::Struct { name: n1, fields: f1 },
+                Value::Struct { name: n2, fields: f2 },
+            ) => {
+                n1 == n2
+                    && f1.len() == f2.len()
+                    && f1.iter().all(|(k, v)| f2.get(k).is_some_and(|ov| v.eq_value(ov)))
             }
             (Value::Ref(a), Value::Ref(b)) => a == b,
             _ => self.as_i64() == other.as_i64(),
@@ -111,7 +121,7 @@ impl Value {
             Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Ref(_) => 0,
             Value::Str(s) => VALUE_SLOT_BYTES.saturating_add(s.len()).min(cap),
             Value::FnRef(name) => VALUE_SLOT_BYTES.saturating_add(name.len()).min(cap),
-            Value::Array(items) => {
+            Value::Array(items) | Value::Tuple(items) => {
                 let mut total = VALUE_SLOT_BYTES
                     .saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES));
                 if total >= cap {
@@ -158,7 +168,7 @@ impl Value {
                 }
                 total
             }
-            Value::Closure { params, body, captures } => {
+            Value::Closure { params, body, captures, .. } => {
                 let mut total = VALUE_SLOT_BYTES
                     .saturating_add(params.len().saturating_mul(MAP_ENTRY_BYTES))
                     .saturating_add(stmt_tree_bytes(body, cap, 0))
@@ -197,6 +207,10 @@ fn stmt_tree_bytes(stmts: &[Stmt], cap: usize, depth: usize) -> usize {
     for s in stmts {
         let add = match s {
             Stmt::Let { name, value, .. } => name.len().saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
+            Stmt::LetTuple { names, value, .. } => names
+                .iter()
+                .fold(0usize, |acc, (n, _)| acc.saturating_add(n.len()))
+                .saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
             Stmt::Assign { name, value, .. } => name.len().saturating_add(expr_tree_bytes(value, cap - total, depth + 1)),
             Stmt::FieldAssign { obj, field, value, .. } => obj
                 .len()
@@ -212,6 +226,11 @@ fn stmt_tree_bytes(stmts: &[Stmt], cap: usize, depth: usize) -> usize {
                 .len()
                 .saturating_add(expr_tree_bytes(start, cap - total, depth + 1))
                 .saturating_add(expr_tree_bytes(end, cap - total, depth + 1))
+                .saturating_add(stmt_tree_bytes(body, cap - total, depth + 1)),
+            Stmt::ForIn { var, var2, iter, body, .. } => var
+                .len()
+                .saturating_add(var2.as_ref().map_or(0, String::len))
+                .saturating_add(expr_tree_bytes(iter, cap - total, depth + 1))
                 .saturating_add(stmt_tree_bytes(body, cap - total, depth + 1)),
             Stmt::If { cond, then_body, else_body, .. } => expr_tree_bytes(cond, cap - total, depth + 1)
                 .saturating_add(stmt_tree_bytes(then_body, cap - total, depth + 1))
@@ -264,6 +283,7 @@ fn expr_tree_bytes(expr: &Expr, cap: usize, depth: usize) -> usize {
     let rem = cap - base;
     let extra = match expr {
         Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } => 0,
+        Expr::F128Lit { raw, .. } => raw.len(),
         Expr::Str { value, .. } => value.len(),
         Expr::Ident { name, .. } => name.len(),
         Expr::Unary { operand, .. } => expr_tree_bytes(operand, rem, depth + 1),
@@ -292,7 +312,17 @@ fn expr_tree_bytes(expr: &Expr, cap: usize, depth: usize) -> usize {
         Expr::Field { obj, field, .. } => field.len().saturating_add(expr_tree_bytes(obj, rem, depth + 1)),
         Expr::Index { obj, index, .. } => expr_tree_bytes(obj, rem, depth + 1)
             .saturating_add(expr_tree_bytes(index, rem, depth + 1)),
-        Expr::ArrayLit { items, .. } | Expr::EnumLit { args: items, .. } => {
+        Expr::Slice { obj, start, end, .. } => {
+            let mut c = expr_tree_bytes(obj, rem, depth + 1);
+            if let Some(s) = start {
+                c = c.saturating_add(expr_tree_bytes(s, rem.saturating_sub(c), depth + 1));
+            }
+            if let Some(e) = end {
+                c = c.saturating_add(expr_tree_bytes(e, rem.saturating_sub(c), depth + 1));
+            }
+            c
+        }
+        Expr::ArrayLit { items, .. } | Expr::TupleLit { items, .. } | Expr::EnumLit { args: items, .. } => {
             let mut c = 0usize;
             for it in items {
                 c = c.saturating_add(expr_tree_bytes(it, rem.saturating_sub(c), depth + 1));
@@ -317,6 +347,17 @@ fn expr_tree_bytes(expr: &Expr, cap: usize, depth: usize) -> usize {
         Expr::IfExpr { cond, then_branch, else_branch, .. } => expr_tree_bytes(cond, rem, depth + 1)
             .saturating_add(stmt_tree_bytes(then_branch, rem, depth + 1))
             .saturating_add(stmt_tree_bytes(else_branch, rem, depth + 1)),
+        Expr::MatchExpr { subject, arms, .. } => {
+            let mut c = expr_tree_bytes(subject, rem, depth + 1);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    c = c.saturating_add(expr_tree_bytes(g, rem.saturating_sub(c), depth + 1));
+                }
+                c = c.saturating_add(stmt_tree_bytes(&arm.body, rem.saturating_sub(c), depth + 1));
+                if c >= rem { break; }
+            }
+            c
+        }
         Expr::Closure { params, body, .. } => params
             .len()
             .saturating_mul(MAP_ENTRY_BYTES)
@@ -650,6 +691,16 @@ impl<'a> SandboxVm<'a> {
     }
 
     fn promote_var_cell(&mut self, env: &mut EnvFrame, name: &str, line: usize) -> Result<usize, VmTrap> {
+        self.promote_var_cell_mode(env, name, true, line)
+    }
+
+    fn promote_var_cell_mode(
+        &mut self,
+        env: &mut EnvFrame,
+        name: &str,
+        own_in_frame: bool,
+        line: usize,
+    ) -> Result<usize, VmTrap> {
         if let Some(&cid) = env.ref_cells.get(name) {
             return Ok(cid);
         }
@@ -667,8 +718,28 @@ impl<'a> SandboxVm<'a> {
         let cid = self.ref_cells.len();
         self.ref_cells.push(val);
         env.ref_cells.insert(name.to_string(), cid);
-        env.owned_cells.push(cid);
+        if own_in_frame {
+            env.owned_cells.push(cid);
+        }
         Ok(cid)
+    }
+
+    fn env_get_val<'v>(&'v self, env: &'v EnvFrame, name: &str) -> Option<&'v Value> {
+        if let Some(&cid) = env.ref_cells.get(name) {
+            if let Some(v) = self.ref_cells.get(cid) {
+                return Some(v);
+            }
+        }
+        env.vars.get(name)
+    }
+
+    fn deref_if_ref<'v>(&'v self, v: &'v Value) -> &'v Value {
+        if let Value::Ref(cid) = v {
+            if let Some(inner) = self.ref_cells.get(*cid) {
+                return inner;
+            }
+        }
+        v
     }
 
     fn invalidate_env_cells(&mut self, env: &EnvFrame) {
@@ -1342,6 +1413,20 @@ impl<'a> SandboxVm<'a> {
                 }
                 Ok(Flow::None)
             }
+            Stmt::LetTuple { names, value, span } => {
+                self.tick(span.line)?;
+                let val = self.eval_expr(value, env)?;
+                let elems = match val {
+                    Value::Tuple(items) | Value::Array(items) => items,
+                    other => vec![other],
+                };
+                for (idx, (n, _)) in names.iter().enumerate() {
+                    if n == "_" { continue; }
+                    let v = elems.get(idx).cloned().unwrap_or(Value::Int(0));
+                    self.env_set(env, n.clone(), v, span.line)?;
+                }
+                Ok(Flow::None)
+            }
             Stmt::Assign { name, value, span } => {
                 self.tick(span.line)?;
                 let val = self.eval_expr(value, env)?;
@@ -1355,6 +1440,50 @@ impl<'a> SandboxVm<'a> {
                 if new_val_b > HEAP_BUDGET {
                     return Err(self.oom_trap(span.line));
                 }
+                let target_cid = match env.ref_cells.get(obj).copied() {
+                    Some(cid) => match self.ref_cells.get(cid) {
+                        Some(Value::Ref(inner)) => Some(*inner),
+                        _ => Some(cid),
+                    },
+                    None => match env.vars.get(obj) {
+                        Some(Value::Ref(cid)) => Some(*cid),
+                        _ => None,
+                    },
+                };
+                if let Some(cid) = target_cid {
+                    if self.invalid_cells.contains(&cid) {
+                        return Err(VmTrap {
+                            exit_code: TRAP_UAF,
+                            code: "E_VM_UAF",
+                            line: span.line,
+                            message: "이미 종료된 스택 프레임의 참조 필드에 쓸 수 없습니다.".to_string(),
+                        });
+                    }
+                    let mut updated = None;
+                    if let Some(cell) = self.ref_cells.get_mut(cid) {
+                        match cell {
+                            Value::Struct { fields, .. } => {
+                                fields.insert(field.clone(), val.clone());
+                                updated = Some(cell.clone());
+                            }
+                            Value::Tuple(items) => {
+                                if let Ok(idx) = field.parse::<usize>() {
+                                    if idx < items.len() {
+                                        items[idx] = val.clone();
+                                        updated = Some(cell.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(u) = updated {
+                        if env.ref_cells.get(obj).copied() == Some(cid) {
+                            env.vars.insert(obj.clone(), u);
+                        }
+                    }
+                    return Ok(Flow::None);
+                }
                 let field_delta = match env.vars.get(obj) {
                     Some(Value::Struct { fields, .. }) => {
                         let (old_b, extra) = match fields.get(field) {
@@ -1363,6 +1492,9 @@ impl<'a> SandboxVm<'a> {
                         };
                         Some((old_b, new_val_b.saturating_add(extra)))
                     }
+                    Some(Value::Tuple(items)) => field.parse::<usize>().ok().and_then(|idx| {
+                        items.get(idx).map(|old| (old.heap_bytes(), new_val_b))
+                    }),
                     _ => None,
                 };
                 if let Some((old_b, new_b)) = field_delta {
@@ -1375,8 +1507,18 @@ impl<'a> SandboxVm<'a> {
                         self.release_mem(delta);
                         env.bytes = env.bytes.saturating_sub(delta);
                     }
-                    if let Some(Value::Struct { fields, .. }) = env.vars.get_mut(obj) {
-                        fields.insert(field.clone(), val);
+                    match env.vars.get_mut(obj) {
+                        Some(Value::Struct { fields, .. }) => {
+                            fields.insert(field.clone(), val);
+                        }
+                        Some(Value::Tuple(items)) => {
+                            if let Ok(idx) = field.parse::<usize>() {
+                                if idx < items.len() {
+                                    items[idx] = val;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Flow::None)
@@ -1388,6 +1530,33 @@ impl<'a> SandboxVm<'a> {
                 let new_val_b = val.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1);
                 if new_val_b > HEAP_BUDGET {
                     return Err(self.oom_trap(span.line));
+                }
+                let target_cid = match env.ref_cells.get(obj).copied() {
+                    Some(cid) => match self.ref_cells.get(cid) {
+                        Some(Value::Ref(inner)) => Some(*inner),
+                        _ => Some(cid),
+                    },
+                    None => match env.vars.get(obj) {
+                        Some(Value::Ref(cid)) => Some(*cid),
+                        _ => None,
+                    },
+                };
+                if let Some(cid) = target_cid {
+                    if let Some(Value::Array(arr)) = self.ref_cells.get_mut(cid) {
+                        let len = arr.len();
+                        let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
+                            exit_code: TRAP_OOB,
+                            code: "E_VM_OOB",
+                            line: span.line,
+                            message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, len),
+                        })?;
+                        arr[u] = val;
+                        let cloned = self.ref_cells[cid].clone();
+                        if env.ref_cells.get(obj).copied() == Some(cid) {
+                            env.vars.insert(obj.clone(), cloned);
+                        }
+                        return Ok(Flow::None);
+                    }
                 }
                 let arr_len = match env.vars.get(obj) {
                     Some(Value::Array(arr)) => Some(arr.len()),
@@ -1416,7 +1585,7 @@ impl<'a> SandboxVm<'a> {
                     if let Some(Value::Array(arr)) = env.vars.get_mut(obj) {
                         arr[u] = val;
                     }
-                } else if let Some(&Value::Int(ptr)) = env.vars.get(obj) {
+                } else if let Some(&Value::Int(ptr)) = self.env_get_val(env, obj) {
                     let byte_off = self.checked_scaled_offset(idx, 8, span.line)?;
                     let (slot, off) = self.resolve_slot(ptr, byte_off, 8, true, span.line)?;
                     self.heap[slot].data[off..off + 8].copy_from_slice(&val.as_i64().to_le_bytes());
@@ -1482,6 +1651,117 @@ impl<'a> SandboxVm<'a> {
                         break;
                     }
                     cur += 1;
+                }
+                Ok(Flow::None)
+            }
+            Stmt::ForIn { var, var2, iter, body, span } => {
+                let iter_val = self.eval_expr(iter, env)?;
+                let bind_and_run = |this: &mut Self, env: &mut EnvFrame, item: Value| -> Result<Flow, VmTrap> {
+                    if let Some(v2) = var2 {
+                        let (a, b) = match item {
+                            Value::Tuple(mut xs) | Value::Array(mut xs) => {
+                                let x0 = if !xs.is_empty() { xs.remove(0) } else { Value::Int(0) };
+                                let x1 = if !xs.is_empty() { xs.remove(0) } else { Value::Int(0) };
+                                (x0, x1)
+                            }
+                            other => (other, Value::Int(0)),
+                        };
+                        if var != "_" { this.env_set(env, var.clone(), a, span.line)?; }
+                        if v2 != "_" { this.env_set(env, v2.clone(), b, span.line)?; }
+                    } else if var != "_" {
+                        this.env_set(env, var.clone(), item, span.line)?;
+                    }
+                    let mut blk_defers = Vec::new();
+                    let mut blk_owned = Vec::new();
+                    let res = this.exec_block(body, env, &mut blk_defers, &mut blk_owned);
+                    let cln = this.run_scope_cleanup(env, blk_defers, blk_owned);
+                    let flow = res?;
+                    cln?;
+                    Ok(flow)
+                };
+                match iter_val {
+                    Value::Array(items) | Value::Tuple(items) => {
+                        for it in items {
+                            self.tick(span.line)?;
+                            match bind_and_run(self, env, it)? {
+                                Flow::None | Flow::Continue => {}
+                                Flow::Break => break,
+                                Flow::Return(v) => return Ok(Flow::Return(v)),
+                            }
+                        }
+                    }
+                    Value::Str(s) => {
+                        for b in s.bytes() {
+                            self.tick(span.line)?;
+                            match bind_and_run(self, env, Value::Int(b as i64))? {
+                                Flow::None | Flow::Continue => {}
+                                Flow::Break => break,
+                                Flow::Return(v) => return Ok(Flow::Return(v)),
+                            }
+                        }
+                    }
+                    Value::Struct { ref name, .. } => {
+                        let sname = name.clone();
+                        let next_fn = format!("{}::next", sname);
+                        let has_fn = format!("{}::has_next", sname);
+                        if self.functions.contains_key(&next_fn) {
+                            let iter_cid = if let Expr::Ident { name: vname, .. } = iter {
+                                self.promote_var_cell_mode(env, vname, false, span.line)?
+                            } else {
+                                let c = self.ref_cells.len();
+                                self.ref_cells.push(iter_val);
+                                c
+                            };
+                            let has_has_next = self.functions.contains_key(&has_fn);
+                            loop {
+                                self.tick(span.line)?;
+                                if has_has_next {
+                                    let recv = self.ref_cells[iter_cid].clone();
+                                    let rb = recv.heap_bytes();
+                                    self.reserve_mem(rb, span.line)?;
+                                    let cont = self.call_function(&has_fn, vec![recv], vec![rb], rb, span.line)?;
+                                    if !cont.as_bool() { break; }
+                                }
+                                let takes_mut = self.functions.get(&next_fn)
+                                    .and_then(|f| f.params.first())
+                                    .is_some_and(|p| p.ty.name.starts_with("&mut "));
+                                let arg0 = if takes_mut {
+                                    Value::Ref(iter_cid)
+                                } else {
+                                    self.ref_cells[iter_cid].clone()
+                                };
+                                let ab = arg0.heap_bytes();
+                                self.reserve_mem(ab, span.line)?;
+                                let nv = self.call_function(&next_fn, vec![arg0], vec![ab], ab, span.line)?;
+                                let item_opt = if has_has_next {
+                                    Some(nv)
+                                } else {
+                                    match nv {
+                                        Value::Enum { variant, mut fields, .. } if variant == "Some" => {
+                                            Some(if fields.is_empty() { Value::Int(0) } else { fields.remove(0) })
+                                        }
+                                        Value::Enum { variant, .. } if variant == "None" => None,
+                                        Value::Struct { mut fields, .. } => {
+                                            let is_some = fields.get("is_some").or_else(|| fields.get("has_val")).map(Value::as_bool).unwrap_or(false);
+                                            if is_some {
+                                                Some(fields.remove("val").or_else(|| fields.remove("value")).unwrap_or(Value::Int(0)))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        _ => None,
+                                    }
+                                };
+                                let Some(it) = item_opt else { break; };
+                                match bind_and_run(self, env, it)? {
+                                    Flow::None | Flow::Continue => {}
+                                    Flow::Break => break,
+                                    Flow::Return(v) => return Ok(Flow::Return(v)),
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 Ok(Flow::None)
             }
@@ -1563,32 +1843,29 @@ impl<'a> SandboxVm<'a> {
                 self.tick(span.line)?;
                 let subj = self.eval_expr(subject, env)?;
                 for arm in arms {
-                    let matched = match (&arm.pattern, &subj) {
-                        (MatchPattern::Wildcard, _) => true,
-                        (MatchPattern::Int(n), Value::Int(v)) => *n == *v,
-                        (
-                            MatchPattern::EnumVariant { enum_name, variant, bindings },
-                            Value::Enum { enum_name: se, variant: sv, fields },
-                        ) => {
-                            let name_ok = enum_name.as_deref().is_none_or(|e| e == se);
-                            if name_ok && variant == sv {
-                                for (idx, b) in bindings.iter().enumerate() {
-                                    if let Some(fv) = fields.get(idx) {
-                                        let fb = fv.heap_bytes();
-                                        if fb > 0 {
-                                            self.check_mem_available(fb, span.line)?;
-                                        }
-                                        self.env_set(env, b.clone(), fv.clone(), span.line)?;
-                                    }
-                                }
-                                true
-                            } else {
-                                false
+                    let mut bindings = Vec::new();
+                    if self.match_pattern(&arm.pattern, &subj, &mut bindings) {
+                        if let Some(guard) = &arm.guard {
+                            let mut guard_env = EnvFrame {
+                                vars: env.vars.clone(),
+                                ref_cells: env.ref_cells.clone(),
+                                owned_cells: Vec::new(),
+                                bytes: 0,
+                            };
+                            for (bn, bv) in &bindings {
+                                guard_env.vars.insert(bn.clone(), bv.clone());
+                            }
+                            if !self.eval_expr(guard, &mut guard_env)?.as_bool() {
+                                continue;
                             }
                         }
-                        _ => false,
-                    };
-                    if matched {
+                        for (bn, bv) in bindings {
+                            let fb = bv.heap_bytes();
+                            if fb > 0 {
+                                self.check_mem_available(fb, span.line)?;
+                            }
+                            self.env_set(env, bn, bv, span.line)?;
+                        }
                         let mut blk_defers = Vec::new();
                         let mut blk_owned = Vec::new();
                         let res = self.exec_block(&arm.body, env, &mut blk_defers, &mut blk_owned);
@@ -1643,6 +1920,7 @@ impl<'a> SandboxVm<'a> {
         match expr {
             Expr::Int { value, .. } => Ok(Value::Int(*value)),
             Expr::Float { value, .. } => Ok(Value::Float(*value)),
+            Expr::F128Lit { raw, .. } => Ok(crate::builtins_v55::f128_parse(raw)),
             Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
             Expr::Str { value, span } => {
                 self.check_mem_available(VALUE_SLOT_BYTES.saturating_add(value.len()), span.line)?;
@@ -1678,15 +1956,29 @@ impl<'a> SandboxVm<'a> {
                     message: format!("정의되지 않은 변수 `{}`입니다.", name),
                 })
             }
-            Expr::Unary { op, operand, .. } => {
+            Expr::Unary { op, operand, span } => {
                 let v = self.eval_expr(operand, env)?;
-                Ok(match op {
+                match op {
                     UnaryOp::Neg => match v {
-                        Value::Float(f) => Value::Float(-f),
-                        _ => Value::Int(v.as_i64().wrapping_neg()),
+                        Value::Float(f) => Ok(Value::Float(-f)),
+                        Value::Struct { ref name, .. } => {
+                            let mname = format!("{}::neg", name);
+                            if self.functions.contains_key(&mname) {
+                                let vb = v.heap_bytes();
+                                self.reserve_mem(vb, span.line)?;
+                                return self.call_function(&mname, vec![v], vec![vb], vb, span.line);
+                            }
+                            if name == "F128" {
+                                if let Some((h, l)) = crate::builtins_v55::f128_extract(&v) {
+                                    return Ok(crate::builtins_v55::f128_val(-h, -l));
+                                }
+                            }
+                            Ok(Value::Int(0))
+                        }
+                        _ => Ok(Value::Int(v.as_i64().wrapping_neg())),
                     },
-                    UnaryOp::Not => Value::Bool(!v.as_bool()),
-                })
+                    UnaryOp::Not => Ok(Value::Bool(!v.as_bool())),
+                }
             }
             Expr::Binary { op, left, right, span } => {
                 if matches!(op, BinOp::And) {
@@ -1705,6 +1997,76 @@ impl<'a> SandboxVm<'a> {
                 }
                 let lv = self.eval_expr(left, env)?;
                 let rv = self.eval_expr(right, env)?;
+                if let Value::Struct { ref name, .. } = lv {
+                    let op_m = match op {
+                        BinOp::Add => Some("add"),
+                        BinOp::Sub => Some("sub"),
+                        BinOp::Mul => Some("mul"),
+                        BinOp::Div => Some("div"),
+                        BinOp::Rem => Some("rem"),
+                        BinOp::Eq | BinOp::Ne => Some("eq"),
+                        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Some("cmp"),
+                        _ => None,
+                    };
+                    if let Some(m) = op_m {
+                        let mname = format!("{}::{}", name, m);
+                        if self.functions.contains_key(&mname) {
+                            let lb = lv.heap_bytes();
+                            let rb = rv.heap_bytes();
+                            let tot = lb.saturating_add(rb);
+                            self.reserve_mem(tot, span.line)?;
+                            let res = self.call_function(&mname, vec![lv, rv], vec![lb, rb], tot, span.line)?;
+                            return Ok(match op {
+                                BinOp::Eq => Value::Bool(res.as_bool()),
+                                BinOp::Ne => Value::Bool(!res.as_bool()),
+                                BinOp::Lt => Value::Bool(res.as_i64() < 0),
+                                BinOp::Le => Value::Bool(res.as_i64() <= 0),
+                                BinOp::Gt => Value::Bool(res.as_i64() > 0),
+                                BinOp::Ge => Value::Bool(res.as_i64() >= 0),
+                                _ => res,
+                            });
+                        }
+                    }
+                    if name == "F128" {
+                        if let (Some(a), Some(b)) = (
+                            crate::builtins_v55::f128_extract(&lv),
+                            crate::builtins_v55::f128_extract(&rv),
+                        ) {
+                            return Ok(match op {
+                                BinOp::Add => { let (h, l) = crate::builtins_v55::dd_add(a, b); crate::builtins_v55::f128_val(h, l) }
+                                BinOp::Sub => { let (h, l) = crate::builtins_v55::dd_sub(a, b); crate::builtins_v55::f128_val(h, l) }
+                                BinOp::Mul => { let (h, l) = crate::builtins_v55::dd_mul(a, b); crate::builtins_v55::f128_val(h, l) }
+                                BinOp::Div => { let (h, l) = crate::builtins_v55::dd_div(a, b); crate::builtins_v55::f128_val(h, l) }
+                                BinOp::Eq => Value::Bool(crate::builtins_v55::dd_cmp(a, b) == 0),
+                                BinOp::Ne => Value::Bool(crate::builtins_v55::dd_cmp(a, b) != 0),
+                                BinOp::Lt => Value::Bool(crate::builtins_v55::dd_cmp(a, b) < 0),
+                                BinOp::Le => Value::Bool(crate::builtins_v55::dd_cmp(a, b) <= 0),
+                                BinOp::Gt => Value::Bool(crate::builtins_v55::dd_cmp(a, b) > 0),
+                                BinOp::Ge => Value::Bool(crate::builtins_v55::dd_cmp(a, b) >= 0),
+                                _ => Value::Int(0),
+                            });
+                        }
+                    }
+                }
+                if let (Value::Str(ref a), Value::Str(ref b)) = (&lv, &rv) {
+                    match op {
+                        BinOp::Add => {
+                            let need = VALUE_SLOT_BYTES.saturating_add(a.len()).saturating_add(b.len());
+                            self.check_mem_available(need, span.line)?;
+                            let mut s = String::with_capacity(a.len() + b.len());
+                            s.push_str(a);
+                            s.push_str(b);
+                            return Ok(Value::Str(s));
+                        }
+                        BinOp::Eq => return Ok(Value::Bool(a == b)),
+                        BinOp::Ne => return Ok(Value::Bool(a != b)),
+                        BinOp::Lt => return Ok(Value::Bool(a < b)),
+                        BinOp::Le => return Ok(Value::Bool(a <= b)),
+                        BinOp::Gt => return Ok(Value::Bool(a > b)),
+                        BinOp::Ge => return Ok(Value::Bool(a >= b)),
+                        _ => {}
+                    }
+                }
                 if matches!(op, BinOp::Eq) {
                     return Ok(Value::Bool(lv.eq_value(&rv)));
                 }
@@ -1772,20 +2134,21 @@ impl<'a> SandboxVm<'a> {
                 }
             }
             Expr::Call { callee, args, span } => {
-                // Closure variable invocation
-                let closure_opt = env.vars.get(callee).and_then(|v| match v {
-                    Value::Closure { params, body, captures } => {
-                        Some((params.clone(), body.clone(), captures.clone()))
+                // Closure variable invocation (`ref_cells` 우선 조회로 FnMut 패리티 보장)
+                let closure_opt = self.env_get_val(env, callee).and_then(|v| match v {
+                    Value::Closure { params, body, captures, capture_cells } => {
+                        Some((params.clone(), body.clone(), captures.clone(), capture_cells.clone()))
                     }
                     _ => None,
                 });
-                if let Some((params, body, captures)) = closure_opt {
+                if let Some((params, body, captures, capture_cells)) = closure_opt {
                     let (evaluated, per_arg_bytes, total_arg_bytes) =
                         self.eval_args(args, env, span.line)?;
                     return self.call_closure(
                         &params,
                         &body,
                         &captures,
+                        &capture_cells,
                         evaluated,
                         per_arg_bytes,
                         total_arg_bytes,
@@ -1820,13 +2183,28 @@ impl<'a> SandboxVm<'a> {
                 res
             }
             Expr::CallExpr { callee, args, span } => {
-                // `obj.method(args)` impl 메서드 디스패치 지원
+                // `obj.method(args)` impl 메서드 & 내장 String/Array/Tuple/F128 메서드 디스패치
                 if let Expr::Field { obj, field, .. } = callee.as_ref() {
-                    let recv = self.eval_expr(obj, env)?;
+                    let recv_raw = self.eval_expr(obj, env)?;
+                    let recv = self.deref_if_ref(&recv_raw).clone();
                     if let Value::Struct { ref name, .. } = recv {
                         let mname = format!("{}::{}", name, field);
                         if self.functions.contains_key(&mname) {
-                            let rb = recv.heap_bytes();
+                            let takes_mut = self.functions.get(&mname)
+                                .and_then(|f| f.params.first())
+                                .is_some_and(|p| p.ty.name.starts_with("&mut "));
+                            let self_arg = if takes_mut {
+                                if let Value::Ref(cid) = recv_raw {
+                                    Value::Ref(cid)
+                                } else if let Expr::Ident { name: vname, .. } = obj.as_ref() {
+                                    Value::Ref(self.promote_var_cell_mode(env, vname, false, span.line)?)
+                                } else {
+                                    recv
+                                }
+                            } else {
+                                recv
+                            };
+                            let rb = self_arg.heap_bytes();
                             self.reserve_mem(rb, span.line)?;
                             let (mut evaluated, mut per_arg_bytes, mut total_arg_bytes) =
                                 match self.eval_args(args, env, span.line) {
@@ -1836,7 +2214,7 @@ impl<'a> SandboxVm<'a> {
                                         return Err(t);
                                     }
                                 };
-                            evaluated.insert(0, recv);
+                            evaluated.insert(0, self_arg);
                             per_arg_bytes.insert(0, rb);
                             total_arg_bytes = total_arg_bytes.saturating_add(rb);
                             return self.call_function(
@@ -1847,8 +2225,46 @@ impl<'a> SandboxVm<'a> {
                                 span.line,
                             );
                         }
+                        if name == "F128" {
+                            if let Some(dd) = crate::builtins_v55::f128_extract(&recv) {
+                                let (evaluated, _, total_arg_bytes) = self.eval_args(args, env, span.line)?;
+                                let res = crate::builtins_v55::f128_method_call(dd, field, &evaluated);
+                                self.release_mem(total_arg_bytes);
+                                if let Some(v) = res {
+                                    return Ok(v);
+                                }
+                            }
+                        }
                     }
-                    // 구조체 필드에 저장된 클로저/FnRef 호출
+                    if let Value::Str(ref s) = recv {
+                        let (evaluated, _, total_arg_bytes) = self.eval_args(args, env, span.line)?;
+                        let s0 = match evaluated.first() { Some(Value::Str(x)) => x.as_str(), _ => "" };
+                        let s1 = match evaluated.get(1) { Some(Value::Str(x)) => x.as_str(), _ => "" };
+                        let res = match field.as_str() {
+                            "len" => Some(Value::Int(s.len() as i64)),
+                            "is_empty" => Some(Value::Bool(s.is_empty())),
+                            "contains" => Some(Value::Bool(s.contains(s0))),
+                            "starts_with" => Some(Value::Bool(s.starts_with(s0))),
+                            "ends_with" => Some(Value::Bool(s.ends_with(s0))),
+                            "to_upper" | "to_uppercase" => Some(Value::Str(s.to_uppercase())),
+                            "to_lower" | "to_lowercase" => Some(Value::Str(s.to_lowercase())),
+                            "trim" => Some(Value::Str(s.trim().to_string())),
+                            "replace" => Some(Value::Str(s.replace(s0, s1))),
+                            "find" => Some(Value::Int(s.find(s0).map(|i| i as i64).unwrap_or(-1))),
+                            _ => None,
+                        };
+                        self.release_mem(total_arg_bytes);
+                        if let Some(v) = res {
+                            return Ok(v);
+                        }
+                    }
+                    if let Value::Array(ref items) | Value::Tuple(ref items) = recv {
+                        match field.as_str() {
+                            "len" => return Ok(Value::Int(items.len() as i64)),
+                            "is_empty" => return Ok(Value::Bool(items.is_empty())),
+                            _ => {}
+                        }
+                    }
                     let cv = match recv {
                         Value::Struct { mut fields, .. } => fields.remove(field).unwrap_or(Value::Int(0)),
                         _ => Value::Int(0),
@@ -1864,10 +2280,11 @@ impl<'a> SandboxVm<'a> {
                             }
                         };
                     let res = match cv {
-                        Value::Closure { params, body, captures } => self.call_closure(
+                        Value::Closure { params, body, captures, capture_cells } => self.call_closure(
                             &params,
                             &body,
                             &captures,
+                            &capture_cells,
                             evaluated,
                             per_arg_bytes,
                             total_arg_bytes,
@@ -1905,10 +2322,11 @@ impl<'a> SandboxVm<'a> {
                         }
                     };
                 let res = match cv {
-                    Value::Closure { params, body, captures } => self.call_closure(
+                    Value::Closure { params, body, captures, capture_cells } => self.call_closure(
                         &params,
                         &body,
                         &captures,
+                        &capture_cells,
                         evaluated,
                         per_arg_bytes,
                         total_arg_bytes,
@@ -1936,14 +2354,33 @@ impl<'a> SandboxVm<'a> {
             }
             Expr::Field { obj, field, .. } => {
                 if let Expr::Ident { name, .. } = obj.as_ref() {
-                    if let Some(Value::Struct { fields, .. }) = env.vars.get(name) {
-                        return Ok(fields.get(field).cloned().unwrap_or(Value::Int(0)));
+                    if let Some(raw) = self.env_get_val(env, name) {
+                        match self.deref_if_ref(raw) {
+                            Value::Struct { fields, .. } => {
+                                return Ok(fields.get(field).cloned().unwrap_or(Value::Int(0)));
+                            }
+                            Value::Tuple(items) => {
+                                if let Ok(idx) = field.parse::<usize>() {
+                                    return Ok(items.get(idx).cloned().unwrap_or(Value::Int(0)));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                let ov = self.eval_expr(obj, env)?;
+                let ov_raw = self.eval_expr(obj, env)?;
+                let ov = self.deref_if_ref(&ov_raw).clone();
                 match ov {
                     Value::Struct { mut fields, .. } => {
                         Ok(fields.remove(field).unwrap_or(Value::Int(0)))
+                    }
+                    Value::Tuple(mut items) => {
+                        if let Ok(idx) = field.parse::<usize>() {
+                            if idx < items.len() {
+                                return Ok(items.swap_remove(idx));
+                            }
+                        }
+                        Ok(Value::Int(0))
                     }
                     _ => Ok(Value::Int(0)),
                 }
@@ -1951,21 +2388,37 @@ impl<'a> SandboxVm<'a> {
             Expr::Index { obj, index, span } => {
                 if let Expr::Ident { name, .. } = obj.as_ref() {
                     let idx = self.eval_expr(index, env)?.as_i64();
-                    if let Some(Value::Array(items)) = env.vars.get(name) {
-                        let len = items.len();
-                        let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
-                            exit_code: TRAP_OOB,
-                            code: "E_VM_OOB",
-                            line: span.line,
-                            message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, len),
-                        })?;
-                        return Ok(items[u].clone());
+                    if let Some(raw) = self.env_get_val(env, name) {
+                        match self.deref_if_ref(raw) {
+                            Value::Array(items) | Value::Tuple(items) => {
+                                let len = items.len();
+                                let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
+                                    exit_code: TRAP_OOB,
+                                    code: "E_VM_OOB",
+                                    line: span.line,
+                                    message: format!("배열 인덱스 범위 초과: index={}, len={}", idx, len),
+                                })?;
+                                return Ok(items[u].clone());
+                            }
+                            Value::Str(s) => {
+                                let b = s.as_bytes();
+                                let u = usize::try_from(idx).ok().filter(|&u| u < b.len()).ok_or_else(|| VmTrap {
+                                    exit_code: TRAP_OOB,
+                                    code: "E_VM_OOB",
+                                    line: span.line,
+                                    message: format!("문자열 인덱스 범위 초과: index={}, len={}", idx, b.len()),
+                                })?;
+                                return Ok(Value::Int(b[u] as i64));
+                            }
+                            _ => {}
+                        }
                     }
                 }
-                let ov = self.eval_expr(obj, env)?;
+                let ov_raw = self.eval_expr(obj, env)?;
+                let ov = self.deref_if_ref(&ov_raw).clone();
                 let idx = self.eval_expr(index, env)?.as_i64();
                 match ov {
-                    Value::Array(mut items) => {
+                    Value::Array(mut items) | Value::Tuple(mut items) => {
                         let len = items.len();
                         let u = usize::try_from(idx).ok().filter(|&u| u < len).ok_or_else(|| VmTrap {
                             exit_code: TRAP_OOB,
@@ -1975,6 +2428,16 @@ impl<'a> SandboxVm<'a> {
                         })?;
                         Ok(items.swap_remove(u))
                     }
+                    Value::Str(s) => {
+                        let b = s.as_bytes();
+                        let u = usize::try_from(idx).ok().filter(|&u| u < b.len()).ok_or_else(|| VmTrap {
+                            exit_code: TRAP_OOB,
+                            code: "E_VM_OOB",
+                            line: span.line,
+                            message: format!("문자열 인덱스 범위 초과: index={}, len={}", idx, b.len()),
+                        })?;
+                        Ok(Value::Int(b[u] as i64))
+                    }
                     Value::Int(ptr) => {
                         let byte_off = self.checked_scaled_offset(idx, 8, span.line)?;
                         let (slot, off) = self.resolve_slot(ptr, byte_off, 8, false, span.line)?;
@@ -1983,6 +2446,47 @@ impl<'a> SandboxVm<'a> {
                         Ok(Value::Int(i64::from_le_bytes(buf)))
                     }
                     _ => Ok(Value::Int(0)),
+                }
+            }
+            Expr::Slice { obj, start, end, inclusive, span } => {
+                let ov_raw = self.eval_expr(obj, env)?;
+                let ov = self.deref_if_ref(&ov_raw).clone();
+                let s_opt = match start {
+                    Some(e) => Some(self.eval_expr(e, env)?.as_i64()),
+                    None => None,
+                };
+                let e_opt = match end {
+                    Some(e) => Some(self.eval_expr(e, env)?.as_i64()),
+                    None => None,
+                };
+                match ov {
+                    Value::Str(s) => {
+                        let n = s.len();
+                        let lo = s_opt.map(|v| v.max(0) as usize).unwrap_or(0).min(n);
+                        let hi_raw = e_opt
+                            .map(|v| if *inclusive { v.saturating_add(1) } else { v }.max(0) as usize)
+                            .unwrap_or(n)
+                            .min(n);
+                        let hi = hi_raw.max(lo);
+                        let mut lo_c = lo;
+                        while lo_c < n && !s.is_char_boundary(lo_c) { lo_c += 1; }
+                        let mut hi_c = hi.max(lo_c);
+                        while hi_c > lo_c && !s.is_char_boundary(hi_c) { hi_c -= 1; }
+                        let sub = s[lo_c..hi_c].to_string();
+                        self.check_mem_available(VALUE_SLOT_BYTES.saturating_add(sub.len()), span.line)?;
+                        Ok(Value::Str(sub))
+                    }
+                    Value::Array(items) | Value::Tuple(items) => {
+                        let n = items.len();
+                        let lo = s_opt.map(|v| v.max(0) as usize).unwrap_or(0).min(n);
+                        let hi = e_opt
+                            .map(|v| if *inclusive { v.saturating_add(1) } else { v }.max(0) as usize)
+                            .unwrap_or(n)
+                            .min(n)
+                            .max(lo);
+                        Ok(Value::Array(items[lo..hi].to_vec()))
+                    }
+                    _ => Ok(Value::Str(String::new())),
                 }
             }
             Expr::ArrayLit { items, span } => {
@@ -2009,6 +2513,31 @@ impl<'a> SandboxVm<'a> {
                 }
                 self.release_mem(reserved);
                 Ok(Value::Array(out))
+            }
+            Expr::TupleLit { items, span } => {
+                let header_b = VALUE_SLOT_BYTES
+                    .saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES));
+                self.reserve_mem(header_b, span.line)?;
+                let mut reserved = header_b;
+                let mut out = Vec::with_capacity(items.len());
+                for it in items {
+                    let v = match self.eval_expr(it, env) {
+                        Ok(v) => v,
+                        Err(t) => {
+                            self.release_mem(reserved);
+                            return Err(t);
+                        }
+                    };
+                    let vb = v.heap_bytes_capped(HEAP_BUDGET.saturating_add(1), 1);
+                    if let Err(t) = self.reserve_mem(vb, span.line) {
+                        self.release_mem(reserved);
+                        return Err(t);
+                    }
+                    reserved = reserved.saturating_add(vb);
+                    out.push(v);
+                }
+                self.release_mem(reserved);
+                Ok(Value::Tuple(out))
             }
             Expr::StructLit { name, fields, span } => {
                 let header_b = VALUE_SLOT_BYTES
@@ -2039,6 +2568,34 @@ impl<'a> SandboxVm<'a> {
                 Ok(Value::Struct { name: name.clone(), fields: map })
             }
             Expr::EnumLit { enum_name, variant, args, span } => {
+                let assoc = format!("{}::{}", enum_name, variant);
+                if self.functions.contains_key(&assoc) {
+                    let (evaluated, per_arg_bytes, total_arg_bytes) =
+                        self.eval_args(args, env, span.line)?;
+                    return self.call_function(&assoc, evaluated, per_arg_bytes, total_arg_bytes, span.line);
+                }
+                if enum_name == "String" {
+                    let (evaluated, _, total_arg_bytes) = self.eval_args(args, env, span.line)?;
+                    let res = match variant.as_str() {
+                        "new" => Some(Value::Str(String::new())),
+                        "from" => Some(match evaluated.into_iter().next() {
+                            Some(Value::Str(s)) => Value::Str(s),
+                            Some(Value::Int(n)) => Value::Str(n.to_string()),
+                            Some(Value::Float(f)) => Value::Str(crate::v8_compat::fmt_f64_compact(f, "")),
+                            Some(Value::Bool(b)) => Value::Str(String::from(if b { "true" } else { "false" })),
+                            _ => Value::Str(String::new()),
+                        }),
+                        _ => None,
+                    };
+                    self.release_mem(total_arg_bytes);
+                    if let Some(v) = res { return Ok(v); }
+                }
+                if enum_name == "F128" {
+                    let (evaluated, _, total_arg_bytes) = self.eval_args(args, env, span.line)?;
+                    let res = crate::builtins_v55::f128_assoc_call(variant, &evaluated);
+                    self.release_mem(total_arg_bytes);
+                    if let Some(v) = res { return Ok(v); }
+                }
                 let header_b = VALUE_SLOT_BYTES
                     .saturating_add(enum_name.len())
                     .saturating_add(variant.len())
@@ -2077,8 +2634,36 @@ impl<'a> SandboxVm<'a> {
                 };
                 self.eval_block_as_expr(branch, env, span.line)
             }
+            Expr::MatchExpr { subject, arms, span } => {
+                let subj = self.eval_expr(subject, env)?;
+                for arm in arms {
+                    let mut bindings = Vec::new();
+                    if self.match_pattern(&arm.pattern, &subj, &mut bindings) {
+                        if let Some(guard) = &arm.guard {
+                            let mut guard_env = EnvFrame {
+                                vars: env.vars.clone(),
+                                ref_cells: env.ref_cells.clone(),
+                                owned_cells: Vec::new(),
+                                bytes: 0,
+                            };
+                            for (bn, bv) in &bindings {
+                                guard_env.vars.insert(bn.clone(), bv.clone());
+                            }
+                            if !self.eval_expr(guard, &mut guard_env)?.as_bool() {
+                                continue;
+                            }
+                        }
+                        for (bn, bv) in bindings {
+                            let fb = bv.heap_bytes();
+                            if fb > 0 { self.check_mem_available(fb, span.line)?; }
+                            self.env_set(env, bn, bv, span.line)?;
+                        }
+                        return self.eval_block_as_expr(&arm.body, env, span.line);
+                    }
+                }
+                Ok(Value::Int(0))
+            }
             Expr::Closure { params, body, span, .. } => {
-                // 캡처 환경 복제 전 실제 AST 본문 크기 + 메모리 예산 및 중첩 깊이 상한을 사전 검증해 OOM을 차단한다.
                 let params_b = params
                     .iter()
                     .fold(params.len().saturating_mul(MAP_ENTRY_BYTES), |acc, p| {
@@ -2091,10 +2676,26 @@ impl<'a> SandboxVm<'a> {
                     .saturating_add(body_b)
                     .saturating_add(capture_b);
                 self.check_mem_available(total_b, span.line)?;
+                let mut mutated = HashSet::new();
+                collect_mutated_vars_stmts(body, &mut mutated);
+                let mut capture_cells = env.ref_cells.clone();
+                for vn in mutated {
+                    if !params.contains(&vn) && env.vars.contains_key(&vn) {
+                        let cid = self.promote_var_cell_mode(env, &vn, false, span.line)?;
+                        capture_cells.insert(vn, cid);
+                    }
+                }
+                let mut captures = env.vars.clone();
+                for (k, &cid) in &capture_cells {
+                    if let Some(v) = self.ref_cells.get(cid) {
+                        captures.insert(k.clone(), v.clone());
+                    }
+                }
                 Ok(Value::Closure {
                     params: params.clone(),
                     body: body.clone(),
-                    captures: env.vars.clone(),
+                    captures,
+                    capture_cells,
                 })
             }
             Expr::AddrOf { name, span, .. } => {
@@ -2204,13 +2805,72 @@ impl<'a> SandboxVm<'a> {
         }
     }
 
+    fn match_pattern(&self, pat: &MatchPattern, val: &Value, bindings: &mut Vec<(String, Value)>) -> bool {
+        match pat {
+            MatchPattern::Wildcard => true,
+            MatchPattern::Int(n) => matches!(val, Value::Int(v) if *v == *n),
+            MatchPattern::Bool(b) => matches!(val, Value::Bool(v) if *v == *b),
+            MatchPattern::Str(s) => matches!(val, Value::Str(v) if v == s),
+            MatchPattern::Range { start, end, inclusive } => match val {
+                Value::Int(v) => if *inclusive { *v >= *start && *v <= *end } else { *v >= *start && *v < *end },
+                _ => false,
+            },
+            MatchPattern::Or(alts) => {
+                for a in alts {
+                    let saved = bindings.len();
+                    if self.match_pattern(a, val, bindings) {
+                        return true;
+                    }
+                    bindings.truncate(saved);
+                }
+                false
+            }
+            MatchPattern::Tuple(pats) => match val {
+                Value::Tuple(items) | Value::Array(items) if items.len() == pats.len() => {
+                    let saved = bindings.len();
+                    for (p, it) in pats.iter().zip(items.iter()) {
+                        if !self.match_pattern(p, it, bindings) {
+                            bindings.truncate(saved);
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+            MatchPattern::EnumVariant { enum_name, variant, bindings: bnames } => {
+                if let Value::Enum { enum_name: se, variant: sv, fields } = val {
+                    let name_ok = enum_name.as_deref().is_none_or(|e| e == se);
+                    if name_ok && variant == sv {
+                        for (idx, b) in bnames.iter().enumerate() {
+                            if b == "_" { continue; }
+                            if let Some(fv) = fields.get(idx) {
+                                bindings.push((b.clone(), fv.clone()));
+                            }
+                        }
+                        return true;
+                    }
+                }
+                if enum_name.is_none()
+                    && bnames.is_empty()
+                    && variant.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                {
+                    bindings.push((variant.clone(), val.clone()));
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
     fn eval_block_as_expr(
         &mut self,
         stmts: &[Stmt],
-        env: &EnvFrame,
+        env: &mut EnvFrame,
         line: usize,
     ) -> Result<Value, VmTrap> {
         self.reserve_mem(env.bytes, line)?;
+        let outer_keys: HashSet<String> = env.vars.keys().cloned().collect();
         let mut local_env = EnvFrame {
             vars: env.vars.clone(),
             ref_cells: env.ref_cells.clone(),
@@ -2242,9 +2902,22 @@ impl<'a> SandboxVm<'a> {
             }
         }
 
-        // `if`-표현식 블록 종료 시 `defer`(LIFO) 및 `let own` 해제를 누락 없이 실행한다.
         let cleanup_res = self.run_scope_cleanup(&mut local_env, defers, owned);
+        let mut updates: Vec<(String, Value)> = Vec::new();
+        for k in &outer_keys {
+            if let Some(&cid) = local_env.ref_cells.get(k) {
+                env.ref_cells.insert(k.clone(), cid);
+                if let Some(v) = self.ref_cells.get(cid) {
+                    updates.push((k.clone(), v.clone()));
+                }
+            } else if let Some(v) = local_env.vars.get(k) {
+                updates.push((k.clone(), v.clone()));
+            }
+        }
         self.release_mem(local_env.bytes);
+        for (k, v) in updates {
+            let _ = self.env_set(env, k, v, line);
+        }
 
         match (result, cleanup_res) {
             (Ok(v), Ok(())) => Ok(v),
@@ -2259,6 +2932,7 @@ impl<'a> SandboxVm<'a> {
         params: &[String],
         body: &[Stmt],
         captures: &HashMap<String, Value>,
+        capture_cells: &HashMap<String, usize>,
         args: Vec<Value>,
         arg_bytes: Vec<usize>,
         total_arg_bytes: usize,
@@ -2281,7 +2955,7 @@ impl<'a> SandboxVm<'a> {
         self.call_depth += 1;
         let mut env = EnvFrame {
             vars: captures.clone(),
-            ref_cells: HashMap::new(),
+            ref_cells: capture_cells.clone(),
             owned_cells: Vec::new(),
             bytes: captures_bytes,
         };
@@ -2392,23 +3066,8 @@ impl<'a> SandboxVm<'a> {
                     Some(Value::Str(s)) => s.as_str(),
                     _ => "",
                 };
-                let rendered = match args.first() {
-                    Some(Value::Str(s)) => s.clone(),
-                    Some(Value::Bool(v)) => String::from(if *v { "true" } else { "false" }),
-                    Some(Value::Float(f)) => crate::v8_compat::fmt_f64_compact(*f, spec),
-                    Some(Value::Int(v)) => {
-                        if spec == "x" {
-                            crate::v8_compat::fmt_hex_compact(*v as u64)
-                        } else if spec == "b" {
-                            String::from(if *v != 0 { "true" } else { "false" })
-                        } else if spec.starts_with('.') {
-                            crate::v8_compat::fmt_f64_compact(*v as f64, spec)
-                        } else {
-                            v.to_string()
-                        }
-                    }
-                    _ => String::from("0"),
-                };
+                let v0 = args.first().cloned().unwrap_or(Value::Int(0));
+                let rendered = self.format_display_val(&v0, spec, line)?;
                 Ok(Value::Str(rendered))
             }
             "assert" => {
@@ -2468,6 +3127,47 @@ impl<'a> SandboxVm<'a> {
                 let z = args.get(2).map(Value::as_f64).unwrap_or(0.0);
                 Ok(Value::Float((-x).mul_add(y, z)))
             }
+            "f64_abs" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).abs())),
+            "f64_neg" => Ok(Value::Float(-args.first().map(Value::as_f64).unwrap_or(0.0))),
+            "f64_eq" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0) == args.get(1).map(Value::as_f64).unwrap_or(0.0)))),
+            "f64_lt" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0) < args.get(1).map(Value::as_f64).unwrap_or(0.0)))),
+            "f64_le" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0) <= args.get(1).map(Value::as_f64).unwrap_or(0.0)))),
+            "f64_gt" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0) > args.get(1).map(Value::as_f64).unwrap_or(0.0)))),
+            "f64_ge" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0) >= args.get(1).map(Value::as_f64).unwrap_or(0.0)))),
+            "f64_sin" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).sin())),
+            "f64_cos" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).cos())),
+            "f64_tan" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).tan())),
+            "f64_atan" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).atan())),
+            "f64_atan2" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).atan2(args.get(1).map(Value::as_f64).unwrap_or(1.0)))),
+            "f64_asin" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).asin())),
+            "f64_acos" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).acos())),
+            "f64_exp" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).exp())),
+            "f64_log" | "f64_ln" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(1.0).ln())),
+            "f64_pow" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).powf(args.get(1).map(Value::as_f64).unwrap_or(1.0)))),
+            "f64_floor" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).floor())),
+            "f64_ceil" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).ceil())),
+            "f64_round" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).round())),
+            "f64_hypot" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).hypot(args.get(1).map(Value::as_f64).unwrap_or(0.0)))),
+            "f64_sinh" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).sinh())),
+            "f64_cosh" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).cosh())),
+            "f64_tanh" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).tanh())),
+            "f64_is_nan" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0).is_nan()))),
+            "f64_is_inf" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0).is_infinite()))),
+            "f64_is_finite" => Ok(Value::Int(i64::from(args.first().map(Value::as_f64).unwrap_or(0.0).is_finite()))),
+            "f64_copysign" => Ok(Value::Float(args.first().map(Value::as_f64).unwrap_or(0.0).copysign(args.get(1).map(Value::as_f64).unwrap_or(1.0)))),
+            "f64_to_bits" => Ok(Value::Int(args.first().map(Value::as_f64).unwrap_or(0.0).to_bits() as i64)),
+            "f64_from_bits" => Ok(Value::Float(f64::from_bits(a0 as u64))),
+            "str_len" => {
+                let n = match args.first() { Some(Value::Str(s)) => s.len() as i64, _ => 0 };
+                Ok(Value::Int(n))
+            }
+            "str_eq" => {
+                let eq = match (args.first(), args.get(1)) {
+                    (Some(Value::Str(a)), Some(Value::Str(b))) => a == b,
+                    _ => a0 == a1,
+                };
+                Ok(Value::Int(i64::from(eq)))
+            }
             // Generational Quarantined Heap
             "mem_alloc" => {
                 let sz = if a0 <= 0 {
@@ -2502,10 +3202,11 @@ impl<'a> SandboxVm<'a> {
                             0,
                             line,
                         )?,
-                        Value::Closure { params, body, captures } => self.call_closure(
+                        Value::Closure { params, body, captures, capture_cells } => self.call_closure(
                             params,
                             body,
                             captures,
+                            capture_cells,
                             vec![Value::Int(idx as i64)],
                             vec![0],
                             0,
@@ -2866,10 +3567,11 @@ impl<'a> SandboxVm<'a> {
                         0,
                         line,
                     ),
-                    Value::Closure { params, body, captures } => self.call_closure(
+                    Value::Closure { params, body, captures, capture_cells } => self.call_closure(
                         &params,
                         &body,
                         &captures,
+                        &capture_cells,
                         call_args,
                         per_arg_bytes,
                         0,
@@ -2929,5 +3631,145 @@ impl<'a> SandboxVm<'a> {
             bound,
             known_facts,
         });
+    }
+
+    fn format_display_val(&mut self, val: &Value, spec: &str, line: usize) -> Result<String, VmTrap> {
+        Ok(match val {
+            Value::Str(s) => s.clone(),
+            Value::Bool(v) => String::from(if *v { "true" } else { "false" }),
+            Value::Float(f) => crate::v8_compat::fmt_f64_compact(*f, spec),
+            Value::Int(v) => {
+                if spec == "x" {
+                    crate::v8_compat::fmt_hex_compact(*v as u64)
+                } else if spec == "b" {
+                    String::from(if *v != 0 { "true" } else { "false" })
+                } else if spec.starts_with('.') {
+                    crate::v8_compat::fmt_f64_compact(*v as f64, spec)
+                } else {
+                    v.to_string()
+                }
+            }
+            Value::Struct { name, .. } => {
+                for cand in ["fmt", "display", "to_str"] {
+                    let mname = format!("{}::{}", name, cand);
+                    if self.functions.contains_key(&mname) {
+                        let vb = val.heap_bytes();
+                        self.reserve_mem(vb, line)?;
+                        let res = self.call_function(&mname, vec![val.clone()], vec![vb], vb, line)?;
+                        if let Value::Str(s) = res {
+                            return Ok(s);
+                        }
+                        return self.format_display_val(&res, "", line);
+                    }
+                }
+                if name == "F128" {
+                    if let Some((hi, lo)) = crate::builtins_v55::f128_extract(val) {
+                        return Ok(crate::builtins_v55::f128_format(hi, lo));
+                    }
+                }
+                name.clone()
+            }
+            Value::Tuple(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for it in items {
+                    parts.push(self.format_display_val(it, "", line)?);
+                }
+                format!("({})", parts.join(", "))
+            }
+            Value::Array(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for it in items {
+                    parts.push(self.format_display_val(it, "", line)?);
+                }
+                format!("[{}]", parts.join(", "))
+            }
+            Value::Ref(cid) => {
+                if let Some(inner) = self.ref_cells.get(*cid).cloned() {
+                    return self.format_display_val(&inner, spec, line);
+                }
+                String::from("0")
+            }
+            _ => String::from("0"),
+        })
+    }
+}
+
+fn collect_mutated_vars_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, value, .. } => {
+                out.insert(name.clone());
+                collect_mutated_vars_expr(value, out);
+            }
+            Stmt::FieldAssign { obj, value, .. } => {
+                out.insert(obj.clone());
+                collect_mutated_vars_expr(value, out);
+            }
+            Stmt::IndexAssign { obj, index, value, .. } => {
+                out.insert(obj.clone());
+                collect_mutated_vars_expr(index, out);
+                collect_mutated_vars_expr(value, out);
+            }
+            Stmt::Let { value, .. } | Stmt::LetTuple { value, .. } | Stmt::ExprStmt { expr: value, .. } => {
+                collect_mutated_vars_expr(value, out);
+            }
+            Stmt::Return { value: Some(v), .. } => collect_mutated_vars_expr(v, out),
+            Stmt::If { cond, then_body, else_body, .. } => {
+                collect_mutated_vars_expr(cond, out);
+                collect_mutated_vars_stmts(then_body, out);
+                collect_mutated_vars_stmts(else_body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_mutated_vars_expr(cond, out);
+                collect_mutated_vars_stmts(body, out);
+            }
+            Stmt::For { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::Loop { body, .. }
+            | Stmt::Region { body, .. }
+            | Stmt::Unsafe { body, .. }
+            | Stmt::Defer { body, .. } => collect_mutated_vars_stmts(body, out),
+            Stmt::Match { subject, arms, .. } => {
+                collect_mutated_vars_expr(subject, out);
+                for a in arms {
+                    collect_mutated_vars_stmts(&a.body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_mutated_vars_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::IfExpr { cond, then_branch, else_branch, .. } => {
+            collect_mutated_vars_expr(cond, out);
+            collect_mutated_vars_stmts(then_branch, out);
+            collect_mutated_vars_stmts(else_branch, out);
+        }
+        Expr::MatchExpr { subject, arms, .. } => {
+            collect_mutated_vars_expr(subject, out);
+            for a in arms {
+                collect_mutated_vars_stmts(&a.body, out);
+            }
+        }
+        Expr::Closure { body, .. } => collect_mutated_vars_stmts(body, out),
+        Expr::Binary { left, right, .. } => {
+            collect_mutated_vars_expr(left, out);
+            collect_mutated_vars_expr(right, out);
+        }
+        Expr::Call { args, .. } | Expr::ArrayLit { items: args, .. } | Expr::TupleLit { items: args, .. } => {
+            for a in args { collect_mutated_vars_expr(a, out); }
+        }
+        Expr::CallExpr { callee, args, .. } => {
+            if let Expr::Field { obj, .. } = callee.as_ref() {
+                if let Expr::Ident { name, .. } = obj.as_ref() {
+                    out.insert(name.clone());
+                }
+            }
+            collect_mutated_vars_expr(callee, out);
+            for a in args { collect_mutated_vars_expr(a, out); }
+        }
+        _ => {}
     }
 }

@@ -1,0 +1,179 @@
+// Synapse Lang v9.1 Track D 표준 라이브러리 v9.0 현대화 종합 회귀 테스트 (tests/v9_1_3_playground_stdlib_v9_test.sn)
+// 검증 항목:
+// 1) std/float.sn: f64_to_bits / f64_from_bits / f64_is_inf / f64_is_finite / f64_copysign + 네이티브 f64_*_f 래퍼
+// 2) std/iter.sn: 0-힙 #[value] RangeIter / SliceIter + ValOption<i64> (0-누수)
+// 3) std/slice.sn: 0-힙 #[value] Slice + NULL 포인터 방어
+// 4) std/str.sn: str_cmp / str_ends_with / str_find / str_contains / str_replace / str_split / str_to_lower / str_to_upper / str_parse_f64
+// 5) std/option.sn & std/result.sn: ValOption::unwrap_or_zero/expect_or, ValResult::ok/err, res_unwrap_err 태그 검사
+// 6) *_posix.sn 위임 래퍼 공존 컴파일 검증
+
+use std.float;
+use std.iter;
+use std.slice;
+use std.str;
+use std.option;
+use std.result;
+use std.audio_posix;
+use std.env_posix;
+use std.net_posix;
+use std.thread_posix;
+
+fn test_float_v9() -> i64 effects { mem } {
+  let b1 = f64_to_bits(1.5);
+  let r1 = f64_from_bits(b1);
+  if f64_to_i64(f64_mul(r1, 10.0)) != 15 { return 1; }
+  let inf_b = 0x7FF0000000000000;
+  let ninf_b = f64_copysign(inf_b, f64_to_bits(-1.0));
+  if f64_is_inf(inf_b) != 1 || f64_is_inf(ninf_b) != 1 { return 2; }
+  if f64_is_finite(inf_b) != 0 || f64_is_finite(b1) != 1 { return 3; }
+  let neg_v = f64_copysign_f(3.5, -2.0);
+  if f64_to_i64(f64_mul(neg_v, 10.0)) != -35 { return 4; }
+  let cl = f64_clamp_f(12.5, 0.0, 10.0);
+  if f64_to_i64(cl) != 10 { return 5; }
+  if f64_is_finite_f(3.14) != 1 || f64_is_nan_f(3.14) != 0 { return 6; }
+  return 0;
+}
+
+fn test_iter_and_slice_v9() -> i64 effects { mem } {
+  // 0-힙 #[value] RangeIter
+  let mut ri = RangeIter::new(1, 6, 1);
+  let mut rsum: i64 = 0;
+  while ri.has_next() != 0 {
+    let opt = ri.peek();
+    rsum = rsum + opt.unwrap_or_zero();
+    ri = ri.advance();
+  }
+  if rsum != 15 { return 10; }
+  let end_opt = ri.peek();
+  if end_opt.is_none() == 0 { return 11; }
+
+  // 0-힙 #[value] Slice & SliceIter + NULL 안전 가드
+  let null_sl = slice_new(0, 4);
+  if slice_get(null_sl, 0) != 0 || slice_set(null_sl, 0, 7) != -1 {
+    slice_free(null_sl);
+    return 12;
+  }
+  slice_free(null_sl);
+
+  let buf = mem_alloc(40);
+  mem_set_i64(buf, 0, 10);
+  mem_set_i64(buf, 1, 20);
+  mem_set_i64(buf, 2, 30);
+  mem_set_i64(buf, 3, 40);
+  mem_set_i64(buf, 4, 50);
+
+  let sl = Slice::new(buf, 5);
+  if sl.len() != 5 || sl.is_empty() != 0 || sl.get(2) != 30 { mem_free(buf); return 13; }
+  let sub = sl.sub(1, 4);
+  if sub.len() != 3 || sub.get(0) != 20 || sub.get(2) != 40 { mem_free(buf); return 14; }
+  sub.set(1, 99);
+  if sl.get(2) != 99 { mem_free(buf); return 15; }
+
+  let mut si = SliceIter::new(buf, 5);
+  let mut ssum: i64 = 0;
+  while si.has_next() != 0 {
+    let cur_opt = si.peek();
+    ssum = ssum + cur_opt.expect_or(-1);
+    si = si.advance();
+  }
+  mem_free(buf);
+  if ssum != 219 { return 16; } // 10+20+99+40+50
+  return 0;
+}
+
+fn test_str_v9() -> i64 effects { mem } {
+  let s = str_from_cstr("Hello, Synapse Lang!");
+  if str_ends_with(s, "Lang!") != 1 || str_ends_with(s, "Rust!") != 0 { str_free(s); return 20; }
+  if str_find(s, "Synapse") != 7 || str_contains(s, "Synapse") != 1 || str_contains(s, "ZZZ") != 0 {
+    str_free(s);
+    return 21;
+  }
+  let lo = str_to_lower(s);
+  let up = str_to_upper(s);
+  let ok_case = str_contains(lo, "synapse") != 0 && str_contains(up, "SYNAPSE") != 0;
+  let cmp_v = str_cmp(up, lo); // 'H'(72) < 'h'(104) => -1
+  str_free(lo);
+  str_free(up);
+  if !ok_case || cmp_v >= 0 { str_free(s); return 22; }
+
+  let rep = str_replace(s, "Synapse", "V9");
+  str_free(s);
+  if str_contains(rep, "Hello, V9 Lang!") != 1 { str_free(rep); return 23; }
+  str_free(rep);
+
+  // str_split
+  let csv = str_from_cstr("alpha,beta,gamma");
+  let parts = mem_alloc(32);
+  let n = str_split(csv, ',', parts, 4);
+  let mut split_ok: i64 = 0;
+  if n == 3 {
+    let p0 = mem_get_i64(parts, 0);
+    let p1 = mem_get_i64(parts, 1);
+    let p2 = mem_get_i64(parts, 2);
+    if str_contains(p0, "alpha") != 0 && str_contains(p1, "beta") != 0 && str_contains(p2, "gamma") != 0 {
+      split_ok = 1;
+    }
+  }
+  let mut i: i64 = 0;
+  while i < n { str_free(mem_get_i64(parts, i)); i = i + 1; }
+  mem_free(parts);
+  str_free(csv);
+  if split_ok == 0 { return 24; }
+
+  // str_parse_f64
+  let sf1 = str_from_cstr("  -12.5  ");
+  let sf2 = str_from_cstr("1.5e2");
+  let sf3 = str_from_cstr("bad123");
+  let v1 = str_parse_f64(sf1, 0.0);
+  let v2 = str_parse_f64(sf2, 0.0);
+  let v3 = str_parse_f64(sf3, 9.0);
+  str_free(sf1);
+  str_free(sf2);
+  str_free(sf3);
+  if f64_to_i64(f64_mul(v1, 10.0)) != -125 { return 25; }
+  if f64_to_i64(v2) != 150 { return 26; }
+  if f64_to_i64(v3) != 9 { return 27; }
+  return 0;
+}
+
+fn test_option_result_and_posix_wrappers() -> i64 effects { ffi, mem } {
+  // res_unwrap_err 태그 검사 (Ok에 대해 0 반환, Err에 대해 에러 코드 반환)
+  let r_ok = res_ok(42);
+  let r_err = res_err(503);
+  let c1 = res_unwrap(r_ok) == 42 && res_unwrap_err(r_ok) == 0;
+  let c2 = res_unwrap(r_err) == 0 && res_unwrap_err(r_err) == 503;
+  res_free(r_ok);
+  res_free(r_err);
+  if !c1 || !c2 { return 30; }
+
+  // ValResult::ok() / err() -> ValOption
+  let vr_ok = ValResult<i64, i64>::Ok(77);
+  let vr_err = ValResult<i64, i64>::Err(404);
+  let v_ok_opt = vr_ok.ok();
+  let v_ok_err = vr_ok.err();
+  let v_err_opt = vr_err.ok();
+  let v_err_err = vr_err.err();
+  if v_ok_opt.unwrap_or_zero() != 77 || v_ok_err.is_none() == 0 { return 31; }
+  if v_err_opt.is_none() == 0 || v_err_err.unwrap_or_zero() != 404 { return 32; }
+
+  // POSIX 위임 래퍼 심볼 안전 호출
+  let sx = net_posix_sext_i32(0xFFFFFFFF);
+  if sx != -1 { return 33; }
+  let addr = net_posix_make_addr(127, 0, 0, 1, 8080);
+  if addr == 0 { return 34; }
+  mem_free(addr);
+  return 0;
+}
+
+pub fn main() -> i32 effects { io, ffi, mem } {
+  let r1 = test_float_v9();
+  if r1 != 0 { print_i64(r1); return 1; }
+  let r2 = test_iter_and_slice_v9();
+  if r2 != 0 { print_i64(r2); return 2; }
+  let r3 = test_str_v9();
+  if r3 != 0 { print_i64(r3); return 3; }
+  let r4 = test_option_result_and_posix_wrappers();
+  if r4 != 0 { print_i64(r4); return 4; }
+  print_i64(9130);
+  return 0;
+}

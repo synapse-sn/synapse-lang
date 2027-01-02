@@ -7,6 +7,7 @@ use crate::config::ERR_LEX;
 pub enum TokenKind {
     Int(i64),
     Float(f64),
+    F128Lit(String),
     Str(String),
     Ident(String),
     // Keywords
@@ -231,38 +232,94 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             continue;
         }
 
-        // Numbers (hex, float, decimal)
+        // Numbers (hex, bin, oct, float, scientific, _f128)
         if b.is_ascii_digit() {
             let start = i;
-            if b == b'0' && i + 1 < n && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X') {
+            if b == b'0' && i + 1 < n && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                let radix = match bytes[i + 1] {
+                    b'x' | b'X' => 16,
+                    b'b' | b'B' => 2,
+                    _ => 8,
+                };
                 i += 2;
                 col += 2;
                 while i < n && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    if radix == 2 && !matches!(bytes[i], b'0' | b'1' | b'_') { break; }
+                    if radix == 8 && !(bytes[i] >= b'0' && bytes[i] <= b'7' || bytes[i] == b'_') { break; }
                     i += 1;
                     col += 1;
                 }
                 let cleaned = src[start + 2..i].replace('_', "");
-                let val = u64::from_str_radix(&cleaned, 16)
+                let val = u64::from_str_radix(&cleaned, radix)
                     .map(|u| u as i64)
                     .unwrap_or(0);
                 tokens.push(Token { kind: TokenKind::Int(val), span });
             } else {
+                let mut is_float = false;
                 while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                     i += 1;
                     col += 1;
                 }
                 if i + 1 < n && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    is_float = true;
                     i += 1;
                     col += 1;
                     while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                         i += 1;
                         col += 1;
                     }
-                    let cleaned = src[start..i].replace('_', "");
+                }
+                if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    let save_i = i;
+                    let save_col = col;
+                    i += 1;
+                    col += 1;
+                    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                        col += 1;
+                    }
+                    let exp_start = i;
+                    while i < n && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                        i += 1;
+                        col += 1;
+                    }
+                    if i > exp_start {
+                        is_float = true;
+                    } else {
+                        i = save_i;
+                        col = save_col;
+                    }
+                }
+                let num_end = i;
+                let mut is_f128 = false;
+                // Optional type suffix (`_f128`, `f128`, `_f64`, `_i64`, etc.)
+                if i < n && src[i..].starts_with("f128") && (i + 4 >= n || !(bytes[i + 4].is_ascii_alphanumeric() || bytes[i + 4] == b'_')) {
+                    is_f128 = true;
+                    i += 4;
+                    col += 4;
+                } else if i < n && (bytes[i] == b'f' || bytes[i] == b'i' || bytes[i] == b'u') {
+                    let s_start = i;
+                    while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                        col += 1;
+                    }
+                    let suf = &src[s_start..i];
+                    if suf == "f128" {
+                        is_f128 = true;
+                    } else if suf == "f64" || suf == "f32" {
+                        is_float = true;
+                    } else if !matches!(suf, "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "usize" | "isize") {
+                        col -= i - s_start;
+                        i = s_start;
+                    }
+                }
+                let cleaned = src[start..num_end].replace('_', "");
+                if is_f128 {
+                    tokens.push(Token { kind: TokenKind::F128Lit(cleaned), span });
+                } else if is_float {
                     let val: f64 = cleaned.parse().unwrap_or(0.0);
                     tokens.push(Token { kind: TokenKind::Float(val), span });
                 } else {
-                    let cleaned = src[start..i].replace('_', "");
                     let val: i64 = cleaned.parse().unwrap_or(0);
                     tokens.push(Token { kind: TokenKind::Int(val), span });
                 }

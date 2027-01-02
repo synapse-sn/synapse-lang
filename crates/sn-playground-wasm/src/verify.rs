@@ -25,6 +25,7 @@ struct VarInfo {
     struct_type: Option<String>,
     moved: bool,
     ref_local: Option<String>,
+    is_float: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,7 @@ struct ExprInfo {
     fn_refs: HashSet<String>,
     struct_type: Option<String>,
     ref_local: Option<String>,
+    is_float: bool,
 }
 
 impl ExprInfo {
@@ -44,6 +46,7 @@ impl ExprInfo {
             fn_refs: HashSet::new(),
             struct_type: None,
             ref_local: None,
+            is_float: false,
         }
     }
 
@@ -54,6 +57,7 @@ impl ExprInfo {
             fn_refs: HashSet::new(),
             struct_type: None,
             ref_local: None,
+            is_float: false,
         }
     }
 }
@@ -108,6 +112,9 @@ fn join_vars(base: &mut HashMap<String, VarInfo>, branch: &HashMap<String, VarIn
             }
             if cur.ref_local.is_none() && bv.ref_local.is_some() {
                 cur.ref_local = bv.ref_local.clone();
+            }
+            if bv.is_float {
+                cur.is_float = true;
             }
         }
     }
@@ -206,7 +213,7 @@ fn eval_const_bool(expr: &Expr) -> Option<bool> {
     }
 }
 
-/// 루프 본문에서 특정 변수의 단조 변경 방향을 계산한다 (0=불변, 1=증가, -1=감소, -2=비단조).
+/// 루프 본문에서 특정 변수의 단조 변경 방향을 계산한다 (0=불변, 1=증가, -1=감소, -3=양수전용 나누기 감소, -2=비단조).
 fn body_var_dir(stmts: &[Stmt], var: &str) -> i32 {
     let mut dir = 0i32;
     for s in stmts {
@@ -218,7 +225,7 @@ fn body_var_dir(stmts: &[Stmt], var: &str) -> i32 {
                             match op {
                                 BinOp::Add if *kv > 0 => 1,
                                 BinOp::Sub if *kv > 0 => -1,
-                                BinOp::Div if *kv >= 2 => -1,
+                                BinOp::Div if *kv >= 2 => -3,
                                 _ => -2,
                             }
                         }
@@ -232,7 +239,11 @@ fn body_var_dir(stmts: &[Stmt], var: &str) -> i32 {
                 if dir == 0 {
                     dir = d1;
                 } else if dir != d1 {
-                    return -2;
+                    if (dir == -1 && d1 == -3) || (dir == -3 && d1 == -1) {
+                        dir = -3;
+                    } else {
+                        return -2;
+                    }
                 }
             }
             Stmt::If { then_body, else_body, .. } => {
@@ -269,6 +280,22 @@ fn body_var_dir(stmts: &[Stmt], var: &str) -> i32 {
         }
     }
     dir
+}
+
+fn cond_strictly_positive_var(cond: &Expr, var: &str) -> bool {
+    match cond {
+        Expr::Binary { op: BinOp::And, left, right, .. } => {
+            cond_strictly_positive_var(left, var) || cond_strictly_positive_var(right, var)
+        }
+        Expr::Binary { op, left, right, .. } => match (op, left.as_ref(), right.as_ref()) {
+            (BinOp::Gt, Expr::Ident { name, .. }, Expr::Int { value, .. }) if name == var => *value >= 0,
+            (BinOp::Ge, Expr::Ident { name, .. }, Expr::Int { value, .. }) if name == var => *value >= 1,
+            (BinOp::Lt, Expr::Int { value, .. }, Expr::Ident { name, .. }) if name == var => *value >= 0,
+            (BinOp::Le, Expr::Int { value, .. }, Expr::Ident { name, .. }) if name == var => *value >= 1,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn cond_lower_bounds_var(cond: &Expr, var: &str, body: &[Stmt]) -> bool {
@@ -314,7 +341,14 @@ fn cond_bounds_diff(cond: &Expr, a: &str, b: &str) -> bool {
 fn check_while_decreases_sound(cond: &Expr, dec: &Expr, body: &[Stmt]) -> bool {
     match dec {
         Expr::Ident { name, .. } => {
-            body_var_dir(body, name) == -1 && cond_lower_bounds_var(cond, name, body)
+            let d = body_var_dir(body, name);
+            if d == -1 {
+                cond_lower_bounds_var(cond, name, body)
+            } else if d == -3 {
+                cond_strictly_positive_var(cond, name)
+            } else {
+                false
+            }
         }
         Expr::Binary { op: BinOp::Sub, left, right, .. } => {
             if let (Expr::Ident { name: a, .. }, Expr::Ident { name: b, .. }) =
@@ -322,7 +356,9 @@ fn check_while_decreases_sound(cond: &Expr, dec: &Expr, body: &[Stmt]) -> bool {
             {
                 let da = body_var_dir(body, a);
                 let db = body_var_dir(body, b);
-                let dec_ok = (da == -1 && (db == 0 || db == 1)) || (db == 1 && (da == 0 || da == -1));
+                let dec_ok = (da == -1 && (db == 0 || db == 1))
+                    || (da == -3 && (db == 0 || db == 1) && cond_strictly_positive_var(cond, a))
+                    || (db == 1 && (da == 0 || da == -1));
                 dec_ok && cond_bounds_diff(cond, a, b)
             } else {
                 false
@@ -423,6 +459,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                     struct_type: info.struct_type,
                     moved: false,
                     ref_local: None,
+                    is_float: info.is_float,
                 },
             );
         }
@@ -444,26 +481,30 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
         }
         let mut vars = const_vars.clone();
         for p in &f.params {
-            let st = if p.ty.name != "i64"
-                && p.ty.name != "i32"
-                && p.ty.name != "f64"
-                && p.ty.name != "bool"
-                && p.ty.name != "str"
+            let clean_ty = p.ty.name.trim_start_matches("&mut ").trim_start_matches('&');
+            let is_float = clean_ty == "f64" || clean_ty == "f32";
+            let st = if clean_ty != "i64"
+                && clean_ty != "i32"
+                && clean_ty != "f64"
+                && clean_ty != "f32"
+                && clean_ty != "bool"
+                && clean_ty != "str"
             {
-                Some(p.ty.name.clone())
+                Some(clean_ty.to_string())
             } else {
                 None
             };
             vars.insert(
                 p.name.clone(),
                 VarInfo {
-                    mutable: false,
+                    mutable: p.mutable,
                     security: p.ty.security.clone(),
                     closure: None,
                     fn_refs: HashSet::new(),
                     struct_type: st,
                     moved: false,
                     ref_local: None,
+                    is_float,
                 },
             );
         }
@@ -514,6 +555,7 @@ pub fn verify_program(prog: &Program, forbid_unsafe: bool) -> Vec<Diagnostic> {
                     struct_type: None,
                     moved: false,
                     ref_local: None,
+                    is_float: f.ret_ty.as_ref().is_some_and(|t| t.name == "f64" || t.name == "f32"),
                 },
             );
             for ens in &f.ensures {
@@ -798,6 +840,10 @@ fn check_stmts(
                     .as_ref()
                     .map(|t| t.name.clone())
                     .or(val_info.struct_type);
+                let is_float = ty
+                    .as_ref()
+                    .is_some_and(|t| t.name == "f64" || t.name == "f32")
+                    || val_info.is_float;
                 vars.insert(
                     name.clone(),
                     VarInfo {
@@ -808,8 +854,28 @@ fn check_stmts(
                         struct_type,
                         moved: false,
                         ref_local: val_info.ref_local,
+                        is_float,
                     },
                 );
+            }
+            Stmt::LetTuple { names, value, .. } => {
+                let val_info = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
+                for (n, m) in names {
+                    if n == "_" { continue; }
+                    vars.insert(
+                        n.clone(),
+                        VarInfo {
+                            mutable: *m,
+                            security: val_info.security.clone(),
+                            closure: None,
+                            fn_refs: val_info.fn_refs.clone(),
+                            struct_type: None,
+                            moved: false,
+                            ref_local: None,
+                            is_float: false,
+                        },
+                    );
+                }
             }
             Stmt::Assign { name, value, span } => {
                 let val_info = check_expr(value, ctx, vars, frozen_islands, held_locks, diags);
@@ -931,8 +997,59 @@ fn check_stmts(
                         struct_type: None,
                         moved: false,
                         ref_local: None,
+                        is_float: false,
                     },
                 );
+                let mut loop_frozen = frozen_islands.clone();
+                let mut loop_locks = held_locks.clone();
+                if let Some(s) = check_stmts(body, ctx, &mut loop_vars, &mut loop_frozen, &mut loop_locks, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
+                }
+                join_vars(vars, &loop_vars);
+                frozen_islands.extend(loop_frozen);
+                *held_locks = join_locks(held_locks, &loop_locks);
+            }
+            Stmt::ForIn { var, var2, iter, body, span } => {
+                let iinfo = check_expr(iter, ctx, vars, frozen_islands, held_locks, diags);
+                if iinfo.security == SecurityTag::Secret {
+                    diags.push(Diagnostic {
+                        code: ERR_CONSTANT_TIME.to_string(),
+                        id: "SN-CT-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: "`Secret<T>` 기밀 값이 `for ... in` 이터레이터에 유입되었습니다.".to_string(),
+                        fix: "고정 상수 반복과 상수-시간 마스크를 사용하세요.".to_string(),
+                    });
+                }
+                let mut loop_vars = vars.clone();
+                loop_vars.insert(
+                    var.clone(),
+                    VarInfo {
+                        mutable: true,
+                        security: iinfo.security.clone(),
+                        closure: None,
+                        fn_refs: HashSet::new(),
+                        struct_type: None,
+                        moved: false,
+                        ref_local: None,
+                        is_float: false,
+                    },
+                );
+                if let Some(v2) = var2 {
+                    loop_vars.insert(
+                        v2.clone(),
+                        VarInfo {
+                            mutable: true,
+                            security: iinfo.security.clone(),
+                            closure: None,
+                            fn_refs: HashSet::new(),
+                            struct_type: None,
+                            moved: false,
+                            ref_local: None,
+                            is_float: false,
+                        },
+                    );
+                }
                 let mut loop_frozen = frozen_islands.clone();
                 let mut loop_locks = held_locks.clone();
                 if let Some(s) = check_stmts(body, ctx, &mut loop_vars, &mut loop_frozen, &mut loop_locks, diags, false) {
@@ -1123,92 +1240,8 @@ fn check_stmts(
                 *held_locks = inner_locks;
             }
             Stmt::Match { subject, arms, span } => {
-                let sinfo = check_expr(subject, ctx, vars, frozen_islands, held_locks, diags);
-                if sinfo.security == SecurityTag::Secret {
-                    diags.push(Diagnostic {
-                        code: ERR_CONSTANT_TIME.to_string(),
-                        id: "SN-CT-001".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: "`Secret<T>` 기밀 값에 대한 `match` 분기는 타이밍 누설 위험이 있습니다.".to_string(),
-                        fix: "비밀값 분기 대신 비트마스크 기반 상수-시간 연산을 사용하세요.".to_string(),
-                    });
-                }
-                let mut has_wildcard = false;
-                let mut matched_enum: Option<&str> = None;
-                let mut covered: HashSet<&str> = HashSet::new();
-                let mut merged_locks = held_locks.clone();
-                let mut first_arm = true;
-
-                for arm in arms {
-                    let mut arm_vars = vars.clone();
-                    match &arm.pattern {
-                        MatchPattern::Wildcard => has_wildcard = true,
-                        MatchPattern::Int(_) => {}
-                        MatchPattern::EnumVariant { enum_name, variant, bindings } => {
-                            if let Some(en) = enum_name {
-                                matched_enum = Some(en.as_str());
-                            }
-                            covered.insert(variant.as_str());
-                            for b in bindings {
-                                arm_vars.insert(
-                                    b.clone(),
-                                    VarInfo {
-                                        mutable: false,
-                                        security: sinfo.security.clone(),
-                                        closure: None,
-                                        fn_refs: sinfo.fn_refs.clone(),
-                                        struct_type: None,
-                                        moved: false,
-                                        ref_local: None,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                    let mut arm_frozen = frozen_islands.clone();
-                    let mut arm_locks = held_locks.clone();
-                    if let Some(s) = check_stmts(&arm.body, ctx, &mut arm_vars, &mut arm_frozen, &mut arm_locks, diags, false) {
-                        combine_ret_sec(&mut ret_sec, s);
-                    }
-                    join_vars(vars, &arm_vars);
-                    frozen_islands.extend(arm_frozen);
-                    if first_arm {
-                        merged_locks = arm_locks;
-                        first_arm = false;
-                    } else {
-                        merged_locks = join_locks(&merged_locks, &arm_locks);
-                    }
-                }
-                *held_locks = merged_locks;
-
-                if !has_wildcard {
-                    if let Some(ename) = matched_enum {
-                        if let Some(all_vars) = ctx.enum_map.get(ename) {
-                            let missing: Vec<&str> = all_vars
-                                .iter()
-                                .copied()
-                                .filter(|v| !covered.contains(v))
-                                .collect();
-                            if !missing.is_empty() {
-                                diags.push(Diagnostic {
-                                    code: ERR_MATCH_EXHAUSTIVE.to_string(),
-                                    id: "SN-MATCH-001".to_string(),
-                                    line: span.line,
-                                    col: span.col,
-                                    message: format!(
-                                        "`match` 문이 열거형 `{}`의 변형({})을 누락했습니다.",
-                                        ename,
-                                        missing.join(", ")
-                                    ),
-                                    fix: format!(
-                                        "누락된 `{}::{}` 분기 또는 `_ => {{ ... }}` 기본 분기를 추가하세요.",
-                                        ename, missing[0]
-                                    ),
-                                });
-                            }
-                        }
-                    }
+                if let Some(s) = check_match_common(subject, arms, *span, ctx, vars, frozen_islands, held_locks, diags, false) {
+                    combine_ret_sec(&mut ret_sec, s);
                 }
             }
             Stmt::Return { value: Some(v), span } => {
@@ -1327,6 +1360,7 @@ fn recheck_closure_call(
                 struct_type: ainfo.and_then(|a| a.struct_type.clone()),
                 moved: false,
                 ref_local: ainfo.and_then(|a| a.ref_local.clone()),
+                is_float: ainfo.is_some_and(|a| a.is_float),
             },
         );
     }
@@ -1368,6 +1402,174 @@ fn recheck_closure_call(
     ret_sec
 }
 
+fn collect_pattern_verify<'a>(
+    pat: &'a MatchPattern,
+    sinfo: &ExprInfo,
+    has_guard: bool,
+    arm_vars: &mut HashMap<String, VarInfo>,
+    has_wildcard: &mut bool,
+    matched_enum: &mut Option<&'a str>,
+    covered: &mut HashSet<&'a str>,
+) {
+    match pat {
+        MatchPattern::Wildcard => {
+            if !has_guard { *has_wildcard = true; }
+        }
+        MatchPattern::Int(_) | MatchPattern::Bool(_) | MatchPattern::Str(_) | MatchPattern::Range { .. } => {}
+        MatchPattern::Or(alts) => {
+            for a in alts {
+                collect_pattern_verify(a, sinfo, has_guard, arm_vars, has_wildcard, matched_enum, covered);
+            }
+        }
+        MatchPattern::Tuple(pats) => {
+            for p in pats {
+                let mut sub_wc = false;
+                collect_pattern_verify(p, sinfo, has_guard, arm_vars, &mut sub_wc, matched_enum, covered);
+            }
+        }
+        MatchPattern::EnumVariant { enum_name, variant, bindings } => {
+            if let Some(en) = enum_name {
+                *matched_enum = Some(en.as_str());
+                if !has_guard { covered.insert(variant.as_str()); }
+            } else if bindings.is_empty() && variant.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+                if !has_guard { *has_wildcard = true; }
+                arm_vars.insert(
+                    variant.clone(),
+                    VarInfo {
+                        mutable: false,
+                        security: sinfo.security.clone(),
+                        closure: None,
+                        fn_refs: sinfo.fn_refs.clone(),
+                        struct_type: None,
+                        moved: false,
+                        ref_local: None,
+                        is_float: sinfo.is_float,
+                    },
+                );
+            } else if !has_guard {
+                covered.insert(variant.as_str());
+            }
+            for b in bindings {
+                if b == "_" { continue; }
+                arm_vars.insert(
+                    b.clone(),
+                    VarInfo {
+                        mutable: false,
+                        security: sinfo.security.clone(),
+                        closure: None,
+                        fn_refs: sinfo.fn_refs.clone(),
+                        struct_type: None,
+                        moved: false,
+                        ref_local: None,
+                        is_float: false,
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_match_common(
+    subject: &Expr,
+    arms: &[MatchArm],
+    span: Span,
+    ctx: &VerifyCtx<'_>,
+    vars: &mut HashMap<String, VarInfo>,
+    frozen_islands: &mut HashSet<String>,
+    held_locks: &mut Vec<i64>,
+    diags: &mut Vec<Diagnostic>,
+    is_value_block: bool,
+) -> Option<SecurityTag> {
+    let sinfo = check_expr(subject, ctx, vars, frozen_islands, held_locks, diags);
+    if sinfo.security == SecurityTag::Secret {
+        diags.push(Diagnostic {
+            code: ERR_CONSTANT_TIME.to_string(),
+            id: "SN-CT-001".to_string(),
+            line: span.line,
+            col: span.col,
+            message: "`Secret<T>` 기밀 값에 대한 `match` 분기는 타이밍 누설 위험이 있습니다.".to_string(),
+            fix: "비밀값 분기 대신 비트마스크 기반 상수-시간 연산을 사용하세요.".to_string(),
+        });
+    }
+    let mut ret_sec: Option<SecurityTag> = None;
+    let mut has_wildcard = false;
+    let mut matched_enum: Option<&str> = None;
+    let mut covered: HashSet<&str> = HashSet::new();
+    let mut merged_locks = held_locks.clone();
+    let mut first_arm = true;
+
+    for arm in arms {
+        let mut arm_vars = vars.clone();
+        collect_pattern_verify(
+            &arm.pattern,
+            &sinfo,
+            arm.guard.is_some(),
+            &mut arm_vars,
+            &mut has_wildcard,
+            &mut matched_enum,
+            &mut covered,
+        );
+        let mut arm_frozen = frozen_islands.clone();
+        let mut arm_locks = held_locks.clone();
+        if let Some(g) = &arm.guard {
+            let ginfo = check_expr(g, ctx, &mut arm_vars, &mut arm_frozen, &mut arm_locks, diags);
+            if ginfo.security == SecurityTag::Secret {
+                diags.push(Diagnostic {
+                    code: ERR_CONSTANT_TIME.to_string(),
+                    id: "SN-CT-001".to_string(),
+                    line: g.span().line,
+                    col: g.span().col,
+                    message: "`Secret<T>` 기밀 값이 `match` 가드 조건에 유입되었습니다.".to_string(),
+                    fix: "비밀값 가드 분기 대신 상수-시간 비트 연산을 사용하세요.".to_string(),
+                });
+            }
+        }
+        if let Some(s) = check_stmts(&arm.body, ctx, &mut arm_vars, &mut arm_frozen, &mut arm_locks, diags, is_value_block) {
+            combine_ret_sec(&mut ret_sec, s);
+        }
+        join_vars(vars, &arm_vars);
+        frozen_islands.extend(arm_frozen);
+        if first_arm {
+            merged_locks = arm_locks;
+            first_arm = false;
+        } else {
+            merged_locks = join_locks(&merged_locks, &arm_locks);
+        }
+    }
+    *held_locks = merged_locks;
+
+    if !has_wildcard {
+        if let Some(ename) = matched_enum {
+            if let Some(all_vars) = ctx.enum_map.get(ename) {
+                let missing: Vec<&str> = all_vars
+                    .iter()
+                    .copied()
+                    .filter(|v| !covered.contains(v))
+                    .collect();
+                if !missing.is_empty() {
+                    diags.push(Diagnostic {
+                        code: ERR_MATCH_EXHAUSTIVE.to_string(),
+                        id: "SN-MATCH-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: format!(
+                            "`match` 문이 열거형 `{}`의 변형({})을 누락했습니다.",
+                            ename,
+                            missing.join(", ")
+                        ),
+                        fix: format!(
+                            "누락된 `{}::{}` 분기 또는 `_ => {{ ... }}` 기본 분기를 추가하세요.",
+                            ename, missing[0]
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    ret_sec
+}
+
 fn check_expr(
     expr: &Expr,
     ctx: &VerifyCtx<'_>,
@@ -1377,8 +1579,17 @@ fn check_expr(
     diags: &mut Vec<Diagnostic>,
 ) -> ExprInfo {
     match expr {
-        Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::Str { .. } => {
-            ExprInfo::plain()
+        Expr::Int { .. } | Expr::Bool { .. } | Expr::Str { .. } => ExprInfo::plain(),
+        Expr::Float { .. } => {
+            let mut info = ExprInfo::plain();
+            info.is_float = true;
+            info
+        }
+        Expr::F128Lit { .. } => {
+            let mut info = ExprInfo::plain();
+            info.struct_type = Some(String::from("F128"));
+            info.is_float = true;
+            info
         }
         Expr::Ident { name, span } => {
             if let Some(v) = vars.get(name) {
@@ -1401,6 +1612,7 @@ fn check_expr(
                     fn_refs: v.fn_refs.clone(),
                     struct_type: v.struct_type.clone(),
                     ref_local: v.ref_local.clone(),
+                    is_float: v.is_float,
                 };
             }
             let mut info = ExprInfo::plain();
@@ -1411,11 +1623,17 @@ fn check_expr(
         }
         Expr::Unary { operand, .. } => {
             let info = check_expr(operand, ctx, vars, frozen_islands, held_locks, diags);
-            ExprInfo::with_sec(info.security)
+            let mut out = ExprInfo::with_sec(info.security);
+            out.is_float = info.is_float;
+            out.struct_type = info.struct_type;
+            out
         }
         Expr::Binary { op, left, right, span } => {
-            let ls = check_expr(left, ctx, vars, frozen_islands, held_locks, diags).security;
-            let rs = check_expr(right, ctx, vars, frozen_islands, held_locks, diags).security;
+            let li = check_expr(left, ctx, vars, frozen_islands, held_locks, diags);
+            let ri = check_expr(right, ctx, vars, frozen_islands, held_locks, diags);
+            let ls = li.security;
+            let rs = ri.security;
+            let is_float = li.is_float || ri.is_float;
             if matches!(op, BinOp::And | BinOp::Or)
                 && (ls == SecurityTag::Secret || rs == SecurityTag::Secret)
             {
@@ -1439,37 +1657,44 @@ fn check_expr(
                         fix: "비밀값에는 상수-시간 비트 시프트/곱셈 역수를 사용하세요.".to_string(),
                     });
                 }
-                if eval_const_int(right) == Some(0) {
-                    diags.push(Diagnostic {
-                        code: ERR_DIV0.to_string(),
-                        id: "SN-DIV0-001".to_string(),
-                        line: span.line,
-                        col: span.col,
-                        message: "컴파일 타임에 상수 0으로 나누는 연산이 감지되었습니다.".to_string(),
-                        fix: "제수가 0이 아님을 보장하거나 `requires { count > 0 }` 계약을 추가하세요.".to_string(),
-                    });
-                } else if ctx.func.is_never_panics {
-                    let proved_nz = match right.as_ref() {
-                        Expr::Int { value, .. } => *value != 0,
-                        Expr::Ident { name, .. } => ctx.nonzero_vars.contains(name),
-                        _ => eval_const_int(right).is_some_and(|v| v != 0),
-                    };
-                    if !proved_nz {
+                if !is_float && li.struct_type.is_none() {
+                    if eval_const_int(right) == Some(0) {
                         diags.push(Diagnostic {
-                            code: ERR_NEVER_PANICS.to_string(),
-                            id: "SN-TOTAL-001".to_string(),
+                            code: ERR_DIV0.to_string(),
+                            id: "SN-DIV0-001".to_string(),
                             line: span.line,
                             col: span.col,
-                            message: format!(
-                                "`#[never_panics]` 함수 `{}`에서 0이 아님이 증명되지 않은 제수로 나눗셈/나머지를 수행했습니다.",
-                                ctx.func.name
-                            ),
-                            fix: "`requires { d != 0 }` 계약이나 `if d != 0 { ... }` 가드를 추가하세요.".to_string(),
+                            message: "컴파일 타임에 상수 0으로 나누는 연산이 감지되었습니다.".to_string(),
+                            fix: "제수가 0이 아님을 보장하거나 `requires { count > 0 }` 계약을 추가하세요.".to_string(),
                         });
+                    } else if ctx.func.is_never_panics {
+                        let proved_nz = match right.as_ref() {
+                            Expr::Int { value, .. } => *value != 0,
+                            Expr::Ident { name, .. } => ctx.nonzero_vars.contains(name),
+                            _ => eval_const_int(right).is_some_and(|v| v != 0),
+                        };
+                        if !proved_nz {
+                            diags.push(Diagnostic {
+                                code: ERR_NEVER_PANICS.to_string(),
+                                id: "SN-TOTAL-001".to_string(),
+                                line: span.line,
+                                col: span.col,
+                                message: format!(
+                                    "`#[never_panics]` 함수 `{}`에서 0이 아님이 증명되지 않은 제수로 나눗셈/나머지를 수행했습니다.",
+                                    ctx.func.name
+                                ),
+                                fix: "`requires { d != 0 }` 계약이나 `if d != 0 { ... }` 가드를 추가하세요.".to_string(),
+                            });
+                        }
                     }
                 }
             }
-            ExprInfo::with_sec(merge_security(ls, rs))
+            let mut out = ExprInfo::with_sec(merge_security(ls, rs));
+            out.is_float = is_float && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem);
+            if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem) {
+                out.struct_type = li.struct_type.or(ri.struct_type);
+            }
+            out
         }
         Expr::Call { callee, args, span } => {
             let mut arg_infos = Vec::with_capacity(args.len());
@@ -1635,7 +1860,17 @@ fn check_expr(
                 }
             }
 
-            ExprInfo::with_sec(ret_sec)
+            let mut out = ExprInfo::with_sec(ret_sec);
+            if callee.starts_with("f64_") && !matches!(callee.as_str(), "f64_to_i64" | "f64_to_bits" | "f64_eq" | "f64_lt" | "f64_le" | "f64_gt" | "f64_ge" | "f64_is_nan" | "f64_is_inf" | "f64_is_finite") {
+                out.is_float = true;
+            }
+            if callee.starts_with("f128_") && !matches!(callee.as_str(), "f128_to_str" | "f128_cmp") {
+                out.is_float = true;
+                if callee != "f128_to_f64" {
+                    out.struct_type = Some(String::from("F128"));
+                }
+            }
+            out
         }
         Expr::CallExpr { callee, args, span } => {
             // `obj.method(args)` impl 메서드 호출 정적 검증
@@ -1687,6 +1922,7 @@ fn check_expr(
                 fn_refs: info.fn_refs,
                 struct_type: None,
                 ref_local: None,
+                is_float: false,
             }
         }
         Expr::Index { obj, index, span } => {
@@ -1708,9 +1944,43 @@ fn check_expr(
                 fn_refs: info.fn_refs,
                 struct_type: None,
                 ref_local: None,
+                is_float: false,
             }
         }
-        Expr::ArrayLit { items, .. } => {
+        Expr::Slice { obj, start, end, span, .. } => {
+            let info = check_expr(obj, ctx, vars, frozen_islands, held_locks, diags);
+            let mut sec = info.security;
+            if let Some(s) = start {
+                let si = check_expr(s, ctx, vars, frozen_islands, held_locks, diags);
+                if si.security == SecurityTag::Secret {
+                    diags.push(Diagnostic {
+                        code: ERR_CONSTANT_TIME.to_string(),
+                        id: "SN-CT-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: "`Secret<T>` 기밀 값을 슬라이스 인덱스로 사용할 수 없습니다.".to_string(),
+                        fix: "고정 경계 슬라이스를 사용하세요.".to_string(),
+                    });
+                }
+                sec = merge_security(sec, si.security);
+            }
+            if let Some(e) = end {
+                let ei = check_expr(e, ctx, vars, frozen_islands, held_locks, diags);
+                if ei.security == SecurityTag::Secret {
+                    diags.push(Diagnostic {
+                        code: ERR_CONSTANT_TIME.to_string(),
+                        id: "SN-CT-001".to_string(),
+                        line: span.line,
+                        col: span.col,
+                        message: "`Secret<T>` 기밀 값을 슬라이스 경계로 사용할 수 없습니다.".to_string(),
+                        fix: "고정 경계 슬라이스를 사용하세요.".to_string(),
+                    });
+                }
+                sec = merge_security(sec, ei.security);
+            }
+            ExprInfo::with_sec(sec)
+        }
+        Expr::ArrayLit { items, .. } | Expr::TupleLit { items, .. } => {
             let mut agg = SecurityTag::Plain;
             let mut fn_refs = HashSet::new();
             let mut first_closure = None;
@@ -1730,6 +2000,7 @@ fn check_expr(
                 fn_refs,
                 struct_type: None,
                 ref_local: None,
+                is_float: false,
             }
         }
         Expr::StructLit { name, fields, .. } => {
@@ -1748,24 +2019,37 @@ fn check_expr(
                 fn_refs,
                 struct_type: Some(name.clone()),
                 ref_local: None,
+                is_float: name == "F128",
             }
         }
-        Expr::EnumLit { args, .. } => {
+        Expr::EnumLit { enum_name, variant, args, span } => {
             let mut agg = SecurityTag::Plain;
             let mut fn_refs = HashSet::new();
+            let mut arg_secs = Vec::with_capacity(args.len());
             for a in args {
                 let ai = check_expr(a, ctx, vars, frozen_islands, held_locks, diags);
+                arg_secs.push(ai.security.clone());
                 if ai.security == SecurityTag::Secret || ai.security == SecurityTag::Tainted {
                     agg = merge_security(agg, ai.security);
                 }
                 fn_refs.extend(ai.fn_refs);
             }
+            let assoc = format!("{}::{}", enum_name, variant);
+            if ctx.fn_effects.contains_key(&assoc) {
+                let rsec = check_callee_policies(&assoc, &arg_secs, *span, ctx, diags);
+                agg = merge_security(agg, rsec);
+            }
             ExprInfo {
                 security: agg,
                 closure: None,
                 fn_refs,
-                struct_type: None,
+                struct_type: if enum_name == "F128" || ctx.fn_effects.contains_key(&assoc) {
+                    Some(enum_name.clone())
+                } else {
+                    None
+                },
                 ref_local: None,
+                is_float: enum_name == "F128",
             }
         }
         Expr::IfExpr { cond, then_branch, else_branch, span } => {
@@ -1780,29 +2064,37 @@ fn check_expr(
                     fix: "비밀값 분기 대신 비트마스크 기반 상수-시간 선택을 사용하세요.".to_string(),
                 });
             }
+            let mut then_nz = ctx.nonzero_vars.clone();
+            collect_nonzero_from_expr(cond, &mut then_nz);
+            let then_ctx = VerifyCtx { nonzero_vars: &then_nz, ..*ctx };
             let mut tv = vars.clone();
             let mut tf = frozen_islands.clone();
             let mut tl = held_locks.clone();
-            let ts = check_stmts(then_branch, ctx, &mut tv, &mut tf, &mut tl, diags, true)
+            let ts = check_stmts(then_branch, &then_ctx, &mut tv, &mut tf, &mut tl, diags, true)
                 .unwrap_or(SecurityTag::Plain);
             let mut ev = vars.clone();
             let mut ef = frozen_islands.clone();
             let mut el = held_locks.clone();
             let es = check_stmts(else_branch, ctx, &mut ev, &mut ef, &mut el, diags, true)
                 .unwrap_or(SecurityTag::Plain);
+            join_vars(vars, &tv);
+            join_vars(vars, &ev);
             frozen_islands.extend(tf);
             frozen_islands.extend(ef);
             *held_locks = join_locks(&tl, &el);
             ExprInfo::with_sec(merge_security(ts, es))
         }
+        Expr::MatchExpr { subject, arms, span } => {
+            let sec = check_match_common(subject, arms, *span, ctx, vars, frozen_islands, held_locks, diags, true)
+                .unwrap_or(SecurityTag::Plain);
+            ExprInfo::with_sec(sec)
+        }
         Expr::Closure { params, param_types, body, .. } => {
             let mut closure_vars = vars.clone();
             for (idx, pname) in params.iter().enumerate() {
-                let psec = param_types
-                    .get(idx)
-                    .and_then(|t| t.as_ref())
-                    .map(|t| t.security.clone())
-                    .unwrap_or(SecurityTag::Plain);
+                let pty = param_types.get(idx).and_then(|t| t.as_ref());
+                let psec = pty.map(|t| t.security.clone()).unwrap_or(SecurityTag::Plain);
+                let is_float = pty.is_some_and(|t| t.name == "f64" || t.name == "f32");
                 closure_vars.insert(
                     pname.clone(),
                     VarInfo {
@@ -1813,6 +2105,7 @@ fn check_expr(
                         struct_type: None,
                         moved: false,
                         ref_local: None,
+                        is_float,
                     },
                 );
             }
@@ -1841,6 +2134,7 @@ fn check_expr(
                 fn_refs: HashSet::new(),
                 struct_type: None,
                 ref_local: None,
+                is_float: false,
             }
         }
         Expr::AddrOf { name, mutable, span } => {
@@ -1909,6 +2203,7 @@ fn check_expr(
                             struct_type: None,
                             moved: false,
                             ref_local: None,
+                            is_float: false,
                         },
                     );
                 }
@@ -1922,6 +2217,7 @@ fn check_expr(
                         struct_type: None,
                         moved: false,
                         ref_local: None,
+                        is_float: false,
                     },
                 );
                 let mut afrozen = frozen_islands.clone();

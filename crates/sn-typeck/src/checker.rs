@@ -325,7 +325,7 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
                 kind: MirContractKind::Ensures {
                     ok_binder: ec.ok_binder.clone(),
                 },
-                expr: lower_expr(&ec.expr),
+                expr: lower_expr_typed(&ec.expr, &env, &fn_sigs, &struct_defs),
             })
             .collect();
         if f.is_total {
@@ -341,9 +341,17 @@ pub fn check_and_lower(module_name: &str, source: &str, prog: &Program) -> Resul
             params: mir_params,
             ret_type: sig.ret_type.clone(),
             effects: mir_effects,
-            requires: f.requires.iter().map(lower_expr).collect(),
+            requires: f
+                .requires
+                .iter()
+                .map(|r| lower_expr_typed(r, &env, &fn_sigs, &struct_defs))
+                .collect(),
             ensures: mir_ensures,
-            body: f.body.iter().map(lower_stmt).collect(),
+            body: f
+                .body
+                .iter()
+                .map(|st| lower_stmt_typed(st, &env, &fn_sigs, &struct_defs))
+                .collect(),
             transport: mir_transport,
             interface_sha256: compute_fn_interface_sha256(f),
             body_sha256: compute_fn_body_sha256(f),
@@ -607,8 +615,31 @@ impl<'a> BodyChecker<'a> {
         if got.is_int() && expected.is_int() {
             return;
         }
-        if let (MirType::Result(g_ok, _), MirType::Result(e_ok, _)) = (got, expected) {
-            let _ = g_ok == e_ok || (g_ok.is_int() && e_ok.is_int());
+        if got.is_float() && expected.is_float() {
+            return;
+        }
+        if let (MirType::Result(g_ok, g_err), MirType::Result(e_ok, e_err)) = (got, expected) {
+            let ok_compat = g_ok == e_ok
+                || **g_ok == MirType::Void
+                || **e_ok == MirType::Void
+                || (g_ok.is_int() && e_ok.is_int())
+                || (g_ok.is_float() && e_ok.is_float());
+            let err_compat = g_err == e_err
+                || **g_err == MirType::Void
+                || **e_err == MirType::Void
+                || (g_err.is_int() && e_err.is_int());
+            if !ok_compat || !err_compat {
+                self.errors.push(TypeError::new(
+                    "SN-TYPE-002",
+                    format!(
+                        "{ctx}: Result 타입 불일치 (기대: '{}', 실제: '{}').",
+                        expected.to_sig(),
+                        got.to_sig()
+                    ),
+                    span,
+                ));
+            }
+            return;
         }
     }
 
@@ -824,67 +855,130 @@ impl<'a> BodyChecker<'a> {
     }
 }
 
-fn lower_stmt(st: &Stmt) -> MirStmt {
+fn expr_is_float(
+    e: &Expr,
+    env: &HashMap<String, (MirType, bool)>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    struct_defs: &HashMap<String, HashMap<String, MirType>>,
+) -> bool {
+    match e {
+        Expr::Float { .. } => true,
+        Expr::Ident { name, .. } => env.get(name).is_some_and(|(t, _)| t.is_float()),
+        Expr::Unary { op: UnaryOp::Neg, operand, .. } => {
+            expr_is_float(operand, env, fn_sigs, struct_defs)
+        }
+        Expr::Binary { op, left, right, .. } => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                && (expr_is_float(left, env, fn_sigs, struct_defs)
+                    || expr_is_float(right, env, fn_sigs, struct_defs))
+        }
+        Expr::Call { callee, .. } => {
+            fn_sigs.get(callee).is_some_and(|s| s.ret_type.is_float())
+                || (callee.starts_with("f64_")
+                    && !matches!(callee.as_str(), "f64_to_i64" | "f64_lt" | "f64_eq"))
+        }
+        Expr::Field { obj, field, .. } => {
+            if let Expr::Ident { name, .. } = obj.as_ref() {
+                if let Some((MirType::Struct(sn), _)) = env.get(name).map(|(t, m)| (t.unwrap_security(), *m)) {
+                    return struct_defs
+                        .get(sn)
+                        .and_then(|fs| fs.get(field))
+                        .is_some_and(MirType::is_float);
+                }
+            }
+            false
+        }
+        Expr::OkVal { inner, .. } | Expr::Try { inner, .. } => {
+            expr_is_float(inner, env, fn_sigs, struct_defs)
+        }
+        _ => false,
+    }
+}
+
+fn lower_stmt_typed(
+    st: &Stmt,
+    env: &HashMap<String, (MirType, bool)>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    struct_defs: &HashMap<String, HashMap<String, MirType>>,
+) -> MirStmt {
     match st {
         Stmt::Let { name, mutable, ty, value, .. } => MirStmt::Let {
             name: name.clone(),
             mutable: *mutable,
             ty: ty.as_ref().and_then(|t| MirType::parse_sig(&t.to_sig()).ok()),
-            value: lower_expr(value),
+            value: lower_expr_typed(value, env, fn_sigs, struct_defs),
         },
         Stmt::Assign { name, value, .. } => MirStmt::Assign {
             name: name.clone(),
-            value: lower_expr(value),
+            value: lower_expr_typed(value, env, fn_sigs, struct_defs),
         },
         Stmt::If { cond, then_body, else_body, .. } => MirStmt::If {
-            cond: lower_expr(cond),
-            then_body: then_body.iter().map(lower_stmt).collect(),
-            else_body: else_body.iter().map(lower_stmt).collect(),
+            cond: lower_expr_typed(cond, env, fn_sigs, struct_defs),
+            then_body: then_body.iter().map(|s| lower_stmt_typed(s, env, fn_sigs, struct_defs)).collect(),
+            else_body: else_body.iter().map(|s| lower_stmt_typed(s, env, fn_sigs, struct_defs)).collect(),
         },
         Stmt::While { cond, invariant, body, .. } => MirStmt::While {
-            cond: lower_expr(cond),
-            invariant: invariant.as_ref().map(lower_expr),
-            body: body.iter().map(lower_stmt).collect(),
+            cond: lower_expr_typed(cond, env, fn_sigs, struct_defs),
+            invariant: invariant.as_ref().map(|e| lower_expr_typed(e, env, fn_sigs, struct_defs)),
+            body: body.iter().map(|s| lower_stmt_typed(s, env, fn_sigs, struct_defs)).collect(),
         },
-        Stmt::Prove { expr, .. } => MirStmt::Prove(lower_expr(expr)),
-        Stmt::Decreases { expr, .. } => MirStmt::Decreases(lower_expr(expr)),
-        Stmt::UnsafeBlock { body, .. } => MirStmt::UnsafeBlock(body.iter().map(lower_stmt).collect()),
+        Stmt::Prove { expr, .. } => MirStmt::Prove(lower_expr_typed(expr, env, fn_sigs, struct_defs)),
+        Stmt::Decreases { expr, .. } => MirStmt::Decreases(lower_expr_typed(expr, env, fn_sigs, struct_defs)),
+        Stmt::UnsafeBlock { body, .. } => {
+            MirStmt::UnsafeBlock(body.iter().map(|s| lower_stmt_typed(s, env, fn_sigs, struct_defs)).collect())
+        }
         Stmt::Break { .. } => MirStmt::Break,
         Stmt::Continue { .. } => MirStmt::Continue,
-        Stmt::Return { value, .. } => MirStmt::Return(value.as_ref().map(lower_expr)),
-        Stmt::ExprStmt { expr, .. } => MirStmt::ExprStmt(lower_expr(expr)),
+        Stmt::Return { value, .. } => {
+            MirStmt::Return(value.as_ref().map(|e| lower_expr_typed(e, env, fn_sigs, struct_defs)))
+        }
+        Stmt::ExprStmt { expr, .. } => MirStmt::ExprStmt(lower_expr_typed(expr, env, fn_sigs, struct_defs)),
     }
 }
 
-fn lower_expr(e: &Expr) -> MirExpr {
+fn lower_expr_typed(
+    e: &Expr,
+    env: &HashMap<String, (MirType, bool)>,
+    fn_sigs: &HashMap<String, FnSigInfo>,
+    struct_defs: &HashMap<String, HashMap<String, MirType>>,
+) -> MirExpr {
     match e {
         Expr::Int { value, .. } => MirExpr::Int(*value),
         Expr::Float { value, .. } => {
-            let bits = value.parse::<f64>().map(|v| v.to_bits() as i64).unwrap_or(0);
-            MirExpr::Int(bits)
+            let bits = value.parse::<f64>().unwrap_or(0.0).to_bits();
+            MirExpr::Float(bits)
         }
         Expr::Bool { value, .. } => MirExpr::Bool(*value),
         Expr::Str { value, .. } => MirExpr::Str(value.clone()),
         Expr::Ident { name, .. } => MirExpr::Var(name.clone()),
-        Expr::Field { obj, field, .. } => MirExpr::Field(Box::new(lower_expr(obj)), field.clone()),
+        Expr::Field { obj, field, .. } => {
+            MirExpr::Field(Box::new(lower_expr_typed(obj, env, fn_sigs, struct_defs)), field.clone())
+        }
         Expr::Index { obj, index, .. } => MirExpr::Call(
             "mem_get_i64".to_string(),
-            vec![lower_expr(obj), lower_expr(index)],
+            vec![
+                lower_expr_typed(obj, env, fn_sigs, struct_defs),
+                lower_expr_typed(index, env, fn_sigs, struct_defs),
+            ],
         ),
-        Expr::AddrOf { inner, .. } | Expr::Deref { inner, .. } => lower_expr(inner),
+        Expr::AddrOf { inner, .. } | Expr::Deref { inner, .. } => {
+            lower_expr_typed(inner, env, fn_sigs, struct_defs)
+        }
         Expr::Unary { op, operand, .. } => MirExpr::Unary(
             match op {
                 UnaryOp::Neg => MirUnaryOp::Neg,
                 UnaryOp::Not => MirUnaryOp::Not,
             },
-            Box::new(lower_expr(operand)),
+            Box::new(lower_expr_typed(operand, env, fn_sigs, struct_defs)),
         ),
-        Expr::Binary { op, left, right, .. } => MirExpr::Binary(
-            match op {
-                BinOp::Add => MirBinOp::Add,
-                BinOp::Sub => MirBinOp::Sub,
-                BinOp::Mul => MirBinOp::Mul,
-                BinOp::Div => MirBinOp::Div,
+        Expr::Binary { op, left, right, .. } => {
+            let is_flt = expr_is_float(left, env, fn_sigs, struct_defs)
+                || expr_is_float(right, env, fn_sigs, struct_defs);
+            let mop = match op {
+                BinOp::Add => if is_flt { MirBinOp::FAdd } else { MirBinOp::Add },
+                BinOp::Sub => if is_flt { MirBinOp::FSub } else { MirBinOp::Sub },
+                BinOp::Mul => if is_flt { MirBinOp::FMul } else { MirBinOp::Mul },
+                BinOp::Div => if is_flt { MirBinOp::FDiv } else { MirBinOp::Div },
                 BinOp::Rem => MirBinOp::Rem,
                 BinOp::Eq => MirBinOp::Eq,
                 BinOp::Ne => MirBinOp::Ne,
@@ -894,19 +988,39 @@ fn lower_expr(e: &Expr) -> MirExpr {
                 BinOp::Ge => MirBinOp::Ge,
                 BinOp::And => MirBinOp::And,
                 BinOp::Or => MirBinOp::Or,
-            },
-            Box::new(lower_expr(left)),
-            Box::new(lower_expr(right)),
-        ),
-        Expr::Call { callee, args, .. } => {
-            MirExpr::Call(callee.clone(), args.iter().map(lower_expr).collect())
+            };
+            MirExpr::Binary(
+                mop,
+                Box::new(lower_expr_typed(left, env, fn_sigs, struct_defs)),
+                Box::new(lower_expr_typed(right, env, fn_sigs, struct_defs)),
+            )
         }
+        Expr::Call { callee, args, .. } => MirExpr::Call(
+            callee.clone(),
+            args.iter().map(|a| lower_expr_typed(a, env, fn_sigs, struct_defs)).collect(),
+        ),
         Expr::StructInit { name, fields, .. } => MirExpr::StructInit(
             name.clone(),
-            fields.iter().map(|(k, v)| (k.clone(), lower_expr(v))).collect(),
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), lower_expr_typed(v, env, fn_sigs, struct_defs)))
+                .collect(),
         ),
-        Expr::OkVal { inner, .. } => MirExpr::OkVal(Box::new(lower_expr(inner))),
-        Expr::ErrVal { inner, .. } => MirExpr::ErrVal(Box::new(lower_expr(inner))),
-        Expr::Try { inner, .. } => MirExpr::Try(Box::new(lower_expr(inner))),
+        Expr::OkVal { inner, .. } => {
+            MirExpr::OkVal(Box::new(lower_expr_typed(inner, env, fn_sigs, struct_defs)))
+        }
+        Expr::ErrVal { inner, .. } => {
+            MirExpr::ErrVal(Box::new(lower_expr_typed(inner, env, fn_sigs, struct_defs)))
+        }
+        Expr::Try { inner, .. } => {
+            MirExpr::Try(Box::new(lower_expr_typed(inner, env, fn_sigs, struct_defs)))
+        }
     }
+}
+
+fn lower_expr(e: &Expr) -> MirExpr {
+    let empty_env = HashMap::new();
+    let empty_sigs = HashMap::new();
+    let empty_structs = HashMap::new();
+    lower_expr_typed(e, &empty_env, &empty_sigs, &empty_structs)
 }

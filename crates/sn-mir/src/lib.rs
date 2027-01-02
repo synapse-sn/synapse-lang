@@ -113,6 +113,10 @@ impl MirType {
     pub fn is_int(&self) -> bool {
         matches!(self, MirType::I32 | MirType::I64 | MirType::U64)
     }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self.unwrap_security(), MirType::F64 | MirType::F32)
+    }
 }
 
 fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
@@ -203,6 +207,10 @@ pub enum MirBinOp {
     Mul,
     Div,
     Rem,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
     Eq,
     Ne,
     Lt,
@@ -221,6 +229,10 @@ impl MirBinOp {
             MirBinOp::Mul => "*",
             MirBinOp::Div => "/",
             MirBinOp::Rem => "%",
+            MirBinOp::FAdd => "f+",
+            MirBinOp::FSub => "f-",
+            MirBinOp::FMul => "f*",
+            MirBinOp::FDiv => "f/",
             MirBinOp::Eq => "==",
             MirBinOp::Ne => "!=",
             MirBinOp::Lt => "<",
@@ -239,6 +251,10 @@ impl MirBinOp {
             "*" => Some(MirBinOp::Mul),
             "/" => Some(MirBinOp::Div),
             "%" => Some(MirBinOp::Rem),
+            "f+" => Some(MirBinOp::FAdd),
+            "f-" => Some(MirBinOp::FSub),
+            "f*" => Some(MirBinOp::FMul),
+            "f/" => Some(MirBinOp::FDiv),
             "==" => Some(MirBinOp::Eq),
             "!=" => Some(MirBinOp::Ne),
             "<" => Some(MirBinOp::Lt),
@@ -256,6 +272,7 @@ impl MirBinOp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MirExpr {
     Int(i64),
+    Float(u64),
     Bool(bool),
     Str(String),
     Var(String),
@@ -493,6 +510,7 @@ pub fn escape_json(s: &str) -> String {
 pub fn encode_expr(expr: &MirExpr) -> String {
     match expr {
         MirExpr::Int(v) => format!("I:{v}"),
+        MirExpr::Float(bits) => format!("D:{bits}"),
         MirExpr::Bool(b) => format!("B:{}", if *b { 1 } else { 0 }),
         MirExpr::Str(s) => format!("S:{}", escape_hex_bytes(s.as_bytes())),
         MirExpr::Var(n) => format!("V:{}", escape_hex_bytes(n.as_bytes())),
@@ -591,6 +609,11 @@ impl<'a> ExprCursor<'a> {
             let num = self.read_until_any(&[',', ';', ')', ']']);
             let v = num.parse::<i64>().map_err(|_| format!("잘못된 정수 MIR 리터럴: '{num}'"))?;
             Ok(MirExpr::Int(v))
+        } else if r.starts_with("D:") {
+            self.pos += 2;
+            let num = self.read_until_any(&[',', ';', ')', ']']);
+            let bits = num.parse::<u64>().map_err(|_| format!("잘못된 실수 비트 MIR 리터럴: '{num}'"))?;
+            Ok(MirExpr::Float(bits))
         } else if r.starts_with("B:") {
             self.pos += 2;
             let b = self.read_until_any(&[',', ';', ')', ']']);

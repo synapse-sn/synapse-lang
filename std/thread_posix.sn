@@ -1,7 +1,9 @@
-// Synapse Lang 표준 라이브러리 — Linux POSIX 멀티스레드 & 뮤텍스 (std/thread_posix.sn)
-// `--target elf64-dyn` 환경에서 `libc.so.6` pthread API에 직결
+// Synapse Lang v9.1 표준 라이브러리 — POSIX 멀티스레드 & 뮤텍스 호환 위임 래퍼 (std/thread_posix.sn)
+// 단일 크로스플랫폼 `std/thread.sn` (`#[cfg]` 통합)으로 위임하여 중복 FFI 제거 및 static elf64 안전 보장
 
-#[cfg(target_os = "linux")]
+use std.thread;
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
 extern "C" from "libc.so.6" {
   pub fn posix_pthread_create(tid_out: i64, attr: i64, start_fn: i64, arg: i64) -> i32 as "pthread_create";
   pub fn posix_pthread_join(tid: i64, retval_out: i64) -> i32 as "pthread_join";
@@ -11,63 +13,44 @@ extern "C" from "libc.so.6" {
   pub fn posix_mutex_destroy(mtx: i64) -> i32 as "pthread_mutex_destroy";
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn posix_pthread_create(_tid_out: i64, _attr: i64, _start_fn: i64, _arg: i64) -> i32 effects { ffi } { return -1; }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn posix_pthread_join(_tid: i64, _retval_out: i64) -> i32 effects { ffi } { return -1; }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn posix_mutex_init(_mtx: i64, _attr: i64) -> i32 effects { ffi } { return -1; }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn posix_mutex_lock(_mtx: i64) -> i32 effects { ffi } { return -1; }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn posix_mutex_unlock(_mtx: i64) -> i32 effects { ffi } { return -1; }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub fn posix_mutex_destroy(_mtx: i64) -> i32 effects { ffi } { return -1; }
 
 pub fn thread_posix_spawn(entry_fn_ptr: i64, arg_ptr: i64) -> i64 effects { ffi, mem } {
-  let tbox = mem_alloc(8);
-  if tbox == 0 { return 0; }
-  mem_set_i64(tbox, 0, 0);
-  let rc = posix_pthread_create(tbox, 0, entry_fn_ptr, arg_ptr);
-  let tid = mem_get_i64(tbox, 0);
-  mem_free(tbox);
-  if rc != 0 { return 0; }
-  return tid;
+  return thread_spawn(entry_fn_ptr, arg_ptr);
 }
 
-pub fn thread_posix_join(tid: i64) -> i64 effects { ffi } {
-  if tid == 0 { return -1; }
-  return posix_pthread_join(tid, 0);
+pub fn thread_posix_join(tid: i64) -> i64 effects { ffi, mem } {
+  return thread_join(tid);
 }
 
 pub fn mutex_posix_new() -> i64 effects { ffi, mem } {
-  let mtx = mem_alloc(64);
-  if mtx == 0 { return 0; }
-  if posix_mutex_init(mtx, 0) != 0 {
-    mem_free(mtx);
-    return 0;
-  }
-  return mtx;
+  return os_mutex_new();
 }
 
-pub fn mutex_posix_lock(m: i64) -> i64 effects { ffi } {
-  if m == 0 { return -1; }
-  return posix_mutex_lock(m);
+pub fn mutex_posix_lock(m: i64) -> i64 effects { ffi, mem } {
+  return os_mutex_lock(m);
 }
 
-pub fn mutex_posix_unlock(m: i64) -> i64 effects { ffi } {
-  if m == 0 { return -1; }
-  return posix_mutex_unlock(m);
+pub fn mutex_posix_unlock(m: i64) -> i64 effects { ffi, mem } {
+  return os_mutex_unlock(m);
 }
 
 pub fn mutex_posix_free(m: i64) -> i64 effects { ffi, mem } {
-  if m == 0 { return 0; }
-  posix_mutex_destroy(m);
-  mem_free(m);
-  return 0;
+  return os_mutex_free(m);
 }

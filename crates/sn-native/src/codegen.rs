@@ -143,7 +143,7 @@ pub struct CompiledCode {
 fn is_scalar_type(ty: &MirType) -> bool {
     matches!(
         ty.unwrap_security(),
-        MirType::I32 | MirType::I64 | MirType::U64 | MirType::Bool | MirType::Void
+        MirType::I32 | MirType::I64 | MirType::U64 | MirType::F64 | MirType::F32 | MirType::Bool | MirType::Void
     )
 }
 
@@ -425,7 +425,7 @@ fn expr_needs_rbp(
     spare_in_use: bool,
 ) -> bool {
     match e {
-        MirExpr::Int(_) | MirExpr::Bool(_) | MirExpr::Var(_) => false,
+        MirExpr::Int(_) | MirExpr::Float(_) | MirExpr::Bool(_) | MirExpr::Var(_) => false,
         MirExpr::Unary(_, inner) | MirExpr::OkVal(inner) | MirExpr::Try(inner) => {
             expr_needs_rbp(inner, var_locs, scratch_depth, has_spare, spare_in_use)
         }
@@ -433,6 +433,7 @@ fn expr_needs_rbp(
             expr_needs_rbp(l, var_locs, scratch_depth, has_spare, spare_in_use)
                 || expr_needs_rbp(r, var_locs, scratch_depth, has_spare, spare_in_use)
         }
+        MirExpr::Binary(MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv, _, _) => true,
         MirExpr::Binary(op, l, r) => {
             // 우측이 i32 즉치값인 패스트 패스
             if is_i32_imm(r) {
@@ -799,6 +800,26 @@ impl<'a> FnGen<'a> {
                 }
                 return Ok(());
             }
+            MirExpr::Binary(op, l, r)
+                if matches!(op, MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv) =>
+            {
+                self.emit_expr(l)?;
+                let _d = self.push_temp(Reg::Rax);
+                self.emit_expr(r)?;
+                self.buf.mov_rr(Reg::Rcx, Reg::Rax);
+                self.pop_temp(Reg::Rax);
+                self.buf.emit_raw(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
+                ]);
+                match op {
+                    MirBinOp::FAdd => self.buf.emit_raw(&[0xF2, 0x0F, 0x58, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    MirBinOp::FSub => self.buf.emit_raw(&[0xF2, 0x0F, 0x5C, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    MirBinOp::FMul => self.buf.emit_raw(&[0xF2, 0x0F, 0x59, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    MirBinOp::FDiv => self.buf.emit_raw(&[0xF2, 0x0F, 0x5E, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    _ => unreachable!(),
+                }
+            }
             MirExpr::Binary(op, l, r) => {
                 if let Some(base_cc) = cmp_to_cond(*op) {
                     let cc = if jump_on_true { base_cc } else { neg_cond(base_cc) };
@@ -1061,6 +1082,9 @@ impl<'a> FnGen<'a> {
                     self.buf.mov_ri64(Reg::Rax, *v);
                 }
             }
+            MirExpr::Float(bits) => {
+                self.load_imm(Reg::Rax, *bits as i64);
+            }
             MirExpr::Bool(b) => {
                 if *b {
                     self.buf.mov_ri32_sext(Reg::Rax, 1);
@@ -1118,6 +1142,26 @@ impl<'a> FnGen<'a> {
                 self.buf.bind_label(true_lbl);
                 self.buf.mov_ri32_sext(Reg::Rax, 1);
                 self.buf.bind_label(end_lbl);
+            }
+            MirExpr::Binary(op, l, r)
+                if matches!(op, MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv) =>
+            {
+                self.emit_expr(l)?;
+                let _d = self.push_temp(Reg::Rax);
+                self.emit_expr(r)?;
+                self.buf.mov_rr(Reg::Rcx, Reg::Rax);
+                self.pop_temp(Reg::Rax);
+                self.buf.emit_raw(&[
+                    0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+                    0x66, 0x48, 0x0F, 0x6E, 0xC9, // movq xmm1, rcx
+                ]);
+                match op {
+                    MirBinOp::FAdd => self.buf.emit_raw(&[0xF2, 0x0F, 0x58, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    MirBinOp::FSub => self.buf.emit_raw(&[0xF2, 0x0F, 0x5C, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    MirBinOp::FMul => self.buf.emit_raw(&[0xF2, 0x0F, 0x59, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    MirBinOp::FDiv => self.buf.emit_raw(&[0xF2, 0x0F, 0x5E, 0xC1, 0x66, 0x48, 0x0F, 0x7E, 0xC0]),
+                    _ => unreachable!(),
+                }
             }
             MirExpr::Binary(op, l, r) => {
                 // 즉치 피연산자 패스트 패스 (스택 임시 슬롯 미사용)
@@ -1289,7 +1333,7 @@ impl<'a> FnGen<'a> {
                     MirBinOp::Le => self.emit_cmp(Cond::Le),
                     MirBinOp::Gt => self.emit_cmp(Cond::G),
                     MirBinOp::Ge => self.emit_cmp(Cond::Ge),
-                    MirBinOp::And | MirBinOp::Or => {}
+                    MirBinOp::And | MirBinOp::Or | MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv => {}
                 }
             }
             MirExpr::Call(callee, args) => self.emit_call(callee, args)?,

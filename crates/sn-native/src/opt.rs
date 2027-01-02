@@ -235,6 +235,9 @@ fn simplify_expr(e: MirExpr, bounds: &BoundsInfo) -> MirExpr {
             let s = simplify_expr(*inner, bounds);
             match (op, &s) {
                 (MirUnaryOp::Neg, MirExpr::Int(v)) => MirExpr::Int(v.wrapping_neg()),
+                (MirUnaryOp::Neg, MirExpr::Float(bits)) => {
+                    MirExpr::Float((-f64::from_bits(*bits)).to_bits())
+                }
                 (MirUnaryOp::Not, MirExpr::Bool(b)) => MirExpr::Bool(!b),
                 _ => MirExpr::Unary(op, Box::new(s)),
             }
@@ -292,6 +295,20 @@ fn simplify_expr(e: MirExpr, bounds: &BoundsInfo) -> MirExpr {
                     MirBinOp::Le => Some(MirExpr::Bool(a <= b)),
                     MirBinOp::Gt => Some(MirExpr::Bool(a > b)),
                     MirBinOp::Ge => Some(MirExpr::Bool(a >= b)),
+                    _ => None,
+                };
+                if let Some(f) = folded {
+                    return f;
+                }
+            }
+            if let (MirExpr::Float(ab), MirExpr::Float(bb)) = (&sl, &sr) {
+                let a = f64::from_bits(*ab);
+                let b = f64::from_bits(*bb);
+                let folded = match op {
+                    MirBinOp::FAdd => Some(MirExpr::Float((a + b).to_bits())),
+                    MirBinOp::FSub => Some(MirExpr::Float((a - b).to_bits())),
+                    MirBinOp::FMul => Some(MirExpr::Float((a * b).to_bits())),
+                    MirBinOp::FDiv => Some(MirExpr::Float((a / b).to_bits())),
                     _ => None,
                 };
                 if let Some(f) = folded {

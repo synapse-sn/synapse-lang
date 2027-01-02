@@ -315,14 +315,34 @@ fn check_variant_non_negative(dec: &MirExpr, env: &AbsEnv) -> TriBool {
     )
 }
 
-fn check_variant_decreases_in_body(dec: &MirExpr, body: &[MirStmt]) -> TriBool {
+fn check_variant_decreases_in_body(dec: &MirExpr, body: &[MirStmt], env: &AbsEnv) -> TriBool {
     match dec {
-        MirExpr::Int(_) | MirExpr::Bool(_) => {
+        MirExpr::Int(_) | MirExpr::Float(_) | MirExpr::Bool(_) => {
             TriBool::Refuted("상수 decreases 변량은 반복해도 감소하지 않습니다.".to_string())
         }
         MirExpr::Var(v) => {
-            if stmt_has_strict_dec_only(body, v) {
+            let dec_kind = stmt_strict_dec_kind(body, v);
+            if dec_kind == 1 {
                 TriBool::Proved
+            } else if dec_kind == 2 {
+                // `v = v / k (k >= 2)`는 `v > 0`이 증명된 경우에만 엄격 감소한다 (`0 / 2 == 0` 무한루프 차단).
+                let pos = check_predicate(
+                    &MirExpr::Binary(
+                        sn_mir::MirBinOp::Gt,
+                        Box::new(MirExpr::Var(v.clone())),
+                        Box::new(MirExpr::Int(0)),
+                    ),
+                    env,
+                );
+                match pos {
+                    TriBool::Proved => TriBool::Proved,
+                    TriBool::Refuted(m) => TriBool::Refuted(format!(
+                        "나눗셈 decreases 변량 '{v}'가 0 이하일 수 있습니다: {m}"
+                    )),
+                    TriBool::Unknown(m) => TriBool::Unknown(format!(
+                        "나눗셈 decreases 변량 '{v}'의 양수 조건(`{v} > 0`)이 증명되지 않았습니다: {m}"
+                    )),
+                }
             } else if stmt_has_strict_inc_only(body, v) {
                 TriBool::Refuted(format!("decreases 변량 '{v}'가 루프 본문에서 증가합니다."))
             } else {
@@ -337,14 +357,28 @@ fn check_variant_decreases_in_body(dec: &MirExpr, body: &[MirStmt]) -> TriBool {
                 if a_unchanged && stmt_has_strict_inc_only(body, bk) {
                     return TriBool::Proved;
                 }
-                if a_unchanged && stmt_has_strict_dec_only(body, bk) {
+                if a_unchanged && stmt_strict_dec_kind(body, bk) == 1 {
                     return TriBool::Refuted(format!("decreases 변량 '- {bk}'가 루프 본문에서 오히려 증가합니다."));
                 }
             }
             if let Some(ref ak) = a_key {
                 let b_unchanged = b_key.as_ref().map(|bk| !stmt_assigns_var(body, bk)).unwrap_or(true);
-                if b_unchanged && stmt_has_strict_dec_only(body, ak) {
+                let dk = stmt_strict_dec_kind(body, ak);
+                if b_unchanged && dk == 1 {
                     return TriBool::Proved;
+                }
+                if b_unchanged && dk == 2 {
+                    let pos = check_predicate(
+                        &MirExpr::Binary(
+                            sn_mir::MirBinOp::Gt,
+                            Box::new(MirExpr::Var(ak.clone())),
+                            Box::new(MirExpr::Int(0)),
+                        ),
+                        env,
+                    );
+                    if pos == TriBool::Proved {
+                        return TriBool::Proved;
+                    }
                 }
             }
             TriBool::Unknown("복합 decreases 차분 변량의 단조 감소를 정적으로 확정할 수 없습니다.".to_string())
@@ -405,50 +439,56 @@ fn stmt_has_strict_inc_only(stmts: &[MirStmt], var: &str) -> bool {
     incs >= 1
 }
 
-fn stmt_has_strict_dec_only(stmts: &[MirStmt], var: &str) -> bool {
-    let mut decs = 0usize;
+/// 0=감소 미증명, 1=무조건 엄격 뺄셈 감소(`v - k, k>0`), 2=양수 조건 필요 나눗셈 감소(`v / k, k>=2`)
+fn stmt_strict_dec_kind(stmts: &[MirStmt], var: &str) -> u8 {
+    let mut kind = 0u8;
     for st in stmts {
         match st {
             MirStmt::Assign { name, value } if name == var => {
-                let ok = matches!(
+                let cur = if matches!(
                     value,
                     MirExpr::Binary(sn_mir::MirBinOp::Sub, l, r)
                         if matches!(l.as_ref(), MirExpr::Var(v) if v == var)
                             && matches!(r.as_ref(), MirExpr::Int(k) if *k > 0)
-                ) || matches!(
+                ) {
+                    1u8
+                } else if matches!(
                     value,
                     MirExpr::Binary(sn_mir::MirBinOp::Div, l, r)
                         if matches!(l.as_ref(), MirExpr::Var(v) if v == var)
                             && matches!(r.as_ref(), MirExpr::Int(k) if *k >= 2)
-                );
-                if !ok {
-                    return false;
-                }
-                decs += 1;
+                ) {
+                    2u8
+                } else {
+                    return 0;
+                };
+                kind = if kind == 0 { cur } else if kind == 1 || cur == 1 { 1 } else { 2 };
             }
             MirStmt::UnsafeBlock(body) => {
-                if stmt_has_strict_dec_only(body, var) {
-                    decs += 1;
+                let sub = stmt_strict_dec_kind(body, var);
+                if sub > 0 {
+                    kind = if kind == 0 { sub } else if kind == 1 || sub == 1 { 1 } else { 2 };
                 } else if stmt_assigns_var(body, var) {
-                    return false;
+                    return 0;
                 }
             }
             MirStmt::If { then_body, else_body, .. } => {
                 if stmt_assigns_var(then_body, var) || stmt_assigns_var(else_body, var) {
-                    if stmt_has_strict_dec_only(then_body, var)
-                        && stmt_has_strict_dec_only(else_body, var)
-                    {
-                        decs += 1;
+                    let kt = stmt_strict_dec_kind(then_body, var);
+                    let ke = stmt_strict_dec_kind(else_body, var);
+                    if kt > 0 && ke > 0 {
+                        let merged = if kt == 2 || ke == 2 { 2 } else { 1 };
+                        kind = if kind == 0 { merged } else if kind == 1 || merged == 1 { 1 } else { 2 };
                     } else {
-                        return false;
+                        return 0;
                     }
                 }
             }
-            MirStmt::While { body, .. } if stmt_assigns_var(body, var) => return false,
+            MirStmt::While { body, .. } if stmt_assigns_var(body, var) => return 0,
             _ => {}
         }
     }
-    decs >= 1
+    kind
 }
 
 fn exec_stmts(stmts: &[MirStmt], env: &mut AbsEnv, ctx: &mut ExecCtx<'_>) {
@@ -598,7 +638,7 @@ fn exec_stmts(stmts: &[MirStmt], env: &mut AbsEnv, ctx: &mut ExecCtx<'_>) {
                     }
                     if let Some(dec) = dec_expr {
                         let non_neg = check_variant_non_negative(dec, &check_body_env);
-                        let dec_ok = check_variant_decreases_in_body(dec, body);
+                        let dec_ok = check_variant_decreases_in_body(dec, body, &check_body_env);
                         match (non_neg, dec_ok) {
                             (TriBool::Proved, TriBool::Proved) => {
                                 ctx.verdict.proved_clauses += 1;

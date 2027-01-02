@@ -332,8 +332,14 @@ fn analyze_document(uri: &str, text: &str) -> (Vec<String>, Option<Program>) {
             let verdict = verify_module(&module, false);
             for iss in verdict.issues {
                 let sev = if iss.severity == "error" { 1 } else { 2 };
+                let (line, col) = prog
+                    .functions
+                    .iter()
+                    .find(|f| f.name == iss.fn_name)
+                    .map(|f| (f.span.line.saturating_sub(1), f.span.col.saturating_sub(1)))
+                    .unwrap_or((0, 0));
                 let msg = format!("[{}] {}", iss.fn_name, iss.message);
-                diags.push(make_diagnostic(0, 0, sev, &msg));
+                diags.push(make_diagnostic(line, col, sev, &msg));
             }
         }
         Err(errs) => {
@@ -568,7 +574,7 @@ impl LspState {
         match method {
             "initialize" => {
                 if let Some(id) = id_opt {
-                    let result = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"_\"]}},\"serverInfo\":{\"name\":\"snc-lsp\",\"version\":\"0.2.0\"}}";
+                    let result = "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"_\"]}},\"serverInfo\":{\"name\":\"snc-lsp\",\"version\":\"9.1.0\"}}";
                     replies.push(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}"));
                 }
             }

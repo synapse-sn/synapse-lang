@@ -336,6 +336,7 @@ pub fn expr_as_key(e: &MirExpr) -> Option<String> {
 pub fn eval_interval(expr: &MirExpr, env: &AbsEnv, div_zero_risks: &mut Vec<String>) -> Interval {
     match expr {
         MirExpr::Int(v) => Interval::exact(*v as i128),
+        MirExpr::Float(_) => Interval::TOP,
         MirExpr::Bool(b) => Interval::exact(if *b { 1 } else { 0 }),
         MirExpr::Str(_) => Interval::TOP,
         MirExpr::Var(n) => env.get(n),
@@ -355,6 +356,7 @@ pub fn eval_interval(expr: &MirExpr, env: &AbsEnv, div_zero_risks: &mut Vec<Stri
                 MirBinOp::Add => lv.add(rv),
                 MirBinOp::Sub => lv.sub(rv),
                 MirBinOp::Mul => lv.mul(rv),
+                MirBinOp::FAdd | MirBinOp::FSub | MirBinOp::FMul | MirBinOp::FDiv => Interval::TOP,
                 MirBinOp::Div => match lv.div(rv) {
                     Ok(res) => res,
                     Err(msg) => {

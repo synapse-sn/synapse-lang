@@ -1222,4 +1222,213 @@ pub fn main() -> i64 effects { pure } {
         let out_d = execute_source(dang, 0, 1, 50_000);
         assert!(out_d.contains("\"ok\":false") && out_d.contains("\"code\":\"E79\""), "dang={out_d}");
     }
+
+    #[test]
+    fn test_v91_d1_bugfixes_verify_and_vm() {
+        // 1) Expr::IfExpr join_vars: Secret leaked via if-expr branch mutation must still trigger E82
+        let sec_if = r#"
+fn leak_via_if(k: Secret<i64>, flag: bool) -> i64 effects { io, pure } {
+  let mut out = 0;
+  let _ = if flag { out = k; 1 } else { 0 };
+  print_i64(out);
+  return 0;
+}
+pub fn main() -> i64 effects { pure } { return 0; }
+"#;
+        let r1 = execute_source(sec_if, 1, 0, 50_000);
+        assert!(r1.contains("\"ok\":false") && r1.contains("\"code\":\"E82\""), "r1={r1}");
+
+        // 2) #[never_panics] allows IEEE-754 f64 / while still blocking i64 /
+        let f64_np = r#"
+#[never_panics]
+fn safe_ratio(a: f64, b: f64) -> f64 effects { pure } {
+  return a / b;
+}
+pub fn main() -> i64 effects { io, pure } {
+  let r = safe_ratio(1.0, 0.0);
+  println(f"r={r}");
+  return 0;
+}
+"#;
+        let r2 = execute_source(f64_np, 0, 1, 50_000);
+        assert!(r2.contains("\"ok\":true") && r2.contains("r=Inf"), "r2={r2}");
+
+        // 3) #[total] v / 2 requires strictly positive condition (v >= 0 must be rejected, v > 0 accepted)
+        let bad_div2 = r#"
+#[total]
+fn bad_half(mut x: i64) -> i64 effects { pure } {
+  while x >= 0 decreases { x } { x = x / 2; }
+  return x;
+}
+pub fn main() -> i64 effects { pure } { return 0; }
+"#;
+        let r3a = execute_source(bad_div2, 1, 0, 50_000);
+        assert!(r3a.contains("\"ok\":false") && r3a.contains("\"code\":\"E76\""), "r3a={r3a}");
+
+        let ok_div2 = r#"
+#[total]
+fn ok_half(mut x: i64) -> i64 effects { pure } {
+  let mut steps = 0;
+  while x > 0 decreases { x } { x = x / 2; steps = steps + 1; }
+  return steps;
+}
+pub fn main() -> i64 effects { pure } { return ok_half(16); }
+"#;
+        let r3b = execute_source(ok_div2, 0, 1, 50_000);
+        assert!(r3b.contains("\"ok\":true") && r3b.contains("\"returnValue\":5"), "r3b={r3b}");
+
+        // 4) eval_block_as_expr preserves outer mutations + ref_cells Field/Index + fmt_f64_compact NaN/Inf/large
+        let vm_fixes = r#"
+struct Box2 { v: i64 }
+pub fn main() -> i64 effects { io, mem } {
+  let mut x = 5;
+  let r = if true { x = x + 10; 42 } else { 0 };
+  assert(x == 15 && r == 42);
+  let mut b = Box2 { v: 1 };
+  let pb = &mut b;
+  *pb = Box2 { v: 77 };
+  assert(b.v == 77);
+  let mut arr = [1, 2, 3];
+  let pa = &mut arr;
+  *pa = [10, 20, 30];
+  assert(arr[1] == 20);
+  let nan_v = 0.0 / 0.0;
+  let inf_v = -1.0 / 0.0;
+  let big_v = 1.5e20;
+  println(f"{nan_v},{inf_v},{big_v}");
+  return 0;
+}
+"#;
+        let r4 = execute_source(vm_fixes, 0, 3, 50_000);
+        assert!(r4.contains("\"ok\":true") && r4.contains("NaN,-Inf,1.5e+20"), "r4={r4}");
+    }
+
+    #[test]
+    fn test_v91_d1_tuples_pattern2_ops_display_strings_fnmut_iter_f128() {
+        let src = r#"
+use std.f128;
+
+trait Scorable {
+  fn base(self: Self) -> i64;
+  fn doubled(self: Self) -> i64 effects { pure } {
+    return self.base() * 2;
+  }
+}
+
+#[value]
+struct Vec2 {
+  x: i64,
+  y: i64,
+}
+
+impl Scorable for Vec2 {
+  fn base(self: Vec2) -> i64 effects { pure } { return self.x + self.y; }
+}
+
+impl Add for Vec2 {
+  fn add(self: Vec2, rhs: Vec2) -> Vec2 effects { pure } {
+    return Vec2 { x: self.x + rhs.x, y: self.y + rhs.y };
+  }
+}
+
+impl Neg for Vec2 {
+  fn neg(self: Vec2) -> Vec2 effects { pure } {
+    return Vec2 { x: -self.x, y: -self.y };
+  }
+}
+
+impl Eq for Vec2 {
+  fn eq(self: Vec2, rhs: Vec2) -> bool effects { pure } {
+    return self.x == rhs.x && self.y == rhs.y;
+  }
+}
+
+impl Display for Vec2 {
+  fn fmt(self: Vec2) -> str effects { pure } {
+    return f"({self.x},{self.y})";
+  }
+}
+
+enum Opt { Some(i64), None }
+
+struct Counter { cur: i64, end: i64 }
+
+impl Counter {
+  fn next(&mut self) -> Opt effects { pure } {
+    if self.cur >= self.end { return Opt::None; }
+    let v = self.cur;
+    self.cur = self.cur + 1;
+    return Opt::Some(v);
+  }
+}
+
+pub fn main() -> i64 effects { io, mem } {
+  // 1) 1st-class Tuples
+  let mut t = (10, 20);
+  assert(t.0 == 10 && t.1 == 20);
+  t.0 = 15;
+  let (ta, tb) = t;
+  assert(ta == 15 && tb == 20);
+
+  // 2) Pattern 2.0 (let x = match, |, ..=, if guard, string/bool/tuple patterns)
+  let cls = match 7 {
+    1 | 2 => "low",
+    3..=10 => "mid",
+    n if n > 10 => "high",
+    _ => "other",
+  };
+  assert(cls == "mid");
+  let tcls = match (true, "go") {
+    (true, "go") => 100,
+    _ => 0,
+  };
+  assert(tcls == 100);
+
+  // 3) Operator overloading + Display + default trait method
+  let v1 = Vec2 { x: 3, y: 4 };
+  let v2 = Vec2 { x: 5, y: 6 };
+  let v3 = v1 + v2;
+  assert(v3 == Vec2 { x: 8, y: 10 });
+  assert((-v1) == Vec2 { x: -3, y: -4 });
+  assert(v1.doubled() == 14);
+  assert(f"{v3}" == "(8,10)");
+
+  // 4) 1st-class String / str
+  let s = String::from("Synapse") + " Lang";
+  assert(s.len() == 12 && s.contains("Lang") && s[0..7] == "Synapse");
+  assert(s[0..3].to_upper() == "SYN");
+
+  // 5) FnMut shared-cell mutable captures
+  let mut total = 0;
+  let mut add_to = |d: i64| { total = total + d; total };
+  assert(add_to(5) == 5);
+  assert(add_to(7) == 12);
+  assert(total == 12);
+
+  // 6) Iterator `for x in coll` (array + custom &mut self Iterator)
+  let mut arr_sum = 0;
+  for v in [2, 4, 6, 8] { arr_sum = arr_sum + v; }
+  assert(arr_sum == 20);
+  let mut it = Counter { cur: 1, end: 5 };
+  let mut it_sum = 0;
+  for n in it { it_sum = it_sum + n; }
+  assert(it_sum == 10);
+
+  // 7) 106-bit F128 quad-precision & f64_fma
+  let one_e16 = 10000000000000000.0_f128;
+  let back = (one_e16 + 1.0_f128) - one_e16;
+  assert((back - 1.0_f128).abs().to_f64() < 1e-30);
+  let pi = 3.1415926535897932384626433832795_f128;
+  assert((pi - F128::pi()).abs().to_f64() < 1e-30);
+  let s2 = F128::from_i64(2).sqrt();
+  assert((s2 * s2 - F128::from_i64(2)).abs().to_f64() < 1e-29);
+  assert(f64_fma(2.0, 3.0, 4.0) == 10.0);
+  println(f"pi={pi}");
+  return 0;
+}
+"#;
+        let out = execute_source(src, 0, 3, 500_000);
+        assert!(out.contains("\"ok\":true"), "out={out}");
+        assert!(out.contains("pi=3.141592653589793238462643383279"), "out={out}");
+    }
 }

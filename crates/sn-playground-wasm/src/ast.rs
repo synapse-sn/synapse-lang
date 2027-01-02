@@ -52,6 +52,7 @@ pub enum BinOp {
 pub enum Expr {
     Int { value: i64, span: Span },
     Float { value: f64, span: Span },
+    F128Lit { raw: String, span: Span },
     Bool { value: bool, span: Span },
     Str { value: String, span: Span },
     Ident { name: String, span: Span },
@@ -61,10 +62,19 @@ pub enum Expr {
     CallExpr { callee: Box<Expr>, args: Vec<Expr>, span: Span },
     Field { obj: Box<Expr>, field: String, span: Span },
     Index { obj: Box<Expr>, index: Box<Expr>, span: Span },
+    Slice {
+        obj: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+        span: Span,
+    },
     ArrayLit { items: Vec<Expr>, span: Span },
+    TupleLit { items: Vec<Expr>, span: Span },
     StructLit { name: String, fields: Vec<(String, Expr)>, span: Span },
     EnumLit { enum_name: String, variant: String, args: Vec<Expr>, span: Span },
     IfExpr { cond: Box<Expr>, then_branch: Vec<Stmt>, else_branch: Vec<Stmt>, span: Span },
+    MatchExpr { subject: Box<Expr>, arms: Vec<MatchArm>, span: Span },
     Closure {
         params: Vec<String>,
         param_types: Vec<Option<TypeRef>>,
@@ -108,6 +118,7 @@ impl Expr {
         match self {
             Expr::Int { span, .. }
             | Expr::Float { span, .. }
+            | Expr::F128Lit { span, .. }
             | Expr::Bool { span, .. }
             | Expr::Str { span, .. }
             | Expr::Ident { span, .. }
@@ -117,10 +128,13 @@ impl Expr {
             | Expr::CallExpr { span, .. }
             | Expr::Field { span, .. }
             | Expr::Index { span, .. }
+            | Expr::Slice { span, .. }
             | Expr::ArrayLit { span, .. }
+            | Expr::TupleLit { span, .. }
             | Expr::StructLit { span, .. }
             | Expr::EnumLit { span, .. }
             | Expr::IfExpr { span, .. }
+            | Expr::MatchExpr { span, .. }
             | Expr::Closure { span, .. }
             | Expr::AddrOf { span, .. }
             | Expr::Deref { span, .. }
@@ -134,6 +148,15 @@ impl Expr {
 pub enum MatchPattern {
     Wildcard,
     Int(i64),
+    Bool(bool),
+    Str(String),
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
+    Or(Vec<MatchPattern>),
+    Tuple(Vec<MatchPattern>),
     EnumVariant {
         enum_name: Option<String>,
         variant: String,
@@ -144,6 +167,7 @@ pub enum MatchPattern {
 #[derive(Debug, Clone)]
 pub struct MatchArm {
     pub pattern: MatchPattern,
+    pub guard: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
 }
@@ -155,6 +179,11 @@ pub enum Stmt {
         mutable: bool,
         owned: bool,
         ty: Option<TypeRef>,
+        value: Expr,
+        span: Span,
+    },
+    LetTuple {
+        names: Vec<(String, bool)>,
         value: Expr,
         span: Span,
     },
@@ -185,6 +214,13 @@ pub enum Stmt {
         start: Expr,
         end: Expr,
         inclusive: bool,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    ForIn {
+        var: String,
+        var2: Option<String>,
+        iter: Expr,
         body: Vec<Stmt>,
         span: Span,
     },
@@ -235,6 +271,7 @@ pub enum Stmt {
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
+    pub mutable: bool,
     pub ty: TypeRef,
     pub span: Span,
 }

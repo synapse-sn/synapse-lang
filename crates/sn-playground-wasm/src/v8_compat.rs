@@ -145,29 +145,93 @@ fn is_kw_at(src: &str, b: &[u8], i: usize, kw: &str) -> bool {
     e == b.len() || !is_id(b[e])
 }
 
-/// 컴팩트 f64 포맷 (`core::fmt::float` precision 테이블 미사용)
+/// 컴팩트 f64 포맷 (`core::fmt::float` 테이블 미사용, NaN/Inf/대형수/과학표기 안전)
 pub fn fmt_f64_compact(v: f64, spec: &str) -> String {
-    let mut prec = 2usize;
+    if v.is_nan() {
+        return String::from("NaN");
+    }
+    if v.is_infinite() {
+        return String::from(if v.is_sign_negative() { "-Inf" } else { "Inf" });
+    }
+    let has_explicit_prec = spec.starts_with('.');
+    let mut prec = if has_explicit_prec { 2usize } else { 6usize };
     if let Some(p) = spec.strip_prefix('.') {
-        if let Some(&b0) = p.as_bytes().first() {
-            if b0.is_ascii_digit() { prec = (b0 - b'0') as usize; }
+        let mut parsed = 0usize;
+        let mut any = false;
+        for &ch in p.as_bytes() {
+            if ch.is_ascii_digit() {
+                parsed = parsed.saturating_mul(10).saturating_add((ch - b'0') as usize);
+                any = true;
+            } else {
+                break;
+            }
+        }
+        if any {
+            prec = parsed.min(15);
         }
     }
     let mut out = String::new();
     let mut x = v;
-    if x < 0.0 { out.push('-'); x = -x; }
-    let mut scale = 1i64;
+    if x < 0.0 || (x == 0.0 && x.is_sign_negative()) {
+        out.push('-');
+        x = -x;
+    }
+    if x != 0.0 && ((!has_explicit_prec && (x >= 1e15 || x < 1e-4)) || x >= 1e18) {
+        let mut exp: i32 = 0;
+        let mut m = x;
+        while m >= 10.0 && exp < 320 {
+            m /= 10.0;
+            exp += 1;
+        }
+        while m < 1.0 && exp > -320 {
+            m *= 10.0;
+            exp -= 1;
+        }
+        let sp = prec.min(12);
+        let mut scale: u128 = 1;
+        for _ in 0..sp { scale *= 10; }
+        let mut scaled = (m * (scale as f64) + 0.5) as u128;
+        if scaled >= 10 * scale {
+            scaled /= 10;
+            exp += 1;
+        }
+        out.push_str(&(scaled / scale).to_string());
+        if sp > 0 {
+            let mut frac = String::with_capacity(sp);
+            let fp = scaled % scale;
+            let mut dv = scale / 10;
+            while dv > 0 {
+                frac.push((b'0' + ((fp / dv) % 10) as u8) as char);
+                dv /= 10;
+            }
+            if !has_explicit_prec {
+                while frac.len() > 1 && frac.ends_with('0') { frac.pop(); }
+            }
+            out.push('.');
+            out.push_str(&frac);
+        }
+        out.push('e');
+        if exp >= 0 { out.push('+'); }
+        out.push_str(&exp.to_string());
+        return out;
+    }
+    let mut scale: u128 = 1;
     for _ in 0..prec { scale *= 10; }
-    let scaled = (x * (scale as f64) + 0.5) as i64;
+    let scaled = (x * (scale as f64) + 0.5) as u128;
     out.push_str(&(scaled / scale).to_string());
     if prec > 0 {
-        out.push('.');
+        let mut frac = String::with_capacity(prec);
         let fp = scaled % scale;
         let mut dv = scale / 10;
         while dv > 0 {
-            out.push((b'0' + ((fp / dv) % 10) as u8) as char);
+            frac.push((b'0' + ((fp / dv) % 10) as u8) as char);
             dv /= 10;
         }
+        if !has_explicit_prec {
+            while frac.len() > 1 && frac.ends_with('0') { frac.pop(); }
+        }
+        out.push('.');
+        out.push_str(&frac);
     }
     out
 }
@@ -185,7 +249,12 @@ pub fn fmt_hex_compact(mut u: u64) -> String {
 }
 
 pub fn check_and_expand_v8(source: &str) -> Result<String, Vec<Diagnostic>> {
-    let has_v7 = source.contains("trait ") || source.contains("where ") || source.contains("dyn_box") || source.contains('\'');
+    let has_v7 = source.contains("trait ")
+        || source.contains("where ")
+        || source.contains("dyn_box")
+        || source.contains('\'')
+        || source.contains(" for ")
+        || source.contains("Self");
     let has_v8 = source.contains("if let ") || source.contains("while let ") || source.contains("f\"");
     if !has_v7 && !has_v8 { return Ok(String::from(source)); }
     let mut diags = Vec::new();
@@ -497,9 +566,68 @@ fn check_lifetimes<'a>(
     }
 }
 
+fn replace_self_ident(body: &str, ty_name: &str) -> String {
+    if !body.contains("Self") {
+        return String::from(body);
+    }
+    let (b, n, mut i, mut last) = (body.as_bytes(), body.len(), 0usize, 0usize);
+    let mut out = String::with_capacity(n + 16);
+    while i < n {
+        if let Some(nx) = skip_comment_or_str(b, i) { i = nx; continue; }
+        if is_kw_at(body, b, i, "Self") {
+            out.push_str(&body[last..i]);
+            out.push_str(ty_name);
+            i += 4;
+            last = i;
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&body[last..]);
+    out
+}
+
+fn collect_default_methods<'a>(tname: &'a str, body: &'a str, out: &mut Vec<(&'a str, &'a str, &'a str)>) {
+    let (b, n, mut i) = (body.as_bytes(), body.len(), 0usize);
+    while i < n {
+        if let Some(nx) = skip_comment_or_str(b, i) { i = nx; continue; }
+        if is_kw_at(body, b, i, "fn") {
+            if let Some((mn, a1)) = read_id(body, b, i + 2) {
+                let p = skip_ws(b, a1);
+                if p < n && b[p] == b'(' {
+                    if let Some(pe) = skip_pair(b, p, b'(', b')') {
+                        let mut k = pe;
+                        while k < n && b[k] != b';' {
+                            if b[k] == b'{' {
+                                let bef = body[pe..k].trim_end();
+                                if bef.ends_with("effects") || bef.ends_with("requires") || bef.ends_with("ensures") {
+                                    k = skip_pair(b, k, b'{', b'}').unwrap_or(n);
+                                    continue;
+                                }
+                                break;
+                            }
+                            k += 1;
+                        }
+                        if k < n && b[k] == b'{' {
+                            let bend = skip_pair(b, k, b'{', b'}').unwrap_or(n);
+                            out.push((tname, mn, &body[i..bend]));
+                            i = bend;
+                            continue;
+                        }
+                        i = (k + 1).min(n);
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
 fn strip_v7_syntax(src: &str) -> String {
     let (b, n, mut i, mut last) = (src.as_bytes(), src.len(), 0usize, 0usize);
-    let mut out = String::with_capacity(n);
+    let mut trait_defaults: Vec<(&str, &str, &str)> = Vec::new();
+    let mut out = String::with_capacity(n + 128);
     while i < n {
         if let Some(nx) = skip_comment_or_str(b, i) { i = nx; continue; }
         if b[i] == b'\'' {
@@ -521,15 +649,55 @@ fn strip_v7_syntax(src: &str) -> String {
             }
         }
         if is_kw_at(src, b, i, "trait") {
+            let tname = read_id(src, b, i + 5).map(|(t, _)| t).unwrap_or("");
             let mut p = i + 5; while p < n && b[p] != b'{' { p += 1; }
             if let Some(bend) = skip_pair(b, p, b'{', b'}') {
+                if !tname.is_empty() && p + 1 < bend {
+                    collect_default_methods(tname, &src[p + 1..bend - 1], &mut trait_defaults);
+                }
                 out.push_str(&src[last..i]); push_nls(&mut out, &src[i..bend]); i = bend; last = i; continue;
             }
         }
         if is_kw_at(src, b, i, "impl") {
-            if let Some((_, a1)) = read_id(src, b, i + 4) {
-                if let Some(("for", a2)) = read_id(src, b, a1) {
+            let mut p = skip_ws(b, i + 4);
+            if p < n && b[p] == b'<' { p = skip_ws(b, skip_pair(b, p, b'<', b'>').unwrap_or(n)); }
+            if let Some((first_id, a1)) = read_id(src, b, p) {
+                let mut p2 = skip_ws(b, a1);
+                if p2 < n && b[p2] == b'<' { p2 = skip_ws(b, skip_pair(b, p2, b'<', b'>').unwrap_or(n)); }
+                if let Some(("for", a2)) = read_id(src, b, p2) {
+                    if let Some((ty_n, a3)) = read_id(src, b, a2) {
+                        let mut pb = skip_ws(b, a3);
+                        if pb < n && b[pb] == b'<' { pb = skip_ws(b, skip_pair(b, pb, b'<', b'>').unwrap_or(n)); }
+                        if pb < n && b[pb] == b'{' {
+                            if let Some(bend) = skip_pair(b, pb, b'{', b'}') {
+                                let inner = &src[pb + 1..bend - 1];
+                                let mut ims: Vec<Rec<'_>> = Vec::new();
+                                collect_methods("", inner, false, &mut ims);
+                                out.push_str(&src[last..i]);
+                                out.push_str("impl ");
+                                out.push_str(ty_n);
+                                push_nls(&mut out, &src[i + 4..pb]);
+                                out.push_str(" {");
+                                out.push_str(&replace_self_ident(inner, ty_n));
+                                for &(tn, mn, raw_fn) in &trait_defaults {
+                                    if tn == first_id && !ims.iter().any(|x| x.b == mn) {
+                                        out.push(' ');
+                                        out.push_str(&replace_self_ident(raw_fn, ty_n));
+                                    }
+                                }
+                                out.push('}');
+                                i = bend; last = i; continue;
+                            }
+                        }
+                    }
                     out.push_str(&src[last..i]); out.push_str("impl "); push_nls(&mut out, &src[i + 4..a2]); i = a2; last = i; continue;
+                } else if p2 < n && b[p2] == b'{' && src[p2..].contains("Self") {
+                    if let Some(bend) = skip_pair(b, p2, b'{', b'}') {
+                        out.push_str(&src[last..p2 + 1]);
+                        out.push_str(&replace_self_ident(&src[p2 + 1..bend - 1], first_id));
+                        out.push('}');
+                        i = bend; last = i; continue;
+                    }
                 }
             }
         }
